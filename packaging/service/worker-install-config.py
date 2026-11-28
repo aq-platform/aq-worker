@@ -312,18 +312,18 @@ def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=1
 
 
 
-def inventory_status(config):
-    return worker_request(config, None, endpoint="/v1/worker/profiled/inventory-status", timeout=5)
+def inventory_status(config, slot=1):
+    return worker_request(config, None, slot, endpoint="/v1/worker/profiled/inventory-status", timeout=5)
 
 
-def wait_for_inventory(config, since):
+def wait_for_inventory(config, since, slot=1):
     import time
 
     deadline = time.monotonic() + 45
     reason = "AQ has not accepted a fresh capability report since startup."
     while time.monotonic() < deadline:
         try:
-            status = inventory_status(config)
+            status = inventory_status(config, slot)
             now = status["server_time_ms"]
             accepted = status.get("accepted")
             if accepted and since <= accepted["recorded_at_ms"] <= now < accepted["expires_at_ms"]:
@@ -1007,7 +1007,77 @@ def worker_service_report(config):
     return report
 
 
-def run_diagnostic(config, job):
+BUSY_SESSIONS = ("pending", "preparing", "running", "stopping")
+
+
+def busy_hand_started_sessions(config):
+    """Hand-started agents of this profile that still run: a restart would cut them off."""
+    root = Path(read_toml(config / "service.toml")["state_root"]) / "manual-agents"
+    busy = []
+    if root.is_dir():
+        for directory in sorted(root.iterdir()):
+            if session_state_file(directory) and (directory / "state.json").stat().st_size <= 65536:
+                try:
+                    summary = session_summary(directory / "state.json")
+                except (ValueError, OSError, KeyError, TypeError):
+                    continue
+                if summary["status"] in BUSY_SESSIONS:
+                    busy.append(summary["id"])
+    return busy
+
+
+def service_started(unit):
+    """When systemd last made the unit active, and its main process."""
+    shown = subprocess.run(
+        ["systemctl", "--user", "show", unit, "--property=ActiveState,ActiveEnterTimestamp,ActiveEnterTimestampMonotonic,MainPID"],
+        check=True, capture_output=True, text=True, timeout=15,
+    ).stdout
+    values = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    return {
+        "active": values.get("ActiveState", "")[:32],
+        "started_at": values.get("ActiveEnterTimestamp", "")[:64],
+        "started_monotonic_us": values.get("ActiveEnterTimestampMonotonic", "")[:24],
+        "main_pid": values.get("MainPID", "")[:12],
+    }
+
+
+def service_restart(config, force, slot=1):
+    """The one fixed restart a server may ask for: `systemctl --user restart` of this profile's
+    worker service, never any other unit or command. AQ drains the node before it sends the job
+    and restores admission after the report; this receiver refuses on its own when a hand-started
+    agent still runs here, unless the owner forced the restart. The report names the service's
+    new start time and the capability inventory AQ accepted from the restarted worker."""
+    if type(force) is not bool:
+        raise ValueError("A service restart's force flag must be true or false.")
+    unit = "aq-node@" + checked_profile(config.name) + ".service"
+    busy = busy_hand_started_sessions(config)
+    if busy and not force:
+        return {"ok": False, "phase": "service_restart_busy", "error": "Agents still run on this node; drain it first or force the restart.", "details": {"busy_sessions": busy[:16]}}
+    try:
+        before = service_started(unit)
+        since = inventory_status(config, slot)["server_time_ms"]
+        subprocess.run(["systemctl", "--user", "restart", unit], check=True, capture_output=True, timeout=65)
+        after = service_started(unit)
+    except subprocess.SubprocessError as error:
+        # Reported, not retried: the next poll must not restart the service again.
+        stderr = getattr(error, "stderr", None) or ""
+        message = "systemctl could not restart " + unit + ": " + (stderr.strip()[-512:] if isinstance(stderr, str) else type(error).__name__)
+        return {"ok": False, "phase": "service_restart", "error": message, "details": {"unit": unit, "forced": force, "worker": worker_service_report(config)}}
+    details = {"unit": unit, "forced": force, "busy_sessions": busy[:16], "previous": before, "service": after}
+    if after["active"] != "active" or (after["started_monotonic_us"] and after["started_monotonic_us"] == before["started_monotonic_us"]):
+        details["worker"] = worker_service_report(config)
+        return {"ok": False, "phase": "service_restart", "error": "The worker service is not running after its restart.", "details": details}
+    try:
+        wait_for_inventory(config, since, slot)
+    except ValueError as error:
+        details["worker"] = worker_service_report(config)
+        return {"ok": False, "phase": "service_restart_inventory", "error": str(error)[:1024], "details": details}
+    details["inventory"] = inventory_status(config, slot).get("accepted")
+    details["worker"] = worker_service_report(config)
+    return {"ok": True, "phase": "service_restart", "details": details}
+
+
+def run_diagnostic(config, job, slot=1):
     try:
         if job.get("kind") == "sandbox_startup_v1":
             report = sandbox_diagnostics(config)
@@ -1018,6 +1088,8 @@ def run_diagnostic(config, job):
                 report.update(ok=False, phase="worker_umask", error="The worker service runs with umask " + umask["value"] + ", so its slot worktrees are group/world-writable and every attempt fails the result source owner/mode check. Update the receiver or reinstall the worker: its service then runs with UMask=0022.")
         elif job.get("kind") == "receiver_update_v1":
             report = receiver_update(config, job.get("installer_sha256"))
+        elif job.get("kind") == "service_restart_v1":
+            report = service_restart(config, job.get("force", False), slot)
         else:
             raise ValueError("This receiver does not support the requested check.")
     except (ValueError, OSError, KeyError, TypeError) as error:
@@ -1036,7 +1108,7 @@ def sync_diagnostics_slot(package, config, slot):
     if prior.get("operation_id") == operation:
         report = prior["report"]
     else:
-        report = run_diagnostic(config, job)
+        report = run_diagnostic(config, job, slot)
         atomic_text(receipt, json.dumps({"operation_id": operation, "report": report}))
     diagnostic_request(config, {"operation_id": operation, "report": report}, slot)
 

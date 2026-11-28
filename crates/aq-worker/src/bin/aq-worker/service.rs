@@ -422,6 +422,19 @@ impl SlotBackend for NativeSlotBackend {
     async fn recover(&self, ctx: SlotContext) -> Result<RecoverOutcome> {
         held_if_permanent(Box::pin(self.recover_attempts(ctx)).await)
     }
+    async fn runtime_available(&self, ctx: &SlotContext) -> bool {
+        let Ok(cfg) = self.native_config(ctx) else {
+            return true;
+        };
+        let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = cfg.executor
+        else {
+            return true;
+        };
+        let docker = settings.host.docker_local;
+        aq_worker::backend::docker_local::DockerLocalBackend::connect_unix(docker)
+            .await
+            .is_ok()
+    }
     async fn release_claimed(&self, ctx: SlotContext) -> Result<usize> {
         let cfg = self.native_config(&ctx)?;
         let claimed = destroyable(&ctx.state_dir, claimed_attempts(&cfg, ctx.node_id)?);

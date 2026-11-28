@@ -31,6 +31,8 @@ from install_service_scenarios import (
     test_preflight_refuses_missing_resource_controller_before_launch,
     test_diagnostic_acknowledgement_retry_reuses_report,
     test_receiver_update_checks_digest_and_updates_only_its_installed_helper,
+    test_service_restart_restarts_only_the_worker_unit_and_reports_its_new_start_and_inventory,
+    test_service_restart_refuses_running_agents_unless_forced,
     test_remote_diagnostic_rejects_main_container_socket,
     test_control_only_update_preserves_native_and_runtime_files,
     test_control_bootstrap_failure_reports_to_queued_diagnostic,
@@ -830,7 +832,7 @@ def test_installer_waits_for_a_fresh_inventory_report(monkeypatch, tmp_path):
     reports = iter([stale, fresh])
     monkeypatch.setattr(
         module, "inventory_status",
-        lambda _: {"server_time_ms": 100, "accepted": next(reports)},
+        lambda *_: {"server_time_ms": 100, "accepted": next(reports)},
     )
     import time
 
