@@ -265,6 +265,91 @@ def test_receiver_update_checks_digest_and_updates_only_its_installed_helper(tmp
     assert not old_ran and target.read_text() == receiver
 
 
+def restart_receiver(tmp_path, monkeypatch, sessions=()):
+    """A receiver with a fake AQ server (its worker endpoints) and a fake systemd."""
+    import subprocess
+    import uuid
+    helper = login_helper(); package, config = login_profile(tmp_path)
+    state = tmp_path / 'state'
+    (config / 'service.toml').write_text(f'profile = "local"\nslots = 2\nstate_root = "{state}"\n')
+    for status in sessions:
+        session = state / 'manual-agents' / str(uuid.uuid4())
+        session.mkdir(parents=True)
+        (session / 'state.json').write_text(json.dumps({'id': session.name, 'status': status, 'spec': {'provider': 'anthropic'}}))
+    server = {'clock': 1000, 'inventory': {'recorded_at_ms': 900, 'expires_at_ms': 5000}, 'jobs': [], 'reports': [], 'slots': set()}
+    def worker_request(_config, body, slot=1, endpoint='/v1/worker/logins', timeout=12):
+        server['slots'].add((endpoint, slot))
+        if endpoint == '/v1/worker/profiled/inventory-status':
+            server['clock'] += 10
+            return {'server_time_ms': server['clock'], 'accepted': dict(server['inventory'])}
+        assert endpoint == '/v1/worker/diagnostics'
+        if body:
+            server['reports'].append(body)
+            return {'operation_id': None}
+        return server['jobs'][-1] if server['jobs'] else {'operation_id': None}
+    monkeypatch.setattr(helper, 'worker_request', worker_request)
+    systemd = {'started': 'Sat 2026-11-28 20:00:00 UTC', 'monotonic': '100', 'pid': '41', 'restarts': True}
+    commands = []
+    def run(argv, **_kwargs):
+        argv = [str(a) for a in argv]
+        commands.append(argv)
+        if argv[:3] == ['systemctl', '--user', 'show']:
+            out = f"ActiveState=active\nActiveEnterTimestamp={systemd['started']}\nActiveEnterTimestampMonotonic={systemd['monotonic']}\nMainPID={systemd['pid']}\n"
+            return subprocess.CompletedProcess(argv, 0, out, '')
+        if argv[:3] == ['systemctl', '--user', 'restart'] and systemd['restarts']:
+            systemd.update(started='Sat 2026-11-28 21:40:00 UTC', monotonic='200', pid='97')
+            # The restarted worker reports a fresh inventory, which AQ accepts.
+            server['inventory'] = {'recorded_at_ms': server['clock'] + 5, 'expires_at_ms': server['clock'] + 60000, 'nodes': 2}
+        return subprocess.CompletedProcess(argv, 0, 'active\n' if 'is-active' in argv else '', '')
+    monkeypatch.setattr(helper.subprocess, 'run', run)
+    monkeypatch.setattr(__import__('time'), 'sleep', lambda _: None)
+    return helper, package, config, server, systemd, commands
+
+
+def test_service_restart_restarts_only_the_worker_unit_and_reports_its_new_start_and_inventory(tmp_path, monkeypatch):
+    """2026-11-28: restarting a hosted worker needed a shell on its machine."""
+    import uuid
+    helper, package, config, server, systemd, commands = restart_receiver(tmp_path, monkeypatch, sessions=['stopped', 'failed'])
+    operation = str(uuid.uuid4())
+    # The job names only its kind: no unit, command or argument is taken from the server.
+    server['jobs'].append({'operation_id': operation, 'kind': 'service_restart_v1', 'unit': 'sshd.service', 'command': 'rm -rf /'})
+    helper.sync_diagnostics_slot(package, config, 2)
+    restarts = [c for c in commands if c[:3] == ['systemctl', '--user', 'restart']]
+    assert restarts == [['systemctl', '--user', 'restart', 'aq-node@config.service']]
+    assert not any('sshd.service' in c or 'rm -rf /' in c for c in commands)
+    report, = server['reports']
+    assert report['operation_id'] == operation
+    result = report['report']
+    assert result['ok'] and result['phase'] == 'service_restart', result
+    details = result['details']
+    assert details['previous']['started_at'] == 'Sat 2026-11-28 20:00:00 UTC'
+    assert details['service'] == {'active': 'active', 'started_at': 'Sat 2026-11-28 21:40:00 UTC', 'started_monotonic_us': '200', 'main_pid': '97'}
+    # The inventory is the one AQ accepted from the restarted worker, read over the job's own node.
+    assert details['inventory']['nodes'] == 2 and details['inventory']['recorded_at_ms'] > 1000
+    assert ('/v1/worker/profiled/inventory-status', 2) in server['slots'] and ('/v1/worker/profiled/inventory-status', 1) not in server['slots']
+    assert details['forced'] is False and details['worker']['active'] == 'active'
+    # A lost acknowledgement re-sends the recorded report; the service is not restarted twice.
+    helper.sync_diagnostics_slot(package, config, 2)
+    assert len([c for c in commands if c[:3] == ['systemctl', '--user', 'restart']]) == 1
+    assert server['reports'][1] == server['reports'][0]
+
+
+def test_service_restart_refuses_running_agents_unless_forced(tmp_path, monkeypatch):
+    helper, package, config, server, systemd, commands = restart_receiver(tmp_path, monkeypatch, sessions=['running'])
+    refused = helper.run_diagnostic(config, {'kind': 'service_restart_v1'}, 2)
+    assert not refused['ok'] and refused['phase'] == 'service_restart_busy' and len(refused['details']['busy_sessions']) == 1
+    assert not any(c[:3] == ['systemctl', '--user', 'restart'] for c in commands)
+    # Only a real boolean forces it.
+    assert helper.run_diagnostic(config, {'kind': 'service_restart_v1', 'force': 'yes'}, 2)['phase'] == 'receiver'
+    assert not any(c[:3] == ['systemctl', '--user', 'restart'] for c in commands)
+    forced = helper.run_diagnostic(config, {'kind': 'service_restart_v1', 'force': True}, 2)
+    assert forced['ok'] and forced['details']['forced'] and forced['details']['service']['main_pid'] == '97'
+    # A service that systemd did not start again is reported as a failed restart.
+    commands.clear(); systemd['restarts'] = False
+    stuck = helper.run_diagnostic(config, {'kind': 'service_restart_v1', 'force': True}, 2)
+    assert not stuck['ok'] and stuck['phase'] == 'service_restart' and 'not running after its restart' in stuck['error']
+
+
 def test_remote_diagnostic_rejects_main_container_socket(tmp_path):
     helper = login_helper(); package, config = login_profile(tmp_path)
     (config / 'native.json').write_text(json.dumps({'executor': {'settings': {'host': {'docker_local': {'socket': '/run/podman/podman.sock'}}}}}))
