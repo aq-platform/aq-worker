@@ -298,15 +298,17 @@ async fn failed_admitted_attempt_stays_for_recovery() {
 }
 
 /// Review #2: with every slot held the service does not return (systemd would restart it
-/// every 10 s); it keeps polling control and never recovers the held slots again.
+/// every 10 s); it keeps polling control and rechecks the held slots, which stay held while
+/// their recovery holds.
 #[tokio::test(start_paused = true)]
 async fn all_slots_held_keeps_the_service_running() {
     let rig = rig(2);
     let backend = Arc::new(FakeBackend::default());
     for slot in 1..=2 {
         journal(&rig, slot);
-        let held = Ok(RecoverOutcome::Held("sandbox_absent".into()));
-        backend.recovery.lock().unwrap().insert(slot, [held].into());
+        let held = || Ok(RecoverOutcome::Held("sandbox_absent".into()));
+        let holds = std::iter::repeat_with(held).take(1000).collect();
+        backend.recovery.lock().unwrap().insert(slot, holds);
     }
     let ctl = control(vec![reply(vec![], None)]);
     let (handle, tx) = start(&rig, &backend, &ctl);
@@ -314,7 +316,8 @@ async fn all_slots_held_keeps_the_service_running() {
     assert!(!handle.is_finished());
     let mut calls = backend.calls.lock().unwrap().clone();
     calls.sort();
-    assert_eq!(calls, ["recover:1", "recover:2"]);
+    assert!(calls.iter().all(|c| c.starts_with("recover:")), "{calls:?}");
+    assert!(calls.len() > 2, "rechecked: {calls:?}");
     assert!(
         ctl.polls.lock().unwrap().len() > 700,
         "control keeps polling"
@@ -503,4 +506,99 @@ async fn a_released_lost_attempt_frees_the_slot() {
     assert_eq!(*backend.calls.lock().unwrap(), ["recover:1", "run:1"]);
     assert_eq!(count(rig.layout.archive_dir(1)), 1, "kept in the archive");
     stop(handle, tx).await;
+}
+
+/// A held slot is rechecked by the running worker, with no restart and no owner record: a
+/// sandbox lost while it ran (recovery now salvages or releases it) frees the slot on the
+/// next due supervision pass. A recovery that still holds keeps the slot held, so a live
+/// sandbox is never released by the recheck itself.
+#[tokio::test(start_paused = true)]
+async fn a_held_slot_is_rechecked_and_freed_without_a_restart() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend::default());
+    backend.recovery.lock().unwrap().insert(
+        1,
+        [
+            Ok(RecoverOutcome::Held("sandbox_absent".into())),
+            Ok(RecoverOutcome::Held("sandbox_absent".into())),
+            Ok(RecoverOutcome::Salvaged),
+        ]
+        .into(),
+    );
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(*backend.calls.lock().unwrap(), ["recover:1"]);
+    // Not yet due: the hold stands, and nothing runs.
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(*backend.calls.lock().unwrap(), ["recover:1"]);
+    sleep(Duration::from_secs(40)).await;
+    assert_eq!(*backend.calls.lock().unwrap(), ["recover:1", "recover:1"]);
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some("sandbox_absent"));
+    // The second recovery still held it: the slot stays held until the next due pass.
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        ["recover:1", "recover:1", "recover:1", "run:1"]
+    );
+    assert_eq!(rig.layout.held_reason(1), None);
+    stop(handle, tx).await;
+}
+
+/// Recovery reruns when the sandbox runtime answers after it did not, not before.
+#[tokio::test(start_paused = true)]
+async fn recovery_reruns_when_the_sandbox_runtime_comes_back() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend::default());
+    backend
+        .runtime_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    backend.recovery.lock().unwrap().insert(
+        1,
+        [
+            Ok(RecoverOutcome::Held("runtime_unreachable".into())),
+            Ok(RecoverOutcome::Lost),
+        ]
+        .into(),
+    );
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(200)).await;
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        ["recover:1"],
+        "runtime down"
+    );
+    backend
+        .runtime_down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    sleep(CONTROL_INTERVAL + Duration::from_secs(1)).await;
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        ["recover:1", "recover:1", "run:1"]
+    );
+    assert_eq!(rig.layout.held_reason(1), None);
+    stop(handle, tx).await;
+}
+
+/// The passes themselves, driven one at a time.
+#[test]
+fn held_watch_is_due_on_reconnect_and_every_recheck_while_up() {
+    let mut watch = HeldWatch::new(true);
+    let due = (0..HELD_RECHECK_PASSES * 2 + 1)
+        .map(|_| watch.pass(true))
+        .collect::<Vec<_>>();
+    let expected = (1..=HELD_RECHECK_PASSES * 2 + 1)
+        .map(|n| n % HELD_RECHECK_PASSES == 0)
+        .collect::<Vec<_>>();
+    assert_eq!(due, expected);
+    let mut watch = HeldWatch::new(false);
+    assert!((0..HELD_RECHECK_PASSES * 3).all(|_| !watch.pass(false)));
+    assert!(
+        watch.pass(true),
+        "due at once when the runtime answers again"
+    );
+    assert!(!watch.pass(true));
 }

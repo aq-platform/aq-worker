@@ -105,10 +105,15 @@ impl SlotRun {
         match shared.settle(slot, self.node_id).await {
             Ok(true) => SlotAction::Attempt,
             Ok(false) => {
-                // Recheck the journal once after an operator records a handoff. Recover
-                // still decides whether this slot can be archived and take new work.
-                if !await_recovery_record(
+                // Recheck the journal after an operator records a handoff, when the sandbox
+                // runtime reconnects and on a timer. Recover still decides whether this slot can be archived and take new work.
+                let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
+                let backend = &*shared.sup.backend;
+                let mut watch = HeldWatch::new(backend.runtime_available(&ctx).await);
+                if !await_recheck(
                     &shared.sup.layout.recovery_recorded(slot),
+                    &mut watch,
+                    (backend, &ctx),
                     &mut self.stopping,
                 )
                 .await

@@ -51,6 +51,8 @@ struct FakeBackend {
     reports: Mutex<Vec<(u32, u64, Instant)>>,
     /// While it holds `false` the node has no room: `ready` waits.
     room: Option<watch::Receiver<bool>>,
+    /// While set, the sandbox runtime does not answer.
+    runtime_down: std::sync::atomic::AtomicBool,
 }
 impl FakeBackend {
     async fn report_until_ready(
@@ -184,6 +186,9 @@ impl SlotBackend for FakeBackend {
             Ok(outcome) => Ok(outcome),
             Err(()) => anyhow::bail!("server unreachable"),
         }
+    }
+    async fn runtime_available(&self, _: &SlotContext) -> bool {
+        !self.runtime_down.load(std::sync::atomic::Ordering::SeqCst)
     }
     async fn release_claimed(&self, ctx: SlotContext) -> Result<usize> {
         self.releases.lock().unwrap().push(ctx.slot);
