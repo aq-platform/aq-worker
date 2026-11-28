@@ -69,6 +69,12 @@ pub trait SlotBackend: Send + Sync + 'static {
         pause: watch::Receiver<bool>,
     ) -> Result<AttemptOutcome>;
     async fn recover(&self, ctx: SlotContext) -> Result<RecoverOutcome>;
+    /// Whether the sandbox runtime (the Docker or Podman socket) answers. A held slot polls it
+    /// on each supervision pass and recovers again when it answers after it did not. A backend
+    /// without a runtime always answers.
+    async fn runtime_available(&self, _ctx: &SlotContext) -> bool {
+        true
+    }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>>;
     /// Destroys the leftover stopped sandboxes of the slot's claimed attempts (their work is in
     /// the worktree): the driver can be killed between its claim and the node's destroy.
@@ -349,15 +355,57 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
     }
 }
 
-async fn await_recovery_record(recorded: &Path, stopping: &mut watch::Receiver<bool>) -> bool {
+/// A held slot's supervision passes, one per `CONTROL_INTERVAL`. Held slots used to wait for
+/// the owner's record alone, so a sandbox lost while the worker ran (a Docker restart) held
+/// its slot until a service restart ran recovery. Each pass now says whether recovery should
+/// run again: when the sandbox runtime answers after it did not, and every
+/// `HELD_RECHECK_PASSES` passes while it answers (a sandbox gone, a harness dead).
+pub(super) struct HeldWatch {
+    passes: u32,
+    available: bool,
+}
+/// A recheck every minute: recovery starts the slot's aq-git and reads its journal.
+const HELD_RECHECK_PASSES: u32 = 12;
+impl HeldWatch {
+    pub(super) fn new(available: bool) -> Self {
+        Self {
+            passes: 0,
+            available,
+        }
+    }
+    /// One pass, given whether the runtime answers now: true when recovery is due.
+    pub(super) fn pass(&mut self, available: bool) -> bool {
+        let reconnected = available && !self.available;
+        self.available = available;
+        self.passes += 1;
+        if reconnected || (available && self.passes >= HELD_RECHECK_PASSES) {
+            self.passes = 0;
+            return true;
+        }
+        false
+    }
+}
+
+/// Waits until the owner recorded a handoff or a pass of `watch` says recovery is due (true),
+/// or the service stops (false).
+async fn await_recheck<B: SlotBackend>(
+    recorded: &Path,
+    watch: &mut HeldWatch,
+    (backend, ctx): (&B, &SlotContext),
+    stopping: &mut watch::Receiver<bool>,
+) -> bool {
     loop {
-        tokio::select! {
-            _ = stopping.wait_for(|v| *v) => return false,
-            _ = tokio::time::sleep(CONTROL_INTERVAL) => {
-                if std::fs::remove_file(recorded).is_ok() {
-                    return true;
-                }
-            }
+        let stopped = tokio::select! {
+            () = async { let _ = stopping.wait_for(|v| *v).await; } => true,
+            () = tokio::time::sleep(CONTROL_INTERVAL) => false,
+        };
+        if stopped {
+            return false;
+        }
+        if std::fs::remove_file(recorded).is_ok()
+            || watch.pass(backend.runtime_available(ctx).await)
+        {
+            return true;
         }
     }
 }
