@@ -31,6 +31,26 @@ pub trait ServiceManager {
     fn start(&self, profile: &str) -> Result<()>;
     fn stop(&self, profile: &str) -> Result<()>;
     fn status(&self, profile: &str) -> Result<ServiceState>;
+    /// The umask the instance runs with: its main process's while it runs, else the one its
+    /// unit (with drop-ins) gives it. `None` when the service manager does not say.
+    fn umask(&self, _profile: &str) -> Result<Option<u32>> {
+        Ok(None)
+    }
+}
+/// The umask the worker service runs with (`UMask=` in the unit). A worker's Git creates the
+/// slot worktrees, and the result source check (aq-worker `native/result/roots.rs`) refuses a
+/// Git root or workspace that is group- or world-writable; under Ubuntu's default user umask
+/// 0002 every attempt would fail that check.
+pub const WORKER_UMASK: u32 = 0o022;
+/// Whether `mask` lets the worker create group- or world-writable directories, which the
+/// result source check refuses.
+pub fn permissive_umask(mask: u32) -> bool {
+    mask & WORKER_UMASK != WORKER_UMASK
+}
+/// The `Umask:` line of a `/proc/<pid>/status`.
+fn status_umask(status: &str) -> Option<u32> {
+    let value = status.lines().find_map(|l| l.strip_prefix("Umask:"))?;
+    u32::from_str_radix(value.trim(), 8).ok()
 }
 pub trait HostProbe {
     fn read(&self, path: &str) -> Option<String>;
@@ -103,6 +123,7 @@ pub struct SystemdUser<H: HostProbe> {
 /// The template unit; `%i` is the profile. A user unit cannot order itself after the system's
 /// network-online.target, so none is named: the slots retry the server with backoff instead.
 /// TimeoutStopSec is per instance (`render_stop_dropin`); 150 s is the default grace's.
+/// UMask is [`WORKER_UMASK`], whatever the user manager's default umask is.
 pub fn render_unit(spec: &UnitSpec) -> String {
     let sandbox = if spec.requires_sandbox_unit {
         "Requires=aq-sandbox-podman.service\nAfter=aq-sandbox-podman.service\n"
@@ -117,6 +138,7 @@ Description=AQ worker service (%i)\n\
 \n\
 [Service]\n\
 Type=exec\n\
+UMask={:04o}\n\
 ExecStart={} run --service-config %h/.config/agent-q/service/%i/service.toml\n\
 Restart=always\n\
 RestartSec=10\n\
@@ -126,6 +148,7 @@ Environment=RUST_LOG=info\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n",
+        WORKER_UMASK,
         spec.aq_worker.display()
     )
 }
@@ -230,6 +253,30 @@ impl<H: HostProbe> ServiceManager for SystemdUser<H> {
             other => ServiceState::Other(other.to_owned()),
         })
     }
+    fn umask(&self, profile: &str) -> Result<Option<u32>> {
+        let instance = Self::instance(profile)?;
+        let show = |property: &str| -> Result<String> {
+            let property = format!("--property={property}");
+            let argv = [
+                "systemctl",
+                "--user",
+                "show",
+                &instance,
+                &property,
+                "--value",
+            ];
+            Ok(self.host.run(&argv)?.1)
+        };
+        if let Ok(pid) = show("MainPID")?.parse::<u32>()
+            && pid > 0
+            && let Some(mask) = (self.host.read(&format!("/proc/{pid}/status")))
+                .as_deref()
+                .and_then(status_umask)
+        {
+            return Ok(Some(mask));
+        }
+        Ok(u32::from_str_radix(show("UMask")?.trim(), 8).ok())
+    }
 }
 /// A unit file is world-readable by convention, but written through the same private rename.
 fn write_unit(path: &Path, body: &[u8]) -> Result<()> {
@@ -283,6 +330,8 @@ mod tests {
                 .push(argv.iter().map(|s| s.to_string()).collect());
             let key = if argv[0] == "loginctl" {
                 "loginctl"
+            } else if argv.get(2) == Some(&"show") {
+                argv.get(4).copied().unwrap_or("")
             } else {
                 argv.get(2).copied().unwrap_or("")
             };
@@ -312,6 +361,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=exec
+UMask=0022
 ExecStart=/opt/aq/aq-worker run --service-config %h/.config/agent-q/service/%i/service.toml
 Restart=always
 RestartSec=10
@@ -328,6 +378,105 @@ WantedBy=default.target
             !bare.contains("After=") && !bare.contains("Requires=") && !bare.contains("podman")
         );
         assert!(!render_unit(&spec(true)).contains("network-online"));
+    }
+    /// 2026-11-28: a hosted worker under the user manager's umask 0002 made group-writable
+    /// worktrees, and every attempt failed the result source owner/mode check. The installed
+    /// unit sets UMask=0022, so the directories its worker creates pass that check even when
+    /// the login umask is 0002.
+    #[test]
+    fn installed_unit_runs_the_worker_with_umask_0022() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SystemdUser {
+            unit_dir: dir.path().join("systemd/user"),
+            host: FakeHost::default(),
+        };
+        manager.install(&spec(false)).unwrap();
+        let unit =
+            std::fs::read_to_string(dir.path().join("systemd/user/aq-node@.service")).unwrap();
+        let service = unit
+            .split("[Service]\n")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        let value = service
+            .lines()
+            .find_map(|l| l.strip_prefix("UMask="))
+            .expect("the unit sets UMask");
+        assert_eq!(value, "0022");
+        // What systemd does with it: the login umask (0002) replaced by the unit's.
+        let worktree = dir.path().join("slots/1/current/git/worktrees/attempt");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("umask 0002 && umask {value} && mkdir -p \"$0\""))
+            .arg(&worktree)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for path in [worktree.as_path(), worktree.parent().unwrap()] {
+            let m = std::fs::metadata(path).unwrap();
+            // The result source check of aq-worker native/result/roots.rs open().
+            assert!(
+                m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+                "{} mode {:o}",
+                path.display(),
+                m.mode()
+            );
+        }
+    }
+    #[test]
+    fn umask_is_the_running_workers_else_the_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = SystemdUser {
+            unit_dir: dir.path().to_path_buf(),
+            host: FakeHost {
+                files: [(
+                    "/proc/42/status",
+                    "Name:\taq-worker\nUmask:\t0002\nState:\tS\n",
+                )]
+                .into(),
+                replies: [
+                    ("--property=MainPID", (0, "42")),
+                    ("--property=UMask", (0, "0022")),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(running.umask("local").unwrap(), Some(0o002));
+        assert!(permissive_umask(0o002) && permissive_umask(0o020) && permissive_umask(0));
+        assert!(!permissive_umask(0o022) && !permissive_umask(0o077));
+        let stopped = SystemdUser {
+            unit_dir: dir.path().to_path_buf(),
+            host: FakeHost {
+                replies: [
+                    ("--property=MainPID", (0, "0")),
+                    ("--property=UMask", (0, "0022")),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(stopped.umask("local").unwrap(), Some(0o022));
+        assert_eq!(
+            *stopped.host.ran.borrow().last().unwrap(),
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "aq-node@local.service",
+                "--property=UMask",
+                "--value"
+            ]
+        );
+        let unknown = SystemdUser {
+            unit_dir: dir.path().to_path_buf(),
+            host: FakeHost::default(),
+        };
+        assert_eq!(unknown.umask("local").unwrap(), None);
+        assert!(unknown.umask("Bad").is_err());
     }
     #[test]
     fn preflight_explains_wsl_without_systemd() {

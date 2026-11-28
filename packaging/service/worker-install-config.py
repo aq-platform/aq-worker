@@ -57,13 +57,22 @@ def is_package_update(config, origin, digest):
     return update
 
 
-def workspace_bind_paths(config):
-    """The host worker and its managed sandbox daemon use the same private state directory."""
+def profile_state_root(config):
+    """The profile's state root: service.toml's state_root, else the XDG default. None when it
+    is not a plain absolute directory below the root."""
     enrolled = config / "service.toml"
     configured = read_toml(enrolled).get("state_root") if enrolled.is_file() else None
     default = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     state = Path(configured) if configured is not None else default / "agent-q/service" / config.name
     if not state.is_absolute() or state == Path("/") or ".." in state.parts:
+        return None
+    return state
+
+
+def workspace_bind_paths(config):
+    """The host worker and its managed sandbox daemon use the same private state directory."""
+    state = profile_state_root(config)
+    if state is None:
         return None
     return {"worker_root": str(state), "daemon_root": str(state)}
 
@@ -471,6 +480,69 @@ def pull_template_image(config, socket, image):
     return pulled
 
 
+# The worker's Git creates each slot's worktrees, and the worker's result source check refuses a
+# Git root or workspace that is group- or world-writable. Under Ubuntu's default user umask 0002
+# every attempt failed it (2026-11-28), so the worker service runs with this umask.
+WORKER_UMASK = 0o022
+WORKER_UMASK_DROPIN = "60-worktree-umask.conf"
+
+
+def permissive_umask(mask):
+    return mask & WORKER_UMASK != WORKER_UMASK
+
+
+def worker_umask_dropin(config):
+    unit_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
+    return unit_root / ("aq-node@" + config.name + ".service.d") / WORKER_UMASK_DROPIN
+
+
+def install_worker_umask(config):
+    """Gives this profile's worker service UMask=0022 through a drop-in, for installs whose unit
+    predates the unit's own UMask, and reloads systemd. Returns whether the drop-in changed; it
+    takes effect when the worker restarts."""
+    path = worker_umask_dropin(config)
+    body = "# Installed by the AQ receiver: slot worktrees must not be group/world-writable.\n[Service]\nUMask=" + format(WORKER_UMASK, "04o") + "\n"
+    changed = not (path.is_file() and not path.is_symlink() and path.read_text() == body)
+    if changed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_text(path, body)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=15, capture_output=True)
+    return changed
+
+
+def tighten_directory(path):
+    """Clears group/world write on `path`, a directory of this user that is not a symlink."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or not info.st_mode & WORKER_UMASK:
+            return False
+        os.fchmod(fd, info.st_mode & 0o7777 & ~WORKER_UMASK)
+        return True
+    finally:
+        os.close(fd)
+
+
+def tighten_slot_worktrees(config):
+    """Removes group/world write (go-w) from the directories of each slot's current Git root,
+    which a worker under a permissive umask created, so they pass the result source check.
+    Symlinks are not followed and only this user's directories change. Returns how many changed."""
+    state = profile_state_root(config)
+    if state is None:
+        return 0
+    tightened = 0
+    for git in sorted([*state.glob("slots/*/current/git"), *state.glob("nodes/*/slots/*/current/git")]):
+        if git.is_symlink() or not git.is_dir():
+            continue
+        # os.walk does not descend into symlinked directories; each directory it yields is real.
+        for directory, _dirs, _files in os.walk(git):
+            tightened += tighten_directory(directory)
+    return tightened
+
+
 def worker_binary_update(config, installer, origin):
     """Updates the worker to the bundle the pinned installer names, and restarts the worker
     service, so a machine takes a worker fix without anyone running the installer on it. The
@@ -487,6 +559,8 @@ def worker_binary_update(config, installer, origin):
     worker = runtime / "aq-worker"
     if not worker.is_file() or worker.is_symlink():
         raise ValueError("No installed worker to update.")
+    # Installed first: should the bundle not apply, the worker's next restart still takes it.
+    umask_dropin = install_worker_umask(config)
     with tempfile.TemporaryDirectory(dir=runtime) as work:
         archive, fresh = Path(work) / "bundle.tar.gz", Path(work) / "aq-worker"
         download_worker_bundle(origin, digest, archive)
@@ -501,8 +575,10 @@ def worker_binary_update(config, installer, origin):
         atomic_text(path, native)
     atomic_text(config / "hosted-install.json", json.dumps({"origin": origin, "bundle_sha256": digest}) + "\n")
     released = release_refused_slots(config)
+    tightened = tighten_slot_worktrees(config)
     subprocess.run(["systemctl", "--user", "restart", "--no-block", "aq-node@" + config.name + ".service"], check=True, timeout=20, capture_output=True)
-    return {"version": version, "bundle_sha256": digest, "image": image, "image_pulled": pulled, "restarted": True, "released_slots": released}
+    return {"version": version, "bundle_sha256": digest, "image": image, "image_pulled": pulled, "restarted": True, "released_slots": released,
+            "umask_dropin_installed": umask_dropin, "tightened_worktree_dirs": tightened}
 
 
 def session_state_file(directory):
@@ -872,6 +948,26 @@ def repair_native_files(config):
         state.chmod(0o700)
 
 
+def service_umask(unit, run):
+    """The worker service's umask: its main process's while it runs, else its unit's (drop-ins
+    included), with whether it would make group/world-writable slot worktrees. None if unknown."""
+    source, value = "unit", None
+    pid = run("systemctl", "--user", "show", unit, "--property=MainPID", "--value").strip()
+    if pid.isdigit() and int(pid) > 0:
+        try:
+            status = Path("/proc/" + pid + "/status").read_text()
+            value = next((line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("Umask:")), None)
+            source = "process"
+        except OSError:
+            value = None
+    if value is None:
+        source, value = "unit", run("systemctl", "--user", "show", unit, "--property=UMask", "--value").strip()
+    if not re.fullmatch(r"[0-7]{3,4}", value or ""):
+        return None
+    mask = int(value, 8)
+    return {"value": format(mask, "04o"), "source": source, "too_permissive": permissive_umask(mask)}
+
+
 def worker_service_report(config):
     """What the worker service says about itself, for a remote check: whether it runs, its version,
     which of its template's paths are missing, and its last log lines. It reads no credential; a
@@ -886,6 +982,7 @@ def worker_service_report(config):
     report = {
         "active": run("systemctl", "--user", "is-active", unit).strip()[:32],
         "version": run(str(Path.home() / ".local/share/agent-q/runtime/aq-worker"), "--version").strip()[:96],
+        "umask": service_umask(unit, run),
     }
     try:
         service = read_toml(config / "service.toml")
@@ -984,7 +1081,11 @@ def run_diagnostic(config, job, slot=1):
     try:
         if job.get("kind") == "sandbox_startup_v1":
             report = sandbox_diagnostics(config)
-            report.setdefault("details", {})["worker"] = worker_service_report(config)
+            worker = report.setdefault("details", {})["worker"] = worker_service_report(config)
+            umask = worker.get("umask")
+            if report.get("ok") and umask and umask["too_permissive"]:
+                # Every attempt would fail the worker's result source owner/mode check.
+                report.update(ok=False, phase="worker_umask", error="The worker service runs with umask " + umask["value"] + ", so its slot worktrees are group/world-writable and every attempt fails the result source owner/mode check. Update the receiver or reinstall the worker: its service then runs with UMask=0022.")
         elif job.get("kind") == "receiver_update_v1":
             report = receiver_update(config, job.get("installer_sha256"))
         elif job.get("kind") == "service_restart_v1":
