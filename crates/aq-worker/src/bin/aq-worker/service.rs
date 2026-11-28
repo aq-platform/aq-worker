@@ -672,6 +672,11 @@ fn status(profile: &str) -> Result<()> {
         ServiceState::Other(s) => s,
     };
     println!("aq-node@{profile} ({}): {state}", manager.kind());
+    if state != "not installed"
+        && let Ok(Some(mask)) = manager.umask(profile)
+    {
+        println!("{}", umask_line(profile, mask));
+    }
     if let Ok((layout, config)) = loaded(profile) {
         println!("machine {}: {} node(s)", config.machine_key, config.nodes);
         for node in layout.enrolled_nodes() {
@@ -693,6 +698,18 @@ fn status(profile: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+/// The service's umask line of `service status`. A umask that leaves group or world write on
+/// the worktrees the worker's Git creates fails every attempt's result source check.
+fn umask_line(profile: &str, mask: u32) -> String {
+    if aq_node_service::os_service::permissive_umask(mask) {
+        format!(
+            "umask {mask:04o}: too permissive: slot worktrees become group/world-writable and every attempt fails the result source owner/mode check; run `aq-worker service install --profile {profile}` (its unit sets UMask={:04o})",
+            aq_node_service::os_service::WORKER_UMASK
+        )
+    } else {
+        format!("umask {mask:04o}")
+    }
 }
 /// One slot of `service status`, including any owner hold or automatic readiness wait.
 fn slot_line(layout: &Layout, slot: u32) -> String {

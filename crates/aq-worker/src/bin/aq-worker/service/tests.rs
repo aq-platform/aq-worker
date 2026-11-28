@@ -443,6 +443,21 @@ fn an_inconsistent_journal_holds_the_slot_and_status_names_the_reason() {
     );
     assert_eq!(slot_line(&layout, 2), "slot 2: not held");
 }
+/// 2026-11-28: `service status` reports a umask that would make slot worktrees fail the
+/// result source owner/mode check.
+#[test]
+fn status_reports_a_too_permissive_umask() {
+    assert_eq!(umask_line("local", 0o022), "umask 0022");
+    assert_eq!(umask_line("local", 0o077), "umask 0077");
+    let line = umask_line("local", 0o002);
+    assert!(
+        line.starts_with("umask 0002: too permissive")
+            && line.contains("owner/mode")
+            && line.contains("aq-worker service install --profile local")
+            && line.contains("UMask=0022"),
+        "{line}"
+    );
+}
 /// #51 review M4: `release-sandbox` refuses a sandbox whose attempt the slot's recovery still
 /// holds for salvage (or cannot tell: the service owns the journal), unless it went through
 /// the lost path or the slot has no journal.

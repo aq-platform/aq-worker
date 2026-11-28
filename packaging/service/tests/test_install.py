@@ -517,6 +517,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     # The first install: its template names the old image.
     package, config, runtime = hosted_profile(tmp_path, "a" * 64)
     with_template_image(package, old_image)
@@ -574,12 +575,28 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert (runtime / "aq-worker").read_text() == "old worker"
     assert "rust@sha256:" in native.read_text() and "rust-node" not in native.read_text()
     assert not any("restart" in c for c in commands)
+    # The worker service's UMask=0022 is installed regardless: its next restart takes it.
+    dropin = tmp_path / "xdg-config/systemd/user/aq-node@config.service.d/60-worktree-umask.conf"
+    assert "[Service]\nUMask=0022\n" in dropin.read_text()
+    assert ["systemctl", "--user", "daemon-reload"] in commands
 
+    # Worktrees a worker under the login umask 0002 created (2026-11-28): group-writable.
+    state = tmp_path / "state/agent-q/service/config"
+    worktree = state / "slots/1/current/git/worktrees/attempt"
+    worktree.mkdir(parents=True)
+    for directory in (worktree, worktree.parent, worktree.parent.parent):
+        directory.chmod(0o775)
     monkeypatch.setattr(helper, "__file__", str(target))
     commands.clear()
     report = helper.run_diagnostic(config, job)
     assert report["ok"], report
     worker = report["details"]["worker"]
+    # The update keeps the worker service's UMask=0022 and tightens what it made before.
+    assert "[Service]\nUMask=0022\n" in dropin.read_text()
+    assert not worker["umask_dropin_installed"], "already installed by the failed update"
+    assert worker["tightened_worktree_dirs"] == 3
+    assert all(d.stat().st_mode & 0o777 == 0o755 for d in (worktree, worktree.parent, worktree.parent.parent))
+    reload = commands.index(["systemctl", "--user", "daemon-reload"])
     assert worker["image"] == pinned and worker["image_pulled"] and worker["version"] == "aq-worker 0.6.0"
     updated = json.loads(native.read_text())
     entry, = updated["executor"]["settings"]["host"]["docker_local"]["templates"]
@@ -595,14 +612,75 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     cli = ["/opt/podman", "--remote", "--url", "unix://" + str(socket)]
     pull = commands.index(cli + ["pull", pinned])
     restart = next(i for i, c in enumerate(commands) if c[:3] == ["systemctl", "--user", "restart"])
-    assert pull < restart and commands[restart][-1] == "aq-node@config.service"
+    assert pull < restart and reload < restart and commands[restart][-1] == "aq-node@config.service"
     assert json.loads((config / "hosted-install.json").read_text()) == {"origin": origin, "bundle_sha256": bundle_digest}
     assert (config / "slots/1/worker.toml").read_text() == f'server_url = "{origin}"\n', "the enrollment is kept"
     # An image already present is not pulled again.
     monkeypatch.setattr(helper, "__file__", str(target))
     commands.clear()
-    assert helper.run_diagnostic(config, job)["details"]["worker"]["image_pulled"] is False
+    again = helper.run_diagnostic(config, job)["details"]["worker"]
+    assert again["image_pulled"] is False
+    assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
     assert not any("pull" in c for c in commands)
+
+
+def test_worker_umask_dropin_makes_new_worktrees_pass_the_result_source_check(tmp_path, monkeypatch):
+    """2026-11-28: under the login umask 0002 Git made group-writable worktrees and every attempt
+    failed the result source owner/mode check (aq-worker native/result/roots.rs open())."""
+    helper = login_helper()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    config = tmp_path / "local"
+    config.mkdir()
+    commands = []
+    monkeypatch.setattr(helper.subprocess, "run", lambda argv, **_: commands.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", ""))
+    previous = os.umask(0o002)  # The install runs under Ubuntu's default user umask.
+    try:
+        assert helper.install_worker_umask(config)
+        assert not helper.install_worker_umask(config), "an unchanged drop-in is not rewritten"
+    finally:
+        os.umask(previous)
+    assert commands == [["systemctl", "--user", "daemon-reload"]] * 2
+    dropin = tmp_path / "xdg-config/systemd/user/aq-node@local.service.d/60-worktree-umask.conf"
+    service = dropin.read_text().split("[Service]\n", 1)[1]
+    value, = [line.split("=", 1)[1] for line in service.splitlines() if line.startswith("UMask=")]
+    assert value == "0022"
+
+    def passes_result_source_check(path):
+        info = path.lstat()
+        return path.is_dir() and not path.is_symlink() and info.st_uid == os.geteuid() and info.st_mode & 0o022 == 0
+
+    # What the restarted worker's Git does: the unit's umask replaces the login umask 0002.
+    git = tmp_path / "state/agent-q/service/local/slots/1/current/git"
+    git.mkdir(parents=True, mode=0o700)
+    def git_run(*args):
+        subprocess.check_call(["git", *args], cwd=git, preexec_fn=lambda: os.umask(int(value, 8)),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+    git_run("init", "-q", "repo")
+    git_run("-C", "repo", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+    git_run("-C", "repo", "worktree", "add", "-q", str(git / "worktrees/attempt"))
+    assert passes_result_source_check(git) and passes_result_source_check(git / "worktrees/attempt")
+
+    # Earlier worktrees, made under 0002, are tightened; symlinks and other users' paths are not.
+    old = tmp_path / "state/agent-q/service/local/nodes/2/slots/2/current/git/worktrees/old"
+    old.mkdir(parents=True)
+    old.chmod(0o777)
+    old.parent.chmod(0o775)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o777)
+    (old / "link").symlink_to(outside, target_is_directory=True)
+    archived = tmp_path / "state/agent-q/service/local/slots/1/archive/20261128T000000Z-abcd"
+    archived.mkdir(parents=True)
+    archived.chmod(0o775)
+    assert not passes_result_source_check(old)
+    assert helper.tighten_slot_worktrees(config) == 2
+    assert passes_result_source_check(old) and passes_result_source_check(old.parent)
+    assert old.stat().st_mode & 0o777 == 0o755
+    assert outside.stat().st_mode & 0o777 == 0o777, "a symlinked directory is not followed"
+    assert archived.stat().st_mode & 0o777 == 0o775, "only the slots' current Git roots change"
+    assert helper.tighten_slot_worktrees(config) == 0
 
 
 def test_an_update_stops_the_running_workers_before_replacing_their_files(host):
@@ -652,6 +730,7 @@ def test_the_remote_check_reports_what_the_worker_service_says_without_secrets(t
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
     monkeypatch.setattr(helper.subprocess, "run", fake_run)
     report = helper.worker_service_report(config)
+    assert report["umask"] is None, "systemctl named no umask"
     assert report["active"] == "active" and report["version"] == "aq-worker 0.5.1+abc"
     assert "measurement" not in report
     assert report["missing"] == ["inventory_definition"]
@@ -660,6 +739,40 @@ def test_the_remote_check_reports_what_the_worker_service_says_without_secrets(t
     assert report["log"][1] == "token [redacted] seen" and len(report["log"][2]) == 240
     assert len(json.dumps(report)) < 12000
 
+
+
+def test_the_startup_check_reports_a_umask_that_makes_writable_worktrees(tmp_path, monkeypatch):
+    """2026-11-28: a worker service under umask 0002 fails every attempt's result source check;
+    the remote startup check says so instead of passing."""
+    helper = login_helper()
+    config = tmp_path / "local"
+    config.mkdir()
+    status = tmp_path / "status"
+    replies = {}
+    def fake_run(argv, **_):
+        prop = next((a for a in argv if a.startswith("--property=")), "")
+        return subprocess.CompletedProcess(argv, 0, stdout=replies.get(prop, ""), stderr="")
+    monkeypatch.setattr(helper.subprocess, "run", fake_run)
+    real_path = helper.Path
+    monkeypatch.setattr(helper, "Path", lambda p, *rest: status if str(p) == "/proc/42/status" else real_path(p, *rest))
+    run = lambda *argv: fake_run(argv).stdout
+    # The running worker's own umask is what counts.
+    replies.update({"--property=MainPID": "42\n", "--property=UMask": "0022\n"})
+    status.write_text("Name:\taq-worker\nUmask:\t0002\n")
+    assert helper.service_umask("aq-node@local.service", run) == {"value": "0002", "source": "process", "too_permissive": True}
+    # A stopped worker: the unit's, drop-ins included.
+    replies["--property=MainPID"] = "0\n"
+    assert helper.service_umask("aq-node@local.service", run) == {"value": "0022", "source": "unit", "too_permissive": False}
+    replies["--property=UMask"] = "0002\n"
+    assert helper.service_umask("aq-node@local.service", run)["too_permissive"]
+    # sandbox_startup_v1: a passing sandbox check fails on the worker's umask.
+    monkeypatch.setattr(helper, "sandbox_diagnostics", lambda _config: {"ok": True, "phase": "complete", "details": {}})
+    monkeypatch.setattr(helper, "worker_service_report", lambda _config: {"umask": {"value": "0002", "source": "process", "too_permissive": True}})
+    report = helper.run_diagnostic(config, {"kind": "sandbox_startup_v1"})
+    assert not report["ok"] and report["phase"] == "worker_umask"
+    assert "umask 0002" in report["error"] and "owner/mode" in report["error"] and "UMask=0022" in report["error"]
+    monkeypatch.setattr(helper, "worker_service_report", lambda _config: {"umask": {"value": "0022", "source": "process", "too_permissive": False}})
+    assert helper.run_diagnostic(config, {"kind": "sandbox_startup_v1"})["ok"]
 
 
 @pytest.mark.parametrize("key", ["nodes", "slots"])
