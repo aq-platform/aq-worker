@@ -360,15 +360,10 @@ impl AgentClient {
             retryable: false,
         })?;
         let policy = &self.bundle.graph_context["profile"]["retry_budget"];
-        let ceiling = policy["initial_delay_ms"]
-            .as_u64()
-            .unwrap_or(250)
-            .saturating_mul(1u64 << old.attempts.min(16))
-            .min(policy["max_delay_ms"].as_u64().unwrap_or(2000));
         // Equal jitter is persisted with the send boundary. Reopening the
         // process cannot redraw a shorter deadline for an uncertain send.
         let entropy = Uuid::new_v4().as_u128() as u64;
-        let delay = ceiling / 2 + entropy % (ceiling - ceiling / 2 + 1);
+        let delay = retry_delay(policy, old.attempts, entropy);
         let bytes = self
             .journal
             .begin_send(id, now.clone(), delay)
@@ -432,6 +427,15 @@ impl AgentClient {
         }
     }
 }
+fn retry_delay(policy: &Value, attempts: u32, entropy: u64) -> u64 {
+    let ceiling = policy["initial_delay_ms"]
+        .as_u64()
+        .unwrap_or(250)
+        .saturating_mul(1u64 << attempts.min(16))
+        .min(policy["max_delay_ms"].as_u64().unwrap_or(2000));
+    ceiling / 2 + entropy % (ceiling - ceiling / 2 + 1)
+}
+
 /// Agent mailbox routes. Harness delivery and node polling are not part of
 /// this client; replies are sends built from the original message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -787,4 +791,24 @@ fn remote_refusal(status: u16, value: Value, operation_id: Option<Uuid>) -> Resu
 
 pub fn unknown_json(id: Uuid) -> Value {
     json!({"code":"remote_response_unknown","operation_id":id,"effect":"unknown","retryable":false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_keeps_equal_jitter_defaults_caps_and_zero_budget() {
+        let defaults = json!({});
+        assert_eq!(retry_delay(&defaults, 0, 0), 125);
+        assert_eq!(retry_delay(&defaults, 0, 125), 250);
+        assert_eq!(retry_delay(&defaults, u32::MAX, 1000), 2000);
+        let odd_cap = json!({"initial_delay_ms": 3, "max_delay_ms": 5});
+        assert_eq!(retry_delay(&odd_cap, 1, 3), 5);
+        assert_eq!(retry_delay(&odd_cap, 1, 4), 2);
+        assert_eq!(
+            retry_delay(&json!({"max_delay_ms": 0}), u32::MAX, u64::MAX),
+            0
+        );
+    }
 }

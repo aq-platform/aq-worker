@@ -87,13 +87,7 @@ pub fn conclusion_of(
         .chars()
         .filter(|c| crate::visible(*c) || *c == '\n')
         .collect();
-    let outcome = if blocked(&text) {
-        "blocked"
-    } else if proven_success(stream, rc, changed).is_ok() {
-        "done"
-    } else {
-        "incomplete"
-    };
+    let outcome = result_outcome(&text, stream, rc, changed);
     let claim = claimed_changes(&text)
         .filter(|c| !c.is_empty())
         .unwrap_or("unknown");
@@ -106,15 +100,27 @@ pub fn conclusion_of(
     bounded_line(&line, in_comment)
 }
 
+fn result_outcome(text: &str, stream: &[u8], rc: Option<i32>, changed: &[String]) -> &'static str {
+    if blocked(text) {
+        return "blocked";
+    }
+    if proven_success(stream, rc, changed).is_ok() {
+        "done"
+    } else {
+        "incomplete"
+    }
+}
+
 fn result_message(text: &str) -> String {
-    let keep = |l: &&str| field(l, "changes").is_none() && field(l, "outcome").is_none();
-    let message: Vec<&str> = text.lines().filter(keep).collect();
-    let rest = text
-        .lines()
-        .rev()
-        .find(|l| field(l, "changes").is_some())
-        .and_then(|l| l.split_once(';').map(|(_, rest)| rest.trim()))
-        .unwrap_or_default();
+    let mut message = Vec::new();
+    let mut rest = "";
+    for line in text.lines() {
+        if field(line, "changes").is_some() {
+            rest = line.split_once(';').map_or("", |(_, rest)| rest.trim());
+        } else if field(line, "outcome").is_none() {
+            message.push(line);
+        }
+    }
     let message = format!("{} {rest}", message.join(" "));
     let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
     if message.is_empty() {
@@ -153,6 +159,20 @@ fn bounded_line(line: &str, in_comment: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_message_keeps_only_the_last_changes_suffix() {
+        assert_eq!(
+            result_message(
+                "First.\nChanges: a; Checks: old\nOutcome: done\nSecond.\nChanges: b; Checks: latest"
+            ),
+            "First. Second. Checks: latest"
+        );
+        assert_eq!(
+            result_message("Changes: a; Checks: old\nChanges: b"),
+            "none"
+        );
+    }
 
     #[test]
     fn success_requires_exit_zero_a_successful_result_and_a_changes_line() {

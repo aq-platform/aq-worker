@@ -758,13 +758,7 @@ impl Allocator {
             bundle.graph_context == issued.context,
             "published context and credential differ"
         );
-        let edge = dir
-            .optional("agent-egress.json", 16_384)?
-            .map(|b| {
-                serde_json::from_value::<AgentEgressCredential>(parse(&b)?)
-                    .map_err(anyhow::Error::from)
-            })
-            .transpose()?;
+        let edge = read_agent_egress(&dir)?;
         ensure!(
             edge_digest(edge.as_ref())? == allocation.egress_digest,
             "published agent egress changed"
@@ -798,13 +792,7 @@ impl Allocator {
             "issuance node/origin changed"
         );
         let dir = self.directory(session)?;
-        let edge = dir
-            .optional("agent-egress.json", 16_384)?
-            .map(|b| {
-                serde_json::from_value::<AgentEgressCredential>(parse(&b)?)
-                    .map_err(anyhow::Error::from)
-            })
-            .transpose()?;
+        let edge = read_agent_egress(&dir)?;
         ensure!(
             edge_digest(edge.as_ref())? == a.egress_digest,
             "agent egress payload changed"
@@ -825,4 +813,10 @@ impl Allocator {
             .await?;
         self.install(session, intent_id, issued)
     }
+}
+
+fn read_agent_egress(dir: &PrivateDir) -> Result<Option<AgentEgressCredential>> {
+    dir.optional("agent-egress.json", 16_384)?
+        .map(|bytes| serde_json::from_value(parse(&bytes)?).map_err(anyhow::Error::from))
+        .transpose()
 }

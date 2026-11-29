@@ -316,6 +316,20 @@ def inventory_status(config, slot=1):
     return worker_request(config, None, slot, endpoint="/v1/worker/profiled/inventory-status", timeout=5)
 
 
+def fresh_inventory(status, since):
+    now = status["server_time_ms"]
+    accepted = status.get("accepted")
+    return bool(accepted and since <= accepted["recorded_at_ms"] <= now < accepted["expires_at_ms"])
+
+
+def inventory_rejection(status, since, fallback):
+    refusal = status.get("rejection")
+    if refusal and refusal["observed_at_ms"] >= since:
+        stage = refusal["stage"].replace("_", " ")
+        return f'AQ rejected inventory at {stage} (HTTP {refusal["status"]}, {refusal["code"]}, request {refusal["request_id"]}).'
+    return fallback
+
+
 def wait_for_inventory(config, since, slot=1):
     import time
 
@@ -324,14 +338,9 @@ def wait_for_inventory(config, since, slot=1):
     while time.monotonic() < deadline:
         try:
             status = inventory_status(config, slot)
-            now = status["server_time_ms"]
-            accepted = status.get("accepted")
-            if accepted and since <= accepted["recorded_at_ms"] <= now < accepted["expires_at_ms"]:
+            if fresh_inventory(status, since):
                 return
-            refusal = status.get("rejection")
-            if refusal and refusal["observed_at_ms"] >= since:
-                stage = refusal["stage"].replace("_", " ")
-                reason = f'AQ rejected inventory at {stage} (HTTP {refusal["status"]}, {refusal["code"]}, request {refusal["request_id"]}).'
+            reason = inventory_rejection(status, since, reason)
         except urllib.error.HTTPError as error:
             reason = f"AQ inventory status returned HTTP {error.code}."
             if error.code in (401, 403, 404, 405):

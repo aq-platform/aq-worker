@@ -238,6 +238,15 @@ pub(crate) fn exec_pane(dir: &Path) -> Result<()> {
         &dir.join("pane-exec.claim"),
         b"one native harness exec; no fallback shell\n",
     )?;
+    exec_harness(dir, &config, &identity, &permit)
+}
+
+fn exec_harness(
+    dir: &Path,
+    config: &SealedLaunch,
+    identity: &GuardianIdentity,
+    permit: &ExecutionPermit,
+) -> Result<()> {
     let mut command = Command::new(&config.command.executable);
     command
         .args(&config.command.arguments)
@@ -248,7 +257,7 @@ pub(crate) fn exec_pane(dir: &Path) -> Result<()> {
         .env("AQ_SESSION_DIRECTORY", dir)
         .envs(&config.command.environment);
     config.validate_permit_at(
-        &permit,
+        permit,
         &identity.intent.session,
         &identity.intent.manifest_digest,
         raw_boot_ms(),

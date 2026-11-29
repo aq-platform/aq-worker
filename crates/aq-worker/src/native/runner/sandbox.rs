@@ -318,19 +318,23 @@ fn stop_reason(
     if now >= deadline {
         return Some("renewal deadline expired");
     }
-    match handle.observe() {
-        Ok(observation) => match observation.phase {
-            aq_session_host::HostPhase::Stopping | aq_session_host::HostPhase::Stopped => Some(
-                if observation.stop_reason.as_deref() == Some("harness pane exited") {
-                    "harness exited"
-                } else {
-                    "guardian stopped"
-                },
-            ),
-            aq_session_host::HostPhase::StopUncertain => Some("stop uncertain"),
-            _ => None,
-        },
-        Err(_) => Some("host observation unavailable"),
+    let Ok(observation) = handle.observe() else {
+        return Some("host observation unavailable");
+    };
+    observed_stop_reason(&observation)
+}
+
+fn observed_stop_reason(observation: &aq_session_host::HostObservation) -> Option<&'static str> {
+    use aq_session_host::HostPhase;
+    match observation.phase {
+        HostPhase::Stopping | HostPhase::Stopped
+            if observation.stop_reason.as_deref() == Some("harness pane exited") =>
+        {
+            Some("harness exited")
+        }
+        HostPhase::Stopping | HostPhase::Stopped => Some("guardian stopped"),
+        HostPhase::StopUncertain => Some("stop uncertain"),
+        _ => None,
     }
 }
 fn validate_receipts(stopped: &StoppedAttempt, receipts: &RetentionReceipts) -> Result<()> {
