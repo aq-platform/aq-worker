@@ -157,7 +157,10 @@ fn seeding_waits_for_idle_slots_and_resumes_after_an_interruption() {
     history(&central);
     server.names(&[REPOSITORY], None);
     let state = tempfile::tempdir().unwrap();
-    let node = async_node(state.path(), &central);
+    // One commit of history per step: the seed takes several.
+    let mut config: Config = config(state.path());
+    config.seed_step_commits = Some(1);
+    let node = config.node(remote(&central));
     let rt = runtime();
 
     // A busy slot: the seed waits.
@@ -168,25 +171,43 @@ fn seeding_waits_for_idle_slots_and_resumes_after_an_interruption() {
     assert_eq!(central.requests("git-upload-pack"), 0);
     assert_eq!(node.next_round(Some(&round)), Duration::from_secs(10));
 
-    // A slot gets busy once main is in: the seed stops before the other branches.
+    // A slot gets busy as the second step starts: the seed stops, shallow.
     let git = &node.git;
     let repo = git.repository(REPOSITORY);
-    let main_in = || present(&repo, "refs/remotes/central/main");
-    let seeded = git.seed(&node.remote, REPOSITORY, &main_in).unwrap();
+    let second = || {
+        crate::seeding(git.repositories())
+            .first()
+            .is_some_and(|s| s.steps >= 2)
+    };
+    let seeded = git.seed(&node.remote, REPOSITORY, &second).unwrap();
     assert_eq!(seeded, Seeded::Interrupted);
-    assert!(!present(&repo, "refs/remotes/central/aq/side"));
+    assert!(repo.join("shallow").exists());
+    assert_eq!(central.fetches.lock().unwrap()[0], "depth");
+    let line = crate::seeding(git.repositories())[0].line();
+    assert!(
+        line.ends_with("paused: a slot of the node needs it"),
+        "{line}"
+    );
     assert_eq!(git.seed_record(REPOSITORY).unwrap().state, State::Seeding);
     assert!(!node.admissible(REPOSITORY));
     rt.block_on(node.seed_round(Arc::new(|| false))).unwrap();
     assert_eq!(server.last().repositories[0].state, State::Seeding);
 
-    // Idle again: the next round goes on from there in the same repository.
+    // Idle again: the next round goes on from that step in the same repository.
     slots_idle.store(true, Ordering::SeqCst);
+    let before = central.fetches.lock().unwrap().len();
     let round = rt.block_on(node.seed_round(idle)).unwrap().unwrap();
     assert_eq!(round.seeded, [REPOSITORY]);
+    let resumed = central.fetches.lock().unwrap()[before..].to_vec();
+    assert!(
+        !resumed.is_empty() && resumed.iter().all(|f| f == "deepen" || f == "unshallow"),
+        "the seed started over: {resumed:?}"
+    );
+    assert!(!repo.join("shallow").exists());
     assert!(present(&repo, "refs/remotes/central/main"));
     assert!(present(&repo, "refs/remotes/central/aq/side"));
     assert!(node.admissible(REPOSITORY));
+    assert!(crate::seeding(git.repositories()).is_empty());
     assert_eq!(server.last().repositories[0].state, State::Ready);
 }
 
@@ -387,4 +408,41 @@ fn a_config_without_seed_settings_reads_with_the_defaults() {
     });
     let config: Config = serde_json::from_value(json).unwrap();
     assert_eq!(config.seed, SeedConfig::default());
+}
+
+#[test]
+fn a_fetch_stalls_only_after_the_window_without_anything_arriving() {
+    let s = Duration::from_secs;
+    let mut stall = Stall::new(s(60), s(0), 0);
+    // Steady arrivals keep it going far past any single window.
+    for t in 1..100 {
+        assert_eq!(stall.observe(s(t * 59), t), Ok(true));
+    }
+    assert_eq!(stall.observe(s(99 * 59 + 59), 99), Ok(false));
+    assert_eq!(stall.observe(s(99 * 59 + 60), 99), Err(s(60)));
+    // Any change counts, a smaller number too (a pack renamed into place).
+    assert_eq!(stall.observe(s(99 * 59 + 61), 3), Ok(true));
+}
+
+#[test]
+fn progress_lines_are_the_last_written() {
+    let text = "remote: Counting\rremote: Counting objects: 100%\nReceiving objects:  10% (1/10)\rReceiving objects:  20% (2/10), 1.00 MiB | 1 MiB/s\r";
+    assert_eq!(
+        line(text),
+        "Receiving objects:  20% (2/10), 1.00 MiB | 1 MiB/s"
+    );
+    assert_eq!(settled("a\rb\nfatal: x\n"), "b\nfatal: x");
+    let seed = Seeding {
+        repository: Uuid::from_u128(7),
+        stored_bytes: 12_345_678,
+        steps: 2,
+        progress: "Receiving objects:  20%".into(),
+    };
+    assert_eq!(
+        seed.line(),
+        format!(
+            "seeding repository {}: 12 MB so far (total unknown), step 2: Receiving objects:  20%",
+            Uuid::from_u128(7)
+        )
+    );
 }

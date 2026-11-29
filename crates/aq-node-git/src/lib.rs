@@ -135,8 +135,6 @@ pub struct Limits {
     pub seed_step: u32,
     pub push_attempts: u32,
     pub retry_delay: Duration,
-    /// A seed's fetch runs outside any attempt and is stopped after this instead.
-    pub seed_fetch_timeout: Duration,
 }
 
 /// The node's git state: one repository per project under `repositories`.
@@ -304,15 +302,10 @@ impl Config {
             seed_step: self.seed_step_commits.unwrap_or(DEFAULT_SEED_STEP),
             push_attempts: self.push_attempts,
             retry_delay: Duration::from_millis(self.retry_delay_ms),
-<<<<<<< HEAD
-            seed_fetch_timeout: Duration::from_millis(self.seed.fetch_timeout_ms),
-        };
-=======
         }
     }
     pub fn node(&self, remote: Remote) -> Node {
         let limits = self.limits();
->>>>>>> refs/remotes/central/main
         let identity = (self.author_name.clone(), self.author_email.clone());
         let git = NodeGit::new(
             self.git.clone(),
@@ -508,19 +501,13 @@ impl NodeGit {
         self.repositories.join(format!("{id}.git"))
     }
 
-<<<<<<< HEAD
-    /// The project's repository is current: cloned the first time, fetched
-    /// (and pruned) after. Every branch of central aq-git is mirrored under
-    /// `refs/remotes/central/`; the grant's commits must be among them.
-    ///
-    /// A blob-less repository ([`seed`]) is fetched the same way, with the blob filter:
-    /// commits and trees only, never a full fetch.
-=======
     /// The project's repository is current: seeded the first time (and
     /// until a seed is complete), fetched (and pruned) after. Every branch of
     /// central aq-git is mirrored under `refs/remotes/central/`; the grant's
     /// commits must be among them. The caller holds the repository's lock.
->>>>>>> refs/remotes/central/main
+    ///
+    /// A blob-less repository ([`seed`]) is fetched the same way, with the blob filter:
+    /// commits and trees only, never a full fetch.
     fn sync(
         &self,
         remote: &Remote,
@@ -528,33 +515,16 @@ impl NodeGit {
         commits: &[&str],
         repo: &Path,
     ) -> Result<Synced> {
-        let url = remote.url(endpoint);
+        let id = repository_of(repo).context("repository path")?;
+        let via = self.via(repo, remote, scope, endpoint)?;
         let synced = if self.seeded(repo)? {
-            self.fetch(remote, scope, &url, repo)?;
+            self.fetch(repo, via, endpoint)?;
             Synced::Fetched
         } else {
-            let id = repo
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .and_then(|n| Uuid::try_parse(n).ok())
-                .context("repository path")?;
-            self.seed(remote, scope, &url, repo, id)?;
+            self.seed_steps(repo, via, endpoint, id, &|| false)?;
             Synced::Cloned
         };
-<<<<<<< HEAD
-        let via = self.via(repo, remote, scope, endpoint)?;
-        self.fetch(
-            repo,
-            via,
-            endpoint,
-            &format!("+refs/heads/*:{TRACKING}*"),
-            true,
-        )?;
-        if let Some(id) = repository_of(repo) {
-            seed::touch(self, id)?;
-        }
-=======
->>>>>>> refs/remotes/central/main
+        seed::touch(self, id)?;
         for (index, commit) in commits.iter().enumerate() {
             let object = format!("{commit}^{{commit}}");
             if index == 0
@@ -593,53 +563,6 @@ impl NodeGit {
         }
         let out = self.run(repo, &["config", "--get", "extensions.partialclone"], None)?;
         Ok(out.ok && out.stdout.trim() == PROMISOR)
-    }
-
-    /// Fetches `refspec` from `endpoint` into `repo`, blob-less when `via` names a
-    /// promisor remote.
-    fn fetch(
-        &self,
-        repo: &Path,
-        via: Via,
-        endpoint: &str,
-        refspec: &str,
-        prune: bool,
-    ) -> Result<()> {
-        let out = self.fetch_with(
-            repo,
-            via,
-            endpoint,
-            refspec,
-            prune,
-            self.limits.command_timeout,
-            &|| false,
-        )?;
-        ensure!(out.ok, failure("fetch", &out, Some(via)));
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_with(
-        &self,
-        repo: &Path,
-        via: Via,
-        endpoint: &str,
-        refspec: &str,
-        prune: bool,
-        timeout: Duration,
-        interrupt: &dyn Fn() -> bool,
-    ) -> Result<Output> {
-        let url = via.remote.url(endpoint);
-        let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"];
-        if prune {
-            args.push("--prune");
-        }
-        match via.promisor {
-            Some(_) => args.extend(["--filter=blob:none", PROMISOR]),
-            None => args.push(&url),
-        }
-        args.push(refspec);
-        self.exec(repo, &args, Some(via), None, timeout, interrupt)
     }
 
     fn import_workspace_bundle(
@@ -1055,34 +978,16 @@ impl NodeGit {
         via: Option<Via>,
         author: Option<(&str, &str)>,
     ) -> Result<Output> {
-<<<<<<< HEAD
-        self.exec(dir, args, via, author, self.limits.command_timeout, &|| {
-            false
-        })
-    }
-
-    /// [`NodeGit::run_as`] stopped after `timeout`, or as soon as `interrupt` holds.
-    fn exec(
-        &self,
-        dir: &Path,
-        args: &[&str],
-        via: Option<Via>,
-        author: Option<(&str, &str)>,
-        timeout: Duration,
-        interrupt: &dyn Fn() -> bool,
-    ) -> Result<Output> {
-=======
-        self.exec(self.command(dir, args, remote, author), None)
+        self.exec(self.command(dir, args, via, author), None)
     }
 
     fn command(
         &self,
         dir: &Path,
         args: &[&str],
-        remote: Option<(&Remote, Scope)>,
+        via: Option<Via>,
         author: Option<(&str, &str)>,
     ) -> Command {
->>>>>>> refs/remotes/central/main
         let mut command = Command::new(&self.git);
         command.arg("-C").arg(dir);
         for setting in [
@@ -1136,37 +1041,21 @@ impl NodeGit {
     /// timeout, or, under `watch`, only once nothing arrived for its window.
     fn exec(&self, mut command: Command, mut watch: Option<&mut seed::Watch>) -> Result<Output> {
         let mut child = command.spawn().context("git could not start")?;
-<<<<<<< HEAD
-        let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
-            std::thread::spawn(move || {
-                let mut kept = Vec::new();
-                let _ = pipe.read_to_end(&mut kept);
-                String::from_utf8_lossy(&kept).into_owned()
-            })
-        };
-        let stdout = drain(Box::new(child.stdout.take().context("git stdout")?));
-        let stderr = drain(Box::new(child.stderr.take().context("git stderr")?));
-        let deadline = Instant::now() + timeout;
-        let mut interrupted = false;
-=======
         let (out, err) = (seed::Pipe::default(), seed::Pipe::default());
         let stdout = out.drain(child.stdout.take().context("git stdout")?);
         let stderr = err.drain(child.stderr.take().context("git stderr")?);
         let started = self.clock.now();
         let arrived = |w: &seed::Watch| err.bytes().wrapping_add(seed::stored(&w.repo));
         let mut stall = (watch.as_deref()).map(|w| seed::Stall::new(w.window, started, arrived(w)));
-        let mut killed = None;
->>>>>>> refs/remotes/central/main
+        let (mut killed, mut interrupted) = (None, false);
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break Some(status);
             }
-<<<<<<< HEAD
-            interrupted = interrupt();
-            if interrupted || Instant::now() >= deadline {
-=======
             let now = self.clock.now();
+            interrupted = watch.as_ref().is_some_and(|w| (w.interrupt)());
             let quiet = match (&mut watch, &mut stall) {
+                _ if interrupted => Some("interrupted".to_owned()),
                 (Some(w), Some(stall)) => {
                     let total = arrived(w);
                     match stall.observe(now, total) {
@@ -1186,7 +1075,6 @@ impl NodeGit {
                     .then(|| "killed after the git command timeout".to_owned()),
             };
             if let Some(why) = quiet {
->>>>>>> refs/remotes/central/main
                 // SAFETY: the unreaped child still owns its process group.
                 unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
                 child.wait()?;
@@ -1199,16 +1087,9 @@ impl NodeGit {
             stdout.join().unwrap_or_default(),
             stderr.join().unwrap_or_default(),
         );
-<<<<<<< HEAD
-        if interrupted {
-            stderr.push_str("\ninterrupted");
-        } else if status.is_none() {
-            stderr.push_str("\nkilled after the git command timeout");
-=======
         if let Some(why) = killed {
             stderr.push('\n');
             stderr.push_str(&why);
->>>>>>> refs/remotes/central/main
         }
         Ok(Output {
             ok: status.is_some_and(|s| s.success()),

@@ -425,21 +425,11 @@ pub fn config(root: &Path) -> Config {
 }
 
 pub fn node(root: &Path) -> NodeGit {
-<<<<<<< HEAD
-    let c = config(root);
-    let limits = Limits {
-        command_timeout: Duration::from_millis(c.command_timeout_ms),
-        push_attempts: c.push_attempts,
-        retry_delay: Duration::from_millis(c.retry_delay_ms),
-        seed_fetch_timeout: Duration::from_millis(c.seed.fetch_timeout_ms),
-    };
-=======
     node_with(config(root))
 }
 
 pub fn node_with(c: Config) -> NodeGit {
     let limits = c.limits();
->>>>>>> refs/remotes/central/main
     NodeGit::new(
         c.git,
         c.repositories,
