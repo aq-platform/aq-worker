@@ -709,6 +709,14 @@ fn status(profile: &str) -> Result<()> {
                 println!("  {}", slot_line(&view, slot));
             }
         }
+        // One repository per project for the whole profile: its first fetch runs once
+        // for every slot, and may take hours.
+        let native = NativeConfig::load(&config.native_template).ok();
+        if let Some(node_git) = native.and_then(|n| n.node_git) {
+            for seed in aq_node_git::seeding(&node_git.repositories) {
+                println!("{}", seed.line());
+            }
+        }
     }
     Ok(())
 }
