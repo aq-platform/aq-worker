@@ -18,10 +18,19 @@ pub const ATTEMPT_HEADER: &str = "AQ-Attempt";
 #[cfg(feature = "environment-job")]
 pub const ENVIRONMENT_JOB_HEADER: &str = "AQ-Environment-Job";
 
+/// Instead of [`ATTEMPT_HEADER`]: the node seeds the named repository ahead of any
+/// attempt ([`crate::seed`]). The server serves fetches only (filtered ones included)
+/// of a repository whose project is routable to the requesting node.
+pub const SEED_HEADER: &str = "AQ-Node-Seed";
+
+/// `POST`: the node's repository report; the reply names the repositories to seed.
+pub const SEEDS_ROUTE: &str = "/v1/git/seeds";
+
 /// Whom a git request is for; the server derives its authority from it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Scope {
     Attempt(Uuid),
+    Seed(Uuid),
     #[cfg(feature = "environment-job")]
     EnvironmentJob(Uuid),
 }
@@ -106,6 +115,51 @@ impl Remote {
             "home git grant endpoint"
         );
         Ok(Some(grant))
+    }
+
+    /// `POST /v1/git/seeds` with the node's repository report: the repositories
+    /// the node should hold ready. `None`: the server has no such route (404), so
+    /// the node seeds nothing and its first attempt of a project fetches it.
+    pub(crate) async fn seeds(
+        &self,
+        report: &crate::seed::Report,
+        timeout: Duration,
+    ) -> Result<Option<crate::seed::Seeds>> {
+        const MAX_BYTES: usize = 1 << 20;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()?;
+        let mut request = http
+            .post(format!("{}{SEEDS_ROUTE}", self.origin))
+            .json(report);
+        for (name, value) in &self.headers {
+            request = request.header(name, value);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("repository seed request failed"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        ensure!(
+            status == reqwest::StatusCode::OK,
+            "repository seed request refused ({status})"
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len().saturating_add(chunk.len()) <= MAX_BYTES,
+                "repository seed reply size"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        let seeds: crate::seed::Seeds =
+            serde_json::from_slice(&bytes).context("repository seed reply shape")?;
+        ensure!(seeds.schema_version == 1, "repository seed reply version");
+        Ok(Some(seeds))
     }
 
     pub(crate) async fn workspaces(&self, attempt: Uuid, timeout: Duration) -> Result<Workspaces> {
@@ -296,6 +350,7 @@ impl Remote {
     pub(crate) fn apply(&self, command: &mut Command, scope: Scope) {
         let scope = match scope {
             Scope::Attempt(id) => (ATTEMPT_HEADER.to_owned(), id.to_string()),
+            Scope::Seed(id) => (SEED_HEADER.to_owned(), id.to_string()),
             #[cfg(feature = "environment-job")]
             Scope::EnvironmentJob(id) => (ENVIRONMENT_JOB_HEADER.to_owned(), id.to_string()),
         };

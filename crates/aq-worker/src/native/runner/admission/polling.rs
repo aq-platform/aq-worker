@@ -35,11 +35,9 @@ impl Admission {
             h.check()?;
         }
         let offers = offers && self.backend_ready().await;
-        let _inventory = self.pipeline.inventory.gate.lock().await;
-        let need = self
-            .pipeline
-            .inventory
-            .poll_need(self.config.inventory_ttl_ms);
+        let inventory = &self.pipeline.inventory;
+        let _inventory = inventory.gate.lock().await;
+        let need = inventory.poll_need(self.config.inventory_ttl_ms);
         let sequence = node_inventory(
             &self.pipeline,
             &self.producer,
@@ -81,7 +79,7 @@ impl Admission {
                 aq_worker_protocol::git_author::AttemptOffer { offer, git_author },
                 workspace_required,
                 deadline,
-                self.pipeline.inventory.flight(),
+                inventory.flight(),
             )
         }))
     }

@@ -144,6 +144,7 @@ impl Admission {
         executor: &mut E,
         found: Found,
     ) -> Result<RunDisposition> {
+        let _running = aq_node_git::seed::attempt(); // a seed of the node's repositories yields
         if !self.backend_ready().await {
             return Ok(RunDisposition::PollingPaused);
         }
