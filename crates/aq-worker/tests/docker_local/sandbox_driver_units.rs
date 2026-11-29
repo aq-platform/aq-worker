@@ -108,6 +108,7 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
         start: "b".repeat(40),
         synced: aq_node_git::Synced::Fetched,
         conflicts: vec!["src/a.rs".into()],
+        main: None,
     };
     let record = path.with_extension("grant.json");
     std::fs::write(&record, serde_json::to_vec(&worktree).unwrap()).unwrap();
@@ -173,7 +174,87 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
             "/aq/projects/{sibling} (writable, revision {sibling_commit})"
         )));
         assert!(text.contains("psql \"$DATABASE_URL\""));
+        assert!(text.contains("postgres://postgres:test@127.0.0.1:5432/postgres"));
+        assert!(!text.contains("/aq/main"), "no main view was checked out");
         assert!(!text.contains("/v1/git/"));
         assert!(!text.contains(dir.path().to_str().unwrap()));
     }
+}
+
+/// The view of main the node checked out goes to `/aq/main`, read-only and
+/// named in the prompt; it is left out when it does not fit the copy bound.
+#[test]
+fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
+    use aq_sandbox_archive::projects::upload_trees;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worktree");
+    std::fs::create_dir(&path).unwrap();
+    let repository = uuid::Uuid::from_u128(7);
+    let main = "d".repeat(40);
+    let worktree = aq_node_git::Worktree {
+        attempt: uuid::Uuid::from_u128(3),
+        repository: dir.path().join("repo.git"),
+        path: path.clone(),
+        grant: aq_node_git::Grant {
+            endpoint: format!("/v1/git/{repository}"),
+            repository_id: repository,
+            base: "a".repeat(40),
+            task_ref: "refs/heads/aq/t".into(),
+            lease: None,
+            update_from_main: false,
+        },
+        start: "a".repeat(40),
+        synced: aq_node_git::Synced::Fetched,
+        conflicts: vec![],
+        main: Some(main.clone()),
+    };
+    let record = path.with_extension("grant.json");
+    std::fs::write(&record, serde_json::to_vec(&worktree).unwrap()).unwrap();
+    let view = aq_node_git::main_view(&path);
+    std::fs::create_dir_all(view.join("src")).unwrap();
+    std::fs::write(view.join("src/lib.rs"), "main\n").unwrap();
+    std::fs::write(view.join(".git"), "gitdir: /node/repo.git/worktrees/x\n").unwrap();
+
+    let trees = upload_trees(&path, 1 << 20).unwrap();
+    let [tree] = trees.as_slice() else {
+        panic!("one tree")
+    };
+    assert_eq!(tree.target, "/aq/main");
+    assert!(tree.project.is_nil());
+    let files: Vec<_> = (tree.entries.iter())
+        .filter_map(|entry| match entry {
+            TreeEntry::File { path, mode, data } => Some((path.as_str(), *mode, data.as_slice())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(files.len(), 1, "no .git: {files:?}");
+    assert_eq!(files[0].0, "src/lib.rs");
+    assert_eq!(files[0].1 & 0o222, 0, "read-only");
+    assert_eq!(files[0].2, b"main\n");
+    assert!(
+        upload_trees(&path, 2).unwrap().is_empty(),
+        "too large: left out"
+    );
+
+    let mut config: DriverConfig = serde_json::from_value(serde_json::json!({
+        "docker_local": DockerLocalConfig::new("/run/x.sock".into()),
+        "template": format!("sha256:{}", "a".repeat(64)),
+        "owner": {"node_id": uuid::Uuid::from_u128(1), "boot_id": uuid::Uuid::from_u128(2),
+            "attempt_id": uuid::Uuid::from_u128(3)},
+        "hard_deadline_ms": 1, "resources": {"cpu_millis": 1000, "memory_bytes": 1u64 << 30, "pids": 64},
+        "workspace": "/w", "token_file": "/t", "executable": "/e", "arguments": [], "environment": {},
+        "settings_json": "{}", "result_dir": null, "max_workspace_bytes": 1,
+    }))
+    .unwrap();
+    config.workspace = path.clone();
+    let prompt = match input_entries(&config, b"p")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path() == "prompt")
+    {
+        Some(TreeEntry::File { data, .. }) => String::from_utf8(data).unwrap(),
+        _ => panic!("prompt"),
+    };
+    assert!(prompt.contains(&format!("commit {main}")) && prompt.contains("/aq/main"));
+    assert!(!prompt.contains(dir.path().to_str().unwrap()));
 }

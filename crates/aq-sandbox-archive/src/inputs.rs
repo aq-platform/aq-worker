@@ -46,6 +46,11 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
             .bytes(),
     );
     prompt.extend_from_slice(projects::note(config.workspace)?.as_bytes());
+    prompt.extend(
+        aq_node_git::main_note(config.workspace)
+            .unwrap_or_default()
+            .bytes(),
+    );
     prompt.extend_from_slice(RUNNER_NOTE.as_bytes());
     if config.postgres {
         prompt.extend_from_slice(postgres::NOTE.as_bytes());

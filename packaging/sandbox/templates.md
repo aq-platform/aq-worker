@@ -174,9 +174,23 @@ When AQ approves PostgreSQL for a DockerLocal task, the worker creates a fresh
 cluster in that attempt's bounded temporary filesystem. It starts PostgreSQL
 as the image's unprivileged `agent` account and requires a successful SQL query
 before starting the harness. The harness receives `DATABASE_URL` and the
-standard `PGHOST`, `PGPORT`, `PGUSER`, and `PGDATABASE` variables. Connections use
-the in-sandbox Unix socket. The database runs within the task's resource
-limits and its data is discarded when the sandbox stops, including on handoff.
+standard `PGHOST`, `PGPORT`, `PGUSER`, and `PGDATABASE` variables.
+`DATABASE_URL` is `postgres://postgres:test@127.0.0.1:5432/postgres`, the shape
+of CI's PostgreSQL service container, so CI's database-backed tests run
+unchanged. The server listens only on the sandbox's own loopback (and a private
+Unix socket), so no other sandbox or host process reaches it. Install
+PostgreSQL 17 in the recipe to match CI's `postgres:17-bookworm`. The database
+runs within the task's resource limits and its data is discarded when the
+sandbox stops, including on handoff.
+
+## Current main at `/aq/main`
+
+Each docker-local attempt also gets a copy of the project's current main at
+`/aq/main`: central aq-git's `main` as the node fetched it when the attempt
+started, checked out beside the attempt's worktree and removed with it. The
+copy has no `.git`, its files are read-only, and nothing under it is copied
+back. When it does not fit what the sandbox copy bound leaves after Home and
+the writable projects, it is left out and the prompt note says so.
 
 ## Reusable scanner
 
