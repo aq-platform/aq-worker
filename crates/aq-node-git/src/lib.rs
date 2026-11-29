@@ -1059,21 +1059,7 @@ impl NodeGit {
             interrupted = watch.as_ref().is_some_and(|w| (w.interrupt)());
             let quiet = match (&mut watch, &mut stall) {
                 _ if interrupted => Some("interrupted".to_owned()),
-                (Some(w), Some(stall)) => {
-                    let total = arrived(w);
-                    match stall.observe(now, total) {
-                        Ok(progress) => {
-                            if let (true, Some(report)) = (progress, w.report.as_mut()) {
-                                report(seed::stored(&w.repo), &err.last_line());
-                            }
-                            None
-                        }
-                        Err(quiet) => Some(format!(
-                            "killed after {}s without fetch progress",
-                            quiet.as_secs()
-                        )),
-                    }
-                }
+                (Some(w), Some(stall)) => fetch_stop_reason(w, stall, &err, now),
                 _ => (now.saturating_sub(started) >= self.limits.command_timeout)
                     .then(|| "killed after the git command timeout".to_owned()),
             };
@@ -1102,6 +1088,28 @@ impl NodeGit {
             interrupted,
         })
     }
+}
+
+fn fetch_stop_reason(
+    watch: &mut seed::Watch<'_>,
+    stall: &mut seed::Stall,
+    stderr: &seed::Pipe,
+    now: Duration,
+) -> Option<String> {
+    let total = stderr.bytes().wrapping_add(seed::stored(&watch.repo));
+    let progress = match stall.observe(now, total) {
+        Ok(progress) => progress,
+        Err(quiet) => {
+            return Some(format!(
+                "killed after {}s without fetch progress",
+                quiet.as_secs()
+            ));
+        }
+    };
+    if let (true, Some(report)) = (progress, watch.report.as_mut()) {
+        report(seed::stored(&watch.repo), &stderr.last_line());
+    }
+    None
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -312,32 +312,33 @@ fn fixture_fork_flood(dir: &Path) -> Result<()> {
             libc::signal(libc::SIGHUP, libc::SIG_IGN);
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
         }
-        let result = (|| -> Result<()> {
-            durable_new(
-                &dir.join("producer-process.json"),
-                &serde_json::to_vec(&process_evidence(std::process::id())?)?,
-            )?;
-            let mut count = 0u64;
-            loop {
-                let first = unsafe { libc::fork() };
-                if first == 0 {
-                    let second = unsafe { libc::fork() };
-                    unsafe { libc::_exit(if second < 0 { 92 } else { 0 }) }
-                }
-                ensure!(first > 0, "flood fork");
-                let mut status = 0;
-                unsafe {
-                    libc::waitpid(first, &mut status, 0);
-                };
-                count += 1;
-                if count.is_multiple_of(16) {
-                    durable_replace(&dir.join("producer-counter"), count.to_string().as_bytes())?;
-                }
-            }
-        })();
+        let result = produce_forks(dir);
         unsafe { libc::_exit(if result.is_ok() { 0 } else { 93 }) }
     }
     Ok(())
+}
+
+#[cfg(feature = "test-support")]
+fn produce_forks(dir: &Path) -> Result<()> {
+    durable_new(
+        &dir.join("producer-process.json"),
+        &serde_json::to_vec(&process_evidence(std::process::id())?)?,
+    )?;
+    let mut count = 0u64;
+    loop {
+        let first = unsafe { libc::fork() };
+        if first == 0 {
+            let second = unsafe { libc::fork() };
+            unsafe { libc::_exit(if second < 0 { 92 } else { 0 }) }
+        }
+        ensure!(first > 0, "flood fork");
+        let mut status = 0;
+        unsafe { libc::waitpid(first, &mut status, 0) };
+        count += 1;
+        if count.is_multiple_of(16) {
+            durable_replace(&dir.join("producer-counter"), count.to_string().as_bytes())?;
+        }
+    }
 }
 
 #[cfg(feature = "test-support")]

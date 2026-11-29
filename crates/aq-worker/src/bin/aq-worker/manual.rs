@@ -332,21 +332,7 @@ async fn observe(
             None,
         )
         .await?;
-        let mut text = if aq_agent_channel::holds_agent_credential(&bytes)
-            || aq_agent_channel::holds_claude_token_shape(&bytes)
-        {
-            "[Output hidden because it contained credentials]".to_owned()
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        if text.len() > 131072 {
-            let mut start = text.len() - 131072;
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
-            text = text[start..].into();
-        }
-        return Ok(Some(text));
+        return Ok(Some(terminal_snapshot(&bytes)));
     }
     if let Ok(bytes) = cli(
         exe,
@@ -370,6 +356,20 @@ async fn observe(
         }
     }
     Ok(None)
+}
+
+fn terminal_snapshot(bytes: &[u8]) -> String {
+    if aq_agent_channel::holds_agent_credential(bytes)
+        || aq_agent_channel::holds_claude_token_shape(bytes)
+    {
+        return "[Output hidden because it contained credentials]".to_owned();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut start = text.len().saturating_sub(131072);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].into()
 }
 async fn apply(
     exe: &Path,
@@ -778,6 +778,21 @@ fn memory_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_snapshot_redacts_before_clipping_and_keeps_unicode_boundaries() {
+        assert_eq!(terminal_snapshot(b"hello\xff"), "hello\u{fffd}");
+        let text = format!("{}end", "雪".repeat(50000));
+        let snapshot = terminal_snapshot(text.as_bytes());
+        assert!(snapshot.len() <= 131072 && snapshot.ends_with("雪end"));
+        assert!(text.ends_with(&snapshot));
+        let token = ["aqa", "_", &"x".repeat(48)].concat();
+        let output = format!("{token} {}", "x".repeat(140000));
+        assert_eq!(
+            terminal_snapshot(output.as_bytes()),
+            "[Output hidden because it contained credentials]"
+        );
+    }
 
     #[tokio::test]
     async fn terminal_dispatch_preserves_keys_paste_resize_and_never_replays_uncertain_input() {

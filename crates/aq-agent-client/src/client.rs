@@ -373,22 +373,20 @@ impl AgentClient {
                 effect: "unknown",
                 retryable: false,
             })?;
-        match self
+        let (status, value) = self
             .request(HttpRequest::Post("/v1/agent/graph/commands", bytes), &now)
             .await
-        {
-            Ok((status, value)) if valid("OperationStatus", &value) => {
-                if !operation_http_status(status, &value) {
-                    return Err(Failure::uncertain(Some(id)).into());
-                }
-                self.journal
-                    .record_response(id, value.clone())
-                    .map_err(|_| Failure::uncertain(Some(id)))?;
-                Ok(operation_outcome(value))
-            }
-            Ok((status, value)) => remote_refusal(status, value, Some(id)),
-            Err(_) => Err(Failure::uncertain(Some(id)).into()),
+            .map_err(|_| Failure::uncertain(Some(id)))?;
+        if !valid("OperationStatus", &value) {
+            return remote_refusal(status, value, Some(id));
         }
+        if !operation_http_status(status, &value) {
+            return Err(Failure::uncertain(Some(id)).into());
+        }
+        self.journal
+            .record_response(id, value.clone())
+            .map_err(|_| Failure::uncertain(Some(id)))?;
+        Ok(operation_outcome(value))
     }
     pub async fn operation(&mut self, id: Uuid) -> Result<Outcome> {
         ensure!(!id.is_nil(), "operation ID required");
@@ -398,33 +396,34 @@ impl AgentClient {
             .ok()
             .map(|op| op.payload_digest.clone());
         let path = format!("/v1/agent/operations/{id}");
-        match self.request(HttpRequest::Get(&path), &Stamp::now()?).await {
-            Ok((status, value)) if valid("OperationStatus", &value) => {
-                let association = operation_http_status(status, &value)
-                    && value["operation_id"] == id.to_string()
-                    && value["binding"] == serde_json::to_value(&self.config.binding)?;
-                if !association {
-                    return Err(Failure::uncertain(Some(id)).into());
-                }
-                crate::journal::check_operation_response(
-                    &value,
-                    id,
-                    known
-                        .as_deref()
-                        .unwrap_or_else(|| value["payload_digest"].as_str().unwrap()),
-                    &self.config.binding,
-                )
-                .map_err(|_| Failure::uncertain(Some(id)))?;
-                if known.is_some() {
-                    self.journal
-                        .record_response(id, value.clone())
-                        .map_err(|_| Failure::uncertain(Some(id)))?;
-                }
-                Ok(operation_outcome(value))
-            }
-            Ok((status, value)) => remote_refusal(status, value, Some(id)),
-            Err(_) => Err(Failure::uncertain(Some(id)).into()),
+        let (status, value) = self
+            .request(HttpRequest::Get(&path), &Stamp::now()?)
+            .await
+            .map_err(|_| Failure::uncertain(Some(id)))?;
+        if !valid("OperationStatus", &value) {
+            return remote_refusal(status, value, Some(id));
         }
+        let association = operation_http_status(status, &value)
+            && value["operation_id"] == id.to_string()
+            && value["binding"] == serde_json::to_value(&self.config.binding)?;
+        if !association {
+            return Err(Failure::uncertain(Some(id)).into());
+        }
+        crate::journal::check_operation_response(
+            &value,
+            id,
+            known
+                .as_deref()
+                .unwrap_or_else(|| value["payload_digest"].as_str().unwrap()),
+            &self.config.binding,
+        )
+        .map_err(|_| Failure::uncertain(Some(id)))?;
+        if known.is_some() {
+            self.journal
+                .record_response(id, value.clone())
+                .map_err(|_| Failure::uncertain(Some(id)))?;
+        }
+        Ok(operation_outcome(value))
     }
 }
 fn retry_delay(policy: &Value, attempts: u32, entropy: u64) -> u64 {

@@ -213,6 +213,21 @@ fn parse_context(bytes: &[u8]) -> Result<serde_json::Value> {
     let aq_agent_api::StrictValue(value) = serde_json::from_slice(bytes)?;
     Ok(value)
 }
+
+fn parse_startup(bytes: &[u8]) -> Result<StartupContext> {
+    let value = parse_context(bytes)?;
+    if let Ok(startup) = serde_json::from_value::<StartupContext>(value.clone()) {
+        return Ok(startup);
+    }
+    let bundle: ContextBundle = serde_json::from_value(value)?;
+    bundle.validate()?;
+    Ok(StartupContext {
+        binding: bundle.binding,
+        profiled_offer: bundle.profiled_offer,
+        contents: bundle.contents,
+    })
+}
+
 fn startup_digest(value: &StartupContext) -> Result<String> {
     digest(&serde_json::to_value(value)?).map_err(Into::into)
 }
@@ -537,19 +552,7 @@ impl Allocator {
             .context("allocation absent")?;
         let dir = self.directory(session)?;
         let bytes = dir.read("context.json", MAX_BUNDLE_BYTES)?;
-        let value = parse_context(&bytes)?;
-        let startup = match serde_json::from_value::<StartupContext>(value.clone()) {
-            Ok(v) => v,
-            Err(_) => {
-                let bundle: ContextBundle = serde_json::from_value(value)?;
-                bundle.validate()?;
-                StartupContext {
-                    binding: bundle.binding,
-                    profiled_offer: bundle.profiled_offer,
-                    contents: bundle.contents,
-                }
-            }
-        };
+        let startup = parse_startup(&bytes)?;
         startup.validate()?;
         ensure!(
             startup.binding == a.binding && startup_digest(&startup)? == a.startup_digest,

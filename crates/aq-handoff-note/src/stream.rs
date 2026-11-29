@@ -41,6 +41,13 @@ pub fn proven_success(
         return Err("runner exit not 0");
     }
     let result = last_result(stream).ok_or("no final result event")?;
+    verify_result(&result, changed)
+}
+
+fn verify_result(
+    result: &serde_json::Value,
+    changed: &[String],
+) -> std::result::Result<(), &'static str> {
     if result["subtype"] != "success" || result["is_error"] != false {
         return Err("final result is not a success");
     }
@@ -85,13 +92,17 @@ pub fn conclusion_of(
     changed: &[String],
     in_comment: bool,
 ) -> String {
-    let text = final_text(stream).unwrap_or_else(|| "no final message".into());
+    let result = last_result(stream);
+    let text = result
+        .as_ref()
+        .and_then(|r| r["result"].as_str())
+        .unwrap_or("no final message");
     // R2-M3: no control, bidi or invisible format characters reach the summary.
     let text: String = text
         .chars()
         .filter(|c| crate::visible(*c) || *c == '\n')
         .collect();
-    let outcome = result_outcome(&text, stream, rc, changed);
+    let outcome = result_outcome(&text, result.as_ref(), rc, changed);
     let claim = claimed_changes(&text)
         .filter(|c| !c.is_empty())
         .unwrap_or("unknown");
@@ -104,11 +115,16 @@ pub fn conclusion_of(
     bounded_line(&line, in_comment)
 }
 
-fn result_outcome(text: &str, stream: &[u8], rc: Option<i32>, changed: &[String]) -> &'static str {
+fn result_outcome(
+    text: &str,
+    result: Option<&serde_json::Value>,
+    rc: Option<i32>,
+    changed: &[String],
+) -> &'static str {
     if blocked(text) {
         return "blocked";
     }
-    if proven_success(stream, rc, changed).is_ok() {
+    if rc == Some(0) && result.is_some_and(|r| verify_result(r, changed).is_ok()) {
         "done"
     } else {
         "incomplete"

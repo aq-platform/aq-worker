@@ -980,6 +980,22 @@ def service_umask(unit, run):
     return {"value": format(mask, "04o"), "source": source, "too_permissive": permissive_umask(mask)}
 
 
+def add_worker_template_report(config, report):
+    service = read_toml(config / "service.toml")
+    native = json.loads(Path(service["native_template"]).read_text())
+    host = native["executor"]["settings"]["host"]
+    paths = {
+        "state_dir": native.get("state_dir"), "adapter_manifest": native.get("adapter_manifest"),
+        "inventory_definition": native.get("inventory_definition"),
+        "composite_definition": native["executor"].get("composite_definition"),
+        "socket": host["docker_local"]["socket"],
+        "helper": host["helper"]["path"], "tmux": host["tmux"]["path"],
+    }
+    report["missing"] = sorted(key for key, value in paths.items() if not (isinstance(value, str) and os.path.exists(value)))
+    state = Path(str(paths["state_dir"]))
+    report["state_dir"] = {"mode": oct(state.stat().st_mode & 0o7777), "holds_git_root": str(native.get("git_root", "")).startswith(str(state) + "/")} if state.is_dir() else None
+
+
 def worker_service_report(config):
     """What the worker service says about itself, for a remote check: whether it runs, its version,
     which of its template's paths are missing, and its last log lines. It reads no credential; a
@@ -997,19 +1013,7 @@ def worker_service_report(config):
         "umask": service_umask(unit, run),
     }
     try:
-        service = read_toml(config / "service.toml")
-        native = json.loads(Path(service["native_template"]).read_text())
-        host = native["executor"]["settings"]["host"]
-        paths = {
-            "state_dir": native.get("state_dir"), "adapter_manifest": native.get("adapter_manifest"),
-            "inventory_definition": native.get("inventory_definition"),
-            "composite_definition": native["executor"].get("composite_definition"),
-            "socket": host["docker_local"]["socket"],
-            "helper": host["helper"]["path"], "tmux": host["tmux"]["path"],
-        }
-        report["missing"] = sorted(key for key, value in paths.items() if not (isinstance(value, str) and os.path.exists(value)))
-        state = Path(str(paths["state_dir"]))
-        report["state_dir"] = {"mode": oct(state.stat().st_mode & 0o7777), "holds_git_root": str(native.get("git_root", "")).startswith(str(state) + "/")} if state.is_dir() else None
+        add_worker_template_report(config, report)
     except (OSError, ValueError, KeyError, TypeError) as error:
         report["template_error"] = str(error)[:300]
     secret = re.compile(r"sk-ant-[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_.-]+|Bearer\s+\S+")
