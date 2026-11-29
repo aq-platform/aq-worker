@@ -124,11 +124,16 @@ impl FixtureHandle {
         ) {
             Ok(s) => Ok(s),
             Err(error) => {
+                // A guardian that turned Stopping (expiry, a root exit) stops
+                // serving control; its durable state answers as above.
                 let final_state = guardian::read_state(&self.directory, &self.identity)?;
-                if final_state.phase == GuardianPhase::Stopped {
-                    Ok(final_state)
-                } else {
-                    Err(error).context("guardian unavailable; stopped writers not proven")
+                match final_state.phase {
+                    GuardianPhase::Stopped => Ok(final_state),
+                    GuardianPhase::Stopping => {
+                        let _live = guardian::validate_identity(&self.identity)?;
+                        Ok(final_state)
+                    }
+                    _ => Err(error).context("guardian unavailable; stopped writers not proven"),
                 }
             }
         }
@@ -182,8 +187,14 @@ impl FixtureHandle {
         ) {
             Ok(_) => Ok(()),
             Err(error) => {
+                // The guardian records Stopping before it replies. A reply lost
+                // or late after that (a slow disk, a busy host) is still a stop
+                // the guardian owns; `wait` proves the writers stopped.
                 let final_state = guardian::read_state(&self.directory, &self.identity)?;
-                if final_state.phase == GuardianPhase::Stopped {
+                if matches!(
+                    final_state.phase,
+                    GuardianPhase::Stopped | GuardianPhase::Stopping
+                ) {
                     Ok(())
                 } else {
                     Err(error)

@@ -154,6 +154,45 @@ fn assert_stopped_writers(record: &aq_worker::journal::AttemptRecord, has_starte
     }
 }
 
+/// Recovery stops a live guardian even when the Stop reply is lost after the
+/// guardian recorded it (recovery-smoke `worker-restart` saw the reply miss
+/// its deadline): the recorded Stopping and the later kernel proof decide.
+#[test]
+fn recovery_stops_a_guardian_whose_stop_reply_is_lost() {
+    let temp = TempDir::new().unwrap();
+    let mut c = command(temp.path());
+    c.args([
+        "--fault-checkpoint",
+        "start-receipt-durable",
+        "--fault-action",
+        "pause",
+    ])
+    .env("AQ_FIXTURE_HOLD", "1")
+    .env("AQ_FIXTURE_DESCENDANT", "double-fork-setsid")
+    .env("AQ_FIXTURE_IGNORE_TERM", "1")
+    .env("AQ_GUARDIAN_TEST_DROP_STOP_REPLY", "1");
+    let mut child = c
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    marker(temp.path(), "start-receipt-durable");
+    let dir = directory(temp.path());
+    wait(|| count(&dir.join("descendant-counter")).filter(|n| *n >= 2));
+    kill(&mut child);
+    let result = recover(temp.path());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let record = state(temp.path()).attempts.into_values().next().unwrap();
+    assert_eq!(record.stop_certainty, StopCertainty::ConfirmedStopped);
+    let proof = record.stopped_proof.unwrap();
+    assert_eq!(proof.phase, GuardianPhase::Stopped);
+    assert!(proof.kernel_wait_echild && proof.reaped_count >= 2);
+    assert_eq!(record.report.unwrap().outcome, ProcessOutcome::Cancelled);
+}
 #[test]
 fn surviving_double_fork_setsid_writer_stops_by_live_guardian_and_not_pid_scan() {
     let temp = TempDir::new().unwrap();

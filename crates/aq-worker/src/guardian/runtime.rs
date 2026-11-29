@@ -149,7 +149,15 @@ impl<'a> Guardian<'a> {
         if request.token != token || request.identity != self.state.identity {
             return Ok(());
         }
+        #[cfg(feature = "test-support")]
+        let drop_reply = matches!(request.operation, Operation::Stop { .. })
+            && std::env::var_os("AQ_GUARDIAN_TEST_DROP_STOP_REPLY").is_some();
         let result = self.apply(request.operation);
+        // Fixture: the Stop is recorded but its reply never reaches the client.
+        #[cfg(feature = "test-support")]
+        if drop_reply {
+            return Ok(());
+        }
         let reply = Reply {
             state: self.state.clone(),
             error: result.err().map(|e| e.to_string()),
