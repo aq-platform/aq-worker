@@ -254,6 +254,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-manual-session"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aq-agent-channel",
+ "aq-handoff-note",
+ "aq-session-host",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "aq-node-git"
 version = "0.1.0"
 dependencies = [
@@ -548,6 +564,7 @@ dependencies = [
  "aq-handoff-note",
  "aq-lifecycle-protocol",
  "aq-machine-load",
+ "aq-manual-session",
  "aq-node-git",
  "aq-node-service",
  "aq-observation",
