@@ -107,36 +107,30 @@ impl FixtureHandle {
     pub fn launch_id(&self) -> Uuid {
         self.launch_id
     }
-    pub fn query(&self) -> Result<GuardianState> {
+    /// The guardian's durable state once it is Stopped, or Stopping with a
+    /// live identity; a Stopping guardian serves no more control.
+    fn settled(&self) -> Result<Option<GuardianState>> {
         let state = guardian::read_state(&self.directory, &self.identity)?;
-        if state.phase == GuardianPhase::Stopped {
+        Ok(match state.phase {
+            GuardianPhase::Stopped => Some(state),
+            GuardianPhase::Stopping => guardian::validate_identity(&self.identity)
+                .map(|_| state)
+                .map(Some)?,
+            _ => None,
+        })
+    }
+    fn control(&self, operation: Operation) -> Result<GuardianState> {
+        guardian::control(&self.directory, &self.identity, operation, || Ok(()))
+    }
+    pub fn query(&self) -> Result<GuardianState> {
+        if let Some(state) = self.settled()? {
             return Ok(state);
         }
-        if state.phase == GuardianPhase::Stopping {
-            let _live = guardian::validate_identity(&self.identity)?;
-            return Ok(state);
-        }
-        match guardian::control(
-            &self.directory,
-            &self.identity,
-            Operation::Status,
-            || Ok(()),
-        ) {
-            Ok(s) => Ok(s),
-            Err(error) => {
-                // A guardian that turned Stopping (expiry, a root exit) stops
-                // serving control; its durable state answers as above.
-                let final_state = guardian::read_state(&self.directory, &self.identity)?;
-                match final_state.phase {
-                    GuardianPhase::Stopped => Ok(final_state),
-                    GuardianPhase::Stopping => {
-                        let _live = guardian::validate_identity(&self.identity)?;
-                        Ok(final_state)
-                    }
-                    _ => Err(error).context("guardian unavailable; stopped writers not proven"),
-                }
-            }
-        }
+        self.control(Operation::Status).or_else(|error| {
+            self.settled()?
+                .ok_or(error)
+                .context("guardian unavailable; stopped writers not proven")
+        })
     }
     pub fn start(
         &self,
@@ -155,16 +149,11 @@ impl FixtureHandle {
         )
     }
     pub fn renew(&self, grant_sequence: u64, deadline_ms: u64) -> Result<()> {
-        guardian::control(
-            &self.directory,
-            &self.identity,
-            Operation::Renew {
-                grant_sequence,
-                deadline_ms,
-            },
-            || Ok(()),
-        )?;
-        Ok(())
+        self.control(Operation::Renew {
+            grant_sequence,
+            deadline_ms,
+        })
+        .map(drop)
     }
     pub fn evidence(&self) -> Result<ProcessEvidence> {
         self.query()?
@@ -172,35 +161,16 @@ impl FixtureHandle {
             .context("writer process not started")
     }
     pub fn stop(&self, reason: aq_worker_protocol::ProcessOutcome) -> Result<()> {
-        let state = self.query()?;
         if matches!(
-            state.phase,
+            self.query()?.phase,
             GuardianPhase::Stopped | GuardianPhase::Stopping
         ) {
             return Ok(());
         }
-        match guardian::control(
-            &self.directory,
-            &self.identity,
-            Operation::Stop { reason },
-            || Ok(()),
-        ) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                // The guardian records Stopping before it replies. A reply lost
-                // or late after that (a slow disk, a busy host) is still a stop
-                // the guardian owns; `wait` proves the writers stopped.
-                let final_state = guardian::read_state(&self.directory, &self.identity)?;
-                if matches!(
-                    final_state.phase,
-                    GuardianPhase::Stopped | GuardianPhase::Stopping
-                ) {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            }
-        }
+        // The guardian records Stopping before it replies: a reply lost or late
+        // after that is still its stop, and `wait` proves the writers stopped.
+        let stop = self.control(Operation::Stop { reason }).map(drop);
+        stop.or_else(|error| self.settled()?.map(drop).ok_or(error))
     }
     pub fn kill(&mut self) -> Result<()> {
         self.stop(aq_worker_protocol::ProcessOutcome::Cancelled)
