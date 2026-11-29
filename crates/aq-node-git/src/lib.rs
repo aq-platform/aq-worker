@@ -59,22 +59,12 @@ impl Grant {
     /// Every value later reaches git's argv or a path: refuse anything that is
     /// not a full object id or a plain task branch.
     pub fn validate(&self) -> Result<()> {
-        let task = self
-            .task_ref
-            .strip_prefix("refs/heads/aq/")
-            .unwrap_or_default();
         ensure!(
             (self.endpoint == endpoint(self.repository_id)
                 || workspaces::scoped_endpoint(&self.endpoint, self.repository_id))
                 && oid(&self.base)
                 && self.lease.as_deref().is_none_or(oid)
-                && !task.is_empty()
-                && task
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                && !task.starts_with('.')
-                && !task.contains("..")
-                && !task.ends_with(".lock"),
+                && valid_task_ref(&self.task_ref),
             "git grant shape"
         );
         Ok(())
@@ -82,6 +72,19 @@ impl Grant {
     fn branch(&self) -> &str {
         self.task_ref.trim_start_matches("refs/heads/")
     }
+}
+
+fn valid_task_ref(reference: &str) -> bool {
+    let Some(task) = reference.strip_prefix("refs/heads/aq/") else {
+        return false;
+    };
+    !task.is_empty()
+        && task
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && !task.starts_with('.')
+        && !task.contains("..")
+        && !task.ends_with(".lock")
 }
 
 /// `/v1/git/<repository_id>` on the worker API origin.
@@ -193,6 +196,10 @@ pub struct Worktree {
     /// Paths a merge of main left with conflict markers (spec 0016 §3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
+    /// Central aq-git's `refs/heads/main` as the start fetched it, checked out
+    /// detached at [`main_view`] for the sandbox's copy at `/aq/main`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +235,22 @@ fn repository_of(repo: &Path) -> Option<Uuid> {
 
 fn record(path: &Path) -> PathBuf {
     path.with_extension("grant.json")
+}
+
+/// The attempt's checkout of current main, beside its worktree (outside its tree).
+pub fn main_view(path: &Path) -> PathBuf {
+    path.with_extension("main")
+}
+
+/// Where the sandbox finds its copy of [`main_view`].
+pub const SANDBOX_MAIN: &str = "/aq/main";
+
+/// Tell the agent where current main is, when the start checked it out.
+pub fn main_note(path: &Path) -> Option<String> {
+    let main = NodeGit::open(path).ok()?.main?;
+    Some(format!(
+        "\nCurrent main of this project, commit {main} as AQ fetched it when this attempt started, is copied to {SANDBOX_MAIN} for checks that compare with main (CI's origin/main). It has no .git, its files are read-only and changes there are discarded: only /aq/work is kept. If {SANDBOX_MAIN} is missing, main did not fit the sandbox copy bound.\n"
+    ))
 }
 
 /// `refs/heads/aq-try/<attempt>`: where an attempt's `aq environment try`
@@ -346,13 +369,18 @@ impl Node {
     ) -> Result<Worktree> {
         let (git, remote) = (self.git.clone(), self.remote.clone());
         blocking(move || {
-            git.start_as(
+            let mut tree = git.start_as(
                 &remote,
                 &grant,
                 attempt,
                 &path,
                 author.as_ref().map(GitAuthor::identity),
-            )
+            )?;
+            // The view of main is a convenience: without it the attempt still runs.
+            if let Err(error) = git.add_main_view(&remote, &mut tree) {
+                eprintln!("aq-node-git: no main view for attempt {attempt}: {error:#}");
+            }
+            Ok(tree)
         })
         .await
     }
@@ -649,9 +677,40 @@ impl NodeGit {
             start: from,
             synced,
             conflicts,
+            main: None,
         };
         std::fs::write(record(path), serde_json::to_vec(&worktree)?)?;
         Ok(worktree)
+    }
+
+    /// Checks out central aq-git's main, as the node last fetched it, detached
+    /// at [`main_view`] and records its commit. A view an earlier start left is
+    /// replaced; without a main branch there is none.
+    pub fn add_main_view(&self, remote: &Remote, worktree: &mut Worktree) -> Result<()> {
+        let (id, endpoint) = (
+            worktree.grant.repository_id,
+            worktree.grant.endpoint.clone(),
+        );
+        let repo = self.repository(id);
+        let _lock = self.lock(id)?;
+        let view = main_view(&worktree.path);
+        self.remove_worktree(&repo, &view)?;
+        worktree.main = None;
+        let main = format!("{TRACKING}main^{{commit}}");
+        let found = self.run(&repo, &["rev-parse", "--verify", "--quiet", &main], None)?;
+        let commit = found.stdout.trim();
+        if found.ok && oid(commit) {
+            let via = self.via(&repo, remote, Scope::Attempt(worktree.attempt), &endpoint)?;
+            let target = view.to_str().context("main view path UTF-8")?;
+            let add = ["worktree", "add", "--quiet", "--detach", target, commit];
+            if let Err(error) = self.ok(&repo, &add, Some(via)) {
+                self.remove_worktree(&repo, &view)?;
+                return Err(error);
+            }
+            worktree.main = Some(commit.to_owned());
+        }
+        std::fs::write(record(&worktree.path), serde_json::to_vec(&worktree)?)?;
+        Ok(())
     }
 
     /// A returned task with `update_from_main`: merges central aq-git's
@@ -849,6 +908,7 @@ impl NodeGit {
             worktree.grant.repository_id,
             &checkpoint_tree(&worktree.path),
         )?;
+        self.discard(worktree.grant.repository_id, &main_view(&worktree.path))?;
         self.discard(worktree.grant.repository_id, &worktree.path)?;
         std::fs::remove_file(record(&worktree.path))?;
         Ok(())
@@ -1056,21 +1116,7 @@ impl NodeGit {
             interrupted = watch.as_ref().is_some_and(|w| (w.interrupt)());
             let quiet = match (&mut watch, &mut stall) {
                 _ if interrupted => Some("interrupted".to_owned()),
-                (Some(w), Some(stall)) => {
-                    let total = arrived(w);
-                    match stall.observe(now, total) {
-                        Ok(progress) => {
-                            if let (true, Some(report)) = (progress, w.report.as_mut()) {
-                                report(seed::stored(&w.repo), &err.last_line());
-                            }
-                            None
-                        }
-                        Err(quiet) => Some(format!(
-                            "killed after {}s without fetch progress",
-                            quiet.as_secs()
-                        )),
-                    }
-                }
+                (Some(w), Some(stall)) => fetch_stop_reason(w, stall, &err, now),
                 _ => (now.saturating_sub(started) >= self.limits.command_timeout)
                     .then(|| "killed after the git command timeout".to_owned()),
             };
@@ -1099,6 +1145,28 @@ impl NodeGit {
             interrupted,
         })
     }
+}
+
+fn fetch_stop_reason(
+    watch: &mut seed::Watch<'_>,
+    stall: &mut seed::Stall,
+    stderr: &seed::Pipe,
+    now: Duration,
+) -> Option<String> {
+    let total = stderr.bytes().wrapping_add(seed::stored(&watch.repo));
+    let progress = match stall.observe(now, total) {
+        Ok(progress) => progress,
+        Err(quiet) => {
+            return Some(format!(
+                "killed after {}s without fetch progress",
+                quiet.as_secs()
+            ));
+        }
+    };
+    if let (true, Some(report)) = (progress, watch.report.as_mut()) {
+        report(seed::stored(&watch.repo), &stderr.last_line());
+    }
+    None
 }
 
 #[cfg(any(test, feature = "test-support"))]

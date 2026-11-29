@@ -142,6 +142,10 @@ impl InputPipeline {
         self.inventory = inventory;
         self
     }
+    fn bulk_lane(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let lane = self.bulk_slots.clone().try_acquire_owned();
+        lane.context("native input bulk lane overloaded")
+    }
     async fn storage<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Owned) -> Result<T> + Send + 'static,
@@ -233,11 +237,7 @@ impl InputPipeline {
         &self,
         InputAttempt { id, preparation }: InputAttempt,
     ) -> Result<Vec<VerifiedArtifact>> {
-        let _bulk = self
-            .bulk_slots
-            .clone()
-            .try_acquire_owned()
-            .context("native input bulk lane overloaded")?;
+        let _bulk = self.bulk_lane()?;
         let observed = preparation.clone();
         let plans = self
             .storage(move |owner| owner.journal.begin_artifact_batch(id, &observed))
@@ -247,10 +247,11 @@ impl InputPipeline {
         // cannot leave detached downloads after cancellation or a failed pair.
         // Preserve original input order and publish no partial completion set.
         for pair in plans.chunks(2) {
-            let first = self.planned_artifact(&pair[0], &preparation);
+            let expired = "native artifact batch expired";
+            let first = self.download(&pair[0], &preparation, expired);
             if let Some(second) = pair.get(1) {
                 let (first, second) =
-                    tokio::try_join!(first, self.planned_artifact(second, &preparation),)?;
+                    tokio::try_join!(first, self.download(second, &preparation, expired))?;
                 verified.extend([first, second]);
             } else {
                 verified.push(first.await?);
@@ -264,10 +265,12 @@ impl InputPipeline {
         })
         .await
     }
-    async fn planned_artifact(
+    /// Fetch one planned artifact within both its plan's and the context's deadline.
+    async fn download(
         &self,
         plan: &super::journal::ArtifactDownload,
         preparation: &InputContext,
+        expired: &'static str,
     ) -> Result<VerifiedArtifact> {
         let mut assembly = ArtifactAssembly::new(plan.descriptor.clone())?;
         for request in &plan.requests {
@@ -275,7 +278,7 @@ impl InputPipeline {
                 .preparation
                 .deadline_ns()
                 .min(preparation.deadline_ns());
-            ensure!(boot_ns()? < deadline, "native artifact batch expired");
+            ensure!(boot_ns()? < deadline, "{expired}");
             let client = self.client.fetch_until(deadline);
             let response = client.artifact(request, &plan.descriptor).await?;
             assembly.append(response.offset, &response.bytes)?;
@@ -290,11 +293,7 @@ impl InputPipeline {
         InputAttempt { id, preparation }: InputAttempt,
         reference: ArtifactRef,
     ) -> Result<VerifiedArtifact> {
-        let _bulk = self
-            .bulk_slots
-            .clone()
-            .try_acquire_owned()
-            .context("native input bulk lane overloaded")?;
+        let _bulk = self.bulk_lane()?;
         let observed = preparation.clone();
         let plan = self
             .storage(move |owner| {
@@ -304,18 +303,8 @@ impl InputPipeline {
                     .begin_artifact_context(id, &reference, &observed)
             })
             .await?;
-        let mut assembly = ArtifactAssembly::new(plan.descriptor.clone())?;
-        for request in &plan.requests {
-            let deadline = plan
-                .preparation
-                .deadline_ns()
-                .min(preparation.deadline_ns());
-            ensure!(boot_ns()? < deadline, "native artifact preparation expired");
-            let client = self.client.fetch_until(deadline);
-            let response = client.artifact(request, &plan.descriptor).await?;
-            assembly.append(response.offset, &response.bytes)?;
-        }
-        let verified = assembly.finish()?;
+        let expired = "native artifact preparation expired";
+        let verified = self.download(&plan, &preparation, expired).await?;
         self.storage(move |owner| {
             preparation.check(&owner.journal, id)?;
             owner
@@ -333,11 +322,7 @@ impl InputPipeline {
         InputAttempt { id, preparation }: InputAttempt,
         lease_id: Uuid,
     ) -> Result<MaterialReceipt> {
-        let _bulk = self
-            .bulk_slots
-            .clone()
-            .try_acquire_owned()
-            .context("native input bulk lane overloaded")?;
+        let _bulk = self.bulk_lane()?;
         let observed = preparation.clone();
         let plan = self
             .storage(move |owner| {

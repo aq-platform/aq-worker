@@ -71,18 +71,40 @@ impl Pane {
     /// This process's own terminal (the session host's tmux pane).
     pub fn stdio() -> Self {
         Self {
-            input: Box::new(std::io::stdin()),
+            input: pane_input_of(terminal_of(&[0, 1])),
             output: Box::new(std::io::stdout()),
-            // The session host may give the pane program its startup input on stdin; the pane
-            // itself is then stdout, and it still has to leave cooked mode (below).
-            tty: unsafe { libc::isatty(0) == 1 || libc::isatty(1) == 1 },
+            tty: terminal_of(&[0, 1]).is_some(),
         }
     }
 }
-/// Columns and rows of this process's terminal.
+/// The session host may give the pane program its startup input on stdin; the pane
+/// itself is then stdout. Keys, query replies and the window size are read from the
+/// pane, never from that startup input.
+fn terminal_of(fds: &[i32]) -> Option<i32> {
+    fds.iter()
+        .copied()
+        .find(|fd| unsafe { libc::isatty(*fd) } == 1)
+}
+fn pane_input_of(terminal: Option<i32>) -> Box<dyn Read + Send> {
+    match terminal {
+        Some(fd) if fd != 0 => {
+            let copy = unsafe { libc::dup(fd) };
+            if copy < 0 {
+                return Box::new(std::io::stdin());
+            }
+            // SAFETY: `copy` is a fresh descriptor this File alone owns.
+            Box::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(copy) })
+        }
+        _ => Box::new(std::io::stdin()),
+    }
+}
+/// Columns and rows of this process's terminal (the pane).
 pub fn window_size() -> Option<(u16, u16)> {
+    size_of(terminal_of(&[0, 1])?)
+}
+fn size_of(fd: i32) -> Option<(u16, u16)> {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    (unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0)
+    (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0)
         .then_some((size.ws_col, size.ws_row))
 }
 /// The pane's terminal in raw mode. A cooked pane echoes what tmux writes to its input
@@ -90,9 +112,7 @@ pub fn window_size() -> Option<(u16, u16)> {
 struct Raw(libc::termios, i32);
 impl Raw {
     fn enter() -> Option<Self> {
-        let fd = [0, 1]
-            .into_iter()
-            .find(|fd| unsafe { libc::isatty(*fd) } == 1)?;
+        let fd = terminal_of(&[0, 1])?;
         let mut old: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut old) } != 0 {
             return None;
@@ -239,6 +259,42 @@ mod tests {
         assert_eq!(r.frame(b"to"), b"", "a possible start is held");
         assert_eq!(r.frame(b"p"), b"top");
         assert!(!r.leaked);
+    }
+    /// The session host's pane program gets its startup input on stdin (not a terminal):
+    /// keys and the window size still come from the pane on stdout.
+    #[test]
+    fn a_pane_behind_startup_stdin_is_read_and_sized_from_stdout() {
+        let (mut master, mut slave) = (-1, -1);
+        let size = libc::winsize {
+            ws_row: 31,
+            ws_col: 90,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &size,
+                )
+            },
+            0
+        );
+        let (startup, _writer) = std::io::pipe().unwrap();
+        let startup = std::os::fd::AsRawFd::as_raw_fd(&startup);
+        let pane = terminal_of(&[startup, slave]);
+        assert_eq!(pane, Some(slave));
+        assert_eq!(size_of(slave), Some((90, 31)));
+        let mut input = pane_input_of(pane);
+        let mut keys = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(master) };
+        keys.write_all(b"x\r").unwrap();
+        let mut typed = [0u8; 1];
+        input.read_exact(&mut typed).unwrap();
+        assert_eq!(&typed, b"x");
+        unsafe { libc::close(slave) };
     }
     #[tokio::test]
     async fn relay_carries_typed_bytes_in_and_redacted_output_back() {

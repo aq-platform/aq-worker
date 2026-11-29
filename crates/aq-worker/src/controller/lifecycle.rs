@@ -150,10 +150,7 @@ impl<B: PlacementBackend, P: PermitProvider> Controller<B, P> {
     }
     pub async fn inspect(&mut self, id: Uuid) -> Result<InventoryEntry> {
         let a = self.attempt(id)?;
-        let sandbox = a
-            .sandbox
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("sandbox identity not recorded"))?;
+        let sandbox = &a.recorded_sandbox()?;
         let inventory = self.backend.inspect(sandbox).await?;
         ensure!(
             inventory.sandbox == *sandbox
@@ -203,14 +200,7 @@ impl<B: PlacementBackend, P: PermitProvider> Controller<B, P> {
         authorization: &DestroyAuthorization,
     ) -> Result<Confirmation<StoppedWriterProof>> {
         let a = self.attempt(id)?;
-        let sandbox = a
-            .sandbox
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("sandbox identity not recorded"))?;
-        ensure!(
-            a.stopped.is_some() && authorization.authorizes(&sandbox),
-            "destroy requires stopped writer and retention authority"
-        );
+        a.destroyable(authorization)?;
         ensure!(
             a.cleanup.as_ref().is_none_or(
                 |cleanup| (self.clock)().is_ok_and(|now| now >= cleanup.destroy_after_ms)
@@ -231,10 +221,7 @@ impl<B: PlacementBackend, P: PermitProvider> Controller<B, P> {
         routes: &R,
     ) -> Result<RetainedDestroy> {
         let a = self.attempt(id)?;
-        let sandbox = a
-            .sandbox
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("sandbox identity not recorded"))?;
+        let sandbox = a.recorded_sandbox()?;
         ensure!(
             a.stopped.is_some(),
             "source retention requires a stopped writer"
@@ -271,14 +258,7 @@ impl<B: PlacementBackend, P: PermitProvider> Controller<B, P> {
         authorization: &DestroyAuthorization,
     ) -> Result<Confirmation<StoppedWriterProof>> {
         let mut a = self.attempt(id)?;
-        let sandbox = a
-            .sandbox
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("sandbox identity not recorded"))?;
-        ensure!(
-            a.stopped.is_some() && authorization.authorizes(&sandbox),
-            "destroy requires stopped writer and retention authority"
-        );
+        let sandbox = a.destroyable(authorization)?;
         if a.phase == Phase::Destroyed {
             return Ok(Confirmation::Confirmed(a.stopped.unwrap()));
         }
@@ -297,6 +277,19 @@ impl<B: PlacementBackend, P: PermitProvider> Controller<B, P> {
     }
 }
 impl Attempt {
+    fn recorded_sandbox(&self) -> Result<SandboxIdentity> {
+        let sandbox = self.sandbox.clone();
+        sandbox.ok_or_else(|| anyhow::anyhow!("sandbox identity not recorded"))
+    }
+    /// The recorded sandbox, once its writer is stopped and `authorization` covers it.
+    fn destroyable(&self, authorization: &DestroyAuthorization) -> Result<SandboxIdentity> {
+        let sandbox = self.recorded_sandbox()?;
+        ensure!(
+            self.stopped.is_some() && authorization.authorizes(&sandbox),
+            "destroy requires stopped writer and retention authority"
+        );
+        Ok(sandbox)
+    }
     fn authorizes_destruction(&self, sandbox: &SandboxIdentity) -> bool {
         matches!(self.phase, Phase::DestroyIntent | Phase::Destroyed)
             && self

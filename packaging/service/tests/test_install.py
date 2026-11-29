@@ -829,7 +829,9 @@ def test_installer_waits_for_a_fresh_inventory_report(monkeypatch, tmp_path):
     spec.loader.exec_module(module)
     stale = {"recorded_at_ms": 80, "expires_at_ms": 110}
     fresh = {"recorded_at_ms": 95, "expires_at_ms": 110}
-    reports = iter([stale, fresh])
+    expired = {"recorded_at_ms": 95, "expires_at_ms": 100}
+    future = {"recorded_at_ms": 101, "expires_at_ms": 110}
+    reports = iter([None, stale, expired, future, fresh])
     monkeypatch.setattr(
         module, "inventory_status",
         lambda *_: {"server_time_ms": 100, "accepted": next(reports)},
@@ -839,6 +841,24 @@ def test_installer_waits_for_a_fresh_inventory_report(monkeypatch, tmp_path):
     monkeypatch.setattr(time, "sleep", lambda _: None)
     module.wait_for_inventory(tmp_path, 90)
     assert next(reports, None) is None
+
+
+def test_inventory_wait_reports_only_rejections_since_startup(monkeypatch, tmp_path):
+    helper = login_helper()
+    import time
+
+    clock = [0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    rejections = iter([95, 80])
+    def status(*_):
+        return {"server_time_ms": 100, "rejection": {
+            "observed_at_ms": next(rejections, 80), "stage": "publish_inventory",
+            "status": 409, "code": "inventory_refused", "request_id": "test-request",
+        }}
+    monkeypatch.setattr(helper, "inventory_status", status)
+    with pytest.raises(ValueError, match=r"^AQ rejected inventory at publish inventory \(HTTP 409, inventory_refused, request test-request\)\.$"):
+        helper.wait_for_inventory(tmp_path, 90)
 
 
 def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(host, monkeypatch):
