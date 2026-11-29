@@ -316,6 +316,20 @@ def inventory_status(config, slot=1):
     return worker_request(config, None, slot, endpoint="/v1/worker/profiled/inventory-status", timeout=5)
 
 
+def fresh_inventory(status, since):
+    now = status["server_time_ms"]
+    accepted = status.get("accepted")
+    return bool(accepted and since <= accepted["recorded_at_ms"] <= now < accepted["expires_at_ms"])
+
+
+def inventory_rejection(status, since, fallback):
+    refusal = status.get("rejection")
+    if refusal and refusal["observed_at_ms"] >= since:
+        stage = refusal["stage"].replace("_", " ")
+        return f'AQ rejected inventory at {stage} (HTTP {refusal["status"]}, {refusal["code"]}, request {refusal["request_id"]}).'
+    return fallback
+
+
 def wait_for_inventory(config, since, slot=1):
     import time
 
@@ -324,14 +338,9 @@ def wait_for_inventory(config, since, slot=1):
     while time.monotonic() < deadline:
         try:
             status = inventory_status(config, slot)
-            now = status["server_time_ms"]
-            accepted = status.get("accepted")
-            if accepted and since <= accepted["recorded_at_ms"] <= now < accepted["expires_at_ms"]:
+            if fresh_inventory(status, since):
                 return
-            refusal = status.get("rejection")
-            if refusal and refusal["observed_at_ms"] >= since:
-                stage = refusal["stage"].replace("_", " ")
-                reason = f'AQ rejected inventory at {stage} (HTTP {refusal["status"]}, {refusal["code"]}, request {refusal["request_id"]}).'
+            reason = inventory_rejection(status, since, reason)
         except urllib.error.HTTPError as error:
             reason = f"AQ inventory status returned HTTP {error.code}."
             if error.code in (401, 403, 404, 405):
@@ -948,24 +957,43 @@ def repair_native_files(config):
         state.chmod(0o700)
 
 
+def process_umask(pid):
+    if not pid.isdigit() or int(pid) <= 0:
+        return None
+    try:
+        status = Path("/proc/" + pid + "/status").read_text()
+        return next((line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("Umask:")), None)
+    except OSError:
+        return None
+
+
 def service_umask(unit, run):
     """The worker service's umask: its main process's while it runs, else its unit's (drop-ins
     included), with whether it would make group/world-writable slot worktrees. None if unknown."""
-    source, value = "unit", None
     pid = run("systemctl", "--user", "show", unit, "--property=MainPID", "--value").strip()
-    if pid.isdigit() and int(pid) > 0:
-        try:
-            status = Path("/proc/" + pid + "/status").read_text()
-            value = next((line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("Umask:")), None)
-            source = "process"
-        except OSError:
-            value = None
+    source, value = "process", process_umask(pid)
     if value is None:
         source, value = "unit", run("systemctl", "--user", "show", unit, "--property=UMask", "--value").strip()
     if not re.fullmatch(r"[0-7]{3,4}", value or ""):
         return None
     mask = int(value, 8)
     return {"value": format(mask, "04o"), "source": source, "too_permissive": permissive_umask(mask)}
+
+
+def add_worker_template_report(config, report):
+    service = read_toml(config / "service.toml")
+    native = json.loads(Path(service["native_template"]).read_text())
+    host = native["executor"]["settings"]["host"]
+    paths = {
+        "state_dir": native.get("state_dir"), "adapter_manifest": native.get("adapter_manifest"),
+        "inventory_definition": native.get("inventory_definition"),
+        "composite_definition": native["executor"].get("composite_definition"),
+        "socket": host["docker_local"]["socket"],
+        "helper": host["helper"]["path"], "tmux": host["tmux"]["path"],
+    }
+    report["missing"] = sorted(key for key, value in paths.items() if not (isinstance(value, str) and os.path.exists(value)))
+    state = Path(str(paths["state_dir"]))
+    report["state_dir"] = {"mode": oct(state.stat().st_mode & 0o7777), "holds_git_root": str(native.get("git_root", "")).startswith(str(state) + "/")} if state.is_dir() else None
 
 
 def worker_service_report(config):
@@ -985,19 +1013,7 @@ def worker_service_report(config):
         "umask": service_umask(unit, run),
     }
     try:
-        service = read_toml(config / "service.toml")
-        native = json.loads(Path(service["native_template"]).read_text())
-        host = native["executor"]["settings"]["host"]
-        paths = {
-            "state_dir": native.get("state_dir"), "adapter_manifest": native.get("adapter_manifest"),
-            "inventory_definition": native.get("inventory_definition"),
-            "composite_definition": native["executor"].get("composite_definition"),
-            "socket": host["docker_local"]["socket"],
-            "helper": host["helper"]["path"], "tmux": host["tmux"]["path"],
-        }
-        report["missing"] = sorted(key for key, value in paths.items() if not (isinstance(value, str) and os.path.exists(value)))
-        state = Path(str(paths["state_dir"]))
-        report["state_dir"] = {"mode": oct(state.stat().st_mode & 0o7777), "holds_git_root": str(native.get("git_root", "")).startswith(str(state) + "/")} if state.is_dir() else None
+        add_worker_template_report(config, report)
     except (OSError, ValueError, KeyError, TypeError) as error:
         report["template_error"] = str(error)[:300]
     secret = re.compile(r"sk-ant-[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_.-]+|Bearer\s+\S+")

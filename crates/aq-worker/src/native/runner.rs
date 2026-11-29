@@ -137,11 +137,11 @@ async fn node_inventory(
     }
     let inventory = producer.begin_inventory(ttl_ms)?;
     let deadline = producer.publish_inventory(&inventory).await?.deadline_ns();
-    let (live, sequence) = (
+    ensure!(
         super::http::boot_ns()? < deadline,
-        inventory.request().sequence,
+        "native inventory expired before poll"
     );
-    ensure!(live, "native inventory expired before poll");
+    let sequence = inventory.request().sequence;
     pipeline.inventory.record(sequence, deadline);
     Ok(sequence)
 }
@@ -162,15 +162,14 @@ mod profile_tests;
 fn open_journal(config: &NativeConfig, node: Uuid) -> Result<Journal> {
     let root = config.state_dir.join("journal");
     match std::fs::symlink_metadata(&root) {
-        Ok(_) => Journal::open(&root, node, config.capacity.clone()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            ensure!(
-                std::fs::symlink_metadata(config.state_dir.join("materials"))
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-                "orphan native materials require reconciliation"
-            );
-            Journal::create(&root, node, config.capacity.clone())
-        }
-        Err(error) => Err(error.into()),
+        Ok(_) => return Journal::open(&root, node, config.capacity.clone()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    ensure!(
+        std::fs::symlink_metadata(config.state_dir.join("materials"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "orphan native materials require reconciliation"
+    );
+    Journal::create(&root, node, config.capacity.clone())
 }

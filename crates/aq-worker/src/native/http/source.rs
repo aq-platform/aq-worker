@@ -11,21 +11,11 @@ pub struct SourceChunk {
     pub bytes: Vec<u8>,
 }
 pub(crate) fn version(response: &Response) -> Result<()> {
+    let versions = response.headers().get_all("aq-source-api-version");
     ensure!(
-        response
-            .headers()
-            .get_all("aq-source-api-version")
-            .iter()
-            .count()
-            == 1
-            && response
-                .headers()
-                .get("aq-source-api-version")
-                .is_some_and(|v| v == "1")
-            && response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .is_some_and(|v| v == "no-store"),
+        versions.iter().count() == 1
+            && header_is(response, "aq-source-api-version", "1")
+            && header_is(response, header::CACHE_CONTROL, "no-store"),
         "native source response version/cache policy"
     );
     Ok(())
@@ -102,13 +92,8 @@ impl NativeClient {
         }
         let _slot = self.bulk_slots.try_acquire()?;
         let response = self.source_get(&binding.attempt_id.to_string()).await?;
-        ensure!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .is_some_and(|v| v == "application/json"),
-            "native source status body type"
-        );
+        let json = header_is(&response, header::CONTENT_TYPE, "application/json");
+        ensure!(json, "native source status body type");
         let maximum_range = response
             .headers()
             .get("aq-source-max-range")

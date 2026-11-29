@@ -119,32 +119,19 @@ pub fn create_body(
         "ReadOnly": false,
     })];
     for alias in &request.mount_aliases {
-        let declared = &config.mount_aliases[alias];
-        mounts.push(json!({
-            "Type": "bind",
-            "Source": declared.host_path,
-            "Target": declared.target,
-            "ReadOnly": declared.read_only,
-        }));
+        let alias = &config.mount_aliases[alias];
+        mounts.push(bind(&alias.host_path, &alias.target, alias.read_only));
     }
     if let (true, Some(root)) = (request.agent_channel, &config.channel_root) {
-        mounts.push(json!({
-            "Type": "bind",
-            "Source": root.join(request.owner.attempt_id.hyphenated().to_string()),
-            "Target": CHANNEL_TARGET,
-            "ReadOnly": false,
-        }));
+        let channel = root.join(request.owner.attempt_id.hyphenated().to_string());
+        mounts.push(bind(channel, CHANNEL_TARGET, false));
     }
     if let Some((host, target)) = &config.transcript {
-        mounts.push(json!({ "Type": "bind", "Source": host, "Target": target, "ReadOnly": false }));
+        mounts.push(bind(host, target, false));
     }
     for (project, path) in &config.readonly_projects {
-        mounts.push(json!({
-            "Type": "bind",
-            "Source": path,
-            "Target": aq_node_git::workspaces::sandbox_path(*project),
-            "ReadOnly": true,
-        }));
+        let target = aq_node_git::workspaces::sandbox_path(*project);
+        mounts.push(bind(path, target, true));
     }
     let mut body = json!({
         "Image": image,
@@ -188,6 +175,11 @@ pub fn create_body(
         body["Cmd"] = json!(command);
     }
     body
+}
+
+/// One bind mount of the create body.
+fn bind(source: impl serde::Serialize, target: impl serde::Serialize, read_only: bool) -> Value {
+    json!({ "Type": "bind", "Source": source, "Target": target, "ReadOnly": read_only })
 }
 
 /// Maps a daemon container status to a backend state and process count.

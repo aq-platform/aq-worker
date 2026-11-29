@@ -59,22 +59,12 @@ impl Grant {
     /// Every value later reaches git's argv or a path: refuse anything that is
     /// not a full object id or a plain task branch.
     pub fn validate(&self) -> Result<()> {
-        let task = self
-            .task_ref
-            .strip_prefix("refs/heads/aq/")
-            .unwrap_or_default();
         ensure!(
             (self.endpoint == endpoint(self.repository_id)
                 || workspaces::scoped_endpoint(&self.endpoint, self.repository_id))
                 && oid(&self.base)
                 && self.lease.as_deref().is_none_or(oid)
-                && !task.is_empty()
-                && task
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                && !task.starts_with('.')
-                && !task.contains("..")
-                && !task.ends_with(".lock"),
+                && valid_task_ref(&self.task_ref),
             "git grant shape"
         );
         Ok(())
@@ -82,6 +72,19 @@ impl Grant {
     fn branch(&self) -> &str {
         self.task_ref.trim_start_matches("refs/heads/")
     }
+}
+
+fn valid_task_ref(reference: &str) -> bool {
+    let Some(task) = reference.strip_prefix("refs/heads/aq/") else {
+        return false;
+    };
+    !task.is_empty()
+        && task
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && !task.starts_with('.')
+        && !task.contains("..")
+        && !task.ends_with(".lock")
 }
 
 /// `/v1/git/<repository_id>` on the worker API origin.
@@ -1056,21 +1059,7 @@ impl NodeGit {
             interrupted = watch.as_ref().is_some_and(|w| (w.interrupt)());
             let quiet = match (&mut watch, &mut stall) {
                 _ if interrupted => Some("interrupted".to_owned()),
-                (Some(w), Some(stall)) => {
-                    let total = arrived(w);
-                    match stall.observe(now, total) {
-                        Ok(progress) => {
-                            if let (true, Some(report)) = (progress, w.report.as_mut()) {
-                                report(seed::stored(&w.repo), &err.last_line());
-                            }
-                            None
-                        }
-                        Err(quiet) => Some(format!(
-                            "killed after {}s without fetch progress",
-                            quiet.as_secs()
-                        )),
-                    }
-                }
+                (Some(w), Some(stall)) => fetch_stop_reason(w, stall, &err, now),
                 _ => (now.saturating_sub(started) >= self.limits.command_timeout)
                     .then(|| "killed after the git command timeout".to_owned()),
             };
@@ -1099,6 +1088,28 @@ impl NodeGit {
             interrupted,
         })
     }
+}
+
+fn fetch_stop_reason(
+    watch: &mut seed::Watch<'_>,
+    stall: &mut seed::Stall,
+    stderr: &seed::Pipe,
+    now: Duration,
+) -> Option<String> {
+    let total = stderr.bytes().wrapping_add(seed::stored(&watch.repo));
+    let progress = match stall.observe(now, total) {
+        Ok(progress) => progress,
+        Err(quiet) => {
+            return Some(format!(
+                "killed after {}s without fetch progress",
+                quiet.as_secs()
+            ));
+        }
+    };
+    if let (true, Some(report)) = (progress, watch.report.as_mut()) {
+        report(seed::stored(&watch.repo), &stderr.last_line());
+    }
+    None
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -54,6 +54,11 @@ pub struct CentralReceipt {
     pub attempt: AttemptKey,
     pub artifact_digest: Digest,
 }
+impl CentralReceipt {
+    fn matches_attempt(&self, key: &AttemptKey) -> bool {
+        !self.receipt_id.is_nil() && self.attempt == *key
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RetentionReceipts {
     pub source: Option<CentralReceipt>,
@@ -318,19 +323,23 @@ fn stop_reason(
     if now >= deadline {
         return Some("renewal deadline expired");
     }
-    match handle.observe() {
-        Ok(observation) => match observation.phase {
-            aq_session_host::HostPhase::Stopping | aq_session_host::HostPhase::Stopped => Some(
-                if observation.stop_reason.as_deref() == Some("harness pane exited") {
-                    "harness exited"
-                } else {
-                    "guardian stopped"
-                },
-            ),
-            aq_session_host::HostPhase::StopUncertain => Some("stop uncertain"),
-            _ => None,
-        },
-        Err(_) => Some("host observation unavailable"),
+    let Ok(observation) = handle.observe() else {
+        return Some("host observation unavailable");
+    };
+    observed_stop_reason(&observation)
+}
+
+fn observed_stop_reason(observation: &aq_session_host::HostObservation) -> Option<&'static str> {
+    use aq_session_host::HostPhase;
+    match observation.phase {
+        HostPhase::Stopping | HostPhase::Stopped
+            if observation.stop_reason.as_deref() == Some("harness pane exited") =>
+        {
+            Some("harness exited")
+        }
+        HostPhase::Stopping | HostPhase::Stopped => Some("guardian stopped"),
+        HostPhase::StopUncertain => Some("stop uncertain"),
+        _ => None,
     }
 }
 fn validate_receipts(stopped: &StoppedAttempt, receipts: &RetentionReceipts) -> Result<()> {
@@ -343,11 +352,9 @@ fn validate_receipts(stopped: &StoppedAttempt, receipts: &RetentionReceipts) -> 
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("result receipt missing"))?;
     ensure!(
-        !source.receipt_id.is_nil()
-            && !result.receipt_id.is_nil()
+        source.matches_attempt(&stopped.key)
+            && result.matches_attempt(&stopped.key)
             && source.receipt_id != result.receipt_id
-            && source.attempt == stopped.key
-            && result.attempt == stopped.key
             && result.artifact_digest == Digest::of(&stopped.evidence),
         "retention receipt scope/evidence mismatch"
     );
@@ -383,6 +390,22 @@ mod tests {
             result: Some(result),
         };
         validate_receipts(&stopped, &valid).unwrap();
+        for result_receipt in [false, true] {
+            for fault in ["missing", "nil id", "wrong launch"] {
+                let mut wrong = valid.clone();
+                let receipt = if result_receipt {
+                    &mut wrong.result
+                } else {
+                    &mut wrong.source
+                };
+                match fault {
+                    "missing" => *receipt = None,
+                    "nil id" => receipt.as_mut().unwrap().receipt_id = Uuid::nil(),
+                    _ => receipt.as_mut().unwrap().attempt.launch_id = Uuid::new_v4(),
+                }
+                assert!(validate_receipts(&stopped, &wrong).is_err(), "{fault}");
+            }
+        }
         let mut wrong = valid.clone();
         wrong.result.as_mut().unwrap().artifact_digest = Digest::of(b"other result");
         assert!(validate_receipts(&stopped, &wrong).is_err());
