@@ -528,11 +528,11 @@ async fn run(cli: Cli, sandbox_agent: Option<aq_session_host::users::AgentIdenti
         }),
         Cmd::HostTerminalRelay { service_config } => command_exit(
             Box::pin(host_terminal::run(&service_config)).await,
-            |_| "host terminal companion stopped",
+            |error| format!("host terminal companion stopped: {error:#}"),
         ),
         Cmd::TerminalRelay { service_config } => command_exit(
             Box::pin(manual_stream::run(&service_config)).await,
-            |_| "terminal relay stopped",
+            |error| format!("terminal relay stopped: {error:#}"),
         ),
         Cmd::Run {
             controller_config,
