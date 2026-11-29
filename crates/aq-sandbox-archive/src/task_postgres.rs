@@ -1,17 +1,19 @@
 //! Fixed, disposable DockerLocal PostgreSQL service.
 pub const ROOT: &str = "/run/aq-postgres";
 pub const TMPFS: &str = "rw,nosuid,nodev,noexec,mode=1777,size=256m";
+/// The URL has CI's service-container shape (user postgres, password test,
+/// port 5432). The server listens on the sandbox's own loopback only.
 pub const ENV: [(&str, &str); 5] = [
-    ("PGHOST", "/run/aq-postgres/socket"),
+    ("PGHOST", "127.0.0.1"),
     ("PGPORT", "5432"),
     ("PGUSER", "postgres"),
     ("PGDATABASE", "postgres"),
     (
         "DATABASE_URL",
-        "postgresql://postgres@localhost/postgres?host=/run/aq-postgres/socket&port=5432",
+        "postgres://postgres:test@127.0.0.1:5432/postgres",
     ),
 ];
-pub const NOTE: &str = "\nTask PostgreSQL is ready before the harness starts. Connect with `psql \"$DATABASE_URL\"` or use the PGHOST, PGPORT, PGUSER and PGDATABASE variables. Its data is local to this attempt and is discarded when the sandbox stops.\n";
+pub const NOTE: &str = "\nTask PostgreSQL is ready before the harness starts, empty, on this sandbox's loopback at 127.0.0.1:5432. Connect with `psql \"$DATABASE_URL\"` (postgres://postgres:test@127.0.0.1:5432/postgres, as in CI) or use the PGHOST, PGPORT, PGUSER and PGDATABASE variables. Its data is local to this attempt and is discarded when the sandbox stops.\n";
 
 pub fn command(runner: &str) -> Vec<String> {
     [
