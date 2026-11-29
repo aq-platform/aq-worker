@@ -8,8 +8,55 @@ use axum::{
 };
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
+
+/// A clock the test moves ([`NodeGit::with_clock`]).
+#[derive(Default)]
+pub struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    pub fn advance(&self, by: Duration) {
+        self.0.fetch_add(by.as_millis() as u64, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// Holds the double's pack replies: each `chunk` bytes of one is sent only
+/// after a [`Hold::release`]. Replies without a pack pass.
+pub struct Hold {
+    /// Only replies to upload-pack requests whose body contains this.
+    pub request: Option<&'static str>,
+    pub chunk: usize,
+    permits: tokio::sync::Semaphore,
+    /// Pack replies held so far.
+    pub held: AtomicUsize,
+    /// Chunks sent, and how many the held replies have.
+    pub sent: AtomicUsize,
+    pub chunks: AtomicUsize,
+}
+
+impl Hold {
+    pub fn new(request: Option<&'static str>, chunk: usize) -> Arc<Self> {
+        Arc::new(Self {
+            request,
+            chunk,
+            permits: tokio::sync::Semaphore::new(0),
+            held: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            chunks: AtomicUsize::new(0),
+        })
+    }
+    /// Lets `n` more chunks go.
+    pub fn release(&self, n: usize) {
+        self.permits.add_permits(n);
+    }
+}
 
 /// Where the supported images keep Git, in preference order: the pinned sandbox OS
 /// (`packaging/sandbox/Dockerfile.os`), the native runtime image
@@ -64,6 +111,11 @@ pub struct Central {
     pub drop_push: Arc<AtomicBool>,
     /// Every smart-HTTP request is refused with 403 (a lost grant or claim).
     pub refuse: Arc<AtomicBool>,
+    /// Holds pack replies while set.
+    pub hold: Arc<Mutex<Option<Arc<Hold>>>>,
+    /// Per upload-pack request: `depth` (a shallow fetch from nothing),
+    /// `deepen` (a step from a shallow boundary), `unshallow` or `full`.
+    pub fetches: Arc<Mutex<Vec<String>>>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -112,11 +164,13 @@ impl Central {
                 (true, None) => axum::http::StatusCode::NOT_FOUND.into_response(),
             }
         };
+        let (hold, fetches) = (Arc::default(), Arc::default());
         let router = smart_http(
             dir.path().to_owned(),
             Arc::clone(&seen),
             Arc::clone(&drop_push),
             Arc::clone(&refuse),
+            (Arc::clone(&hold), Arc::clone(&fetches)),
         )
         .route("/v1/git/grants/{attempt}", axum::routing::get(grant))
         .merge(extra);
@@ -139,6 +193,8 @@ impl Central {
             grants,
             drop_push,
             refuse,
+            hold,
+            fetches,
             _runtime: runtime,
         }
     }
@@ -194,11 +250,14 @@ impl Central {
     }
 }
 
+type Holds = (Arc<Mutex<Option<Arc<Hold>>>>, Arc<Mutex<Vec<String>>>);
+
 fn smart_http(
     root: PathBuf,
     seen: Arc<Mutex<Vec<String>>>,
     drop_push: Arc<AtomicBool>,
     refuse: Arc<AtomicBool>,
+    (hold, fetches): Holds,
 ) -> Router {
     let handler = move |method: axum::http::Method,
                         UrlPath(fields): UrlPath<std::collections::HashMap<String, String>>,
@@ -228,8 +287,51 @@ fn smart_http(
         if refuse.load(Ordering::SeqCst) {
             return axum::http::StatusCode::FORBIDDEN.into_response();
         }
+        let request = match rest {
+            "git-upload-pack" => String::from_utf8_lossy(&body).into_owned(),
+            _ => String::new(),
+        };
+        if !request.is_empty() && request.contains("done") {
+            fetches.lock().unwrap().push(
+                if request.contains("deepen-relative") {
+                    "deepen"
+                } else if request.contains("deepen 2147483647") {
+                    "unshallow"
+                } else if request.contains("deepen ") {
+                    "depth"
+                } else {
+                    "full"
+                }
+                .into(),
+            );
+        }
         let output = git_http_backend(&root, &method, rest, &uri, &h, body);
         let (response, body) = cgi_response(&output);
+        let held = hold.lock().unwrap().clone().filter(|hold| {
+            !request.is_empty()
+                && hold.request.is_none_or(|r| request.contains(r))
+                && body.windows(4).any(|w| w == b"PACK")
+        });
+        if let Some(hold) = held {
+            let pieces: Vec<Bytes> = body
+                .chunks(hold.chunk)
+                .map(Bytes::copy_from_slice)
+                .collect();
+            hold.chunks.fetch_add(pieces.len(), Ordering::SeqCst);
+            hold.held.fetch_add(1, Ordering::SeqCst);
+            let stream = futures_util::stream::unfold(
+                (hold, pieces.into_iter()),
+                |(hold, mut pieces)| async move {
+                    let piece = pieces.next()?;
+                    hold.permits.acquire().await.ok()?.forget();
+                    hold.sent.fetch_add(1, Ordering::SeqCst);
+                    Some((Ok::<_, std::io::Error>(piece), (hold, pieces)))
+                },
+            );
+            return response
+                .body(axum::body::Body::from_stream(stream))
+                .unwrap();
+        }
         if rest == "git-receive-pack" && drop_push.swap(false, Ordering::SeqCst) {
             // Applied, but the connection ends before the client reads its status.
             let cut: std::io::Result<Bytes> = Err(std::io::ErrorKind::ConnectionReset.into());
@@ -314,6 +416,8 @@ pub fn config(root: &Path) -> Config {
         author_name: "AQ node".into(),
         author_email: "node@aq.invalid".into(),
         command_timeout_ms: 60_000,
+        fetch_stall_timeout_ms: None,
+        seed_step_commits: None,
         push_attempts: 3,
         retry_delay_ms: 20,
         seed: crate::seed::SeedConfig::default(),
@@ -321,6 +425,7 @@ pub fn config(root: &Path) -> Config {
 }
 
 pub fn node(root: &Path) -> NodeGit {
+<<<<<<< HEAD
     let c = config(root);
     let limits = Limits {
         command_timeout: Duration::from_millis(c.command_timeout_ms),
@@ -328,6 +433,13 @@ pub fn node(root: &Path) -> NodeGit {
         retry_delay: Duration::from_millis(c.retry_delay_ms),
         seed_fetch_timeout: Duration::from_millis(c.seed.fetch_timeout_ms),
     };
+=======
+    node_with(config(root))
+}
+
+pub fn node_with(c: Config) -> NodeGit {
+    let limits = c.limits();
+>>>>>>> refs/remotes/central/main
     NodeGit::new(
         c.git,
         c.repositories,
