@@ -1,77 +1,23 @@
 //! Provider-specific bare interactive startup inside the existing sandbox boundary.
 use super::{TreeEntry, file};
 use anyhow::{Context, Result, ensure};
+pub(super) use aq_manual_session::provider::validate_material;
+use aq_manual_session::provider::{CLAUDE, CODEX, codex_config, validated_model};
 use aq_node_service::config::ServiceConfig;
 use aq_worker::native::runner::ClaudeDockerSettings;
 use serde_json::Value;
 use std::path::PathBuf;
-const CLAUDE: &str = r#"set -euo pipefail
-umask 077
-m=/aq/private/material
-[ -s "$m" ] || { echo 'Subscription login is unavailable'; exit 90; }
-token=$(cat "$m"); rm -f "$m"
-export HOME=/aq/home TERM=xterm-256color IS_SANDBOX=1
-mkdir -p "$HOME/.claude"
-printf '%s' '{"hasCompletedOnboarding":true,"projects":{"/aq/work":{"hasTrustDialogAccepted":true}}}' > "$HOME/.claude.json"
-printf '%s' '{"theme":"dark"}' > "$HOME/.claude/settings.json"
-cd /aq/work
-exe=$(cat /aq/in/executable); model=$(cat /aq/in/model); effort=$(cat /aq/in/effort)
-args=(--model "$model" --permission-mode acceptEdits --strict-mcp-config --setting-sources user --append-system-prompt-file /aq/in/context)
-if [ "$effort" = off ]; then export MAX_THINKING_TOKENS=0; elif [ "$effort" != default ]; then args+=(--effort "$effort"); fi
-CLAUDE_CODE_OAUTH_TOKEN="$token" exec "$exe" "${args[@]}"
-"#;
-const CODEX: &str = r#"set -euo pipefail
-umask 077
-export HOME=/aq/home CODEX_HOME=/aq/home/.codex TERM=xterm-256color
-mkdir -p "$CODEX_HOME"
-[ -s /aq/private/material ] || { echo 'ChatGPT subscription login is unavailable'; exit 90; }
-cat /aq/private/material > "$CODEX_HOME/auth.json"
-rm -f /aq/private/material
-cat /aq/in/codex-config > "$CODEX_HOME/config.toml"
-cd /aq/work
-exe=$(cat /aq/in/executable)
-if [ -d /aq/in/codex-runtime ]; then
-  actual=$(sha256sum "$exe"); actual=${actual%% *}
-  [ "$actual" = "$(cat /aq/in/codex-digest)" ] || { echo 'Installed Codex does not match its pinned helpers'; exit 91; }
-  runtime="$HOME/.codex-runtime"
-  mkdir -p "$runtime"
-  cp -L "$exe" "$runtime/codex"
-  cp -R /aq/in/codex-runtime/. "$runtime/"
-  chmod 700 "$runtime/codex" "$runtime/codex-code-mode-host" "$runtime/codex-path/rg" "$runtime/codex-resources/bwrap"
-  exe="$runtime/codex"
-  export PATH="$runtime/codex-path:$PATH"
-fi
-model=$(cat /aq/in/model); effort=$(cat /aq/in/effort)
-"$exe" --no-daemon --no-alt-screen --sandbox danger-full-access --ask-for-approval never --model "$model" -c "model_reasoning_effort=\"$effort\"" -c 'model_provider="openai"' -c 'forced_login_method="chatgpt"' 
-"#;
 pub(super) struct Plan {
     pub entries: Vec<TreeEntry>,
     /// The node's Claude token file. None for Codex: its login is leased from the
     /// server's login store for this session.
     pub secret: Option<PathBuf>,
 }
-pub(super) fn validate_material(spec: &Value, bytes: &[u8]) -> Result<()> {
-    if spec["provider"] == "openai" {
-        aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(bytes)
-    } else {
-        ensure!(
-            !bytes.is_empty()
-                && bytes.len() <= 65536
-                && std::str::from_utf8(bytes).is_ok_and(
-                    |s| !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_graphic())
-                ),
-            "subscription login is unavailable"
-        );
-        Ok(())
-    }
-}
 pub(super) fn available(config: &ServiceConfig) -> Vec<&'static str> {
     let mut out = Vec::new();
-    if config
-        .manual
-        .as_ref()
-        .is_some_and(|m| aq_handoff_note::read_private(&m.claude_token_file, 65536).is_ok())
-    {
+    if config.manual.as_ref().is_some_and(|m| {
+        aq_manual_session::provider::read_claude_token(&m.claude_token_file, 65536).is_ok()
+    }) {
         out.push("anthropic");
     }
     // Codex needs no file here: a session leases its login from the server, which
@@ -80,19 +26,6 @@ pub(super) fn available(config: &ServiceConfig) -> Vec<&'static str> {
         out.push("openai");
     }
     out
-}
-fn validated_model(spec: &Value) -> Result<&str> {
-    let model = spec["model"].as_str().context("interactive model")?;
-    ensure!(
-        !model.is_empty()
-            && model.len() <= 128
-            && !model.starts_with('-')
-            && model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._:/".contains(&b)),
-        "invalid interactive model"
-    );
-    Ok(model)
 }
 pub(super) fn plan(
     config: &ServiceConfig,
@@ -154,28 +87,6 @@ pub(super) fn plan(
         }
     }
     Ok(Plan { entries, secret })
-}
-fn codex_config(spec: &Value) -> Result<String> {
-    // JSON strings are valid TOML basic strings; only these known scalar options
-    // cross into CLI configuration. Never copy a host config or arbitrary options.
-    let quote = |v: &str| serde_json::to_string(v).expect("string serializes");
-    let model = spec["model"].as_str().context("model missing")?;
-    let effort = spec["reasoning"].as_str().context("effort missing")?;
-    let context = "You are an interactive coding agent in an isolated project workspace. Wait for the owner's instructions. Read AGENTS.md and .aq/PRIME.md before project work. Do not change host services, credentials, pools or other projects. This session stays open until the owner stops it.";
-    let mut config = format!(
-        "model = {}\nmodel_reasoning_effort = {}\nforced_login_method = \"chatgpt\"\ncli_auth_credentials_store = \"file\"\ndeveloper_instructions = {}\n[projects.\"/aq/work\"]\ntrust_level = \"trusted\"\n",
-        quote(model),
-        quote(effort),
-        quote(context)
-    );
-    if let Some(tier) = spec["options"]["service_tier"].as_str() {
-        ensure!(
-            ["fast", "flex", "priority", "default", "auto"].contains(&tier),
-            "unsupported service tier"
-        );
-        config = format!("service_tier = {}\n{config}", quote(tier));
-    }
-    Ok(config)
 }
 #[cfg(test)]
 mod tests {

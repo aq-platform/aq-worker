@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+aq-manual-session = { path = "../aq-manual-session", version = "=0.1.0" }
 aq-observation = { path = "../aq-observation", version = "=0.1.0" }
 aq-observation-engine = { path = "../aq-observation-engine", version = "=0.0.1" }
 aq-observation-store = { path = "../aq-observation-store", version = "=0.0.5" }
