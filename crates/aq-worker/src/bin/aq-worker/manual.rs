@@ -2,7 +2,10 @@
 mod conversation;
 mod provider;
 use anyhow::{Context, Result, bail, ensure};
-use aq_agent_channel::login::LoginLease;
+#[cfg(test)]
+use aq_manual_session::INSTALL_AUTH;
+use aq_manual_session::transport::container_cli as cli;
+use aq_manual_session::{CODEX_AUTH, LoginLease};
 use aq_node_service::{
     config::ServiceConfig,
     enrollment_file::{EnrollmentFile, write_private},
@@ -25,17 +28,12 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::Path,
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    sync::watch,
-};
+use tokio::sync::watch;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 const SOCKET: &str = "/aq/out/manual.sock";
@@ -94,12 +92,6 @@ impl std::fmt::Display for LoginRefused {
     }
 }
 impl std::error::Error for LoginRefused {}
-const CODEX_AUTH: &str = "/aq/home/.codex/auth.json";
-// Under Codex's own write lock (an exclusive flock on `auth.lock`, which Codex holds across
-// its read, refresh and write: codex-rs `login/src/auth/storage.rs` `lock_for_write`), so a
-// refresh in flight cannot write over the installed login. Replaced by rename: Codex reads
-// the file by path and never sees a part of it.
-const INSTALL_AUTH: &str = "umask 077; d=/aq/home/.codex; exec 9>>\"$d/auth.lock\" && flock 9 && cat > \"$d/auth.json.aq\" && mv -f \"$d/auth.json.aq\" \"$d/auth.json\"";
 /// Keeps a Codex session's login and the server's login store (the one source of truth)
 /// in step. A login Codex refreshed in the sandbox (the same account, refreshed later) is
 /// written back as the next stored version. A newer stored version (ours was superseded,
@@ -107,6 +99,17 @@ const INSTALL_AUTH: &str = "umask 077; d=/aq/home/.codex; exec 9>>\"$d/auth.lock
 /// sandbox's `auth.json`: Codex re-reads that file before it refreshes and after a 401
 /// (codex-rs `login/src/auth/manager.rs`, 0.166), so the running agent keeps working.
 /// `install` is false at stop, when only the write-back matters.
+struct SessionLoginStore<'a>(&'a ServerLink);
+impl aq_manual_session::LoginStore for SessionLoginStore<'_> {
+    async fn lease(&self, session: Uuid) -> Result<(Zeroizing<Vec<u8>>, i64)> {
+        self.0.session_login(session).await
+    }
+    async fn refresh(&self, session: Uuid, base_version: i64, bytes: &[u8]) -> Result<(bool, i64)> {
+        self.0
+            .session_login_refresh(session, base_version, bytes)
+            .await
+    }
+}
 async fn sync_login(
     exe: &Path,
     cfg: &DockerLocalConfig,
@@ -114,37 +117,16 @@ async fn sync_login(
     a: &mut Agent,
     install: bool,
 ) -> Result<()> {
-    let (Some(lease), Some(sandbox)) = (a.login.clone(), a.sandbox.as_ref()) else {
+    let Some(sandbox) = a.sandbox.as_ref() else {
         return Ok(());
     };
-    let container = sandbox.backend_id.clone();
-    let valid = aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json;
-    let read = ["exec", &container, "cat", CODEX_AUTH];
-    let current = Zeroizing::new(cli(exe, &cfg.socket, &read, None).await?);
-    let mut superseded = false;
-    if valid(&current).is_ok() && lease.refreshed(&current) {
-        match link
-            .session_login_refresh(a.id, lease.base_version, &current)
-            .await?
-        {
-            (true, version) => {
-                a.login = Some(LoginLease::of_session(&current, a.id, version)?);
-                return Ok(());
-            }
-            (false, _) => superseded = true,
-        }
+    aq_manual_session::LoginEndpoint {
+        executable: exe,
+        socket: &cfg.socket,
+        container: &sandbox.backend_id,
     }
-    if !install {
-        return Ok(());
-    }
-    let (newest, version) = link.session_login(a.id).await?;
-    if superseded || version > lease.base_version {
-        valid(&newest)?;
-        let write = ["exec", "-i", &container, "/bin/sh", "-c", INSTALL_AUTH];
-        cli(exe, &cfg.socket, &write, Some(&newest)).await?;
-        a.login = Some(LoginLease::of_session(&newest, a.id, version)?);
-    }
-    Ok(())
+    .sync(&SessionLoginStore(link), a.id, &mut a.login, install)
+    .await
 }
 /// Before a Codex session's sandbox stops: the last write-back, then the login leaves
 /// the retained workspace.
@@ -185,48 +167,6 @@ fn save(root: &Path, a: &Agent) -> Result<()> {
         &root.join(a.id.to_string()).join("state.json"),
         &serde_json::to_vec(a)?,
     )
-}
-async fn cli(exe: &Path, socket: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut cmd = Command::new(exe);
-    cmd.args(["--remote", "--url"])
-        .arg(format!("unix://{}", socket.display()))
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().context("start sandbox terminal client")?;
-    if let Some(bytes) = input {
-        child
-            .stdin
-            .take()
-            .context("terminal client stdin")?
-            .write_all(bytes)
-            .await?;
-    }
-    let output = async {
-        let mut bytes = Vec::new();
-        child
-            .stdout
-            .take()
-            .context("terminal client stdout")?
-            .take(262145)
-            .read_to_end(&mut bytes)
-            .await?;
-        ensure!(bytes.len() <= 262144, "terminal output exceeded bound");
-        ensure!(
-            child.wait().await?.success(),
-            "sandbox terminal client refused operation"
-        );
-        Ok::<_, anyhow::Error>(bytes)
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), output)
-        .await
-        .context("sandbox terminal client timed out")?
 }
 async fn tmux(
     exe: &Path,
@@ -282,7 +222,7 @@ async fn create(
     let plan = provider::plan(config, settings, &a.spec)?;
     // Before any sandbox exists: a refused lease leaves nothing to retain.
     let bytes = match &plan.secret {
-        Some(file) => aq_handoff_note::read_private(file, 65536)?,
+        Some(file) => aq_manual_session::provider::read_claude_token(file, 65536)?,
         None => {
             let leased = link.session_login(a.id).await;
             let (bytes, version) = leased.map_err(|e| LoginRefused(e.to_string()))?;
@@ -455,6 +395,7 @@ async fn apply(
             continue;
         }
         write_private(&marker, b"dispatched")?;
+<<<<<<< HEAD
         apply_payload(exe, cfg, &container, id, &c["payload"]).await?;
         a.acknowledged.push(id);
         save(root, a)?;
@@ -484,6 +425,26 @@ async fn apply_payload(
             // TUI Enter must be a key event, not pasted multiline text.
             // Only fixed key names enter argv; typed text stays on stdin.
             tmux(exe, cfg, container, &["send-keys", "-t", "aq", key], None).await?;
+=======
+        if let Some(bytes) = c["payload"]["bytes"].as_array() {
+            let bytes = bytes
+                .iter()
+                .map(|b| {
+                    b.as_u64()
+                        .filter(|n| *n <= 255)
+                        .map(|n| n as u8)
+                        .context("input byte")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(bytes.len() <= 4096, "input bound");
+            aq_manual_session::paste_input(
+                &aq_manual_session::Tmux::container(exe, &cfg.socket, &container, SOCKET),
+                "aq",
+                id,
+                &bytes,
+            )
+            .await?;
+>>>>>>> refs/remotes/central/main
         } else {
             let name = id.to_string();
             tmux(
@@ -831,22 +792,6 @@ pub async fn run(
     Ok(())
 }
 
-fn terminal_key(bytes: &[u8]) -> Option<&'static str> {
-    Some(match bytes {
-        b"\r" => "Enter",
-        b"\t" => "Tab",
-        b"\x1b" => "Escape",
-        b"\x7f" | b"\x08" => "BSpace",
-        b"\x03" => "C-c",
-        b"\x04" => "C-d",
-        b"\x1a" => "C-z",
-        b"\x1b[A" | b"\x1bOA" => "Up",
-        b"\x1b[B" | b"\x1bOB" => "Down",
-        b"\x1b[C" | b"\x1bOC" => "Right",
-        b"\x1b[D" | b"\x1bOD" => "Left",
-        _ => return None,
-    })
-}
 fn valid_slug(slug: &str) -> bool {
     slug.split('/').count() == 2
         && slug
