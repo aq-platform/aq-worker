@@ -957,18 +957,21 @@ def repair_native_files(config):
         state.chmod(0o700)
 
 
+def process_umask(pid):
+    if not pid.isdigit() or int(pid) <= 0:
+        return None
+    try:
+        status = Path("/proc/" + pid + "/status").read_text()
+        return next((line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("Umask:")), None)
+    except OSError:
+        return None
+
+
 def service_umask(unit, run):
     """The worker service's umask: its main process's while it runs, else its unit's (drop-ins
     included), with whether it would make group/world-writable slot worktrees. None if unknown."""
-    source, value = "unit", None
     pid = run("systemctl", "--user", "show", unit, "--property=MainPID", "--value").strip()
-    if pid.isdigit() and int(pid) > 0:
-        try:
-            status = Path("/proc/" + pid + "/status").read_text()
-            value = next((line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("Umask:")), None)
-            source = "process"
-        except OSError:
-            value = None
+    source, value = "process", process_umask(pid)
     if value is None:
         source, value = "unit", run("systemctl", "--user", "show", unit, "--property=UMask", "--value").strip()
     if not re.fullmatch(r"[0-7]{3,4}", value or ""):

@@ -59,22 +59,12 @@ impl Grant {
     /// Every value later reaches git's argv or a path: refuse anything that is
     /// not a full object id or a plain task branch.
     pub fn validate(&self) -> Result<()> {
-        let task = self
-            .task_ref
-            .strip_prefix("refs/heads/aq/")
-            .unwrap_or_default();
         ensure!(
             (self.endpoint == endpoint(self.repository_id)
                 || workspaces::scoped_endpoint(&self.endpoint, self.repository_id))
                 && oid(&self.base)
                 && self.lease.as_deref().is_none_or(oid)
-                && !task.is_empty()
-                && task
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                && !task.starts_with('.')
-                && !task.contains("..")
-                && !task.ends_with(".lock"),
+                && valid_task_ref(&self.task_ref),
             "git grant shape"
         );
         Ok(())
@@ -82,6 +72,19 @@ impl Grant {
     fn branch(&self) -> &str {
         self.task_ref.trim_start_matches("refs/heads/")
     }
+}
+
+fn valid_task_ref(reference: &str) -> bool {
+    let Some(task) = reference.strip_prefix("refs/heads/aq/") else {
+        return false;
+    };
+    !task.is_empty()
+        && task
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && !task.starts_with('.')
+        && !task.contains("..")
+        && !task.ends_with(".lock")
 }
 
 /// `/v1/git/<repository_id>` on the worker API origin.

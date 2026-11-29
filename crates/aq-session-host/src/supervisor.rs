@@ -294,79 +294,87 @@ pub(crate) fn fixture(dir: &Path, mode: &str) -> Result<()> {
         let bytes = read_bytes(&dir.join("context-0.bin"), 1_048_576)?;
         durable_new(&dir.join("rendered-received.bin"), &bytes)?;
     }
-    if mode == "fork-flood" {
-        let producer = unsafe { libc::fork() };
-        ensure!(producer >= 0, "producer fork");
-        if producer == 0 {
-            unsafe {
-                libc::setsid();
-                libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                libc::signal(libc::SIGTERM, libc::SIG_IGN);
-            }
-            let result = (|| -> Result<()> {
-                durable_new(
-                    &dir.join("producer-process.json"),
-                    &serde_json::to_vec(&process_evidence(std::process::id())?)?,
-                )?;
-                let mut count = 0u64;
-                loop {
-                    let first = unsafe { libc::fork() };
-                    if first == 0 {
-                        let second = unsafe { libc::fork() };
-                        unsafe { libc::_exit(if second < 0 { 92 } else { 0 }) }
-                    }
-                    ensure!(first > 0, "flood fork");
-                    let mut status = 0;
-                    unsafe {
-                        libc::waitpid(first, &mut status, 0);
-                    };
-                    count += 1;
-                    if count.is_multiple_of(16) {
-                        durable_replace(
-                            &dir.join("producer-counter"),
-                            count.to_string().as_bytes(),
-                        )?;
-                    }
-                }
-            })();
-            unsafe { libc::_exit(if result.is_ok() { 0 } else { 93 }) }
-        }
-    }
-    if mode == "escaped" {
-        let first = unsafe { libc::fork() };
-        ensure!(first >= 0, "fixture fork");
-        if first == 0 {
-            if unsafe { libc::setsid() } < 0 {
-                unsafe { libc::_exit(61) }
-            }
-            let second = unsafe { libc::fork() };
-            if second < 0 {
-                unsafe { libc::_exit(62) }
-            }
-            if second > 0 {
-                unsafe { libc::_exit(0) }
-            }
-            let result = (|| -> Result<()> {
-                durable_new(
-                    &dir.join("escaped-process.json"),
-                    &serde_json::to_vec(&process_evidence(std::process::id())?)?,
-                )?;
-                let mut count = 0u64;
-                loop {
-                    count += 1;
-                    durable_replace(&dir.join("escaped-counter"), count.to_string().as_bytes())?;
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            })();
-            unsafe { libc::_exit(if result.is_ok() { 0 } else { 63 }) }
-        }
-        let mut status = 0;
-        ensure!(
-            unsafe { libc::waitpid(first, &mut status, 0) } == first,
-            "fixture intermediate reap"
-        );
+    match mode {
+        "fork-flood" => fixture_fork_flood(dir)?,
+        "escaped" => fixture_escaped(dir)?,
+        _ => {}
     }
     fixture_input(dir, mode)
+}
+
+#[cfg(feature = "test-support")]
+fn fixture_fork_flood(dir: &Path) -> Result<()> {
+    let producer = unsafe { libc::fork() };
+    ensure!(producer >= 0, "producer fork");
+    if producer == 0 {
+        unsafe {
+            libc::setsid();
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
+        let result = (|| -> Result<()> {
+            durable_new(
+                &dir.join("producer-process.json"),
+                &serde_json::to_vec(&process_evidence(std::process::id())?)?,
+            )?;
+            let mut count = 0u64;
+            loop {
+                let first = unsafe { libc::fork() };
+                if first == 0 {
+                    let second = unsafe { libc::fork() };
+                    unsafe { libc::_exit(if second < 0 { 92 } else { 0 }) }
+                }
+                ensure!(first > 0, "flood fork");
+                let mut status = 0;
+                unsafe {
+                    libc::waitpid(first, &mut status, 0);
+                };
+                count += 1;
+                if count.is_multiple_of(16) {
+                    durable_replace(&dir.join("producer-counter"), count.to_string().as_bytes())?;
+                }
+            }
+        })();
+        unsafe { libc::_exit(if result.is_ok() { 0 } else { 93 }) }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+fn fixture_escaped(dir: &Path) -> Result<()> {
+    let first = unsafe { libc::fork() };
+    ensure!(first >= 0, "fixture fork");
+    if first == 0 {
+        if unsafe { libc::setsid() } < 0 {
+            unsafe { libc::_exit(61) }
+        }
+        let second = unsafe { libc::fork() };
+        if second < 0 {
+            unsafe { libc::_exit(62) }
+        }
+        if second > 0 {
+            unsafe { libc::_exit(0) }
+        }
+        let result = (|| -> Result<()> {
+            durable_new(
+                &dir.join("escaped-process.json"),
+                &serde_json::to_vec(&process_evidence(std::process::id())?)?,
+            )?;
+            let mut count = 0u64;
+            loop {
+                count += 1;
+                durable_replace(&dir.join("escaped-counter"), count.to_string().as_bytes())?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })();
+        unsafe { libc::_exit(if result.is_ok() { 0 } else { 63 }) }
+    }
+    let mut status = 0;
+    ensure!(
+        unsafe { libc::waitpid(first, &mut status, 0) } == first,
+        "fixture intermediate reap"
+    );
+    Ok(())
 }
 
 #[cfg(feature = "test-support")]

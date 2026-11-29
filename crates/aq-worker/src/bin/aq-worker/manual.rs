@@ -395,7 +395,6 @@ async fn apply(
             continue;
         }
         write_private(&marker, b"dispatched")?;
-<<<<<<< HEAD
         apply_payload(exe, cfg, &container, id, &c["payload"]).await?;
         a.acknowledged.push(id);
         save(root, a)?;
@@ -420,50 +419,13 @@ async fn apply_payload(
                     .context("input byte")
             })
             .collect::<Result<Vec<_>>>()?;
-        ensure!(bytes.len() <= 4096, "input bound");
-        if let Some(key) = terminal_key(&bytes) {
-            // TUI Enter must be a key event, not pasted multiline text.
-            // Only fixed key names enter argv; typed text stays on stdin.
-            tmux(exe, cfg, container, &["send-keys", "-t", "aq", key], None).await?;
-=======
-        if let Some(bytes) = c["payload"]["bytes"].as_array() {
-            let bytes = bytes
-                .iter()
-                .map(|b| {
-                    b.as_u64()
-                        .filter(|n| *n <= 255)
-                        .map(|n| n as u8)
-                        .context("input byte")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(bytes.len() <= 4096, "input bound");
-            aq_manual_session::paste_input(
-                &aq_manual_session::Tmux::container(exe, &cfg.socket, &container, SOCKET),
-                "aq",
-                id,
-                &bytes,
-            )
-            .await?;
->>>>>>> refs/remotes/central/main
-        } else {
-            let name = id.to_string();
-            tmux(
-                exe,
-                cfg,
-                container,
-                &["load-buffer", "-b", &name, "-"],
-                Some(&bytes),
-            )
-            .await?;
-            tmux(
-                exe,
-                cfg,
-                container,
-                &["paste-buffer", "-r", "-d", "-b", &name, "-t", "aq"],
-                None,
-            )
-            .await?;
-        }
+        aq_manual_session::paste_input(
+            &aq_manual_session::Tmux::container(exe, &cfg.socket, container, SOCKET),
+            "aq",
+            id,
+            &bytes,
+        )
+        .await?;
     } else {
         let columns = payload["columns"].as_u64().context("columns")?;
         let rows = payload["rows"].as_u64().context("rows")?;

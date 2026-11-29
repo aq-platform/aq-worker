@@ -766,27 +766,27 @@ fn operation_outcome(value: Value) -> Outcome {
     Outcome { value, exit_code }
 }
 fn remote_refusal(status: u16, value: Value, operation_id: Option<Uuid>) -> Result<Outcome> {
-    if valid("ErrorResponse", &value) {
-        // A refusal on this exchange does not erase an earlier uncertain send.
-        if operation_id.is_some() {
-            return Err(Failure {
-                code: if matches!(status, 401 | 403) {
-                    "authentication_or_authority_refused"
-                } else {
-                    "remote_operation_unresolved"
-                },
-                operation_id,
-                effect: "unknown",
-                retryable: false,
-            }
-            .into());
-        }
-        return Ok(Outcome {
-            value,
-            exit_code: if matches!(status, 401 | 403) { 14 } else { 15 },
-        });
+    if !valid("ErrorResponse", &value) {
+        return Err(Failure::uncertain(operation_id).into());
     }
-    Err(Failure::uncertain(operation_id).into())
+    // A refusal on this exchange does not erase an earlier uncertain send.
+    if operation_id.is_some() {
+        return Err(Failure {
+            code: if matches!(status, 401 | 403) {
+                "authentication_or_authority_refused"
+            } else {
+                "remote_operation_unresolved"
+            },
+            operation_id,
+            effect: "unknown",
+            retryable: false,
+        }
+        .into());
+    }
+    Ok(Outcome {
+        value,
+        exit_code: if matches!(status, 401 | 403) { 14 } else { 15 },
+    })
 }
 
 pub fn unknown_json(id: Uuid) -> Value {

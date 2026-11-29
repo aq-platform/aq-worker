@@ -45,6 +45,10 @@ pub fn proven_success(
         return Err("final result is not a success");
     }
     let text = result["result"].as_str().ok_or("no final message")?;
+    verify_claim(text, changed)
+}
+
+fn verify_claim(text: &str, changed: &[String]) -> std::result::Result<(), &'static str> {
     let claim = claimed_changes(text).ok_or("final message has no Changes: line")?;
     if blocked(text) {
         return Err("the agent reported Outcome: blocked");

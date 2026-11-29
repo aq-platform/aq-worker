@@ -550,12 +550,11 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let layout = &self.sup.layout;
         let current = layout.current(slot);
         let ctx = self.ctx(slot, node_id, current.clone());
-        if current.join("journal").exists() {
-            if !self.settle_journal(&ctx).await? {
-                return Ok(false);
-            }
-            self.archive(&ctx);
-        } else if current.exists() {
+        let has_journal = current.join("journal").exists();
+        if has_journal && !self.settle_journal(&ctx).await? {
+            return Ok(false);
+        }
+        if has_journal || current.exists() {
             self.archive(&ctx);
         }
         let _ = layout.prune_empty(slot);
