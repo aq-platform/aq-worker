@@ -80,6 +80,12 @@ impl Central {
             &["init", "--quiet", "--bare", "-b", "main", "remote.git"],
         );
         git(&remote, &["config", "http.receivepack", "true"]);
+        // Central aq-git serves blob-less fetches and the blobs they later ask for.
+        git(&remote, &["config", "uploadpack.allowFilter", "true"]);
+        git(
+            &remote,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
         let seed = dir.path().join("seed");
         git(
             dir.path(),
@@ -202,8 +208,9 @@ fn smart_http(
         let rest = fields["rest"].as_str();
         // The header aq-server spec 0017 names; a literal so the double needs no feature.
         let job = header_text(&h, "aq-environment-job");
+        let seed = header_text(&h, transport::SEED_HEADER);
         seen.lock().unwrap().push(format!(
-            "{method} {rest}{} {} {}{}",
+            "{method} {rest}{} {} {}{}{}",
             uri.query().map(|q| format!("?{q}")).unwrap_or_default(),
             header_text(&h, "authorization"),
             header_text(&h, transport::ATTEMPT_HEADER),
@@ -211,6 +218,11 @@ fn smart_http(
                 job
             } else {
                 format!(" job={job}")
+            },
+            if seed.is_empty() {
+                seed
+            } else {
+                format!("seed={seed}")
             }
         ));
         if refuse.load(Ordering::SeqCst) {
@@ -304,6 +316,7 @@ pub fn config(root: &Path) -> Config {
         command_timeout_ms: 60_000,
         push_attempts: 3,
         retry_delay_ms: 20,
+        seed: crate::seed::SeedConfig::default(),
     }
 }
 
@@ -313,6 +326,7 @@ pub fn node(root: &Path) -> NodeGit {
         command_timeout: Duration::from_millis(c.command_timeout_ms),
         push_attempts: c.push_attempts,
         retry_delay: Duration::from_millis(c.retry_delay_ms),
+        seed_fetch_timeout: Duration::from_millis(c.seed.fetch_timeout_ms),
     };
     NodeGit::new(
         c.git,

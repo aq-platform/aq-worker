@@ -12,6 +12,7 @@
 //! Slots of one node share the repository. Fetch, worktree add/remove and gc
 //! take the repository's lock; work inside one worktree needs none.
 //! [`NodeGit`] blocks (it runs git); [`Node`] is its async face.
+pub mod seed;
 pub mod transport;
 pub mod workspaces;
 
@@ -106,6 +107,9 @@ pub struct Config {
     /// Push attempts in total, all under the same lease.
     pub push_attempts: u32,
     pub retry_delay_ms: u64,
+    /// Proactive seeding of the repositories of projects routable to the node ([`seed`]).
+    #[serde(default)]
+    pub seed: seed::SeedConfig,
 }
 
 /// Limits come from the node's configuration, never constants here.
@@ -114,6 +118,8 @@ pub struct Limits {
     pub command_timeout: Duration,
     pub push_attempts: u32,
     pub retry_delay: Duration,
+    /// A seed's fetch runs outside any attempt and is stopped after this instead.
+    pub seed_fetch_timeout: Duration,
 }
 
 /// The node's git state: one repository per project under `repositories`.
@@ -124,6 +130,30 @@ pub struct NodeGit {
     identity: (String, String),
     limits: Limits,
 }
+
+/// The remote a git command reaches, and whom for. `promisor` is the endpoint of a
+/// blob-less ([`seed`]) repository: the command defines central aq-git there as the
+/// promisor remote, so blobs it needs are fetched on demand under the same scope.
+#[derive(Clone, Copy)]
+pub(crate) struct Via<'a> {
+    remote: &'a Remote,
+    scope: Scope,
+    promisor: Option<&'a str>,
+}
+
+impl<'a> Via<'a> {
+    fn new(remote: &'a Remote, scope: Scope) -> Self {
+        Self {
+            remote,
+            scope,
+            promisor: None,
+        }
+    }
+}
+
+/// The name of the promisor remote in a blob-less repository; its URL, filter and
+/// headers are given on each command, never stored.
+const PROMISOR: &str = "central";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Synced {
@@ -163,6 +193,21 @@ struct Output {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    /// Stopped because the caller's interrupt held (a seed when a slot got busy).
+    interrupted: bool,
+}
+
+/// What a failed git command said, without the remote's secrets.
+fn failure(command: &str, out: &Output, via: Option<Via>) -> String {
+    let said = format!("{}{}", out.stdout, out.stderr);
+    let said = via.map_or(said.clone(), |v| v.remote.redact(&said));
+    format!("git {command} failed ({:?}): {}", out.code, said.trim())
+}
+
+/// The repository id of `<root>/<repository-id>.git`.
+fn repository_of(repo: &Path) -> Option<Uuid> {
+    let name = repo.file_name()?.to_str()?.strip_suffix(".git")?;
+    Uuid::try_parse(name).ok()
 }
 
 fn record(path: &Path) -> PathBuf {
@@ -221,6 +266,7 @@ pub fn checkout_note(path: &Path) -> Option<String> {
 pub struct Node {
     git: std::sync::Arc<NodeGit>,
     remote: Remote,
+    seed: seed::SeedConfig,
 }
 
 impl std::fmt::Debug for Node {
@@ -235,6 +281,7 @@ impl Config {
             command_timeout: Duration::from_millis(self.command_timeout_ms),
             push_attempts: self.push_attempts,
             retry_delay: Duration::from_millis(self.retry_delay_ms),
+            seed_fetch_timeout: Duration::from_millis(self.seed.fetch_timeout_ms),
         };
         let identity = (self.author_name.clone(), self.author_email.clone());
         let git = NodeGit::new(
@@ -246,6 +293,7 @@ impl Config {
         Node {
             git: git.into(),
             remote,
+            seed: self.seed.clone(),
         }
     }
 }
@@ -422,6 +470,9 @@ impl NodeGit {
     /// The project's repository is current: cloned the first time, fetched
     /// (and pruned) after. Every branch of central aq-git is mirrored under
     /// `refs/remotes/central/`; the grant's commits must be among them.
+    ///
+    /// A blob-less repository ([`seed`]) is fetched the same way, with the blob filter:
+    /// commits and trees only, never a full fetch.
     fn sync(
         &self,
         remote: &Remote,
@@ -438,17 +489,17 @@ impl NodeGit {
             self.ok(repo, &["init", "--bare", "--quiet"], None)?;
             Synced::Cloned
         };
-        let url = remote.url(endpoint);
-        let refspec = format!("+refs/heads/*:{TRACKING}*");
-        let fetch = [
-            "fetch",
-            "--quiet",
-            "--prune",
-            "--no-tags",
-            "--no-write-fetch-head",
-        ];
-        let args: Vec<&str> = fetch.into_iter().chain([url.as_str(), &refspec]).collect();
-        self.ok(repo, &args, Some((remote, scope)))?;
+        let via = self.via(repo, remote, scope, endpoint)?;
+        self.fetch(
+            repo,
+            via,
+            endpoint,
+            &format!("+refs/heads/*:{TRACKING}*"),
+            true,
+        )?;
+        if let Some(id) = repository_of(repo) {
+            seed::touch(self, id)?;
+        }
         for (index, commit) in commits.iter().enumerate() {
             let object = format!("{commit}^{{commit}}");
             if index == 0
@@ -462,6 +513,78 @@ impl NodeGit {
                 .context("the commit is not in central aq-git")?;
         }
         Ok(synced)
+    }
+
+    /// How commands for the repository at `repo` reach `endpoint`: a blob-less
+    /// repository names central aq-git there as its promisor remote.
+    fn via<'a>(
+        &self,
+        repo: &Path,
+        remote: &'a Remote,
+        scope: Scope,
+        endpoint: &'a str,
+    ) -> Result<Via<'a>> {
+        let mut via = Via::new(remote, scope);
+        if self.partial(repo)? {
+            via.promisor = Some(endpoint);
+        }
+        Ok(via)
+    }
+
+    /// A blob-less repository ([`seed`]): commits and trees, blobs on demand.
+    pub fn partial(&self, repo: &Path) -> Result<bool> {
+        if !repo.join("HEAD").exists() {
+            return Ok(false);
+        }
+        let out = self.run(repo, &["config", "--get", "extensions.partialclone"], None)?;
+        Ok(out.ok && out.stdout.trim() == PROMISOR)
+    }
+
+    /// Fetches `refspec` from `endpoint` into `repo`, blob-less when `via` names a
+    /// promisor remote.
+    fn fetch(
+        &self,
+        repo: &Path,
+        via: Via,
+        endpoint: &str,
+        refspec: &str,
+        prune: bool,
+    ) -> Result<()> {
+        let out = self.fetch_with(
+            repo,
+            via,
+            endpoint,
+            refspec,
+            prune,
+            self.limits.command_timeout,
+            &|| false,
+        )?;
+        ensure!(out.ok, failure("fetch", &out, Some(via)));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_with(
+        &self,
+        repo: &Path,
+        via: Via,
+        endpoint: &str,
+        refspec: &str,
+        prune: bool,
+        timeout: Duration,
+        interrupt: &dyn Fn() -> bool,
+    ) -> Result<Output> {
+        let url = via.remote.url(endpoint);
+        let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"];
+        if prune {
+            args.push("--prune");
+        }
+        match via.promisor {
+            Some(_) => args.extend(["--filter=blob:none", PROMISOR]),
+            None => args.push(&url),
+        }
+        args.push(refspec);
+        self.exec(repo, &args, Some(via), None, timeout, interrupt)
     }
 
     fn import_workspace_bundle(
@@ -532,10 +655,12 @@ impl NodeGit {
         let target = path.to_str().context("worktree path UTF-8")?;
         // The predecessor can still have a worktree when the next attempt
         // starts after a handoff. Each worktree owns its HEAD independently.
+        // In a blob-less repository the checkout fetches the blobs it needs.
+        let via = self.via(&repo, remote, scope.1, scope.0)?;
         let add = ["worktree", "add", "--quiet", "--detach", target, &from];
-        self.ok(&repo, &add, None)?;
+        self.ok(&repo, &add, Some(via))?;
         let conflicts = match (&grant.lease, grant.update_from_main) {
-            (Some(_), true) => self.merge_main(path, grant, author)?,
+            (Some(_), true) => self.merge_main(path, grant, author, via)?,
             _ => vec![],
         };
         let worktree = Worktree {
@@ -561,6 +686,7 @@ impl NodeGit {
         dir: &Path,
         grant: &Grant,
         author: Option<(&str, &str)>,
+        via: Via,
     ) -> Result<Vec<String>> {
         let main = format!("{TRACKING}main");
         self.ok(dir, &["rev-parse", "--verify", "--quiet", &main], None)
@@ -575,7 +701,7 @@ impl NodeGit {
             &message,
             &main,
         ];
-        let merged = self.run_as(dir, &merge, None, author)?;
+        let merged = self.run_as(dir, &merge, Some(via), author)?;
         if merged.ok {
             return Ok(vec![]);
         }
@@ -667,7 +793,13 @@ impl NodeGit {
                 std::thread::sleep(self.limits.retry_delay);
             }
             let scope = Scope::Attempt(worktree.attempt);
-            let out = self.run(&worktree.path, &args, Some((remote, scope)))?;
+            let via = self.via(
+                &worktree.repository,
+                remote,
+                scope,
+                &worktree.grant.endpoint,
+            )?;
+            let out = self.run(&worktree.path, &args, Some(via))?;
             // Porcelain: `<flag>\t<from>:<to>\t<summary>`; `=` is "up to date",
             // which is what a retry sees after a push whose reply was lost.
             let ours = |l: &&str| l.split('\t').nth(1).is_some_and(|r| r.ends_with(target));
@@ -767,8 +899,9 @@ impl NodeGit {
         self.remove_worktree(&repo, path)?;
         std::fs::create_dir_all(path.parent().context("worktree parent")?)?;
         let target = path.to_str().context("worktree path UTF-8")?;
+        let via = self.via(&repo, remote, scope.1, scope.0)?;
         let add = ["worktree", "add", "--quiet", "--detach", target, commit];
-        self.ok(&repo, &add, None)?;
+        self.ok(&repo, &add, Some(via))?;
         Ok(synced)
     }
 
@@ -813,45 +946,74 @@ impl NodeGit {
         Ok(())
     }
 
+    fn lock_path(&self, id: Uuid) -> PathBuf {
+        self.repositories.join(format!("{id}.lock"))
+    }
+
+    /// The repository's lock if nobody holds it now.
+    fn try_lock(&self, id: Uuid) -> Result<Option<std::fs::File>> {
+        std::fs::create_dir_all(&self.repositories)?;
+        let file = std::fs::File::create(self.lock_path(id))?;
+        Ok(file.try_lock_exclusive().is_ok().then_some(file))
+    }
+
     fn lock(&self, id: Uuid) -> Result<std::fs::File> {
         std::fs::create_dir_all(&self.repositories)?;
-        let file = std::fs::File::create(self.repositories.join(format!("{id}.lock")))?;
-        file.lock_exclusive()?;
+        let path = self.lock_path(id);
+        let file = std::fs::File::create(&path)?;
+        if file.try_lock_exclusive().is_err() {
+            // A seed holding the lock stops its fetch while someone waits.
+            let _waiter = seed::Waiter::new(&path);
+            file.lock_exclusive()?;
+        }
         Ok(file)
     }
 
-    fn ok(&self, dir: &Path, args: &[&str], remote: Option<(&Remote, Scope)>) -> Result<String> {
-        self.ok_as(dir, args, remote, None)
+    fn ok(&self, dir: &Path, args: &[&str], via: Option<Via>) -> Result<String> {
+        self.ok_as(dir, args, via, None)
     }
 
     fn ok_as(
         &self,
         dir: &Path,
         args: &[&str],
-        remote: Option<(&Remote, Scope)>,
+        via: Option<Via>,
         author: Option<(&str, &str)>,
     ) -> Result<String> {
-        let out = self.run_as(dir, args, remote, author)?;
+        let out = self.run_as(dir, args, via, author)?;
         if !out.ok {
-            let said = format!("{}{}", out.stdout, out.stderr);
-            let said = remote.map_or(said.clone(), |(r, _)| r.redact(&said));
-            bail!("git {} failed ({:?}): {}", args[0], out.code, said.trim());
+            return Err(anyhow::anyhow!(failure(args[0], &out, via)));
         }
         Ok(out.stdout.trim().to_owned())
     }
 
     /// Runs the node's git with no inherited configuration, prompts or hooks,
     /// killed with its process group after the command timeout.
-    fn run(&self, dir: &Path, args: &[&str], remote: Option<(&Remote, Scope)>) -> Result<Output> {
-        self.run_as(dir, args, remote, None)
+    fn run(&self, dir: &Path, args: &[&str], via: Option<Via>) -> Result<Output> {
+        self.run_as(dir, args, via, None)
     }
 
     fn run_as(
         &self,
         dir: &Path,
         args: &[&str],
-        remote: Option<(&Remote, Scope)>,
+        via: Option<Via>,
         author: Option<(&str, &str)>,
+    ) -> Result<Output> {
+        self.exec(dir, args, via, author, self.limits.command_timeout, &|| {
+            false
+        })
+    }
+
+    /// [`NodeGit::run_as`] stopped after `timeout`, or as soon as `interrupt` holds.
+    fn exec(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        via: Option<Via>,
+        author: Option<(&str, &str)>,
+        timeout: Duration,
+        interrupt: &dyn Fn() -> bool,
     ) -> Result<Output> {
         let mut command = Command::new(&self.git);
         command.arg("-C").arg(dir);
@@ -866,6 +1028,17 @@ impl NodeGit {
             "gc.autoDetach=false",
         ] {
             command.args(["-c", setting]);
+        }
+        if let Some(endpoint) = via.and_then(|v| v.promisor.map(|e| (v.remote, e))) {
+            let (remote, endpoint) = endpoint;
+            command
+                .arg("-c")
+                .arg(format!("remote.{PROMISOR}.url={}", remote.url(endpoint)))
+                .args(["-c", &format!("remote.{PROMISOR}.promisor=true")])
+                .args([
+                    "-c",
+                    &format!("remote.{PROMISOR}.partialclonefilter=blob:none"),
+                ]);
         }
         let (name, email) = &self.identity;
         let (author_name, author_email) = author.unwrap_or((name, email));
@@ -885,8 +1058,8 @@ impl NodeGit {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        if let Some((remote, scope)) = remote {
-            remote.apply(&mut command, scope);
+        if let Some(via) = via {
+            via.remote.apply(&mut command, via.scope);
         }
         let mut child = command.spawn().context("git could not start")?;
         let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
@@ -898,12 +1071,14 @@ impl NodeGit {
         };
         let stdout = drain(Box::new(child.stdout.take().context("git stdout")?));
         let stderr = drain(Box::new(child.stderr.take().context("git stderr")?));
-        let deadline = Instant::now() + self.limits.command_timeout;
+        let deadline = Instant::now() + timeout;
+        let mut interrupted = false;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break Some(status);
             }
-            if Instant::now() >= deadline {
+            interrupted = interrupt();
+            if interrupted || Instant::now() >= deadline {
                 // SAFETY: the unreaped child still owns its process group.
                 unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
                 child.wait()?;
@@ -915,7 +1090,9 @@ impl NodeGit {
             stdout.join().unwrap_or_default(),
             stderr.join().unwrap_or_default(),
         );
-        if status.is_none() {
+        if interrupted {
+            stderr.push_str("\ninterrupted");
+        } else if status.is_none() {
             stderr.push_str("\nkilled after the git command timeout");
         }
         Ok(Output {
@@ -923,6 +1100,7 @@ impl NodeGit {
             code: status.and_then(|s| s.code()),
             stdout,
             stderr,
+            interrupted,
         })
     }
 }

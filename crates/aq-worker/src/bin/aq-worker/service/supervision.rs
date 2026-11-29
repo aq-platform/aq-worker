@@ -230,6 +230,11 @@ impl Supervisors<'_> {
             self.backend.environments[&worker.node_id].clone(),
             node_rx.clone(),
         ));
+        let repositories = tokio::spawn(hold_repositories(
+            worker.clone(),
+            self.config.native_template.clone(),
+            node_rx.clone(),
+        ));
         let heartbeat = tokio::spawn(node_heartbeat(worker, node_stop, node_rx));
         let sup = Supervisor::new(
             self.config.clone(),
@@ -246,6 +251,7 @@ impl Supervisors<'_> {
             forwarding.abort();
             heartbeat.abort();
             conversations.abort();
+            repositories.abort();
             #[cfg(feature = "project_environments")]
             environments.abort();
             result
@@ -267,6 +273,55 @@ impl Supervisors<'_> {
             }
         }
         result
+    }
+}
+/// Ticket a4d9e40d: keeps the repository of every project routable to the node ready in the
+/// node's git (`aq_node_git::seed`), so no attempt waits for a first fetch. A seed starts and
+/// runs only while no attempt of the machine runs (its slots share the repositories), and
+/// stops at once when one starts or the node stops.
+async fn hold_repositories(
+    worker: WorkerConfig,
+    template: PathBuf,
+    mut stop: watch::Receiver<bool>,
+) {
+    let node = worker.node_id;
+    let config = match NativeConfig::load(&template) {
+        Ok(native) => native.node_git,
+        Err(e) => return tracing::error!(%node, "repositories not seeded: {e:#}"),
+    };
+    let Some(config) = config else {
+        return;
+    };
+    let cf = (worker.cf_client_id.as_deref()).zip(worker.cf_client_secret.as_deref());
+    let git = config.node(aq_node_git::Remote::new(
+        &worker.server_url,
+        &worker.credential,
+        cf,
+    ));
+    let stopped = stop.clone();
+    let idle: aq_node_git::seed::Idle =
+        Arc::new(move || !*stopped.borrow() && aq_node_git::seed::attempts() == 0);
+    loop {
+        let round = match git.seed_round(idle.clone()).await {
+            Ok(round) => round,
+            Err(e) => {
+                tracing::warn!(%node, "repository seed round failed: {e:#}");
+                None
+            }
+        };
+        for (repository, e) in round.iter().flat_map(|r| &r.failed) {
+            tracing::warn!(%node, %repository, "repository seed failed: {e}");
+        }
+        for repository in round.iter().flat_map(|r| &r.seeded) {
+            tracing::info!(%node, %repository, "repository ready");
+        }
+        for repository in round.iter().flat_map(|r| &r.removed) {
+            tracing::info!(%node, %repository, "repository removed after retention");
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(git.next_round(round.as_ref())) => {}
+            _ = stop.wait_for(|v| *v) => return,
+        }
     }
 }
 async fn stop_manual(manual: Option<JoinHandle<Result<()>>>) {
