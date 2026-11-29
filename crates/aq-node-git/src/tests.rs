@@ -1,7 +1,7 @@
 //! Against the local double of the server's git routes (`test_support`).
 use crate::test_support::*;
 use crate::*;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 
 #[test]
 fn first_attempt_clones_later_attempts_fetch_and_push_under_the_lease() {
@@ -925,4 +925,288 @@ fn sibling_hydrates_retained_commit_absent_from_advertised_branches() {
         std::fs::read_to_string(checkout.join("proof.txt")).unwrap(),
         "retained sibling contents"
     );
+}
+
+/// Incompressible-ish text: a fetch of it takes many chunks of the double.
+fn noise(bytes: usize) -> String {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    (0..bytes)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b"0123456789abcdef"[(x & 15) as usize])
+        })
+        .collect()
+}
+
+/// Waits (real time) for what the git process or the double does; never
+/// decides what a test checks.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < until,
+            "waited too long for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A node on `clock`, with a command timeout far below the stall window
+/// (or, with `stall` above it, far above).
+fn clocked(root: &Path, command_s: u64, stall_s: u64, step: Option<u32>) -> NodeGit {
+    let mut config = config(root);
+    config.command_timeout_ms = command_s * 1000;
+    config.fetch_stall_timeout_ms = Some(stall_s * 1000);
+    config.seed_step_commits = step;
+    node_with(config)
+}
+
+/// Moves `clock` past the stall window until `start` has ended.
+fn stall_out<T>(clock: &ManualClock, start: &std::thread::JoinHandle<T>, window: Duration) {
+    while !start.is_finished() {
+        clock.advance(window + Duration::from_secs(1));
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while !start.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn a_seed_that_keeps_arriving_completes_far_past_the_command_timeout() {
+    let central = Central::start();
+    let main = central.head("refs/heads/main").unwrap();
+    central.commit("refs/heads/main", &main, "big.txt", &noise(2_000_000));
+    let state = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let node = clocked(state.path(), 10, 60, None).with_clock(clock.clone());
+    let repositories = node.repositories().to_owned();
+    // Git reads its pack in pkt-lines of up to 64 KiB: each chunk holds a whole one.
+    let hold = Hold::new(None, 160 * 1024);
+    *central.hold.lock().unwrap() = Some(hold.clone());
+    let (grant, remote, path) = (
+        central.grant("big", None),
+        remote(&central),
+        at(state.path(), 30),
+    );
+    let start = std::thread::spawn(move || node.start(&remote, &grant, Uuid::from_u128(30), &path));
+    wait_for("the pack reply", || hold.held.load(Ordering::SeqCst) == 1);
+    let stored = || seeding(&repositories).first().map_or(0, |s| s.stored_bytes);
+    let (mut elapsed, mut lines) = (Duration::ZERO, vec![]);
+    while !start.is_finished()
+        && hold.sent.load(Ordering::SeqCst) < hold.chunks.load(Ordering::SeqCst)
+    {
+        // Half a window passes before each chunk: each gap is quiet for
+        // less than the window, all of them together for far more than
+        // the command timeout.
+        let before = stored();
+        clock.advance(Duration::from_secs(30));
+        elapsed += Duration::from_secs(30);
+        let sent = hold.sent.load(Ordering::SeqCst);
+        hold.release(1);
+        wait_for("the chunk to arrive", || {
+            start.is_finished()
+                || (hold.sent.load(Ordering::SeqCst) > sent
+                    && (stored() > before
+                        || hold.sent.load(Ordering::SeqCst) == hold.chunks.load(Ordering::SeqCst)))
+        });
+        lines.extend(seeding(&repositories).iter().map(Seeding::line));
+    }
+    let worktree = start.join().unwrap().unwrap();
+    assert_eq!(worktree.synced, Synced::Cloned);
+    assert!(elapsed > Duration::from_secs(10 * 10), "{elapsed:?}");
+    assert_eq!(
+        std::fs::read_to_string(worktree.path.join("big.txt"))
+            .unwrap()
+            .len(),
+        2_000_000
+    );
+    let id = Uuid::from_u128(7);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with(&format!("seeding repository {id}: "))
+                && l.contains(" MB so far")),
+        "{lines:?}"
+    );
+    // A complete seed is no longer reported.
+    assert!(seeding(&repositories).is_empty());
+}
+
+#[test]
+fn a_fetch_that_stalls_is_killed_after_the_no_progress_window() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    // The command timeout is far above the window: only the window can stop it.
+    let node = clocked(state.path(), 86_400, 60, None).with_clock(clock.clone());
+    let remote = remote(&central);
+    let first = node
+        .start(
+            &remote,
+            &central.grant("s1", None),
+            Uuid::from_u128(31),
+            &at(state.path(), 31),
+        )
+        .unwrap();
+    let main = central.head("refs/heads/main").unwrap();
+    central.commit("refs/heads/main", &main, "more.txt", &noise(100_000));
+    let hold = Hold::new(None, 1 << 20);
+    *central.hold.lock().unwrap() = Some(hold.clone());
+    let grant = central.grant("s2", None);
+    let (path, node) = (at(state.path(), 32), Arc::new(node));
+    let start = {
+        let (node, remote) = (node.clone(), remote.clone());
+        std::thread::spawn(move || node.start(&remote, &grant, Uuid::from_u128(32), &path))
+    };
+    wait_for("the pack reply", || hold.held.load(Ordering::SeqCst) == 1);
+    stall_out(&clock, &start, Duration::from_secs(60));
+    let error = format!("{:#}", start.join().unwrap().unwrap_err());
+    assert!(
+        error.contains("git fetch failed") && error.contains("s without fetch progress"),
+        "{error}"
+    );
+    assert!(clock.now() < Duration::from_secs(86_400));
+    // The repository is unharmed; the next fetch is incremental again.
+    *central.hold.lock().unwrap() = None;
+    let again = node
+        .start(
+            &remote,
+            &central.grant("s2", None),
+            Uuid::from_u128(33),
+            &at(state.path(), 33),
+        )
+        .unwrap();
+    assert_eq!(again.synced, Synced::Fetched);
+    node.end(&first).unwrap();
+}
+
+#[test]
+fn a_killed_seed_resumes_from_its_finished_steps_on_another_slot() {
+    let central = Central::start();
+    let mut head = central.head("refs/heads/main").unwrap();
+    for n in 0..6 {
+        head = central.commit(
+            "refs/heads/main",
+            &head,
+            &format!("f{n}.txt"),
+            &format!("{n}\n"),
+        );
+    }
+    let state = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    // Two slots of one node: their own NodeGit, the node's repositories.
+    let slot = || clocked(state.path(), 86_400, 60, Some(2)).with_clock(clock.clone());
+    let remote = remote(&central);
+    // The first step (two commits) arrives; the next one stalls.
+    let hold = Hold::new(Some("deepen-relative"), 1 << 20);
+    *central.hold.lock().unwrap() = Some(hold.clone());
+    let one = slot();
+    let repositories = one.repositories().to_owned();
+    let repo = one.repository(Uuid::from_u128(7));
+    let start = {
+        let (grant, remote, path) = (
+            central.grant("r", None),
+            remote.clone(),
+            at(&state.path().join("slot1"), 40),
+        );
+        std::thread::spawn(move || one.start(&remote, &grant, Uuid::from_u128(40), &path))
+    };
+    wait_for("the second step's pack", || {
+        hold.held.load(Ordering::SeqCst) == 1
+    });
+    stall_out(&clock, &start, Duration::from_secs(60));
+    let error = format!("{:#}", start.join().unwrap().unwrap_err());
+    assert!(error.contains("s without fetch progress"), "{error}");
+    // What the first step fetched stayed.
+    assert!(repo.join("shallow").is_file());
+    assert_eq!(
+        git(&repo, &["rev-parse", "refs/remotes/central/main"]),
+        head
+    );
+    let [seed] = &seeding(&repositories)[..] else {
+        panic!("one seed in progress")
+    };
+    assert_eq!(seed.steps, 2);
+    assert!(
+        seed.line().contains("stopped: git fetch failed"),
+        "{}",
+        seed.line()
+    );
+    // Each fetch can take more than one request; one depth step, then a deepen.
+    let mut steps = central.fetches.lock().unwrap().clone();
+    steps.dedup();
+    assert_eq!(steps, ["depth", "deepen"]);
+
+    *central.hold.lock().unwrap() = None;
+    let before = central.fetches.lock().unwrap().len();
+    let two = slot();
+    let worktree = two
+        .start(
+            &remote,
+            &central.grant("r", None),
+            Uuid::from_u128(41),
+            &at(&state.path().join("slot2"), 41),
+        )
+        .unwrap();
+    assert_eq!(worktree.synced, Synced::Cloned);
+    let resumed = central.fetches.lock().unwrap()[before..].to_vec();
+    assert!(
+        !resumed.is_empty() && resumed.iter().all(|f| f == "deepen" || f == "unshallow"),
+        "the seed started over: {resumed:?}"
+    );
+    assert!(!repo.join("shallow").exists());
+    assert_eq!(
+        git(&repo, &["rev-list", "--count", "refs/remotes/central/main"]),
+        "7"
+    );
+    assert!(seeding(&repositories).is_empty());
+    // Seeded: the next attempt, on either slot, only fetches.
+    let before = central.fetches.lock().unwrap().len();
+    let next = slot()
+        .start(
+            &remote,
+            &central.grant("r2", None),
+            Uuid::from_u128(42),
+            &at(&state.path().join("slot1"), 42),
+        )
+        .unwrap();
+    assert_eq!(next.synced, Synced::Fetched);
+    let later = central.fetches.lock().unwrap()[before..].to_vec();
+    assert!(later.iter().all(|f| f == "full"), "{later:?}");
+}
+
+#[test]
+fn slots_that_need_a_repository_while_it_seeds_share_the_one_seed() {
+    let central = Central::start();
+    let main = central.head("refs/heads/main").unwrap();
+    central.commit("refs/heads/main", &main, "big.txt", &noise(500_000));
+    let state = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::default());
+    let hold = Hold::new(None, 1 << 20);
+    *central.hold.lock().unwrap() = Some(hold.clone());
+    let slot = |n: u128| {
+        let node = clocked(state.path(), 86_400, 60, None).with_clock(clock.clone());
+        let (grant, remote) = (central.grant(&format!("p{n}"), None), remote(&central));
+        let path = at(&state.path().join(format!("slot{n}")), 50 + n);
+        std::thread::spawn(move || node.start(&remote, &grant, Uuid::from_u128(50 + n), &path))
+    };
+    let one = slot(1);
+    wait_for("the seed's pack reply", || {
+        hold.held.load(Ordering::SeqCst) == 1
+    });
+    // The second slot waits for the seed instead of starting its own.
+    let two = slot(2);
+    let repositories = state.path().join("repositories");
+    assert_eq!(seeding(&repositories).len(), 1);
+    hold.release(1_000);
+    let synced = [one, two].map(|t| t.join().unwrap().unwrap().synced);
+    assert_eq!(synced, [Synced::Cloned, Synced::Fetched]);
+    let mut fetches = central.fetches.lock().unwrap().clone();
+    fetches.dedup();
+    assert_eq!(fetches, ["depth"]);
+    assert_eq!(hold.held.load(Ordering::SeqCst), 1);
+    assert!(seeding(&repositories).is_empty());
 }
