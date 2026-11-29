@@ -111,11 +111,18 @@ impl Attempt {
         command
     }
     /// A fresh attach has tmux draw the current pane on a disposable, fixed-size PTY.
+    /// tmux mouse is on so the dashboard's wheel scrolls the agent's history (copy mode).
     fn viewer(&self, tmux: &Path, read_only: bool) -> tokio::process::Command {
         let mut command = self.tmux(tmux);
         command.args([
             "-T",
             "RGB",
+            "set-option",
+            "-t",
+            "aq",
+            "mouse",
+            "on",
+            ";",
             "attach-session",
             "-E",
             "-f",
@@ -401,6 +408,13 @@ mod tests {
             .await
             .unwrap();
         expect_ready(&mut server, (80, 24)).await;
+        let mouse = attempt
+            .tmux(tmux)
+            .args(["show-options", "-v", "-t", "aq", "mouse"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(mouse.stdout, b"on\n", "the viewer's wheel scrolls the pane");
         // Controller resize reaches the real pane.
         server.send(resize(controller, 1, 100, 30)).await.unwrap();
         // Stale generation and an unattached connection change nothing.
