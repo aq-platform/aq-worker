@@ -75,6 +75,7 @@ class Config:
     source: Path
     state_dir: Path
     max_workspace_bytes: int | None
+    git_command_timeout_ms: int | None
     drain_timeout_secs: int
     update_timeout_secs: int
     receiver_fresh_secs: int
@@ -90,6 +91,7 @@ class Config:
             gateway=Path(raw["gateway"]), gateway_url=raw.get("gateway_url", "http://127.0.0.1:28443"),
             nginx=raw.get("nginx", "nginx"), manifest=Path(raw["manifest"]), source=Path(raw["source"]),
             state_dir=Path(raw["state_dir"]), max_workspace_bytes=raw.get("max_workspace_bytes"),
+            git_command_timeout_ms=raw.get("git_command_timeout_ms"),
             drain_timeout_secs=raw.get("drain_timeout_secs", 1800),
             update_timeout_secs=raw.get("update_timeout_secs", 900),
             receiver_fresh_secs=raw.get("receiver_fresh_secs", 120),
@@ -156,6 +158,8 @@ class Host:
                     "--gateway-url", self.cfg.gateway_url, "--nginx", self.cfg.nginx]
             if self.cfg.max_workspace_bytes is not None:
                 argv += ["--max-workspace-bytes", str(self.cfg.max_workspace_bytes)]
+            if self.cfg.git_command_timeout_ms is not None:
+                argv += ["--git-command-timeout-ms", str(self.cfg.git_command_timeout_ms)]
             return json.loads(self.run(argv).splitlines()[-1])
 
     def http(self, path, body=None):
