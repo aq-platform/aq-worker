@@ -420,8 +420,8 @@ def restage(args):
     native template and definitions, repositories) are kept byte for byte, so a worker built in CI
     ships with the runtime the operator qualified. With `--gateway-url` the gateway is made to serve
     the template image the base's native template names before anything is published (see
-    serve_template_image). `--max-workspace-bytes` sets that native template limit for every
-    machine that installs the bundle.
+    serve_template_image). `--max-workspace-bytes` and `--git-command-timeout-ms` set those native
+    template limits for every machine that installs the bundle.
     """
     download = args.output / "install"
     download.mkdir(parents=True, exist_ok=True)
@@ -437,9 +437,13 @@ def restage(args):
         stage_scripts(stage)
         shutil.copyfile(args.worker, stage / "aq-worker")
         (stage / "aq-worker").chmod(0o755)
-        if args.max_workspace_bytes is not None:
+        timeout = getattr(args, "git_command_timeout_ms", None)
+        if args.max_workspace_bytes is not None or timeout is not None:
             native = json.loads((stage / "native.json").read_text())
-            native["executor"]["settings"]["host"]["max_workspace_bytes"] = args.max_workspace_bytes
+            if args.max_workspace_bytes is not None:
+                native["executor"]["settings"]["host"]["max_workspace_bytes"] = args.max_workspace_bytes
+            if timeout is not None and "node_git" in native:
+                native["node_git"]["command_timeout_ms"] = timeout
             (stage / "native.json").write_text(safe_json(native))
         digest, installer_digest = publish_bundle(stage, download)
     return finish(args, digest, installer_digest)
@@ -463,6 +467,7 @@ if __name__ == "__main__":
     parser.add_argument("--listen", default="127.0.0.1:28443")
     parser.add_argument("--worker-port", type=int, default=28081)
     parser.add_argument("--max-workspace-bytes", type=int)
+    parser.add_argument("--git-command-timeout-ms", type=int, help="node_git.command_timeout_ms for every machine")
     parser.add_argument("--gateway-url", help="the running install gateway (as http://127.0.0.1:28443): publish only "
                         "once it serves the manifest and blobs of the bundle's template image")
     parser.add_argument("--nginx", default="nginx", help="the nginx that runs the gateway from --output")

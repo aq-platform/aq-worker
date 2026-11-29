@@ -848,6 +848,9 @@ def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(ho
     spec.loader.exec_module(prepare)
     (original / "worker-install-config.py").write_text("# an older receiver\n")
     (original / "sandbox-daemon/stale").write_text("removed upstream")
+    template = json.loads((original / "native.json").read_text())  # a node_git base with the old 30 s limit
+    template["node_git"] = {"repositories": "/bundle/node_git", "command_timeout_ms": 30000}
+    (original / "native.json").write_text(json.dumps(template))
     with tarfile.open(base, "w:gz") as archive:  # the base as an older revision published it
         for item in sorted(original.iterdir()):
             archive.add(item, arcname=item.name)
@@ -856,7 +859,8 @@ def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(ho
     worker.chmod(0o755)
     output, manifest = host["tmp"] / "gateway", host["tmp"] / "install-manifest.json"
     published = prepare.restage(argparse.Namespace(
-        base_bundle=base, worker=worker, output=output, manifest=manifest, max_workspace_bytes=402653184))
+        base_bundle=base, worker=worker, output=output, manifest=manifest, max_workspace_bytes=402653184,
+        git_command_timeout_ms=1800000))
     assert json.loads(manifest.read_text()) == published and published["worker_revision"] == "c" * 40
     assert not (output / "nginx.conf").exists()
     bundle = output / "install" / (published["bundle_sha256"] + ".tar.gz")
@@ -879,7 +883,10 @@ def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(ho
             native = json.loads((restaged / rel).read_text())
             assert native["executor"]["settings"]["host"]["max_workspace_bytes"] == 402653184
             del native["executor"]["settings"]["host"]["max_workspace_bytes"]
-            assert native == json.loads((original / rel).read_text())
+            base_native = json.loads((original / rel).read_text())
+            assert native["node_git"]["command_timeout_ms"] == 1800000
+            native["node_git"]["command_timeout_ms"] = base_native["node_git"]["command_timeout_ms"]
+            assert native == base_native
         else:
             assert (restaged / rel).read_bytes() == (original / rel).read_bytes(), rel
 
