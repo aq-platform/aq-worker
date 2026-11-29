@@ -328,7 +328,7 @@ impl<B: PlacementBackend, T: CheckTransport, S: CheckpointSource> CheckRunner<B,
     ) -> Result<(StopKind, bool)> {
         let operation = sandbox.owner.attempt_id;
         let poll = Duration::from_millis(self.config.poll_interval_ms);
-        loop {
+        let stop = loop {
             let state = match self.backend.inspect(sandbox).await {
                 Ok(entry) => entry.state,
                 Err(e) => {
@@ -349,24 +349,23 @@ impl<B: PlacementBackend, T: CheckTransport, S: CheckpointSource> CheckRunner<B,
                     });
                 }
                 SandboxState::Archived | SandboxState::Destroyed | SandboxState::Unknown => {
-                    let _ = self.backend.stop(sandbox).await;
-                    return Ok((StopKind::Lost, false));
+                    break StopKind::Lost;
                 }
             }
             if now_ms() >= deadline {
-                let _ = self.backend.stop(sandbox).await;
-                return Ok((StopKind::TimedOut, false));
+                break StopKind::TimedOut;
             }
             if *shutdown.borrow() {
-                let _ = self.backend.stop(sandbox).await;
-                return Ok((StopKind::Lost, false));
+                break StopKind::Lost;
             }
             let mut stopping = shutdown.clone();
             tokio::select! {
                 _ = tokio::time::sleep(poll) => {}
                 _ = stopping.changed() => {}
             }
-        }
+        };
+        let _ = self.backend.stop(sandbox).await;
+        Ok((stop, false))
     }
 
     /// Sends the persisted stop. Transient failures stay pending for an
