@@ -1,11 +1,25 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+
+/// A child process writes the file, so this process never holds a writable
+/// descriptor to it. A concurrent test's fork would inherit one and make the
+/// exec fail with ETXTBSY until that child execs.
+pub(crate) fn write_executable(path: &Path, script: &[u8]) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 700 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(script).unwrap();
+    assert!(child.wait().unwrap().success());
+}
 
 fn fake(root: &Path) -> Tmux {
     let executable = root.join("tmux");
-    std::fs::write(
+    write_executable(
         &executable,
-        r##"#!/usr/bin/python3
+        br##"#!/usr/bin/python3
 import json, pathlib, sys
 root = pathlib.Path(__file__).parent
 args = sys.argv[3:]
@@ -38,9 +52,7 @@ else:
     sys.exit(2)
 statefile.write_text(json.dumps(state))
 "##,
-    )
-    .unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     Tmux::local(&executable, &root.join("socket"))
 }
 

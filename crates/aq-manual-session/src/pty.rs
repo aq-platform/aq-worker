@@ -175,17 +175,14 @@ fn set_size(file: &File, c: u16, r: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     #[tokio::test]
     async fn persistent_pty_preserves_cursor_bytes_and_sends_input_without_spawning_per_key() {
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("fixed-attach");
-        std::fs::write(
+        crate::tests::write_executable(
             &executable,
             b"#!/bin/sh\nstty size\nprintf '\\033[3;6Hready'\nexec cat\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let p = Pty::attach(&executable, Path::new("/unused"), "fixture", (90, 31)).unwrap();
         let mut output = Vec::new();
         while !output.ends_with(b"ready") {
