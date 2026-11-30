@@ -1,7 +1,7 @@
 {
   "archive": "aq-worker-0.5.1-codex-usage-candidate-source.tar.gz",
-  "bytes": 4093834,
-  "candidate_id": "aq-worker-0.5.1-codex-usage-candidate-sha256:46c777e6b49c2fe101fb2b771a242e93d9622e2916f87b45126de4c49f100357",
+  "bytes": 4093931,
+  "candidate_id": "aq-worker-0.5.1-codex-usage-candidate-sha256:3480779c33ea622aa7a423d449d89b905be9cec30ed19a667e713b52ea0e972c",
   "files": {
     "AGENTS.md": {
       "bytes": 5761,
@@ -1744,8 +1744,8 @@
       "sha256": "16bda19eb9631738f41565477e7fc3a8ae6e6c965b0dd43da3c4e7e0d256b71f"
     },
     "crates/aq-worker/src/bin/aq-worker/manual_stream.rs": {
-      "bytes": 17754,
-      "sha256": "00d9293fd532958d8ca55c291ca7800bfc3bd41b8e90b85dd662e6d4f00a2554"
+      "bytes": 18098,
+      "sha256": "b7f4c5e05bf1754cb7465e67491f6e2782bce62906ed7a8c63a7c10946ac57c4"
     },
     "crates/aq-worker/src/bin/aq-worker/manual_stream/connection.rs": {
       "bytes": 5295,
@@ -7542,7 +7542,7 @@
   },
   "package": "aq-worker",
   "schema_version": 1,
-  "sha256": "46c777e6b49c2fe101fb2b771a242e93d9622e2916f87b45126de4c49f100357",
+  "sha256": "3480779c33ea622aa7a423d449d89b905be9cec30ed19a667e713b52ea0e972c",
   "source_provenance": "Authorized workspace snapshot; Git metadata unavailable; no commit or publication",
   "task_id": "3b9e7c41-2a6d-4f18-8c05-9d1e4a7b2f63",
   "version": "0.5.1"

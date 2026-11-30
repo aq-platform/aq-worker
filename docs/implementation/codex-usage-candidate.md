@@ -24,12 +24,12 @@ Codex parser identity artifacts were regenerated with
 ## Source candidate
 
 Identifier:
-`aq-worker-0.5.1-codex-usage-candidate-sha256:46c777e6b49c2fe101fb2b771a242e93d9622e2916f87b45126de4c49f100357`
+`aq-worker-0.5.1-codex-usage-candidate-sha256:3480779c33ea622aa7a423d449d89b905be9cec30ed19a667e713b52ea0e972c`
 
 Archive: `protocol/releases/aq-worker-0.5.1-codex-usage-candidate-source.tar.gz`.
 Manifest: `protocol/releases/aq-worker-0.5.1-codex-usage-candidate-source.json`.
 
-The 4,093,834-byte archive contains a source snapshot under
+The 4,093,931-byte archive contains a source snapshot under
 `aq-worker-0.5.1-codex-usage-candidate/`, including the workspace manifests, crates,
 vendor dependencies, admission and pinned protocols, packaging, scripts, tools,
 and the recording included by the Gemini test binary. Each of its 1,884 regular
@@ -85,3 +85,15 @@ outside this change; no example targets were changed.
 
 The source and test diffs were reviewed using `diff -u` against pre-edit copies;
 Git diff is unavailable because this sandbox has no `.git` metadata.
+
+## CI repair (pull-request `tests` job)
+
+The pull-request run of the required `tests` check failed in the `aq-worker` bin
+tests while the push run of the same commit passed. The cause is a race in
+`manual_stream::tests::managed_pane_resizes_only_for_its_current_writable_controller`:
+it read tmux's `mouse` option as soon as `ready` arrived, but `mouse on` is set
+by the separately spawned viewer process. The test now polls that option (up to
+5 s). No production code changed. The candidate archive and manifest were re-cut
+with the corrected test file (only that member differs from the first cut), so
+the identifier above supersedes `46c777e6...`; all 1,884 files were re-verified
+against the workspace.
