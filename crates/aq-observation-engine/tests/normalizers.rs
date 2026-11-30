@@ -80,6 +80,126 @@ fn codex_cumulative_native_counts_unknown_zero_and_repeated_last_are_distinct() 
     );
 }
 #[test]
+fn codex_recorded_stream_keeps_models_and_deltas_sum_to_final_totals() {
+    // Sanitized recorded CLI 0.166.0 rollout, shared with the worker adapter tests.
+    let rows: Vec<Value> = include_str!("../../aq-worker/tests/fixtures/codex-real-0.166.0.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut src = source(Format::CodexRollout67f0994);
+    src.native_session_key = Text::new(rows[0]["payload"]["id"].as_str().unwrap()).unwrap();
+    let mut s = Normalizer::new(src, 128).unwrap();
+    let mut previous = [0u64; 5];
+    let mut summed_deltas = [0u64; 5];
+    let fields = [
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_write_input_tokens",
+        "output_tokens",
+        "reasoning_output_tokens",
+    ];
+    let mut usage_count = 0;
+    let mut offset = 0;
+    for row in &rows {
+        let mut bytes = serde_json::to_vec(row).unwrap();
+        bytes.push(b'\n');
+        let frame = Frame {
+            start: offset,
+            bytes,
+            oversized: false,
+        };
+        offset = frame.end().unwrap();
+        let (next, events) = s.apply(&frame, 100).unwrap();
+        s = next;
+        for event in &events {
+            event.validate().unwrap();
+        }
+        for usage in usages(&events) {
+            usage_count += 1;
+            assert_eq!(usage.call.model.as_str(), "gpt-6.1-sol");
+            assert!(matches!(
+                usage.basis,
+                CounterBasis::Cumulative {
+                    counter_generation: 1,
+                    ..
+                }
+            ));
+            let counters = &usage.counters;
+            for (index, counter) in [
+                &counters.input,
+                &counters.cache_read,
+                &counters.cache_write,
+                &counters.output,
+                &counters.reasoning,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let Counter::Known { value } = counter else {
+                    panic!("recorded counter must be known")
+                };
+                let delta = value.checked_sub(previous[index]).unwrap();
+                assert_eq!(
+                    delta,
+                    row["payload"]["info"]["last_token_usage"][fields[index]]
+                        .as_u64()
+                        .unwrap()
+                );
+                summed_deltas[index] += delta;
+                previous[index] = *value;
+            }
+        }
+        // Inject harmless future event subtypes between recorded snapshots.
+        assert!(
+            apply(
+                &mut s,
+                &json!({"type":"event_msg","payload":{"type":"future_auxiliary_event"}})
+            )
+            .is_empty()
+        );
+        assert!(!s.context_gap);
+    }
+    assert_eq!(usage_count, 4);
+    let total = &rows.last().unwrap()["payload"]["info"]["total_token_usage"];
+    let final_totals = fields.map(|key| total[key].as_u64().unwrap());
+    assert_eq!(summed_deltas, final_totals);
+    assert_eq!(summed_deltas, [115950, 85760, 0, 1060, 66]);
+}
+
+#[test]
+fn codex_model_context_recovers_after_malformed_or_unsupported_record() {
+    for lost_context in [
+        json!(null),
+        json!({"type":"future_rollout_record","payload":{"type":"unknown"}}),
+    ] {
+        let mut s = Normalizer::new(source(Format::CodexRollout67f0994), 128).unwrap();
+        let rows = fixtures()["codex"].as_array().unwrap().clone();
+        apply(&mut s, &rows[0]);
+        apply(&mut s, &rows[1]);
+        assert!(
+            apply(&mut s, &lost_context)
+                .iter()
+                .any(|event| matches!(event.body.kind, ObservationKind::Gap { .. }))
+        );
+        assert!(s.context_gap && s.model.is_none());
+        apply(&mut s, &json!({"type":"turn_context","payload":{}}));
+        assert!(
+            s.context_gap,
+            "context without a model cannot restore attribution"
+        );
+        let out = apply(&mut s, &rows[2]);
+        assert_eq!(
+            usages(&out)[0].call.model.as_str(),
+            "unattributed:source-gap"
+        );
+        apply(&mut s, &rows[1]);
+        assert!(!s.context_gap);
+        let out = apply(&mut s, &rows[3]);
+        assert_eq!(usages(&out)[0].call.model.as_str(), "model-a");
+    }
+}
+
+#[test]
 fn cumulative_reset_and_mixed_model_attribution_never_invent_delta_or_invoice() {
     let mut s = Normalizer::new(source(Format::CodexRollout67f0994), 128).unwrap();
     let rows = fixtures()["codex"].as_array().unwrap().clone();

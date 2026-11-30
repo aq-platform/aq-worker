@@ -56,6 +56,22 @@ fn existing_native_state_is_opened_for_validated_recovery() {
 }
 
 #[test]
+fn fresh_journal_refuses_orphan_materials_including_dangling_links() {
+    let (_dir, c) = config();
+    let node = Uuid::new_v4();
+    let materials = c.state_dir.join("materials");
+    std::fs::create_dir(&materials).unwrap();
+    assert!(open_journal(&c, node).is_err());
+    assert!(!c.state_dir.join("journal").exists());
+    std::fs::remove_dir(&materials).unwrap();
+    symlink(c.state_dir.join("missing"), &materials).unwrap();
+    assert!(open_journal(&c, node).is_err());
+    assert!(!c.state_dir.join("journal").exists());
+    std::fs::remove_file(materials).unwrap();
+    assert!(open_journal(&c, node).is_ok());
+}
+
+#[test]
 fn retained_attempts_is_empty_without_journal() {
     let (_dir, c) = config();
     assert!(retained_attempts(&c, Uuid::new_v4()).unwrap().is_empty());

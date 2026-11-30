@@ -35,7 +35,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         let login = self.login;
         let tokens = login.redact.iter().map(|t| t.as_slice()).collect();
         let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
-        let projects = projects::writable_trees(
+        let projects = projects::upload_trees(
             &self.config.workspace,
             projects::after_tree(self.workspace_budget, &workspace)?,
         )?;
@@ -121,7 +121,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             .await
             .context("sandbox workspace upload")?;
         for tree in projects {
-            let target = aq_node_git::workspaces::sandbox_path(tree.project);
+            let target = &tree.target;
             self.backend
                 .put_archive(
                     self.sandbox,

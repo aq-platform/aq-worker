@@ -213,6 +213,21 @@ fn parse_context(bytes: &[u8]) -> Result<serde_json::Value> {
     let aq_agent_api::StrictValue(value) = serde_json::from_slice(bytes)?;
     Ok(value)
 }
+
+fn parse_startup(bytes: &[u8]) -> Result<StartupContext> {
+    let value = parse_context(bytes)?;
+    if let Ok(startup) = serde_json::from_value::<StartupContext>(value.clone()) {
+        return Ok(startup);
+    }
+    let bundle: ContextBundle = serde_json::from_value(value)?;
+    bundle.validate()?;
+    Ok(StartupContext {
+        binding: bundle.binding,
+        profiled_offer: bundle.profiled_offer,
+        contents: bundle.contents,
+    })
+}
+
 fn startup_digest(value: &StartupContext) -> Result<String> {
     digest(&serde_json::to_value(value)?).map_err(Into::into)
 }
@@ -237,6 +252,21 @@ fn edge_digest(value: Option<&AgentEgressCredential>) -> Result<Option<String>> 
 fn intent_digest(a: &Allocation, expected: u64) -> Result<String> {
     digest(&serde_json::json!({"binding":a.binding,"startup_digest":a.startup_digest,"origin":a.origin,"egress_digest":a.egress_digest,"expected_credential_version":expected})).map_err(Into::into)
 }
+impl Intent {
+    fn permits_version(&self, expected: u64) -> bool {
+        match self.state {
+            IssuanceState::Ready { credential_version } => expected == credential_version,
+            // An unknown exchange may have failed before or after daemon commit.
+            // The daemon's CAS, never this local guess, selects the live version.
+            IssuanceState::Unknown => {
+                expected == self.expected_version
+                    || Some(expected) == self.expected_version.checked_add(1)
+            }
+            IssuanceState::Prepared => false,
+        }
+    }
+}
+
 impl Allocation {
     fn validate(&self, session: Uuid, node_id: Uuid, ids: &mut BTreeSet<Uuid>) -> Result<()> {
         self.binding.validate()?;
@@ -282,17 +312,10 @@ impl Allocation {
 
     fn validate_history(&self) -> Result<()> {
         for pair in self.intents.windows(2) {
-            let permitted = match pair[0].state {
-                IssuanceState::Ready { credential_version } => {
-                    pair[1].expected_version == credential_version
-                }
-                IssuanceState::Unknown => {
-                    pair[1].expected_version == pair[0].expected_version
-                        || Some(pair[1].expected_version) == pair[0].expected_version.checked_add(1)
-                }
-                IssuanceState::Prepared => false,
-            };
-            ensure!(permitted, "corrupt issuance version history");
+            ensure!(
+                pair[0].permits_version(pair[1].expected_version),
+                "corrupt issuance version history"
+            );
         }
         Ok(())
     }
@@ -529,19 +552,7 @@ impl Allocator {
             .context("allocation absent")?;
         let dir = self.directory(session)?;
         let bytes = dir.read("context.json", MAX_BUNDLE_BYTES)?;
-        let value = parse_context(&bytes)?;
-        let startup = match serde_json::from_value::<StartupContext>(value.clone()) {
-            Ok(v) => v,
-            Err(_) => {
-                let bundle: ContextBundle = serde_json::from_value(value)?;
-                bundle.validate()?;
-                StartupContext {
-                    binding: bundle.binding,
-                    profiled_offer: bundle.profiled_offer,
-                    contents: bundle.contents,
-                }
-            }
-        };
+        let startup = parse_startup(&bytes)?;
         startup.validate()?;
         ensure!(
             startup.binding == a.binding && startup_digest(&startup)? == a.startup_digest,
@@ -591,21 +602,12 @@ impl Allocator {
             "rotation UUID belongs to another allocation"
         );
         let old = a.intents.last().unwrap();
-        let permitted = match old.state {
-            IssuanceState::Ready { credential_version } => expected_version == credential_version,
-            // An unknown exchange may have failed either before or after the
-            // daemon committed. A new explicit intent may CAS either possible
-            // version; the daemon, never this local guess, selects the live one.
-            IssuanceState::Unknown => {
-                expected_version == old.expected_version
-                    || Some(expected_version) == old.expected_version.checked_add(1)
-            }
-            IssuanceState::Prepared => {
-                anyhow::bail!("prepared issuance must be resolved before rotation")
-            }
-        };
         ensure!(
-            permitted,
+            old.state != IssuanceState::Prepared,
+            "prepared issuance must be resolved before rotation"
+        );
+        ensure!(
+            old.permits_version(expected_version),
             "explicit rotation must name a possible live CAS version"
         );
         self.commit(|s| {
@@ -758,13 +760,7 @@ impl Allocator {
             bundle.graph_context == issued.context,
             "published context and credential differ"
         );
-        let edge = dir
-            .optional("agent-egress.json", 16_384)?
-            .map(|b| {
-                serde_json::from_value::<AgentEgressCredential>(parse(&b)?)
-                    .map_err(anyhow::Error::from)
-            })
-            .transpose()?;
+        let edge = read_agent_egress(&dir)?;
         ensure!(
             edge_digest(edge.as_ref())? == allocation.egress_digest,
             "published agent egress changed"
@@ -798,13 +794,7 @@ impl Allocator {
             "issuance node/origin changed"
         );
         let dir = self.directory(session)?;
-        let edge = dir
-            .optional("agent-egress.json", 16_384)?
-            .map(|b| {
-                serde_json::from_value::<AgentEgressCredential>(parse(&b)?)
-                    .map_err(anyhow::Error::from)
-            })
-            .transpose()?;
+        let edge = read_agent_egress(&dir)?;
         ensure!(
             edge_digest(edge.as_ref())? == a.egress_digest,
             "agent egress payload changed"
@@ -825,4 +815,10 @@ impl Allocator {
             .await?;
         self.install(session, intent_id, issued)
     }
+}
+
+fn read_agent_egress(dir: &PrivateDir) -> Result<Option<AgentEgressCredential>> {
+    dir.optional("agent-egress.json", 16_384)?
+        .map(|bytes| serde_json::from_value(parse(&bytes)?).map_err(anyhow::Error::from))
+        .transpose()
 }

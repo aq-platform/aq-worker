@@ -375,6 +375,49 @@ fn a_returned_task_starts_from_its_branch_head_without_main() {
     node.end(&wt).unwrap();
 }
 
+/// The sandbox's `/aq/main`: central main as fetched, beside the task's own
+/// checkout, recorded, replaced by a later start and removed with the attempt.
+#[test]
+fn the_main_view_checks_out_current_main_beside_the_worktree_and_ends_with_it() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let grant = returned_task(&central, "w9", false, false);
+    let path = at(state.path(), 39);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(39), &path)
+        .unwrap();
+    assert_eq!(wt.main, None);
+    assert_eq!(main_note(&path), None);
+    node.add_main_view(&remote, &mut wt).unwrap();
+    let main = central.head("refs/heads/main").unwrap();
+    assert_eq!(wt.main.as_deref(), Some(main.as_str()));
+    assert_eq!(NodeGit::open(&path).unwrap().main, wt.main);
+    let view = main_view(&path);
+    assert_eq!(
+        std::fs::read_to_string(view.join("a.txt")).unwrap(),
+        "main\n"
+    );
+    assert!(
+        !view.join("b.txt").exists(),
+        "the view is main, not the task branch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("b.txt")).unwrap(),
+        "branch\n"
+    );
+    let note = main_note(&path).unwrap();
+    assert!(note.contains(&main) && note.contains(SANDBOX_MAIN));
+    std::fs::write(view.join("stale.txt"), "x").unwrap();
+    node.add_main_view(&remote, &mut wt).unwrap();
+    assert!(
+        !view.join("stale.txt").exists(),
+        "a later start replaces the view"
+    );
+    node.end(&wt).unwrap();
+    assert!(!view.exists() && !path.exists());
+}
+
 #[test]
 fn update_from_main_commits_a_clean_merge_of_the_main_head() {
     let central = Central::start();

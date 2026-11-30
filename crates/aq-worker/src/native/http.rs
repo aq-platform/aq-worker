@@ -111,16 +111,14 @@ pub(crate) fn metadata<T: DeserializeOwned>(response: &Response, name: &str) -> 
         .map_err(|_| anyhow::anyhow!("invalid native metadata encoding"))?;
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid native metadata shape"))
 }
+/// Whether the first `name` header of `response` is exactly `value`.
+fn header_is(response: &Response, name: impl header::AsHeaderName, value: &str) -> bool {
+    response.headers().get(name).is_some_and(|v| v == value)
+}
 pub(crate) fn body_type(response: &Response) -> Result<()> {
     ensure!(
-        response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .is_some_and(|v| v == "application/octet-stream")
-            && response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .is_some_and(|v| v == "no-store"),
+        header_is(response, header::CONTENT_TYPE, "application/octet-stream")
+            && header_is(response, header::CACHE_CONTROL, "no-store"),
         "native private body headers"
     );
     Ok(())

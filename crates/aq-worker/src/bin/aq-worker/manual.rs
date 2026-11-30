@@ -332,21 +332,7 @@ async fn observe(
             None,
         )
         .await?;
-        let mut text = if aq_agent_channel::holds_agent_credential(&bytes)
-            || aq_agent_channel::holds_claude_token_shape(&bytes)
-        {
-            "[Output hidden because it contained credentials]".to_owned()
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        if text.len() > 131072 {
-            let mut start = text.len() - 131072;
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
-            text = text[start..].into();
-        }
-        return Ok(Some(text));
+        return Ok(Some(terminal_snapshot(&bytes)));
     }
     if let Ok(bytes) = cli(
         exe,
@@ -370,6 +356,20 @@ async fn observe(
         }
     }
     Ok(None)
+}
+
+fn terminal_snapshot(bytes: &[u8]) -> String {
+    if aq_agent_channel::holds_agent_credential(bytes)
+        || aq_agent_channel::holds_claude_token_shape(bytes)
+    {
+        return "[Output hidden because it contained credentials]".to_owned();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut start = text.len().saturating_sub(131072);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].into()
 }
 async fn apply(
     exe: &Path,
@@ -395,50 +395,60 @@ async fn apply(
             continue;
         }
         write_private(&marker, b"dispatched")?;
-        if let Some(bytes) = c["payload"]["bytes"].as_array() {
-            let bytes = bytes
-                .iter()
-                .map(|b| {
-                    b.as_u64()
-                        .filter(|n| *n <= 255)
-                        .map(|n| n as u8)
-                        .context("input byte")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(bytes.len() <= 4096, "input bound");
-            aq_manual_session::paste_input(
-                &aq_manual_session::Tmux::container(exe, &cfg.socket, &container, SOCKET),
-                "aq",
-                id,
-                &bytes,
-            )
-            .await?;
-        } else {
-            let columns = c["payload"]["columns"].as_u64().context("columns")?;
-            let rows = c["payload"]["rows"].as_u64().context("rows")?;
-            ensure!(
-                (2..=500).contains(&columns) && (1..=300).contains(&rows),
-                "resize bound"
-            );
-            tmux(
-                exe,
-                cfg,
-                &container,
-                &[
-                    "resize-window",
-                    "-t",
-                    "aq",
-                    "-x",
-                    &columns.to_string(),
-                    "-y",
-                    &rows.to_string(),
-                ],
-                None,
-            )
-            .await?;
-        }
+        apply_payload(exe, cfg, &container, id, &c["payload"]).await?;
         a.acknowledged.push(id);
         save(root, a)?;
+    }
+    Ok(())
+}
+
+async fn apply_payload(
+    exe: &Path,
+    cfg: &DockerLocalConfig,
+    container: &str,
+    id: Uuid,
+    payload: &Value,
+) -> Result<()> {
+    if let Some(bytes) = payload["bytes"].as_array() {
+        let bytes = bytes
+            .iter()
+            .map(|b| {
+                b.as_u64()
+                    .filter(|n| *n <= 255)
+                    .map(|n| n as u8)
+                    .context("input byte")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        aq_manual_session::paste_input(
+            &aq_manual_session::Tmux::container(exe, &cfg.socket, container, SOCKET),
+            "aq",
+            id,
+            &bytes,
+        )
+        .await?;
+    } else {
+        let columns = payload["columns"].as_u64().context("columns")?;
+        let rows = payload["rows"].as_u64().context("rows")?;
+        ensure!(
+            (2..=500).contains(&columns) && (1..=300).contains(&rows),
+            "resize bound"
+        );
+        tmux(
+            exe,
+            cfg,
+            container,
+            &[
+                "resize-window",
+                "-t",
+                "aq",
+                "-x",
+                &columns.to_string(),
+                "-y",
+                &rows.to_string(),
+            ],
+            None,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -768,6 +778,99 @@ fn memory_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_snapshot_redacts_before_clipping_and_keeps_unicode_boundaries() {
+        assert_eq!(terminal_snapshot(b"hello\xff"), "hello\u{fffd}");
+        let text = format!("{}end", "雪".repeat(50000));
+        let snapshot = terminal_snapshot(text.as_bytes());
+        assert!(snapshot.len() <= 131072 && snapshot.ends_with("雪end"));
+        assert!(text.ends_with(&snapshot));
+        let token = ["aqa", "_", &"x".repeat(48)].concat();
+        let output = format!("{token} {}", "x".repeat(140000));
+        assert_eq!(
+            terminal_snapshot(output.as_bytes()),
+            "[Output hidden because it contained credentials]"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_dispatch_preserves_keys_paste_resize_and_never_replays_uncertain_input() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("engine");
+        std::fs::write(
+            &exe,
+            r#"#!/usr/bin/python3
+import json, pathlib, sys
+with pathlib.Path(__file__).with_name('calls').open('a') as out:
+    out.write(json.dumps([sys.argv[1:], sys.stdin.read()]) + '\n')
+sys.exit(1 if pathlib.Path(__file__).with_name('fail').exists() else 0)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = Uuid::new_v4();
+        let mut agent: Agent = serde_json::from_value(json!({
+            "id": id, "node_id": id, "project_id": id, "spec": {},
+            "status": "running", "stage": "", "desired_running": true,
+            "sandbox": {"kind": "docker-local", "backend_id": "c", "owner": {
+                "node_id": id, "boot_id": id, "attempt_id": id
+            }}
+        }))
+        .unwrap();
+        let cfg: DockerLocalConfig = serde_json::from_value(json!({"socket": "/unused"})).unwrap();
+        let commands = [
+            json!({"operation_id": Uuid::new_v4(), "payload": {"bytes": [13]}}),
+            json!({"operation_id": Uuid::new_v4(), "payload": {"bytes": b"literal\ntext"}}),
+            json!({"operation_id": Uuid::new_v4(), "payload": {"columns": 120, "rows": 40}}),
+        ];
+        apply(&exe, &cfg, &mut agent, &commands, root.path())
+            .await
+            .unwrap();
+        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+        let calls: Vec<Value> = calls
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0][0][8], "send-keys");
+        assert_eq!(calls[0][0][11], "Enter");
+        assert_eq!(calls[1][0][9], "load-buffer");
+        assert_eq!(calls[1][1], "literal\ntext");
+        assert_eq!(calls[2][0][8], "paste-buffer");
+        assert_eq!(calls[3][0][8], "resize-window");
+        let before = std::fs::read(root.path().join("calls")).unwrap();
+        apply(&exe, &cfg, &mut agent, &commands, root.path())
+            .await
+            .unwrap();
+        // Lost acknowledgement across restart still leaves a durable no-replay marker.
+        agent.acknowledged.clear();
+        apply(&exe, &cfg, &mut agent, &commands, root.path())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(root.path().join("calls")).unwrap(), before);
+        std::fs::write(root.path().join("fail"), b"").unwrap();
+        let uncertain = json!({"operation_id": Uuid::new_v4(), "payload": {"bytes": [9]}});
+        assert!(
+            apply(
+                &exe,
+                &cfg,
+                &mut agent,
+                std::slice::from_ref(&uncertain),
+                root.path()
+            )
+            .await
+            .is_err()
+        );
+        let before = std::fs::read(root.path().join("calls")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&before).lines().count(), 5);
+        apply(&exe, &cfg, &mut agent, &[uncertain], root.path())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(root.path().join("calls")).unwrap(), before);
+    }
+
     #[test]
     fn source_objects_and_repository_slugs_are_closed_and_literal() {
         assert_eq!(
