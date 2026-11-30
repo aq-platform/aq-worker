@@ -23,7 +23,9 @@ record. Do not reuse an instance UUID or concurrently replace its tmux server.
 
 `type_line` takes an operation UUID and an existing private host record directory.
 It durably records uncertainty before clearing the old idle marker and sending
-literal text via stdin/load-buffer/paste-buffer followed by a distinct Enter key.
+literal text via stdin/load-buffer/paste-buffer, bracketed when the CLI enabled
+bracketed paste, followed by a distinct Enter key. Codex treats fast unbracketed
+input as a paste burst and turns an Enter right after it into a newline.
 It never retries an operation whose dispatch record already exists, even after
 failure. The host serializes input and stop operations for each session.
 `is_idle` reads `/aq/out/stop.json` (pass that path to start/adopt), accepting
