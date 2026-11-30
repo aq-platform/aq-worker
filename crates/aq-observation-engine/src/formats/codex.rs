@@ -20,6 +20,8 @@ pub(crate) fn normalize(
             let model = Text::new(model)?;
             state.mixed_models |= state.model.as_ref().is_some_and(|old| old != &model);
             state.model = Some(model);
+            // Explicit model context restores attribution after a source gap.
+            state.context_gap = false;
         }
         return Ok(vec![]);
     }
@@ -244,10 +246,8 @@ pub(crate) fn normalize(
                 },
             }]),
             "agent_reasoning" | "agent_reasoning_raw_content" => Ok(vec![]),
-            _ => Ok(vec![gap(
-                GapReason::UnsupportedFormat,
-                format!("unsupported-codex-event:{}", value_digest(value)?.as_str()),
-            )]),
+            // Auxiliary event messages do not replace model context or usage.
+            _ => Ok(vec![]),
         }
     } else if kind == "response_item" {
         match subtype {

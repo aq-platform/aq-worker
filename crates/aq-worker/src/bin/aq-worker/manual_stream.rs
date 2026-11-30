@@ -408,13 +408,22 @@ mod tests {
             .await
             .unwrap();
         expect_ready(&mut server, (80, 24)).await;
-        let mouse = attempt
-            .tmux(tmux)
-            .args(["show-options", "-v", "-t", "aq", "mouse"])
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(mouse.stdout, b"on\n", "the viewer's wheel scrolls the pane");
+        // The viewer process sets `mouse on` itself, possibly after `ready` is sent: poll for it.
+        let mut mouse = Vec::new();
+        for _ in 0..100 {
+            mouse = attempt
+                .tmux(tmux)
+                .args(["show-options", "-v", "-t", "aq", "mouse"])
+                .output()
+                .await
+                .unwrap()
+                .stdout;
+            if mouse == b"on\n" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(mouse, b"on\n", "the viewer's wheel scrolls the pane");
         // Controller resize reaches the real pane.
         server.send(resize(controller, 1, 100, 30)).await.unwrap();
         // Stale generation and an unattached connection change nothing.
