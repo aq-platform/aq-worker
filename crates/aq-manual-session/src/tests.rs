@@ -27,6 +27,7 @@ elif command == 'load-buffer':
     assert (root / ('input-' + operation)).read_text() == 'dispatched'
     state['buffer'] = sys.stdin.read()
 elif command == 'paste-buffer':
+    assert '-p' in args, 'typed lines are bracketed pastes'
     state['input'] += state.pop('buffer')
 elif command == 'send-keys':
     assert args[-1] == 'Enter'
@@ -72,6 +73,13 @@ async fn fake_tmux_start_type_idle_adopt_stop_with_proof() {
             .type_line(operation, root, "literal ; $(text)")
             .await
             .unwrap()
+    );
+    // An ESC could end the bracketed paste early.
+    assert!(
+        session
+            .type_line(Uuid::new_v4(), root, "\x1b[201~")
+            .await
+            .is_err()
     );
     assert!(
         !session

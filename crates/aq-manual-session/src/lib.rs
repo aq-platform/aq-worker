@@ -340,7 +340,7 @@ impl Session {
     ) -> Result<bool> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         ensure!(
-            line.len() <= 4096 && !line.contains(['\n', '\r', '\0']),
+            line.len() <= 4096 && !line.contains(['\n', '\r', '\0', '\x1b']),
             "invalid input line"
         );
         self.verify().await?;
@@ -358,7 +358,14 @@ impl Session {
         file.sync_all()?;
         std::fs::File::open(record_directory)?.sync_all()?;
         self.tmux.remove_marker(&self.marker).await?;
-        paste_input(&self.tmux, &self.target, operation, line.as_bytes()).await?;
+        // Bracketed (-p) when the CLI enabled it. Codex reads fast unbracketed
+        // input as a paste burst and turns an Enter after it into a newline.
+        let (name, target) = (operation.to_string(), self.target.as_str());
+        self.tmux
+            .run(&["load-buffer", "-b", &name, "-"], Some(line.as_bytes()))
+            .await?;
+        let paste = ["paste-buffer", "-p", "-r", "-d", "-b", &name, "-t", target];
+        self.tmux.run(&paste, None).await?;
         paste_input(&self.tmux, &self.target, operation, b"\r").await?;
         Ok(true)
     }
