@@ -152,13 +152,6 @@ pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEnt
     )
 }
 
-pub struct DriverOutcome {
-    pub sandbox: SandboxIdentity,
-    pub runner_exit: Option<RunnerExit>,
-    pub changed: Vec<String>,
-    pub destroyed: bool,
-}
-
 /// Entrypoint for `aq-worker sandbox-harness`. Exit code 0 only when the harness
 /// finished its turn, the workspace was copied back and the claim was submitted.
 pub async fn run(config_path: &Path) -> Result<i32> {

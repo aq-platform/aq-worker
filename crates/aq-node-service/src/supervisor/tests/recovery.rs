@@ -602,3 +602,59 @@ fn held_watch_is_due_on_reconnect_and_every_recheck_while_up() {
     );
     assert!(!watch.pass(true));
 }
+
+/// MS1 2026-12-05: a service restart finds old stopped work in four slots. Slot 1's sandbox is
+/// absent and slot 2's copy-back was refused: recovery holds both, naming each attempt, on
+/// every recheck with the same reason, and keeps their state (journal) in `current`. Slot 3's
+/// attempt was already reported and slot 4's recovery fails once, then salvages. The worker
+/// keeps serving slots 3 and 4; the held slots never poll or report capacity of their own.
+#[tokio::test(start_paused = true)]
+async fn restart_holds_unsafe_slots_and_keeps_serving_the_others() {
+    let rig = rig(4);
+    for slot in 1..=4 {
+        journal(&rig, slot);
+    }
+    let backend = Arc::new(FakeBackend::default());
+    let absent = "sandbox_absent: attempt 6d1f1068-f258-5c36-b487-1d3c13b5e117";
+    let refused = "copy_back_refused: attempt fe520f9f-c3c4-5329-9c9e-72e35c528e02";
+    for (slot, why) in [(1, absent), (2, refused)] {
+        let held = || Ok(RecoverOutcome::Held(why.into()));
+        let holds = std::iter::repeat_with(held).take(100).collect();
+        backend.recovery.lock().unwrap().insert(slot, holds);
+    }
+    let recovery = &backend.recovery;
+    (recovery.lock().unwrap()).insert(3, [Ok(RecoverOutcome::Reported)].into());
+    (recovery.lock().unwrap()).insert(4, [Err(()), Ok(RecoverOutcome::Salvaged)].into());
+    for slot in 3..=4 {
+        script(&backend, slot, vec![Step::Hang]);
+    }
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(600)).await;
+    let calls = backend.calls.lock().unwrap().clone();
+    for slot in 1..=2 {
+        let recovered = calls.iter().filter(|c| **c == format!("recover:{slot}"));
+        assert!(recovered.count() > 2, "rechecked: {calls:?}");
+        assert!(!calls.contains(&format!("run:{slot}")), "{calls:?}");
+        assert!(rig.layout.current(slot).join("journal").exists());
+        assert_eq!(count(rig.layout.archive_dir(slot)), 0, "nothing archived");
+    }
+    assert_eq!(
+        [1, 2].map(|slot| rig.layout.held_reason(slot)),
+        [Some(absent.into()), Some(refused.into())],
+        "one reason per held slot, unchanged by rechecks"
+    );
+    for slot in 3..=4 {
+        assert!(calls.contains(&format!("run:{slot}")), "{calls:?}");
+        assert_eq!(rig.layout.held_reason(slot), None);
+        assert_eq!(
+            count(rig.layout.archive_dir(slot)),
+            1,
+            "settled and archived"
+        );
+    }
+    let reporting: HashSet<u32> = (backend.reports.lock().unwrap().iter())
+        .map(|(slot, ..)| *slot)
+        .collect();
+    assert_eq!(reporting, HashSet::from([3, 4]), "only usable slots report");
+    stop(handle, tx).await;
+}

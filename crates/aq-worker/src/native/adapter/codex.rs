@@ -372,14 +372,6 @@ impl PreparedCodexExec {
     }
 }
 
-/// The future private configuration owner writes these bytes to owner-only
-/// auth.json. Never place this returned value in LocalCommand or public records.
-pub fn api_key_auth(
-    material: &MaterialHandoff<'_>,
-    manifest: &aq_session_protocol::LaunchManifest,
-) -> Result<Zeroizing<Vec<u8>>> {
-    auth_bytes(&validated_api_key(material, manifest)?)
-}
 pub(crate) fn validated_api_key(
     material: &MaterialHandoff<'_>,
     manifest: &aq_session_protocol::LaunchManifest,
@@ -402,17 +394,6 @@ pub(crate) fn validated_api_key(
         "Codex API key format"
     );
     Ok(key)
-}
-fn auth_bytes(key: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    ensure!(
-        !key.is_empty() && key.len() <= 4096 && key.iter().all(|b| b.is_ascii_graphic()),
-        "Codex API key format"
-    );
-    let mut bytes = Zeroizing::new(Vec::with_capacity(key.len() + 32));
-    bytes.extend_from_slice(b"{\"OPENAI_API_KEY\":");
-    serde_json::to_writer(&mut *bytes, std::str::from_utf8(key)?)?;
-    bytes.push(b'}');
-    Ok(bytes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

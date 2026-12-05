@@ -426,14 +426,6 @@ impl Journal {
         observed.check(self, id)?;
         Ok(())
     }
-    pub fn complete_artifact_download(
-        &mut self,
-        id: Uuid,
-        verified: &VerifiedArtifact,
-    ) -> Result<()> {
-        self.legacy_input_attempt(id, "legacy artifact completion on phase attempt")?;
-        self.finish_artifact(id, verified)
-    }
     pub(crate) fn complete_artifact_context(
         &mut self,
         id: Uuid,

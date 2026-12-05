@@ -84,9 +84,22 @@ async fn run(
         .get(&attempt)
         .context("attempt absent from this slot")?;
     let history = a.result.as_ref().context("result scope absent")?;
+    let hold = layout.held_reason(slot);
+    let reason = hold.as_deref().map(hold_code);
+    // A hold that names its attempt is recovered only for that attempt.
+    ensure!(
+        hold.as_deref()
+            .and_then(hold_attempt)
+            .is_none_or(|named| named == attempt),
+        "the slot is held for another attempt"
+    );
+    let quarantine = match reason {
+        Some("copy_back_refused") => "after its copy-back paths were refused",
+        _ => "after a credential check",
+    };
     let note = if original_checkpoint {
         Conclusion::new(format!(
-            "Outcome: failed. The owner verified the retained checkout at the original input checkpoint {head}. The stopped sandbox remains quarantined after a credential check. Its contents were excluded from the recovered source. Continue from the original checkout and perform the required checks."
+            "Outcome: failed. The owner verified the retained checkout at the original input checkpoint {head}. The stopped sandbox remains quarantined {quarantine}. Its contents were excluded from the recovered source. Continue from the original checkout and perform the required checks."
         ))?
     } else {
         Conclusion::new(format!(
@@ -153,7 +166,7 @@ async fn run(
         .collect();
     validate_recovery_source(
         original_checkpoint,
-        layout.held_reason(slot).as_deref().map(str::trim),
+        reason,
         source.manifest.as_ref().map(|m| m.checkpoint.hex.as_str()),
         head,
         &sandbox_states,
@@ -172,7 +185,7 @@ async fn run(
         aq_node_service::session::check_state_root(&cfg.state_dir, &held)?;
         if original_checkpoint {
             let marker = preserved_sandbox_record(&cfg.state_dir, attempt);
-            let proof = serde_json::json!({"attempt_id":attempt,"checkpoint":head,"reason":"credential_in_workspace"});
+            let proof = serde_json::json!({"attempt_id":attempt,"checkpoint":head,"reason":reason});
             aq_node_service::write_private(&marker, &serde_json::to_vec(&proof)?)?;
         }
         let transfer = TransferClient::from_config(&worker, 1)?;
@@ -208,9 +221,14 @@ fn validate_recovery_source(
     sandboxes: &[SandboxState],
 ) -> Result<()> {
     if original_checkpoint {
+        // The sandbox's content cannot be taken (a credential, or paths the copy-back
+        // refuses): the original checkout is recovered and the sandbox stays quarantined.
         ensure!(
-            held_reason == Some("credential_in_workspace"),
-            "slot is not held for credential inspection"
+            matches!(
+                held_reason,
+                Some("credential_in_workspace" | "copy_back_refused")
+            ),
+            "slot is not held for credential or copy-back inspection"
         );
         ensure!(
             admitted_head == Some(expected_head),
@@ -280,5 +298,25 @@ mod tests {
             validate_recovery_source(false, Some("sandbox_absent"), None, "another-head", &[])
                 .is_ok()
         );
+    }
+
+    /// MS1 2026-12-05: a slot held because the copy-back refused the stopped sandbox's paths
+    /// is recovered like a credential quarantine (the original input checkpoint, the one
+    /// stopped sandbox kept), and only like that.
+    #[test]
+    fn a_refused_copy_back_recovers_only_the_original_checkpoint() {
+        let held = held_attempt("copy_back_refused", Uuid::from_u128(7));
+        let reason = Some(hold_code(&held));
+        let original = Some("original-head");
+        let stopped = [SandboxState::Stopped];
+        assert!(
+            validate_recovery_source(true, reason, original, "original-head", &stopped).is_ok()
+        );
+        assert!(validate_recovery_source(true, reason, original, "agent-head", &stopped).is_err());
+        assert!(validate_recovery_source(false, reason, original, "original-head", &[]).is_err());
+        assert!(validate_recovery_source(true, reason, original, "original-head", &[]).is_err());
+        // A hold written before reasons named their attempt still reads as its code.
+        let legacy = Some(hold_code("sandbox_absent\n"));
+        assert!(validate_recovery_source(false, legacy, None, "head", &[]).is_ok());
     }
 }

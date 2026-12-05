@@ -127,7 +127,10 @@ impl Recovery<'_> {
     }
 }
 
-fn disposition(attempt: Uuid, salvaged: Result<SalvageDisposition>) -> Result<RecoverOutcome> {
+pub(super) fn disposition(
+    attempt: Uuid,
+    salvaged: Result<SalvageDisposition>,
+) -> Result<RecoverOutcome> {
     // The server released this attempt (its task was cancelled as the agent finished):
     // its result can never be recorded. Leave it for the archive instead of retrying
     // forever, which kept the slot from taking any other work.
@@ -149,7 +152,9 @@ fn disposition(attempt: Uuid, salvaged: Result<SalvageDisposition>) -> Result<Re
         return Ok(RecoverOutcome::Clean);
     }
     Ok(match salvaged? {
-        SalvageDisposition::Unsalvageable(why) => RecoverOutcome::Held(why.to_owned()),
+        // The reason names its attempt, so `service status` gives the owner the exact
+        // recovery command (`hold_code` reads the reason back).
+        SalvageDisposition::Unsalvageable(why) => RecoverOutcome::Held(held_attempt(why, attempt)),
         SalvageDisposition::Salvaged => RecoverOutcome::Salvaged,
         SalvageDisposition::AlreadyReported | SalvageDisposition::NotStarted => {
             RecoverOutcome::Reported
