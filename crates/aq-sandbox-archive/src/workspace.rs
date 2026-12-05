@@ -70,9 +70,31 @@ fn git_path(path: &str) -> bool {
     path == ".git" || path.starts_with(".git/")
 }
 
+/// A copy-back the sandbox's own entries refuse: a path that is not a plain relative path,
+/// a symlink leaving the workspace or an entry below a symlink. It is decided before any
+/// write, so the workspace is unchanged, and the same entries are refused again on every
+/// retry: recovery holds the slot for the owner instead of retrying it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyBackRefused;
+impl std::fmt::Display for CopyBackRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("copy-back refused")
+    }
+}
+
 /// Make `root` (except `.git`) hold exactly `entries`. Writes never follow an
 /// existing symlink; removed paths are deleted. Returns the changed paths.
 pub fn sync_tree(root: &Path, entries: &[TreeEntry]) -> Result<Vec<String>> {
+    let wanted = check_tree(entries)?;
+    // From here the worktree changes: a failure leaves part of the tree behind.
+    apply_tree(root, entries, &wanted).context(CopyBackIncomplete)
+}
+/// The path checks of `sync_tree`, without writing: the paths it would keep, or an error
+/// carrying [`CopyBackRefused`].
+pub fn check_tree(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
+    checked_paths(entries).context(CopyBackRefused)
+}
+fn checked_paths(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
     let mut wanted = BTreeSet::new();
     for entry in entries {
         let rel = entry.path();
@@ -99,8 +121,7 @@ pub fn sync_tree(root: &Path, entries: &[TreeEntry]) -> Result<Vec<String>> {
         wanted.insert(rel.to_owned());
     }
     validate_parents(entries)?;
-    // From here the worktree changes: a failure leaves part of the tree behind.
-    apply_tree(root, entries, &wanted).context(CopyBackIncomplete)
+    Ok(wanted)
 }
 fn validate_parents(entries: &[TreeEntry]) -> Result<()> {
     // No entry may sit below a path the archive itself makes a symlink: a
@@ -266,9 +287,18 @@ mod tests {
             vec![link("out", "../outside")],
             vec![link("out", "sub/../../x")],
             vec![link("d", "sub"), file("d/escape.txt")],
+            vec![file("../outside.txt")],
         ] {
-            assert!(sync_tree(root.path(), &bad).is_err());
+            // A typed refusal, decided before any write: recovery holds instead of retrying.
+            let refused = sync_tree(root.path(), &bad).unwrap_err();
+            assert!(
+                refused.downcast_ref::<CopyBackRefused>().is_some(),
+                "{refused:#}"
+            );
+            assert!(refused.downcast_ref::<CopyBackIncomplete>().is_none());
+            assert!(check_tree(&bad).is_err());
         }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
         assert!(!root.path().join("d").exists() && !root.path().join("out").exists());
         sync_tree(
             root.path(),
@@ -289,6 +319,10 @@ mod tests {
             data: b"x".to_vec(),
         };
         let partial = sync_tree(root.path(), &[file("a.txt"), file("missing/b.txt")]).unwrap_err();
+        assert!(
+            partial.downcast_ref::<CopyBackRefused>().is_none(),
+            "not a refusal"
+        );
         assert!(
             root.path().join("a.txt").exists(),
             "a.txt was already written"
