@@ -193,14 +193,13 @@ pub fn note(primary: &Path) -> Result<String> {
 
 /// Verify every recovered tree before a checkout is modified.
 pub fn refuse_credentials(primary: &[TreeEntry], siblings: &[ProjectTree]) -> Result<()> {
-    use crate::workspace::credential_shaped;
-    anyhow::ensure!(
-        !credential_shaped(primary)
-            && siblings
-                .iter()
-                .all(|tree| !credential_shaped(&tree.entries)),
-        "credential in stopped workspace",
-    );
+    use crate::workspace::{CredentialRefused, credential_shaped};
+    let leaked =
+        credential_shaped(primary) || siblings.iter().any(|tree| credential_shaped(&tree.entries));
+    if leaked {
+        let e = anyhow::anyhow!("credential in stopped workspace");
+        return Err(e.context(CredentialRefused));
+    }
     Ok(())
 }
 

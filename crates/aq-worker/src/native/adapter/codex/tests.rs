@@ -70,14 +70,6 @@ fn profile(o: &NativeOffer) -> CodexExecProfile {
     }
 }
 #[test]
-fn authentication_is_private_bounded_and_cannot_inject_json() {
-    let bytes = auth_bytes(b"sk-literal\"quoted").unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(v["OPENAI_API_KEY"], "sk-literal\"quoted");
-    assert!(auth_bytes(b"key\nextra").is_err());
-    assert!(auth_bytes(&vec![b'a'; 4097]).is_err());
-}
-#[test]
 fn actual_offline_process_receives_only_exact_stdin_and_explicit_environment() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");

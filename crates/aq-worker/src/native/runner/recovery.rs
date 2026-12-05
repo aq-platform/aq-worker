@@ -2,7 +2,7 @@
 use super::codex::ExecutorConfig;
 use super::*;
 use crate::backend::{
-    SandboxIdentity, SandboxState,
+    BackendError, SandboxIdentity, SandboxState,
     docker_local::{DockerLocalBackend, tar::TreeEntry},
 };
 use crate::native::journal::{Attempt, RecoveryHold};
@@ -223,26 +223,23 @@ pub async fn salvage_interrupted(
         let max = settings.host.max_workspace_bytes;
         let backend = &backend;
         let archive = async |s: &SandboxIdentity| {
-            let entries = backend.stopped_work_tree(s, max).await.map_err(refused)?;
+            let entries = backend.stopped_work_tree(s, max).await?;
             let siblings = driver::projects::returned_trees(
                 &h.scope.workspace.path,
                 driver::projects::after_tree(max, &entries)?,
                 |project, limit| async move {
-                    backend
-                        .stopped_project_tree(s, project, limit)
-                        .await
-                        .map_err(refused)
+                    Ok(backend.stopped_project_tree(s, project, limit).await?)
                 },
             )
             .await?;
-            driver::projects::refuse_credentials(&entries, &siblings).context(CredentialRefused)?;
+            driver::projects::refuse_credentials(&entries, &siblings)?;
             ensure!(
                 container_id.is_some() && backend.container_id(s).await? == container_id,
                 "sandbox container changed during salvage"
             );
-            // Every tree passes its path checks before any checkout is written.
+            // Every tree passes its path checks before any checkout is written (`apply`
+            // checks every sibling before its first write).
             aq_sandbox_archive::workspace::check_tree(&entries)?;
-            driver::projects::check(&siblings)?;
             driver::projects::apply(&siblings)?;
             Ok(entries)
         };
@@ -311,14 +308,12 @@ async fn salvage_claim(
     let changed = match phase {
         driver::staging::Phase::PrepareFailed => Vec::new(),
         driver::staging::Phase::Started => {
-            let entries = match archive(sandbox).await {
-                Ok(entries) => entries,
-                Err(e) => return refusal(sandbox, e),
+            let copied = async {
+                let entries = archive(sandbox).await?;
+                driver::projects::refuse_credentials(&entries, &[])?;
+                driver::sync_tree(&h.scope.workspace.path, &entries)
             };
-            if aq_sandbox_archive::workspace::credential_shaped(&entries) {
-                return Ok(Err("credential_in_workspace"));
-            }
-            match driver::sync_tree(&h.scope.workspace.path, &entries) {
+            match copied.await {
                 Ok(changed) => changed,
                 Err(e) => return refusal(sandbox, e),
             }
@@ -335,37 +330,13 @@ async fn salvage_claim(
     Ok(Ok(local::Submission::new(h.scope.binding.clone(), input)?))
 }
 
-/// The stopped sandbox's credential check refused its trees (`refuse_credentials`).
-#[derive(Debug)]
-struct CredentialRefused;
-impl std::fmt::Display for CredentialRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("credential check refused the stopped sandbox")
-    }
-}
-/// A tree the backend refused to read (its archive shape, a path, its size) is a copy-back
-/// refusal: the stopped sandbox gives the same tree on every retry.
-fn refused(e: crate::backend::BackendError) -> anyhow::Error {
-    match e {
-        crate::backend::BackendError::InvalidRequest(why) => {
-            anyhow::anyhow!(why).context(aq_sandbox_archive::workspace::CopyBackRefused)
-        }
-        other => other.into(),
-    }
-}
-/// A salvage the stopped sandbox's own content refuses is unsalvageable: retrying it reads the
-/// same content and refuses it again, so the slot is held with the reason instead (the
-/// workspace was not written: every check runs before the first write). Every other error
-/// (the runtime, a partial copy-back) stays an error and is retried.
+/// A salvage the stopped sandbox's own content refuses is unsalvageable, held with its reason:
+/// the copy-back's checks (`refusal_code`, all before the first write) or a tree the backend
+/// refuses to read (`InvalidRequest`: its archive shape, a path, its size). Others are retried.
 fn refusal<T>(sandbox: &SandboxIdentity, e: anyhow::Error) -> Result<Result<T, &'static str>> {
-    let why = if e.downcast_ref::<CredentialRefused>().is_some() {
-        "credential_in_workspace"
-    } else if e
-        .downcast_ref::<aq_sandbox_archive::workspace::CopyBackRefused>()
-        .is_some()
-    {
-        "copy_back_refused"
-    } else {
+    let unread = matches!(e.downcast_ref(), Some(BackendError::InvalidRequest(_)));
+    let held = aq_sandbox_archive::workspace::refusal_code(&e);
+    let Some(why) = held.or(unread.then_some("copy_back_refused")) else {
         return Err(e);
     };
     let attempt_id = sandbox.owner.attempt_id;

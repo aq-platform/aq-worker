@@ -81,6 +81,28 @@ impl std::fmt::Display for CopyBackRefused {
         f.write_str("copy-back refused")
     }
 }
+/// The stopped sandbox's trees hold a credential-shaped file
+/// ([`crate::projects::refuse_credentials`]): it is never copied back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialRefused;
+impl std::fmt::Display for CredentialRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("credential check refused the stopped sandbox")
+    }
+}
+/// The hold reason for a salvage the stopped sandbox's own content refuses
+/// ([`CredentialRefused`], [`CopyBackRefused`]): a retry reads the same content and refuses
+/// it again, so recovery holds the slot instead. `None`: any other error, which is retried
+/// (the runtime, a changed container, a partial copy-back).
+pub fn refusal_code(e: &anyhow::Error) -> Option<&'static str> {
+    if e.downcast_ref::<CredentialRefused>().is_some() {
+        Some("credential_in_workspace")
+    } else if e.downcast_ref::<CopyBackRefused>().is_some() {
+        Some("copy_back_refused")
+    } else {
+        None
+    }
+}
 
 /// Make `root` (except `.git`) hold exactly `entries`. Writes never follow an
 /// existing symlink; removed paths are deleted. Returns the changed paths.
@@ -291,10 +313,7 @@ mod tests {
         ] {
             // A typed refusal, decided before any write: recovery holds instead of retrying.
             let refused = sync_tree(root.path(), &bad).unwrap_err();
-            assert!(
-                refused.downcast_ref::<CopyBackRefused>().is_some(),
-                "{refused:#}"
-            );
+            assert_eq!(refusal_code(&refused), Some("copy_back_refused"));
             assert!(refused.downcast_ref::<CopyBackIncomplete>().is_none());
             assert!(check_tree(&bad).is_err());
         }
@@ -319,10 +338,7 @@ mod tests {
             data: b"x".to_vec(),
         };
         let partial = sync_tree(root.path(), &[file("a.txt"), file("missing/b.txt")]).unwrap_err();
-        assert!(
-            partial.downcast_ref::<CopyBackRefused>().is_none(),
-            "not a refusal"
-        );
+        assert_eq!(refusal_code(&partial), None, "not a refusal: retried");
         assert!(
             root.path().join("a.txt").exists(),
             "a.txt was already written"
@@ -340,6 +356,24 @@ mod tests {
                 .unwrap()
                 .starts_with("Sandbox sb preserved;")
         );
+    }
+
+    /// MS1 2026-12-05: recovery holds a salvage its own content refuses (a credential, a
+    /// refused copy-back path, under any added context) and retries every other error.
+    #[test]
+    fn refusal_codes_hold_content_refusals_and_retry_the_rest() {
+        let held = |e: anyhow::Error| refusal_code(&e.context("copy-back of project 1"));
+        let credential =
+            anyhow::anyhow!("credential in stopped workspace").context(CredentialRefused);
+        assert_eq!(held(credential), Some("credential_in_workspace"));
+        let path = anyhow::anyhow!("archive exceeds read cap").context(CopyBackRefused);
+        assert_eq!(held(path), Some("copy_back_refused"));
+        for retried in [
+            anyhow::anyhow!("sandbox container changed during salvage"),
+            anyhow::anyhow!("disk").context(CopyBackIncomplete),
+        ] {
+            assert_eq!(held(retried), None);
+        }
     }
 
     #[test]

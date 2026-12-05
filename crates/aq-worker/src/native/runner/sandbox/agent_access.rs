@@ -7,7 +7,6 @@
 //! endpoint, so the agent never holds the Access token. Provisioning stops
 //! permanently on cancellation, expiry or revocation; the server stays
 //! authoritative for all three.
-use super::auth::RunnerHttp;
 use anyhow::{Result, ensure};
 use aq_agent_client::{
     client::ClientConfig,
@@ -28,17 +27,6 @@ pub struct AgentGrant {
     pub not_after_ms: u64,
     /// False once the runner's permit authority is lost (cancel or revoke).
     pub live: bool,
-}
-impl AgentGrant {
-    pub fn from_runner(http: &RunnerHttp) -> Self {
-        let context = http.context();
-        Self {
-            attempt_id: context.binding.attempt_id,
-            node_id: context.binding.node.node_id,
-            not_after_ms: context.grant_expires_at_ms.min(context.hard_deadline_ms),
-            live: !http.authority_lost(),
-        }
-    }
 }
 
 pub struct AgentAccess {
