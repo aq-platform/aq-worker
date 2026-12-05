@@ -13,7 +13,7 @@ fn committed_fixture(repository: &Path) -> Value {
     use std::process::Command;
     fs::create_dir(repository).unwrap();
     assert!(
-        Command::new("/usr/bin/git")
+        Command::new(aq_node_git::test_support::git_executable())
             .args(["init", "-q", "--initial-branch=main"])
             .arg(repository)
             .status()
@@ -26,7 +26,7 @@ fn committed_fixture(repository: &Path) -> Value {
     )
     .unwrap();
     assert!(
-        Command::new("/usr/bin/git")
+        Command::new(aq_node_git::test_support::git_executable())
             .arg("-C")
             .arg(repository)
             .args(["add", "native-input.txt"])
@@ -35,7 +35,7 @@ fn committed_fixture(repository: &Path) -> Value {
             .success()
     );
     assert!(
-        Command::new("/usr/bin/git")
+        Command::new(aq_node_git::test_support::git_executable())
             .arg("-C")
             .arg(repository)
             .args([
@@ -53,7 +53,7 @@ fn committed_fixture(repository: &Path) -> Value {
             .success()
     );
     let hex = String::from_utf8(
-        Command::new("/usr/bin/git")
+        Command::new(aq_node_git::test_support::git_executable())
             .arg("-C")
             .arg(repository)
             .args(["rev-parse", "HEAD"])
@@ -75,6 +75,8 @@ impl CentralRepository<'_> {
     fn request(&self, operation: &str, params: Value, generation: u64) -> Value {
         use std::process::{Command, Stdio};
         let mut child = Command::new(self.exe)
+            .arg("--git-executable")
+            .arg(aq_node_git::test_support::git_executable())
             .arg("--state-dir")
             .arg(self.root)
             .args(["request", "--json"])

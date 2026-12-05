@@ -63,3 +63,6 @@ include!("hydration_scenarios/phase_inputs.rs");
 include!("hydration_scenarios/pinned_source.rs");
 
 include!("hydration_scenarios/repository.rs");
+
+#[path = "../../../tests/support/recovery_retention.rs"]
+mod recovery_retention;

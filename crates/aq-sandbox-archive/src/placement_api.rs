@@ -446,6 +446,9 @@ pub enum BackendError {
     /// Temporary remote outage/capacity refusal; intent may already exist.
     Unavailable(BackendUnavailable),
     InvalidRequest(&'static str),
+    /// Archive content or size refused before any checkout writes. Configuration,
+    /// ownership and runtime failures must use their own error variants.
+    ArchiveRefused(&'static str),
     UnsupportedCapability(Capability),
     UnsupportedOperation,
     Conflict,

@@ -20,6 +20,8 @@ mod prepare;
 pub(crate) use prepare::Preparation as TestPreparation;
 mod profile;
 mod recovery;
+#[cfg(test)]
+pub(crate) use recovery::StoppedArchive as TestStoppedArchive;
 pub use recovery::{
     ReconcileDisposition, SalvageDisposition, claimed_attempts, lock_recovery_scope,
     reconcile_native, retained_attempts, salvage_interrupted,
