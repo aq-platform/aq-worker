@@ -626,7 +626,7 @@ async fn restart_holds_unsafe_slots_and_keeps_serving_the_others() {
     (recovery.lock().unwrap()).insert(3, [Ok(RecoverOutcome::Reported)].into());
     (recovery.lock().unwrap()).insert(4, [Err(()), Ok(RecoverOutcome::Salvaged)].into());
     for slot in 3..=4 {
-        script(&backend, slot, vec![Step::Hang]);
+        script(&backend, slot, vec![Step::Finished, Step::Hang]);
     }
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
     sleep(Duration::from_secs(600)).await;
@@ -644,12 +644,19 @@ async fn restart_holds_unsafe_slots_and_keeps_serving_the_others() {
         "one reason per held slot, unchanged by rechecks"
     );
     for slot in 3..=4 {
-        assert!(calls.contains(&format!("run:{slot}")), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .filter(|c| **c == format!("run:{slot}"))
+                .count()
+                >= 2,
+            "healthy slot admitted and finished an assignment, then ran again: {calls:?}"
+        );
         assert_eq!(rig.layout.held_reason(slot), None);
         assert_eq!(
             count(rig.layout.archive_dir(slot)),
-            1,
-            "settled and archived"
+            2,
+            "recovered attempt and new assignment settled and archived"
         );
     }
     let reporting: HashSet<u32> = (backend.reports.lock().unwrap().iter())

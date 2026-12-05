@@ -332,9 +332,9 @@ async fn salvage_claim(
 
 /// A salvage the stopped sandbox's own content refuses is unsalvageable, held with its reason:
 /// the copy-back's checks (`refusal_code`, all before the first write) or a tree the backend
-/// refuses to read (`InvalidRequest`: its archive shape, a path, its size). Others are retried.
+/// refuses to read (`ArchiveRefused`: its archive shape, a path, its size). Others are retried.
 fn refusal<T>(sandbox: &SandboxIdentity, e: anyhow::Error) -> Result<Result<T, &'static str>> {
-    let unread = matches!(e.downcast_ref(), Some(BackendError::InvalidRequest(_)));
+    let unread = matches!(e.downcast_ref(), Some(BackendError::ArchiveRefused(_)));
     let held = aq_sandbox_archive::workspace::refusal_code(&e);
     let Some(why) = held.or(unread.then_some("copy_back_refused")) else {
         return Err(e);
@@ -503,5 +503,10 @@ async fn close_unstarted(
     Ok(ReconcileDisposition::LaunchClosed)
 }
 
+#[cfg(test)]
+#[path = "../../../tests/support/recovery_archive.rs"]
+mod test_archive;
+#[cfg(test)]
+pub(crate) use test_archive::{StoppedArchive, claim_archive};
 #[cfg(test)]
 mod tests;

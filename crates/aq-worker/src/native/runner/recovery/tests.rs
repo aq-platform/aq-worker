@@ -542,48 +542,9 @@ async fn claim(h: &ResultHistory, files: Files<'_>) -> Result<local::Submission,
     let entries = files.iter().map(file).collect();
     claim_archive(h, async |_| Ok(entries)).await.unwrap()
 }
-/// salvage_claim over one FakeBackend sandbox, stopped after it ran, whose archive `archive` reads.
-async fn claim_archive(
-    h: &ResultHistory,
-    archive: impl AsyncFnOnce(&SandboxIdentity) -> Result<Vec<TreeEntry>>,
-) -> Result<Result<local::Submission, &'static str>> {
-    use crate::backend::{CreateRequest, FakeBackend, Ownership, PlacementBackend, TemplateDigest};
-    let (node_id, boot_id, attempt_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let mut backend = FakeBackend::default();
-    let template = TemplateDigest::parse(format!("sha256:{}", "1".repeat(64))).unwrap();
-    let owner = Ownership {
-        node_id,
-        boot_id,
-        attempt_id,
-    };
-    let request = CreateRequest::new(owner, template, 1 << 40, vec![]);
-    let sandbox = backend.create(&request).await.unwrap();
-    let material = crate::backend::PrivateMaterial::new(b"fixture".to_vec());
-    backend
-        .deliver_private_material(&sandbox, material)
-        .await
-        .unwrap();
-    backend.start_runner(&sandbox).await.unwrap();
-    let running = stopped_sandboxes(&mut backend, node_id, attempt_id).await;
-    assert!(running.unwrap().is_empty() && backend.stop(&sandbox).await.is_confirmed());
-    let other = stopped_sandboxes(&mut backend, node_id, Uuid::new_v4()).await;
-    assert!(other.unwrap().is_empty());
-    let sandboxes = stopped_sandboxes(&mut backend, node_id, attempt_id)
-        .await
-        .unwrap();
-    driver::staging::record(
-        &h.scope.workspace.path,
-        &sandbox,
-        CONTAINER_ID,
-        driver::staging::Phase::Started,
-    )
-    .unwrap();
-    let restart = (aq_protocol::HandoffReason::Restart, None);
-    salvage_claim(h, restart, (&sandboxes, Some(CONTAINER_ID)), archive).await
-}
 
 /// MS1 2026-12-05: after a restart, a stopped sandbox whose copy-back the path checks refuse,
-/// or whose tree the backend refuses to read (`InvalidRequest`), is held with its reason, not
+/// or whose tree the backend refuses to read (`ArchiveRefused`), is held with its reason, not
 /// retried forever; a runtime that does not answer or a changed container is retried. Every
 /// retry writes nothing, records no claim and keeps the pending, unacknowledged submission.
 #[tokio::test]
@@ -595,11 +556,19 @@ async fn a_refused_copy_back_is_held_and_every_retry_leaves_the_work_untouched()
         let files: Files = &[("kept.txt", b"changed"), (bad, b"x")];
         assert_eq!(claim(&h, files).await.err(), Some("copy_back_refused"));
     }
-    let cap = anyhow::Error::from(B::InvalidRequest("read cap")).context("project 1");
+    let cap = anyhow::Error::from(B::ArchiveRefused("read cap")).context("project 1");
     let transport = anyhow::Error::from(B::Unavailable(BackendUnavailable::Transport));
     let changed = anyhow::anyhow!("sandbox container changed during salvage");
     let held = Some("copy_back_refused");
-    for (e, code) in [(cap, held), (transport, None), (changed, None)] {
+    for (e, code) in [
+        (cap, held),
+        (
+            anyhow::Error::from(B::InvalidRequest("not a docker-local sandbox")),
+            None,
+        ),
+        (transport, None),
+        (changed, None),
+    ] {
         let read = async |_: &SandboxIdentity| -> Result<Vec<TreeEntry>> { Err(e) };
         let claimed = claim_archive(&h, read).await.ok();
         assert_eq!(claimed.map(Result::err), code.map(Some));

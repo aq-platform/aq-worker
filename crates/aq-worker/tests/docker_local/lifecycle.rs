@@ -492,3 +492,29 @@ async fn resumed_reconciles<T: DockerTransport>(
         "{action:?}"
     );
 }
+
+#[tokio::test]
+async fn stopped_archive_limits_are_content_refusals_and_preserve_the_sandbox() {
+    let mut h = harness().await;
+    let request = request(1, 2, 3);
+    let sandbox = h.backend.create(&request).await.unwrap();
+    h.backend
+        .deliver_private_material(&sandbox, PrivateMaterial::new(b"fixture".to_vec()))
+        .await
+        .unwrap();
+    h.backend.start_runner(&sandbox).await.unwrap();
+    assert!(h.backend.stop(&sandbox).await.is_confirmed());
+    h.docker
+        .put_file(&request.name, "/aq/work/big", vec![7; 5000]);
+    // The first archive fits the wire cap but exceeds the expanded-tree cap;
+    // the second is refused while downloading. Both are content refusals.
+    for max in [4096, 128] {
+        assert!(matches!(
+            h.backend.stopped_work_tree(&sandbox, max).await,
+            Err(BackendError::ArchiveRefused(_))
+        ));
+        let retained = h.backend.inspect(&sandbox).await.unwrap();
+        assert_eq!(retained.sandbox, sandbox);
+        assert_eq!(retained.state, SandboxState::Stopped);
+    }
+}
