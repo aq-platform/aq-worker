@@ -201,6 +201,50 @@ Handoffs caused by Stop (`service_stop`) or by the owner taking over
 budgets, so stopping a machine repeatedly never exhausts a task. A crash
 restart is still charged, so a crash loop stays bounded.
 
+### Is a handoff's work saved?
+
+The handoff note is the driver's claim, written after the copy-back and
+before the node commits, pushes or uploads anything, so it only says the work
+"was copied back". The work is saved only when the result report proves it:
+
+- a node-git attempt pushed its commit to the task ref (`AQ-Pushed-Ref` and
+  `AQ-Pushed-Head` on the report, a `candidate_oid` on the handoff); its
+  `source_receipt_ids` is `[]` by design;
+- any other attempt names a central retention receipt in `source_receipt_ids`
+  (a `source_transfers` row).
+
+A report with `source_receipt_ids=[]` and no pushed head is a push conflict
+(`AQ-Push-Conflict: true`, the task ref moved since the grant). The successor
+does not have that work. Since this fix the node keeps the commit under
+`refs/aq/unpushed/<attempt-id>` in its own repository for the project. Read
+it without touching the predecessor's report, the task ref or the successor:
+
+```sh
+# The slot journal (archived after the attempt) says what the push did.
+grep -rl --include=journal.json ATTEMPT ~/.local/state/agent-q/service/PROFILE
+jq '.state.attempts["ATTEMPT"].result | {pushed: .source.pushed, receipt: .source.receipt,
+    repository: .scope.source.repository_id, base: .scope.source.base.hex}' JOURNAL
+# The node repository: node_git.repositories of the native template
+# (an installed service: <its config>/state/node-git), then <repository>.git.
+REPO=.../node-git/REPOSITORY.git
+git -C "$REPO" show --stat refs/aq/unpushed/ATTEMPT
+git -C "$REPO" bundle create /tmp/ATTEMPT.bundle refs/aq/unpushed/ATTEMPT ^BASE
+```
+
+An attempt that conflicted on a worker built before this fix has no such ref:
+its worktree was removed after the report and its commit is unreachable until
+git prunes it (two weeks by default). Find it by its message, `AQ attempt
+<attempt-id>`, and pin it before anything else:
+
+```sh
+git -C "$REPO" fsck --unreachable --no-reflogs | awk '$2 == "commit" {print $3}' |
+  xargs -r -n1 git -C "$REPO" log -1 --format='%H %s' | grep 'AQ attempt ATTEMPT'
+git -C "$REPO" update-ref refs/aq/unpushed/ATTEMPT OID   # then show/bundle as above
+```
+
+No output means git already pruned it, and the work can no longer be
+recovered from this node.
+
 ## Restart behaviour
 
 After a service restart, a reboot or `wsl --shutdown`, the service recovers
