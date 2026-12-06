@@ -241,7 +241,7 @@ pub async fn salvage_interrupted(
             );
             // Every tree passes its path checks before any checkout is written (`apply`
             // checks every sibling before its first write); disposable install links are dropped.
-            let entries = salvage_tree(&h.scope.workspace.path, entries)?;
+            let entries = salvage_tree(&h.scope.workspace.path, entries, config.node_git.as_ref())?;
             driver::projects::apply(&siblings)?;
             Ok(entries)
         };
@@ -313,7 +313,7 @@ async fn salvage_claim(
             let copied = async {
                 let entries = archive(sandbox).await?;
                 driver::projects::refuse_credentials(&entries, &[])?;
-                let entries = salvage_tree(&h.scope.workspace.path, entries)?;
+                let entries = salvage_tree(&h.scope.workspace.path, entries, None)?;
                 driver::sync_tree(&h.scope.workspace.path, &entries)
             };
             match copied.await {

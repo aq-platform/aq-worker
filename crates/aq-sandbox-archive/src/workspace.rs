@@ -171,7 +171,7 @@ fn checked_paths(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
     validate_parents(entries)?;
     Ok(wanted)
 }
-fn checked_entry(entry: &TreeEntry) -> Result<()> {
+pub(crate) fn checked_entry(entry: &TreeEntry) -> Result<()> {
     let rel = entry.path();
     ensure!(
         Path::new(rel)
