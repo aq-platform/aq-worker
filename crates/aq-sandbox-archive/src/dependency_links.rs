@@ -31,9 +31,10 @@ const IGNORE_FILE_BOUND: u64 = 1 << 20;
 ///
 /// A top-level `node_modules` symlink is dropped when all of these hold:
 /// - the source checkout (`checkout`, the node's clean checkout of the attempt's base, which
-///   the sandbox never writes), its index and its HEAD tree have nothing at that path;
+///   the sandbox never writes) has nothing at that path, and neither its Git HEAD nor its
+///   index tracks it or a descendant: dropping it neither deletes nor replaces a tracked path;
 /// - nothing in the archive sits below it;
-/// - both the checkout's root `.gitignore` and the returned one ignore that name. A
+/// - the root `.gitignore` in HEAD, the checkout and the returned tree ignore that name. A
 ///   directory-only rule (`node_modules/`) counts as the project's intent, although Git would
 ///   not apply it to a symlink of that name (and would commit the link).
 ///
@@ -70,7 +71,7 @@ pub fn salvage_tree(
     entries: Vec<TreeEntry>,
     node: Option<&aq_node_git::Config>,
 ) -> Result<Vec<TreeEntry>> {
-    let git = node.map_or(Path::new("/usr/bin/git"), |node| node.git.as_path());
+    let git = node.map_or(Path::new("git"), |node| node.git.as_path());
     let (entries, omitted) = omit_install_links(git, checkout, entries)?;
     check_tree(&entries)?;
     if !omitted.is_empty() {
@@ -87,12 +88,12 @@ fn disposable(git: &Path, checkout: &Path, entries: &[TreeEntry], link: &str) ->
         entries.iter().filter(|entry| entry.path() == link).count() == 1,
         "conflicting entries for {link}"
     );
-    verify_untracked(git, checkout, link)?;
     match std::fs::symlink_metadata(checkout.join(link)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Ok(_) => bail!("the source checkout holds {link}: it may be tracked"),
         Err(e) => return Err(e).context("read the source checkout"),
     }
+    baseline_allows(git, checkout, link)?;
     let below = format!("{link}/");
     ensure!(
         !entries.iter().any(|e| e.path().starts_with(&below)),
@@ -115,41 +116,67 @@ fn disposable(git: &Path, checkout: &Path, entries: &[TreeEntry], link: &str) ->
     Ok(())
 }
 
-/// Recoveries may revisit a checkout after a partial copy. An absent file alone
-/// cannot identify an untracked path. Check both the index and the committed tree.
-fn verify_untracked(git: &Path, checkout: &Path, link: &str) -> Result<()> {
+/// Filesystem absence alone is insufficient (deleted or sparse tracked paths). The node's
+/// Git metadata is authoritative, including ignore intent before any partial copy-back.
+fn baseline_allows(git: &Path, checkout: &Path, link: &str) -> Result<()> {
     let metadata = std::fs::symlink_metadata(checkout.join(".git"))?;
     ensure!(
-        metadata.is_dir() || metadata.is_file(),
-        "expected the node's Git worktree"
+        metadata.is_file() || metadata.is_dir(),
+        "source Git metadata is not local"
     );
-    let command = || {
-        let mut cmd = Command::new(git);
-        cmd.env_clear()
+    let run = |args: &[&str]| {
+        Command::new(git)
+            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
+            .arg("-C")
+            .arg(checkout)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
-            .current_dir(checkout)
+            .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        cmd
+            .stderr(Stdio::null())
+            .output()
+            .context("read source Git tracking evidence")
     };
-    let in_index = command()
-        .args(["ls-files", "--cached", "--error-unmatch", "--", link])
-        .stdout(Stdio::null())
-        .status()?;
-    ensure!(
-        in_index.code() == Some(1),
-        "cannot establish that {link} is absent from the index"
-    );
-    let head = command()
-        .args(["ls-tree", "-z", "--name-only", "HEAD", "--", link])
-        .output()?;
+    let head = run(&["ls-tree", "--name-only", "HEAD", "--", link])?;
     ensure!(
         head.status.success() && head.stdout.is_empty(),
-        "cannot establish that {link} is absent from HEAD"
+        "source HEAD tracks {link}, or its tracking evidence is unavailable"
+    );
+    // Git treats a missing index as empty. That is not proof that a stopped attempt
+    // never tracked this path, so require the actual index (also for linked worktrees).
+    let index_path = run(&["rev-parse", "--git-path", "index"])?;
+    ensure!(
+        index_path.status.success(),
+        "source index path is unavailable"
+    );
+    let index_path = std::str::from_utf8(&index_path.stdout)?.trim_end_matches('\n');
+    ensure!(
+        !index_path.is_empty() && std::fs::symlink_metadata(checkout.join(index_path))?.is_file(),
+        "source index is unavailable"
+    );
+    let index = run(&["ls-files", "--cached", "--error-unmatch", "--", link])?;
+    ensure!(
+        index.status.code() == Some(1) && index.stdout.is_empty(),
+        "source index tracks {link}, or its tracking evidence is unavailable"
+    );
+    let ignore = run(&["ls-tree", "HEAD", "--", ".gitignore"])?;
+    ensure!(
+        ignore.status.success()
+            && (ignore.stdout.starts_with(b"100644 blob ")
+                || ignore.stdout.starts_with(b"100755 blob ")),
+        "source HEAD has no regular .gitignore"
+    );
+    let rules = run(&["show", "HEAD:.gitignore"])?;
+    ensure!(
+        rules.status.success()
+            && rules.stdout.len() as u64 <= IGNORE_FILE_BOUND
+            && ignores(&rules.stdout, link),
+        "source HEAD's .gitignore does not ignore {link}"
     );
     Ok(())
 }
@@ -185,7 +212,7 @@ fn ignores(rules: &[u8], name: &str) -> bool {
     };
     let mut ignored = false;
     for line in text.lines() {
-        let rule = line.trim_end_matches([' ', '\t', '\r']);
+        let rule = line.trim_end_matches([' ', '\r']);
         if rule.is_empty() || rule.starts_with('#') {
             continue;
         }
@@ -239,7 +266,7 @@ mod tests {
     const TARGET: &str = "/tmp/aq-dashboard-node_modules";
 
     fn test_git(checkout: &Path, args: &[&str]) {
-        let output = Command::new("/usr/bin/git")
+        let output = Command::new("git")
             .current_dir(checkout)
             .args([
                 "-c",
@@ -309,8 +336,7 @@ mod tests {
     /// A clean checkout of a project that ignores `node_modules/`.
     fn checkout(ignore: &[u8]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        test_git(dir.path(), &["init", "-q"]);
-        test_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(dir.path(), &["init", "--quiet"]);
         std::fs::write(dir.path().join(".gitignore"), ignore).unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/app.js"), b"base\n").unwrap();
@@ -319,7 +345,28 @@ mod tests {
             let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
             std::fs::set_permissions(dir.path().join(path), mode).unwrap();
         }
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "--quiet", "-m", "base"]);
         dir
+    }
+    fn git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
     }
     fn stopped(ignore: &[u8]) -> Vec<TreeEntry> {
         vec![
@@ -352,7 +399,7 @@ mod tests {
             let dir = checkout(ignore);
             let entries = stopped(ignore);
             let (kept, omitted) =
-                omit_install_links(Path::new("/usr/bin/git"), dir.path(), entries.clone()).unwrap();
+                omit_install_links(Path::new("git"), dir.path(), entries.clone()).unwrap();
             assert_eq!(omitted, ["node_modules"]);
             assert_eq!(kept, entries[..3]);
             let kept = salvage_tree(dir.path(), entries, None).unwrap();
@@ -381,6 +428,8 @@ mod tests {
             (b"node_modules/\n!*\n", stopped(ignore)),
             // Ignored only through a pattern this check cannot read.
             (b"[n]ode_modules/\n", stopped(ignore)),
+            // Git does not trim a literal tab from an ignore pattern.
+            (b"node_modules\t\n", stopped(ignore)),
             // The agent dropped the rule from the returned .gitignore, or the file itself.
             (ignore, stopped(b"dist/\n")),
             (ignore, stopped(ignore).split_off(1)),
@@ -388,6 +437,29 @@ mod tests {
             (
                 ignore,
                 [stopped(ignore), vec![file("node_modules/x.js", b"x")]].concat(),
+            ),
+            (
+                ignore,
+                [stopped(ignore), vec![link("node_modules", TARGET)]].concat(),
+            ),
+            (
+                ignore,
+                [stopped(ignore), vec![file("node_modules", b"source")]].concat(),
+            ),
+            (
+                ignore,
+                [
+                    stopped(ignore),
+                    vec![TreeEntry::Dir {
+                        path: "node_modules".into(),
+                        mode: 0o755,
+                    }],
+                ]
+                .concat(),
+            ),
+            (
+                ignore,
+                [stopped(ignore), vec![file(".gitignore", b"dist/\n")]].concat(),
             ),
         ];
         for (base, entries) in cases {
@@ -403,6 +475,10 @@ mod tests {
         std::fs::remove_file(dir.path().join(".gitignore")).unwrap();
         assert_eq!(refused(dir.path(), stopped(ignore)), "node_modules");
         std::os::unix::fs::symlink("src/app.js", dir.path().join(".gitignore")).unwrap();
+        assert_eq!(refused(dir.path(), stopped(ignore)), "node_modules");
+        // A previous partial copy-back cannot manufacture baseline ignore intent.
+        let dir = checkout(b"dist/\n");
+        std::fs::write(dir.path().join(".gitignore"), ignore).unwrap();
         assert_eq!(refused(dir.path(), stopped(ignore)), "node_modules");
     }
 
@@ -424,6 +500,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn absent_tracked_paths_and_missing_git_evidence_are_refused() {
+        let ignore = b"node_modules/\n";
+        for path in ["node_modules", "node_modules/package/index.js"] {
+            // A staged addition, a deleted tracked path and a staged deletion all remain
+            // source changes; none can be mistaken for a disposable install artifact.
+            for state in ["added", "deleted", "staged deletion"] {
+                let dir = checkout(ignore);
+                let tracked = dir.path().join(path);
+                std::fs::create_dir_all(tracked.parent().unwrap()).unwrap();
+                std::fs::write(&tracked, b"source\n").unwrap();
+                git(dir.path(), &["add", "--force", path]);
+                if state != "added" {
+                    git(
+                        dir.path(),
+                        &["commit", "--quiet", "-m", "tracked dependency"],
+                    );
+                }
+                if state == "staged deletion" {
+                    git(dir.path(), &["rm", "--quiet", path]);
+                } else {
+                    std::fs::remove_file(&tracked).unwrap();
+                }
+                if dir.path().join("node_modules").is_dir() {
+                    std::fs::remove_dir_all(dir.path().join("node_modules")).unwrap();
+                }
+                let index = std::fs::read(dir.path().join(".git/index")).unwrap();
+                assert_eq!(
+                    refused(dir.path(), stopped(ignore)),
+                    "node_modules",
+                    "{path}: {state}"
+                );
+                assert_eq!(std::fs::read(dir.path().join(".git/index")).unwrap(), index);
+                assert_eq!(
+                    std::fs::read(dir.path().join("src/app.js")).unwrap(),
+                    b"base\n"
+                );
+            }
+        }
+        let dir = checkout(ignore);
+        std::fs::write(dir.path().join(".git/index"), b"invalid index").unwrap();
+        assert_eq!(refused(dir.path(), stopped(ignore)), "node_modules");
+        std::fs::remove_file(dir.path().join(".git/index")).unwrap();
+        assert_eq!(refused(dir.path(), stopped(ignore)), "node_modules");
+        std::fs::remove_dir_all(dir.path().join(".git")).unwrap();
+        assert_eq!(refused(dir.path(), stopped(ignore)), "node_modules");
+    }
+
     /// Only a top-level install link is considered; a real install directory and every other
     /// link keep the copy-back's generic checks, which still refuse an escaping link by path.
     #[test]
@@ -439,7 +563,7 @@ mod tests {
             file("node_modules/x.js", b"x"),
         ];
         let (kept, omitted) =
-            omit_install_links(Path::new("/usr/bin/git"), dir.path(), directory.clone()).unwrap();
+            omit_install_links(Path::new("git"), dir.path(), directory.clone()).unwrap();
         assert!(omitted.is_empty() && kept == directory);
         for (entries, path) in [
             (vec![link("web/node_modules", TARGET)], "web/node_modules"),
@@ -461,5 +585,6 @@ mod tests {
         assert!(ignores(b"node_modules\n!src/*", "node_modules"));
         assert!(!ignores(b"\xff\nnode_modules", "node_modules"));
         assert!(!ignores(b"node_modules\\ ", "node_modules"));
+        assert!(!ignores(b"node_modules\t\n", "node_modules"));
     }
 }
