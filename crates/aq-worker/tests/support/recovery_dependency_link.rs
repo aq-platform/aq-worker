@@ -34,7 +34,6 @@ fn stopped_work(edited: (&str, &[u8])) -> Vec<TreeEntry> {
 /// and repeated salvages change nothing and cannot record a second result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disposable_node_modules_link_is_dropped_and_the_edit_committed() {
-    let followed = std::path::Path::new(LINK_TARGET).exists();
     let central = node_git::Central::start();
     let main = central.head("refs/heads/main").unwrap();
     central.commit("refs/heads/main", &main, ".gitignore", "node_modules/\n");
@@ -59,9 +58,27 @@ async fn a_disposable_node_modules_link_is_dropped_and_the_edit_committed() {
     h.scope.workspace.path = checkout.clone();
     let (_channel, original) = crate::native::result::tests::pending_submission(&mut h);
     let mut sandbox = StoppedArchive::new(&h).await;
+    let stopped = tempfile::tempdir().unwrap();
+    std::fs::write(stopped.path().join(".gitignore"), b"node_modules/\n").unwrap();
+    std::fs::write(stopped.path().join(edit.0), edit.1).unwrap();
+    for path in [".gitignore", edit.0] {
+        std::fs::set_permissions(
+            stopped.path().join(path),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    std::os::unix::fs::symlink(LINK_TARGET, stopped.path().join("node_modules")).unwrap();
     for _ in 0..3 {
         // Each retry reads the same stopped sandbox (kept stopped) and claims the same result.
-        let saved = sandbox.claim(&h, async |_| Ok(stopped_work(edit))).await;
+        let saved = sandbox
+            .claim(&h, async |_| {
+                use aq_sandbox_archive::{tar, workspace::collect_tree};
+                let entries = collect_tree(stopped.path(), 1 << 20)?;
+                let archive = tar::tree_archive("work", &entries)?;
+                Ok(tar::read_named_tree(&archive, 1 << 20, "work")?)
+            })
+            .await;
         assert_eq!(
             saved.unwrap().unwrap(),
             original,
@@ -69,12 +86,12 @@ async fn a_disposable_node_modules_link_is_dropped_and_the_edit_committed() {
         );
         assert_eq!(std::fs::read(checkout.join("a.txt")).unwrap(), edit.1);
         assert!(std::fs::symlink_metadata(checkout.join("node_modules")).is_err());
+        assert_eq!(
+            std::fs::read_link(stopped.path().join("node_modules")).unwrap(),
+            std::path::Path::new(LINK_TARGET)
+        );
+        assert_eq!(std::fs::read(stopped.path().join(edit.0)).unwrap(), edit.1);
     }
-    assert_eq!(
-        std::path::Path::new(LINK_TARGET).exists(),
-        followed,
-        "never followed"
-    );
     let status = node_git::git(&checkout, &["status", "--porcelain", "--ignored"]);
     assert_eq!(
         status, "M a.txt",
@@ -126,6 +143,9 @@ async fn the_salvage_note_omits_the_link_and_ambiguous_links_are_held() {
     let gitignore = work.join(".gitignore");
     std::fs::write(&gitignore, b"node_modules/\n").unwrap();
     std::fs::set_permissions(&gitignore, std::fs::Permissions::from_mode(0o644)).unwrap();
+    node_git::git(&work, &["init", "--quiet"]);
+    node_git::git(&work, &["add", "."]);
+    node_git::git(&work, &["commit", "--quiet", "-m", "base"]);
     let edit = ("kept.txt", &b"edited"[..]);
     let note = claim_archive(&h, async |_| Ok(stopped_work(edit)))
         .await
@@ -143,6 +163,14 @@ async fn the_salvage_note_omits_the_link_and_ambiguous_links_are_held() {
     let refused = claim_archive(&h, async |_| Ok(stopped_work(edit))).await;
     assert_eq!(refused.unwrap().err(), held);
     std::fs::remove_file(work.join("node_modules")).unwrap();
+    // A tracked path remains protected even if absent from the node's worktree.
+    std::fs::write(work.join("node_modules"), b"source\n").unwrap();
+    node_git::git(&work, &["add", "--force", "node_modules"]);
+    node_git::git(&work, &["commit", "--quiet", "-m", "tracked source"]);
+    node_git::git(&work, &["rm", "--quiet", "node_modules"]);
+    let refused = claim_archive(&h, async |_| Ok(stopped_work(edit))).await;
+    assert_eq!(refused.unwrap().err(), held);
+    assert_eq!(std::fs::read(work.join("kept.txt")).unwrap(), b"edited");
     std::fs::write(&gitignore, b"dist/\n").unwrap();
     let mut unignored = stopped_work(edit);
     unignored[0] = work_file(".gitignore", b"dist/\n");

@@ -259,6 +259,47 @@ A slot whose recovery is held (for example its sandbox is gone) stays held
 until the owner releases it; the other slots and the service keep running,
 even when every slot is held.
 
+### Stopped npm workspaces
+
+Stopped-work recovery can omit a disposable top-level `node_modules` symlink
+from copy-back. It never follows the target or changes the stopped original.
+The node checkout must have no entry at that path, neither Git HEAD nor the
+index may track it or its descendants, and the root `.gitignore` in HEAD,
+the node checkout and the returned tree must ignore it. A directory-only
+`node_modules/` rule counts as install intent even though Git would not ignore
+a symlink with that name.
+Git must be available on the node's PATH; missing or unreadable tracking
+evidence, duplicate entries, changed ignore intent or another unsafe path
+refuses recovery before copy-back writes. Credentials and sandbox ownership
+still pass the existing checks. Refusals retain the stopped workspace and
+show `copy_back_refused: attempt ATTEMPT: path PATH` in `service status`, with
+the path bounded to 160 printable bytes.
+
+After deploying this worker, restart the service using the upgrade procedure
+below. Its ordinary recovery scans the retained journal, including attempts
+already stopped or held before the upgrade; no new attempt or journal rewrite
+is needed to apply the dependency-link check. Held slots are also rechecked
+while the service runs. A retry keeps the original pending result submission
+when available and resumes the journaled result, so it cannot create a second
+result. Without a pending submission it records a failed handoff listing the
+copied source changes. `recover-checkout --original-checkpoint` intentionally
+excludes sandbox edits and does not verify recovery of those edits.
+
+For the dashboard benchmark, the operator should open the task's Work view
+(or use the supported `task.work` command under their own task-read scope)
+and locate attempt `35f4785a-9083-5c27-b919-d5bfc14d1d41`. Confirm that
+`stopped_result_recovery_pending` has resolved and inspect that attempt's
+original result and source retention evidence, rather than a later attempt's
+report. Use the report's pushed head / handoff `candidate_oid`, or its central
+`source_receipt_ids`, as described in **Is a handoff's work saved?** above.
+Inspect the retained commit's diff against its input checkpoint to verify the
+benchmark edits, and its tree to confirm `node_modules` is absent. Repeating
+the read should show the same result and source identity. A pending status,
+copy-back message alone, empty receipt list without a pushed head, or push
+conflict is not proof that the work reached the successor. If recovery still
+refuses, retain the original and escalate the exact attempt and bounded path
+shown by `service status`; do not infer the offending path for other slots.
+
 After a crash, `systemctl --user kill` or a reboot, the attempt's session host
 (its guardian) died too and cannot prove its own stop. The restarted service
 looks for an outside proof that every process of the lost host is dead:
