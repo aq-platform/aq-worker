@@ -106,13 +106,15 @@ project or node fence, no file permission and no template pin.
 
 ## Fallback when no eligible node exists
 
-- **Shared CI executor (auditable proof without a native DB slot).** The
-  aq-server pull-request checks run the database-backed tests against CI's
-  `postgres:17-bookworm` service with `DATABASE_URL` set to
-  `postgres://postgres:test@<host>:5432/postgres`, the shape the worker uses.
-  `e2f7ae48` can hand off without a local database. The required check run for
-  its pull-request head commit (run URL plus commit SHA) is then the auditable
-  record. This proves the tests, not the native service path.
+- **Database-backed CI verification.** AQ Server's protected merge queue runs
+  its database tests with PostgreSQL 17. A pull-request check can pass while
+  skipping the `cargo nextest run` step. For `e2f7ae48`, include the new
+  real-Git recovery cases in the submitted test suite. Record the merge-group
+  commit SHA, the included PR head, the run URL, and the executed test names
+  and counts from the shard log. Verify the PostgreSQL service started and
+  each required test actually ran. An isolated verifier can provide the same
+  evidence on the exact tree when the queue is unavailable. A separate native
+  task run demonstrates worker-side PostgreSQL provisioning.
 - **Isolated reproduction of the fixed scripts.**
   [`probe.sh`](../implementation/task-postgres-e604f216-evidence/probe.sh)
   runs the real gate and the real setup in any sandbox. It uses signature-checked
