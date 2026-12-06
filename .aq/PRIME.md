@@ -4,6 +4,12 @@
 
 > **Build health (owner, 2026-11-05):** follow the "Build health" section of `AGENTS.md`. Build in this worktree's own target directory with incremental builds (do not export `CARGO_INCREMENTAL=0`), run `cargo test`/`cargo nextest` without a time limit (let a long first build finish), put new integration tests in an existing test binary instead of a new `tests/*.rs` file, and keep `python3 scripts/build-budget.py` passing.
 
+For the full build-budget comparison in a sandbox without local Git history,
+run `python3 scripts/build-budget.py --base-dir /aq/main` against the runner's
+verified read-only main checkout. Record its supplied revision, the printed
+baseline path, and the exit code. A missing baseline fails; `--ceilings-only`
+is an explicitly limited check and does not verify the main-branch ratchet.
+
 ## Role
 
 {{role}}

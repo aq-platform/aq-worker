@@ -51,6 +51,36 @@ can associate those packages with the outer checkout's workspace and fail
 metadata discovery before formatting. An explicit `--manifest-path` alone does
 not prevent that extra traversal when combined with `--all`.
 
+Check build budgets with `python3 scripts/build-budget.py --base origin/main`
+after `git fetch origin main` (the default command selects the same base). CI
+uses this full comparison: integration test binaries and ratcheted library lines
+may not grow relative to the base, even below the static ceilings. An explicitly
+raised ceiling in `build-budget.toml` retains the reviewed-increase behavior
+described in [AGENTS.md](AGENTS.md).
+
+In an AQ sandbox without local `origin/main` or `.git`, use the verified,
+read-only main checkout supplied by the runner:
+
+```sh
+python3 scripts/build-budget.py --base-dir /aq/main
+```
+
+Both entry points use the same measurement and ratchet calculation. The Git
+mode prints the requested ref and resolved commit; the checkout mode prints its
+absolute path and measures it directly without creating or modifying files there.
+Record the command, exit code, and printed baseline; for a supplied checkout,
+also record the main revision from the runner's assignment. A directory is an
+explicit trust input: use the runner's verified base, not a copy of the edited
+source. The script does not authenticate a Git-free directory's revision.
+
+A missing or unreadable base fails the full check. Fetch the ref or supply the
+verified checkout; do not interpret a ceiling check as full ratchet evidence.
+`python3 scripts/build-budget.py --ceilings-only` deliberately checks only the
+static ceilings and unbuilt test files, with its limited scope labeled in the
+output. Baseline options and `--ceilings-only` are mutually exclusive.
+Run the small deterministic regression fixtures with
+`python3 -B -m unittest discover -s scripts/tests -p test_build_budget.py -v`.
+
 To check formatting of vendored dependencies as well, extract a committed tree
 outside any other Cargo workspace and run the broader check there:
 
