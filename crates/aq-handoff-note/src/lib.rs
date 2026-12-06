@@ -177,7 +177,13 @@ impl TranscriptWalk {
     }
 }
 
-/// The claim text for a stopped attempt whose work was saved (at most 500
+/// What a stop's claim says of the copied-back work. The claim is written before
+/// the node retains anything: the work is saved only when the result report names a
+/// confirmed source receipt or pushed commit (a push conflict or an unconfirmed
+/// upload is neither).
+pub const UNPROVEN_SAVE: &str = "its work so far was copied back; it is saved only if this result names a source receipt or pushed commit.";
+
+/// The claim text for a stopped attempt whose work was copied back (at most 500
 /// characters): a handoff, or a stop at the node's transcript limit.
 pub fn handoff_note(
     reason: impl Into<Stop>,
@@ -205,8 +211,10 @@ pub fn handoff_note(
             shown
         }
     };
+    // Written before the node commits, pushes or uploads anything, so it never says
+    // the work is saved: only the report's source receipt or pushed commit proves that.
     let mut note = format!(
-        "{head}: the agent was stopped before it finished; its work so far is saved. Changed: {paths}."
+        "{head}: the agent was stopped before it finished; {UNPROVEN_SAVE} Changed: {paths}."
     );
     if let Some(text) = last_assistant_text(stream).filter(|t| !holds_secret(t.as_bytes(), token)) {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -323,7 +331,10 @@ mod tests {
             &assistant("Working on the parser"),
             b"tok",
         );
-        assert!(note.starts_with("Handoff (service stop): the agent was stopped before it finished; its work so far is saved. Changed: src/f0.rs"));
+        assert!(note.starts_with(&format!(
+            "Handoff (service stop): the agent was stopped before it finished; {UNPROVEN_SAVE} Changed: src/f0.rs"
+        )));
+        assert!(!note.contains("is saved."), "never claims an unproven save");
         assert!(note.contains("src/f19.rs") && !note.contains("src/f20.rs"));
         assert!(note.contains("(+5 more)"));
         assert!(note.contains("Last agent message: Working on the parser."));
@@ -363,7 +374,7 @@ mod tests {
         assert_eq!(bound.exceeded(inside.path()), Some(Stop::TranscriptFiles));
         let note = handoff_note(Stop::TranscriptFiles, &["a.rs".to_owned()], &[], &[]);
         assert!(note.starts_with("Stopped (transcript_limit_exceeded: files): the agent"));
-        assert!(note.contains("its work so far is saved. Changed: a.rs."));
+        assert!(note.contains(&format!("{UNPROVEN_SAVE} Changed: a.rs.")));
     }
     #[test]
     fn handoff_note_never_carries_a_secret() {
