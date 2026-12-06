@@ -42,7 +42,8 @@ jobs:
           toolchain: 1.96.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: python3 scripts/build-budget.py
+      - run: python3 -B -m unittest discover -s scripts/tests -p test_build_budget.py -v
+      - run: python3 scripts/build-budget.py --base origin/main
       - run: cmp protocol/execution-v2.schema.json crates/aq-worker-protocol/fixtures/execution-v2.schema.json
       - run: cmp protocol/conformance-v2.json crates/aq-worker-protocol/fixtures/conformance-v2.json
       - run: python3 scripts/package-admission.py --check
