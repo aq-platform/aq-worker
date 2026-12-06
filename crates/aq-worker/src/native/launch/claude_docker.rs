@@ -254,12 +254,12 @@ impl ClaudeDockerHostProfile {
 }
 /// `aq environment try` (aq-server spec 0017 §6.2): the running sandbox's
 /// `/aq/work`, read as the copy-back reads it, refused on a credential shape,
-/// then committed and pushed to the attempt's try ref (aq-node-git).
+/// then committed and pushed to the attempt's try ref, or recorded (aq-node-git).
 #[cfg(feature = "project_environments")]
 fn try_checkpoint(
     profile: &ClaudeDockerHostProfile,
-    node: Arc<aq_node_git::Node>,
-    (node_id, attempt): (uuid::Uuid, uuid::Uuid),
+    source: SnapshotSource,
+    owner: Ownership,
     workspace: PathBuf,
     author: Option<aq_worker_protocol::git_author::GitAuthor>,
 ) -> aq_agent_channel::Checkpoint {
@@ -267,18 +267,22 @@ fn try_checkpoint(
     use aq_agent_channel::CheckpointError::{PushFailed, Refused};
     let (docker, max) = (
         profile.config.docker_local.clone(),
-        profile.config.max_workspace_bytes,
+        source.limit(profile.config.max_workspace_bytes),
     );
-    Arc::new(move |guard| {
-        let (docker, node, workspace) = (docker.clone(), node.clone(), workspace.clone());
+    Arc::new(move |guard, record: Option<String>| {
+        let (docker, source, owner, workspace) = (
+            docker.clone(),
+            source.clone(),
+            owner.clone(),
+            workspace.clone(),
+        );
         let author = author.clone();
         Box::pin(async move {
             let read = async {
                 let mut backend = dl::DockerLocalBackend::connect_unix(docker).await?;
-                let owned = backend.list_owned(node_id).await?.into_iter();
-                let mut running = owned.filter(|e| {
-                    e.sandbox.owner.attempt_id == attempt && e.state == SandboxState::Running
-                });
+                let owned = backend.list_owned(owner.node_id).await?.into_iter();
+                let mut running =
+                    owned.filter(|e| e.sandbox.owner == owner && e.state == SandboxState::Running);
                 let (Some(sandbox), None) = (running.next(), running.next()) else {
                     anyhow::bail!("no single running sandbox for the attempt");
                 };
@@ -303,22 +307,40 @@ fn try_checkpoint(
                 anyhow::Ok(dl::tar::read_tree(&archive, max)?)
             };
             let failed = |error: anyhow::Error| {
-                tracing::warn!(attempt_id = %attempt, error = %format!("{error:#}"), "try checkpoint failed");
+                tracing::warn!(attempt_id = %owner.attempt_id, error = %format!("{error:#}"), "workspace snapshot failed");
                 PushFailed
             };
             let entries = read.await.map_err(failed)?;
             if aq_sandbox_archive::workspace::credential_shaped(&entries) {
                 return Err(Refused);
             }
-            let fill =
-                move |tree: &Path| crate::sandbox_driver::sync_tree(tree, &entries).map(drop);
-            let message = format!("AQ attempt {attempt}");
-            node.checkpoint(workspace, message, author, fill, guard)
-                .await
-                .map_err(failed)
+            match source {
+                SnapshotSource::Worktree(node) => {
+                    let fill = move |tree: &Path| {
+                        crate::sandbox_driver::sync_tree(tree, &entries).map(drop)
+                    };
+                    node.checkpoint(workspace, record, author, fill, guard)
+                        .await
+                        .map_err(failed)
+                }
+                SnapshotSource::Managed(managed) => managed
+                    .record(entries, record.ok_or(Refused)?, author, guard)
+                    .await
+                    .map_err(|error| {
+                        if error.is::<managed::Refused>() {
+                            Refused
+                        } else {
+                            failed(error)
+                        }
+                    }),
+            }
         })
     })
 }
+#[cfg(feature = "project_environments")]
+mod managed;
+#[cfg(feature = "project_environments")]
+use managed::SnapshotSource;
 pub(super) struct Adapter {
     command: LocalCommand,
     executable: ArtifactRef,

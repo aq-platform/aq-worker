@@ -13,6 +13,9 @@ use aq_worker_protocol::{AttemptRef, NodeIdentity, SourceRole, TransferManifest,
 use export::verify_export;
 use sha2::{Digest as _, Sha256};
 use std::io::Read;
+#[cfg(test)]
+#[path = "../../../tests/source/managed_recording.rs"]
+mod managed_recording;
 impl InputPipeline {
     /// Only an actual stopped owner can checkpoint/export. Fresh current grant
     /// is intentionally unnecessary for preserving already-produced source.
@@ -263,16 +266,37 @@ async fn checkpoint_observation<O: StoppedOwner>(
     tokio::task::spawn_blocking(move || -> Result<_> {
         roots.verify()?;
         let bytes = crate::source::workspace_bytes(&workspace.path)?;
-        let value = git.query(
-            &binding,
-            "workspace.inspect",
-            serde_json::json!({"workspace_id":workspace.workspace_id}),
-        )?;
-        let head = inspect_checkpoint_workspace(&value, &original, &scope)?;
+        ensure!(
+            bytes <= scope.workspace_limit_bytes,
+            "stopped workspace exceeds original reservation"
+        );
+        let head = stopped_checkpoint_head(&git, &binding, &workspace, &original)?;
         roots.verify()?;
         Ok((head, bytes))
     })
     .await?
+}
+
+fn stopped_checkpoint_head(
+    git: &GitClient,
+    binding: &aq_worker_protocol::SourceBinding,
+    workspace: &crate::source::Workspace,
+    original: &serde_json::Value,
+) -> Result<aq_worker_protocol::ObjectId> {
+    let mut head = git.checkpoint_head(binding, workspace, original)?;
+    if let Some(executable) = aq_node_git::managed::available(&workspace.path) {
+        head.hex = aq_node_git::managed::ManagedGit::new(executable).adopt(
+            &workspace.path,
+            &binding.base.hex,
+            &head.hex,
+        )?;
+    } else {
+        ensure!(
+            !workspace.path.join(".git/refs/aq/recorded").try_exists()?,
+            "Git required to attach the recorded history"
+        );
+    }
+    Ok(head)
 }
 fn freeze_operation(
     h: &mut ResultHistory,
@@ -429,41 +453,22 @@ fn start_upload(h: &mut ResultHistory) -> Result<()> {
     });
     Ok(())
 }
-/// aq-git's active inspection is an envelope containing the complete workspace
-/// record. Compare it with the original allocation, then use the current HEAD;
-/// dirty contents are precisely what this stopped checkpoint must preserve.
-fn inspect_checkpoint_workspace(
-    value: &serde_json::Value,
-    original: &serde_json::Value,
-    scope: &ScopeRecord,
-) -> Result<aq_worker_protocol::ObjectId> {
-    ensure!(
-        original.is_object()
-            && value.get("workspace") == Some(original)
-            && original["workspace_id"] == scope.workspace.workspace_id.to_string()
-            && original["generation"] == scope.workspace.generation
-            && original["path"] == serde_json::to_value(&scope.workspace.path)?
-            && same_workspace_source(original, &scope.source)
-            && original["lifecycle"] == "active",
-        "result workspace changed before checkpoint"
-    );
-    let head: aq_worker_protocol::ObjectId = serde_json::from_value(value["head"].clone())?;
-    head.validate()?;
-    Ok(head)
-}
-
-fn same_workspace_source(
-    original: &serde_json::Value,
-    source: &aq_worker_protocol::SourceBinding,
-) -> bool {
-    original["repository_id"] == source.repository_id.to_string()
-        && original["binding_generation"] == source.binding_generation
-        && original["base"] == source.base.hex
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    fn inspect_checkpoint_workspace(
+        value: &serde_json::Value,
+        original: &serde_json::Value,
+        scope: &ScopeRecord,
+    ) -> Result<aq_worker_protocol::ObjectId> {
+        crate::source::inspect_checkpoint_workspace(
+            value,
+            original,
+            &scope.source,
+            &scope.workspace,
+        )
+    }
     // Exact active envelope emitted by aq-git WorkspaceManager::workspace.inspect,
     // including its full allocation record (not the worker's three-field view).
     fn inspection() -> (ResultHistory, serde_json::Value, serde_json::Value) {

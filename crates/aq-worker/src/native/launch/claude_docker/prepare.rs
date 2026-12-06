@@ -11,6 +11,7 @@ struct Launch<'a> {
     offer: &'a NativeOffer,
     intent: &'a NativeLaunchIntent,
     profile: &'a ClaudeDockerHostProfile,
+    allocation: Option<serde_json::Value>,
 }
 struct DriverFiles {
     guard: TokenGuard,
@@ -36,7 +37,7 @@ pub(in super::super) fn bootstrap(
     profile: &Arc<ClaudeDockerHostProfile>,
 ) -> Result<()> {
     let scope = entry.scope.as_ref().context("native launch scope absent")?;
-    let (offer, git_author) = profile.record_intent(owner, entry, scope)?;
+    let (offer, git_author, allocation) = profile.record_intent(owner, entry, scope)?;
     profile.verify_installation()?;
     let h = lock(&entry.history)?
         .clone()
@@ -48,6 +49,7 @@ pub(in super::super) fn bootstrap(
         offer: &offer,
         intent: i,
         profile,
+        allocation,
     };
     let files = launch.prepare_driver(git_author)?;
     launch.release(owner, files)
@@ -58,7 +60,7 @@ impl ClaudeDockerHostProfile {
         owner: &Mutex<Owned>,
         entry: &Entry,
         scope: &LaunchExecutionScope,
-    ) -> Result<(NativeOffer, Option<GitAuthor>)> {
+    ) -> Result<(NativeOffer, Option<GitAuthor>, Option<serde_json::Value>)> {
         let mut owner = lock(owner)?;
         entry.current(&owner)?;
         let state = owner.journal.state();
@@ -67,6 +69,10 @@ impl ClaudeDockerHostProfile {
             a.reservation.offer.clone(),
             a.reservation.git_author.clone(),
         );
+        let allocation = a
+            .source
+            .as_ref()
+            .and_then(|source| source.operations.get("create")?.result.clone());
         let c = &self.config;
         let [executable, helper, tmux] =
             [&self.driver, &c.helper, &c.tmux].map(|p| p.artifact.clone());
@@ -81,17 +87,17 @@ impl ClaudeDockerHostProfile {
         owner.journal.begin_native_launch(entry.id, intent)?;
         entry.snapshot(&owner.journal)?;
         entry.current(&owner)?;
-        Ok((offer, git_author))
+        Ok((offer, git_author, allocation))
     }
 }
 impl Launch<'_> {
     fn prepare_driver(&self, git_author: Option<GitAuthor>) -> Result<DriverFiles> {
         let Self {
-            entry: _,
             scope,
             offer,
             intent: i,
             profile,
+            ..
         } = *self;
         let m = &offer.offered.offer.manifest;
         let launch = match select_harness(m.harness.harness.as_str(), profile.codex.is_some())? {
@@ -110,7 +116,7 @@ impl Launch<'_> {
             .checked_add(hard.saturating_sub(now) / 1_000_000)
             .context("sandbox deadline overflow")?;
         let (docker_local, template, agent_channel) =
-            self.open_channel(deadline_ms, node_id, &git_author)?;
+            self.open_channel(deadline_ms, (node_id, boot_id), &git_author, &launch)?;
         self.write_driver(
             launch,
             git_author,
@@ -222,8 +228,9 @@ impl Launch<'_> {
     fn open_channel(
         &self,
         deadline_ms: u64,
-        node_id: Uuid,
+        (node_id, boot_id): (Uuid, Uuid),
         git_author: &Option<GitAuthor>,
+        launch: &HarnessLaunch,
     ) -> Result<(DockerLocalConfig, TemplateDigest, bool)> {
         let Self {
             entry,
@@ -231,6 +238,7 @@ impl Launch<'_> {
             intent: i,
             scope,
             offer,
+            ref allocation,
         } = *self;
         let mut docker_local = profile.config.docker_local.clone();
         docker_local.workspace_bind_paths = docker_local.project_bind_paths();
@@ -242,11 +250,26 @@ impl Launch<'_> {
         if agent_channel {
             let channel = profile.open_channel(&i.binding.session, deadline_ms)?;
             #[cfg(feature = "project_environments")]
-            if let Some(node) = scope.inputs.workspace().git().node.clone() {
-                let owner = (node_id, i.binding.attempt_id);
-                let workspace = scope.inputs.workspace().workspace().path.clone();
-                let author = git_author.clone();
-                channel.set_checkpoint(try_checkpoint(profile, node, owner, workspace, author));
+            if let Some((source, record_only)) =
+                SnapshotSource::select(scope.inputs.workspace(), allocation.clone(), entry, launch)?
+            {
+                let owner = Ownership {
+                    node_id,
+                    boot_id,
+                    attempt_id: i.binding.attempt_id,
+                };
+                let checkpoint = try_checkpoint(
+                    profile,
+                    source,
+                    owner,
+                    scope.inputs.workspace().workspace().path.clone(),
+                    git_author.clone(),
+                );
+                if record_only {
+                    channel.set_recorder(checkpoint);
+                } else {
+                    channel.set_checkpoint(checkpoint);
+                }
             }
             let mut physical = lock(&entry.physical)?;
             if entry.stop.load(Ordering::SeqCst) {

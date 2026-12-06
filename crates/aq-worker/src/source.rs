@@ -1,6 +1,5 @@
 //! Trusted local aq-git socket adapter. Never accepts operations or paths from an agent.
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "synthetic-runtime")]
 use aq_worker_protocol::ObjectId;
 pub use aq_worker_protocol::retained_git::{
     Checkpoint, GitAction, GitManifest, PendingGitOperation, RetainedRef, Workspace,
@@ -281,6 +280,20 @@ impl GitClient {
         );
         Ok(())
     }
+    pub(crate) fn checkpoint_head(
+        &self,
+        binding: &SourceBinding,
+        workspace: &Workspace,
+        allocation: &Value,
+    ) -> Result<ObjectId> {
+        self.validate_workspace(workspace)?;
+        let inspection = self.query(
+            binding,
+            "workspace.inspect",
+            json!({"workspace_id": workspace.workspace_id}),
+        )?;
+        inspect_checkpoint_workspace(&inspection, allocation, binding, workspace)
+    }
     pub fn base_available(&self, b: &SourceBinding) -> Result<()> {
         self.validate_binding(b)?;
         self.query(b, "inspect", json!({"oid":b.base})).map(drop)
@@ -311,6 +324,29 @@ impl GitClient {
         );
         Ok(())
     }
+}
+
+pub(crate) fn inspect_checkpoint_workspace(
+    inspection: &Value,
+    allocation: &Value,
+    binding: &SourceBinding,
+    workspace: &Workspace,
+) -> Result<ObjectId> {
+    ensure!(
+        allocation.is_object()
+            && inspection.get("workspace") == Some(allocation)
+            && allocation["workspace_id"] == workspace.workspace_id.to_string()
+            && allocation["generation"] == workspace.generation
+            && allocation["path"] == serde_json::to_value(&workspace.path)?
+            && allocation["repository_id"] == binding.repository_id.to_string()
+            && allocation["binding_generation"] == binding.binding_generation
+            && allocation["base"] == binding.base.hex
+            && allocation["lifecycle"] == "active",
+        "result workspace changed before checkpoint"
+    );
+    let head: ObjectId = serde_json::from_value(inspection["head"].clone())?;
+    head.validate()?;
+    Ok(head)
 }
 
 #[cfg(feature = "synthetic-runtime")]
