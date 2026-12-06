@@ -39,3 +39,38 @@ pub fn startup_failure(code: i32) -> Option<&'static str> {
 
 /// Only the DockerLocal backend invokes this fixed setup, as an unprivileged user.
 pub const BOOTSTRAP: &str = include_str!("task-postgres.sh");
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// A sandbox whose daemon maps no UID for the database account (single-UID)
+    /// is refused at once with 95, and the harness never runs.
+    #[test]
+    fn gate_refuses_at_once_without_a_mapped_database_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = dir.path().join("id");
+        std::fs::write(&id, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let marker = dir.path().join("harness-ran");
+        let harness = format!("touch '{}'", marker.display());
+        let argv = super::command(&harness);
+        let started = Instant::now();
+        let out = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(95));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("postgres_capability_missing"));
+        assert!(!marker.exists());
+        assert_eq!(
+            super::startup_failure(95),
+            Some("Required PostgreSQL tools or the unprivileged database account are unavailable.")
+        );
+    }
+}
