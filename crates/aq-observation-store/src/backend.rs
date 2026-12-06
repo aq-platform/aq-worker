@@ -316,7 +316,7 @@ pub fn private_root(root: &Path, create: bool) -> Result<(File, File)> {
         );
     }
     if !create {
-        verify_format(&directory)?;
+        verify_format(&directory, None)?;
     }
     let fd = unsafe {
         libc::openat(
@@ -339,8 +339,11 @@ pub fn private_root(root: &Path, create: bool) -> Result<(File, File)> {
 
 // This immutable marker is checked before the engine is opened, so refusing an
 // old/unknown application format cannot repair/rewrite its redb header first.
-fn format_bytes() -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({"format":super::budget::FORMAT,"control_catalog":super::budget::catalog_digest()})).unwrap()
+fn format_bytes(catalog: &super::Digest) -> Vec<u8> {
+    serde_json::to_vec(
+        &serde_json::json!({"format":super::budget::FORMAT,"control_catalog":catalog}),
+    )
+    .unwrap()
 }
 pub(super) fn write_format(directory: &File) -> Result<()> {
     use std::io::Write;
@@ -354,12 +357,12 @@ pub(super) fn write_format(directory: &File) -> Result<()> {
     };
     ensure!(fd >= 0, "exclusive format marker create failed");
     let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(&format_bytes())?;
+    file.write_all(&format_bytes(&super::budget::catalog_digest()))?;
     file.sync_all()?;
     directory.sync_all()?;
     Ok(())
 }
-fn verify_format(directory: &File) -> Result<()> {
+pub(super) fn verify_format(directory: &File, expected: Option<&super::Digest>) -> Result<()> {
     use std::io::Read;
     let fd = unsafe {
         libc::openat(
@@ -381,7 +384,12 @@ fn verify_format(directory: &File) -> Result<()> {
     let mut bytes = vec![];
     file.take(257).read_to_end(&mut bytes)?;
     ensure!(
-        bytes == format_bytes(),
+        if let Some(catalog) = expected {
+            super::budget::supported_catalog(catalog) && bytes == format_bytes(catalog)
+        } else {
+            bytes == format_bytes(&super::budget::catalog_digest())
+                || bytes == format_bytes(&super::budget::retained_catalog())
+        },
         "unknown store format/control catalog; preserve without engine open"
     );
     Ok(())
