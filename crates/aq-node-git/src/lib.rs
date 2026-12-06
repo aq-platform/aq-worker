@@ -15,6 +15,7 @@
 //! that survive a stopped fetch, and stopped only when nothing arrives.
 //! [`NodeGit`] blocks (it runs git); [`Node`] is its async face.
 pub mod seed;
+pub mod service;
 pub mod transport;
 pub mod workspaces;
 
