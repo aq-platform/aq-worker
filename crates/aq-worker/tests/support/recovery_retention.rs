@@ -207,7 +207,10 @@ async fn recovery_refusals_preserve_durable_retention_and_pending_result_identit
             },
         ];
         let refused = stopped.claim(history, async |_| Ok(entries)).await.unwrap();
-        assert_eq!(refused.err(), Some("copy_back_refused"));
+        assert_eq!(
+            refused.err(),
+            Some(("copy_back_refused", Some(bad.to_owned())))
+        );
         drop(reopened);
         assert_unchanged();
         assert_eq!(fs::read(layout.slot_held(1)).unwrap(), hold_bytes);
