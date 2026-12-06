@@ -1,8 +1,8 @@
 # Owned aq-git socket startup readiness — 2026-12-06
 
-Assignment `aeb95925-063c-5a5c-9b89-299c60116c28`, content revision 5.
+Assignment `aeb95925-063c-5a5c-9b89-299c60116c28`, content revision 7.
 This verification supersedes the previous attempt's evidence. The runner reports
-retained task revision `c272df7b18f8c26ec939db946fda4ffd6e012d83` with main
+retained task revision `989e17ed02694b1f5882ac528b95de1737223ee8` with main
 `a7356d0529bab0a6763850d287bb9e8a3ef9482b` integrated at startup. This sandbox
 has no `.git`; those revision identities are runner-provided. `/aq/main` is the
 runner's read-only copy of that main revision.
@@ -23,20 +23,24 @@ second retry proves that the invalid socket was sampled without any connection;
 only the trusted endpoint receives a capabilities request. Other fixtures test a
 permanently invalid socket against the actual five-second deadline, child exit
 synchronized with a poll, non-socket files, symlinks and non-private roots.
-The foreign-owner branch cannot run here: UID 0 lacks chown privilege (EPERM).
-The unchanged ownership validator remains in place.
+The foreign-owner branch cannot run here: `/proc/self/uid_map` contains only
+`0 1000 1`, so UID 1 is unmapped and chown returns EINVAL. The first startup run
+failed (4 passed, 1 failed) because the fixture accepted only EPERM as an
+unavailable ownership probe. This attempt also recognizes EINVAL for that probe;
+all other chown errors still fail the test. The production ownership validator
+is unchanged. The foreign-owner case remains explicitly unverified here.
 
 A checksum-pinned Python child fixture exercises the supervisor's ordinary
 arguments, inherited umask, capabilities handshake and drop/reap behavior. This
-attempt corrects that fixture to listen before chmod, matching the listening
-socket returned by Rust's `UnixListener::bind`; a trusted fixture path therefore
-cannot appear before its listener is ready. No additional production code was
-changed in this attempt.
+fixture listens before chmod, matching the listening socket returned by Rust's
+`UnixListener::bind`; a trusted fixture path therefore cannot appear before its
+listener is ready. This attempt retains the production fix, adjusts only the
+ownership fixture's handling of unmapped UIDs, and refreshes verification evidence.
 
 Source identities (`sha256sum crates/aq-worker/src/source.rs crates/aq-worker/tests/source/service_startup.rs`):
 
 - `source.rs`: `24cb0d327b268b1bcca1ddbeef9233bde924b19e0ff96d4ef1cd624cb76e0b29`
-- Startup fixtures: `66b71a686ab2fb3006a1e6c44942ed10c1169a353c34f5c290761fc4e0639de1`
+- Startup fixtures: `da4698a60b70df123a2bee9f9b2331e63f4940f08bcb93b3867c1515caf772bf`
 
 ## Executable pins and focused verification
 
@@ -54,9 +58,11 @@ worker service umask 0022, without changing any service configuration.
 
 ```sh
 cargo test -p aq-worker --locked --all-features --lib source::service_startup -- --nocapture
-# PASS: 5 passed, 0 failed; 5.01 s. Foreign-owner branch unavailable (EPERM).
+# Initial run: FAIL (exit 101), 4 passed, 1 failed: unmapped UID chown returned EINVAL.
+# Rerun after fixture correction: PASS, 5 passed, 0 failed; 5.01 s.
+# Foreign-owner branch unavailable (EINVAL).
 cargo test -p aq-worker --locked --all-features --test source
-# PASS: 15 passed, 0 failed, 4 ignored; 2.30 s.
+# PASS: 15 passed, 0 failed, 4 ignored; 1.68 s.
 # Also freshly builds /tmp/aq-target/debug/aq-worker from this supplied tree.
 ```
 
@@ -77,7 +83,7 @@ sha256sum "$AQ_GIT_TEST_BINARY" "$AQ_WORKER_TEST_BINARY"
 # aq-git:    3feca63cffa5065566f2c604fd00d4ad92e1bc367c62ec69bedd42c2b37f35d2
 # aq-worker: 12bd59ded2523935d8380b952f6a2aae238b06e1b492ae0cfee842057814c7a9
 cargo test -p aq-worker --locked --all-features --lib recovery_refusals_preserve_durable_retention_and_pending_result_identity -- --ignored --nocapture
-# PASS: explicitly ran the ignored test; 1 passed, 0 failed; 18.30 s.
+# PASS: explicitly ran the ignored test; 1 passed, 0 failed; 9.15 s.
 ```
 
 The recovery test starts both disposable Git services under ordinary inherited
@@ -87,7 +93,7 @@ recovery refusals. It uses the freshly built worker, not the installed executabl
 ## Budget check and limitations
 
 ```sh
-python3 scripts/build-budget.py
+python3 scripts/build-budget.py --base origin/main
 # PASS: 105 integration binaries; aq-worker lib 67,970 <= ceiling 70,125.
 # Without Git metadata, this command checks ceilings only.
 ```
@@ -148,4 +154,5 @@ Reviewed the production source diff against `/aq/main` and both added files in
 full (`diff -u` against main or `/dev/null`). `diff -qr /aq/main .` reports only
 `source.rs`, the startup fixture module and this evidence file; exit 1 denotes
 those expected differences. The production source is unchanged from the retained
-task implementation. This attempt changes only the fixture ordering and evidence.
+task implementation. This attempt changes only ownership fixture portability and
+this evidence file. No source was removed or moved to satisfy the budget.

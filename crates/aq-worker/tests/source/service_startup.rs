@@ -166,7 +166,11 @@ fn untrusted_types_symlinks_owners_and_roots_never_connect() {
                 } else if unsafe { libc::geteuid() } == 0 {
                     use std::os::unix::fs::chown;
                     if let Err(error) = chown(&socket, Some(1), None) {
-                        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                        // UID 1 can be unmapped even when this namespace's euid is 0.
+                        assert!(matches!(
+                            error.raw_os_error(),
+                            Some(libc::EPERM) | Some(libc::EINVAL)
+                        ));
                         eprintln!("foreign-owner fixture unavailable: {error}");
                         std::fs::rename(&socket, &real_socket).unwrap();
                         continue;
