@@ -15,7 +15,12 @@ use crate::{
     workspace::{CopyBackRefused, RefusedPath, check_tree},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{io::Read, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 /// Install trees an ordinary package-manager layout puts at the checkout root.
 const INSTALL_TREES: [&str; 1] = ["node_modules"];
@@ -26,8 +31,7 @@ const IGNORE_FILE_BOUND: u64 = 1 << 20;
 ///
 /// A top-level `node_modules` symlink is dropped when all of these hold:
 /// - the source checkout (`checkout`, the node's clean checkout of the attempt's base, which
-///   the sandbox never writes) has nothing at that path, so it is not tracked: dropping it
-///   neither deletes nor replaces a tracked path;
+///   the sandbox never writes), its index and its HEAD tree have nothing at that path;
 /// - nothing in the archive sits below it;
 /// - both the checkout's root `.gitignore` and the returned one ignore that name. A
 ///   directory-only rule (`node_modules/`) counts as the project's intent, although Git would
@@ -35,16 +39,21 @@ const IGNORE_FILE_BOUND: u64 = 1 << 20;
 ///
 /// Otherwise the copy-back is refused ([`CopyBackRefused`], with the path). Every other entry,
 /// including a `node_modules` directory, is returned unchanged.
-pub fn omit_install_links(
+fn omit_install_links(
+    git: &Path,
     checkout: &Path,
     entries: Vec<TreeEntry>,
 ) -> Result<(Vec<TreeEntry>, Vec<String>)> {
     let links: Vec<String> = (entries.iter())
-        .filter(|e| matches!(e, TreeEntry::Symlink { .. }) && INSTALL_TREES.contains(&e.path()))
+        .filter(|e| {
+            INSTALL_TREES.contains(&e.path())
+                && matches!(e, TreeEntry::Symlink { .. })
+                && crate::workspace::checked_entry(e).is_err()
+        })
         .map(|e| e.path().to_owned())
         .collect();
     for link in &links {
-        disposable(checkout, &entries, link)
+        disposable(git, checkout, &entries, link)
             .with_context(|| RefusedPath::new(link))
             .context(CopyBackRefused)?;
     }
@@ -56,8 +65,13 @@ pub fn omit_install_links(
 
 /// [`omit_install_links`], then the copy-back's path checks on what is left: the tree a
 /// salvage writes back, or an error carrying [`CopyBackRefused`] and the refused path.
-pub fn salvage_tree(checkout: &Path, entries: Vec<TreeEntry>) -> Result<Vec<TreeEntry>> {
-    let (entries, omitted) = omit_install_links(checkout, entries)?;
+pub fn salvage_tree(
+    checkout: &Path,
+    entries: Vec<TreeEntry>,
+    node: Option<&aq_node_git::Config>,
+) -> Result<Vec<TreeEntry>> {
+    let git = node.map_or(Path::new("/usr/bin/git"), |node| node.git.as_path());
+    let (entries, omitted) = omit_install_links(git, checkout, entries)?;
     check_tree(&entries)?;
     if !omitted.is_empty() {
         tracing::warn!(
@@ -68,7 +82,12 @@ pub fn salvage_tree(checkout: &Path, entries: Vec<TreeEntry>) -> Result<Vec<Tree
     Ok(entries)
 }
 
-fn disposable(checkout: &Path, entries: &[TreeEntry], link: &str) -> Result<()> {
+fn disposable(git: &Path, checkout: &Path, entries: &[TreeEntry], link: &str) -> Result<()> {
+    ensure!(
+        entries.iter().filter(|entry| entry.path() == link).count() == 1,
+        "conflicting entries for {link}"
+    );
+    verify_untracked(git, checkout, link)?;
     match std::fs::symlink_metadata(checkout.join(link)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Ok(_) => bail!("the source checkout holds {link}: it may be tracked"),
@@ -83,13 +102,54 @@ fn disposable(checkout: &Path, entries: &[TreeEntry], link: &str) -> Result<()> 
         source_ignore(checkout)?.is_some_and(|rules| ignores(&rules, link)),
         "the source checkout's .gitignore does not ignore {link}"
     );
-    let returned = entries.iter().find_map(|e| match e {
-        TreeEntry::File { path, data, .. } if path == ".gitignore" => Some(data),
-        _ => None,
-    });
+    let mut ignores_files = entries.iter().filter(|entry| entry.path() == ".gitignore");
+    let Some(TreeEntry::File { data, .. }) = ignores_files.next() else {
+        bail!("the returned tree has no regular .gitignore");
+    };
     ensure!(
-        returned.is_some_and(|rules| ignores(rules, link)),
-        "the returned .gitignore does not ignore {link}"
+        ignores_files.next().is_none()
+            && data.len() as u64 <= IGNORE_FILE_BOUND
+            && ignores(data, link),
+        "the returned .gitignore does not establish {link} is disposable"
+    );
+    Ok(())
+}
+
+/// Recoveries may revisit a checkout after a partial copy. An absent file alone
+/// cannot identify an untracked path. Check both the index and the committed tree.
+fn verify_untracked(git: &Path, checkout: &Path, link: &str) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(checkout.join(".git"))?;
+    ensure!(
+        metadata.is_dir() || metadata.is_file(),
+        "expected the node's Git worktree"
+    );
+    let command = || {
+        let mut cmd = Command::new(git);
+        cmd.env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
+            .current_dir(checkout)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    };
+    let in_index = command()
+        .args(["ls-files", "--cached", "--error-unmatch", "--", link])
+        .stdout(Stdio::null())
+        .status()?;
+    ensure!(
+        in_index.code() == Some(1),
+        "cannot establish that {link} is absent from the index"
+    );
+    let head = command()
+        .args(["ls-tree", "-z", "--name-only", "HEAD", "--", link])
+        .output()?;
+    ensure!(
+        head.status.success() && head.stdout.is_empty(),
+        "cannot establish that {link} is absent from HEAD"
     );
     Ok(())
 }
@@ -153,13 +213,22 @@ fn matches(pattern: &str, name: &str) -> Option<bool> {
 
 /// `*` and `?` matching within one path component.
 fn glob(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern.split_first(), name.split_first()) {
-        (None, _) => name.is_empty(),
-        (Some((b'*', rest)), _) => (0..=name.len()).any(|skip| glob(rest, &name[skip..])),
-        (Some((b'?', rest)), Some((_, tail))) => glob(rest, tail),
-        (Some((p, rest)), Some((n, tail))) if p == n => glob(rest, tail),
-        _ => false,
+    // matches[i] records whether the pattern consumed so far matches name[..i].
+    let mut matched = vec![false; name.len() + 1];
+    matched[0] = true;
+    for &byte in pattern {
+        if byte == b'*' {
+            for i in 1..matched.len() {
+                matched[i] |= matched[i - 1];
+            }
+        } else {
+            for i in (1..matched.len()).rev() {
+                matched[i] = matched[i - 1] && (byte == b'?' || byte == name[i - 1]);
+            }
+            matched[0] = false;
+        }
     }
+    matched[name.len()]
 }
 
 #[cfg(test)]
@@ -168,6 +237,61 @@ mod tests {
     use crate::workspace::{refusal_code, refused_path, sync_tree};
 
     const TARGET: &str = "/tmp/aq-dashboard-node_modules";
+
+    fn test_git(checkout: &Path, args: &[&str]) {
+        let output = Command::new("/usr/bin/git")
+            .current_dir(checkout)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn preserve_tracked_sources_during_repeated_copy_back() {
+        let rules = b"node_modules/\n";
+        let dir = checkout(rules);
+        std::fs::write(dir.path().join("node_modules"), b"tracked").unwrap();
+        test_git(dir.path(), &["add", "-f", "--", "node_modules"]);
+        std::fs::remove_file(dir.path().join("node_modules")).unwrap();
+        assert_eq!(refused(dir.path(), stopped(rules)), "node_modules");
+        test_git(dir.path(), &["commit", "-q", "-m", "tracked install path"]);
+        test_git(dir.path(), &["rm", "--cached", "--", "node_modules"]);
+        assert_eq!(refused(dir.path(), stopped(rules)), "node_modules");
+    }
+
+    #[test]
+    fn preserve_internal_links_and_refuse_ambiguous_archives() {
+        let rules = b"node_modules/\n";
+        let dir = checkout(rules);
+        let internal = link("node_modules", "vendor");
+        assert_eq!(
+            salvage_tree(dir.path(), vec![internal.clone()], None).unwrap(),
+            vec![internal]
+        );
+        for extra in [
+            file("node_modules", b"source"),
+            file(".gitignore", b"!node_modules"),
+        ] {
+            let mut entries = stopped(rules);
+            entries.push(extra);
+            assert_eq!(refused(dir.path(), entries), "node_modules");
+        }
+    }
 
     fn file(path: &str, data: &[u8]) -> TreeEntry {
         TreeEntry::File {
@@ -185,6 +309,8 @@ mod tests {
     /// A clean checkout of a project that ignores `node_modules/`.
     fn checkout(ignore: &[u8]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        test_git(dir.path(), &["init", "-q"]);
+        test_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "base"]);
         std::fs::write(dir.path().join(".gitignore"), ignore).unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/app.js"), b"base\n").unwrap();
@@ -207,7 +333,7 @@ mod tests {
         ]
     }
     fn refused(checkout: &Path, entries: Vec<TreeEntry>) -> String {
-        let e = salvage_tree(checkout, entries).unwrap_err();
+        let e = salvage_tree(checkout, entries, None).unwrap_err();
         assert_eq!(refusal_code(&e), Some("copy_back_refused"), "{e:#}");
         refused_path(&e).unwrap().to_owned()
     }
@@ -225,10 +351,11 @@ mod tests {
         ] {
             let dir = checkout(ignore);
             let entries = stopped(ignore);
-            let (kept, omitted) = omit_install_links(dir.path(), entries.clone()).unwrap();
+            let (kept, omitted) =
+                omit_install_links(Path::new("/usr/bin/git"), dir.path(), entries.clone()).unwrap();
             assert_eq!(omitted, ["node_modules"]);
             assert_eq!(kept, entries[..3]);
-            let kept = salvage_tree(dir.path(), entries).unwrap();
+            let kept = salvage_tree(dir.path(), entries, None).unwrap();
             let changed = sync_tree(dir.path(), &kept).unwrap();
             assert_eq!(changed, ["src/app.js"]);
             assert_eq!(
@@ -237,7 +364,7 @@ mod tests {
             );
             assert!(std::fs::symlink_metadata(dir.path().join("node_modules")).is_err());
             // A retry reads the same tree and changes nothing more.
-            assert!(salvage_tree(dir.path(), stopped(ignore)).is_ok());
+            assert!(salvage_tree(dir.path(), stopped(ignore), None).is_ok());
         }
     }
 
@@ -311,7 +438,8 @@ mod tests {
             },
             file("node_modules/x.js", b"x"),
         ];
-        let (kept, omitted) = omit_install_links(dir.path(), directory.clone()).unwrap();
+        let (kept, omitted) =
+            omit_install_links(Path::new("/usr/bin/git"), dir.path(), directory.clone()).unwrap();
         assert!(omitted.is_empty() && kept == directory);
         for (entries, path) in [
             (vec![link("web/node_modules", TARGET)], "web/node_modules"),
