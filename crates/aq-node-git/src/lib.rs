@@ -253,6 +253,13 @@ pub fn main_note(path: &Path) -> Option<String> {
     ))
 }
 
+/// `refs/aq/unpushed/<attempt>`: in the node's shared repository, the commit of
+/// an attempt whose push met a moved task ref ([`Pushed::Conflict`]). Never
+/// pushed, fetched or pruned; it keeps the edits after the worktree ends.
+pub fn unpushed_ref(attempt: Uuid) -> String {
+    format!("refs/aq/unpushed/{attempt}")
+}
+
 /// `refs/heads/aq-try/<attempt>`: where an attempt's `aq environment try`
 /// checkpoints go (aq-server spec 0017 §6.2). Never the task ref.
 #[cfg(feature = "environment-try")]
@@ -774,7 +781,7 @@ impl NodeGit {
     /// before this): commits the whole tree, as `workspace.checkpoint mode:all`
     /// did, and pushes it to the task ref under the grant's lease. A lost or
     /// refused push is retried with the same lease; a lease mismatch is
-    /// [`Pushed::Conflict`]. Never forces.
+    /// [`Pushed::Conflict`], whose commit stays at [`unpushed_ref`]. Never forces.
     pub fn finish(&self, remote: &Remote, worktree: &Worktree, message: &str) -> Result<Pushed> {
         self.finish_as(remote, worktree, message, None)
     }
@@ -793,7 +800,14 @@ impl NodeGit {
             grant.task_ref,
             grant.lease.as_deref().unwrap_or_default()
         );
-        self.push(remote, worktree, &lease, &grant.task_ref, commit)
+        let pushed = self.push(remote, worktree, &lease, &grant.task_ref, commit.clone())?;
+        if pushed == Pushed::Conflict {
+            // The commit is the only copy of the attempt's edits once its worktree
+            // ends (and `gc` runs): keep it under a local ref of the shared repository.
+            let kept = unpushed_ref(worktree.attempt);
+            self.ok(&worktree.path, &["update-ref", &kept, &commit], None)?;
+        }
+        Ok(pushed)
     }
 
     /// Commits the whole tree at `dir` on its HEAD, as `workspace.checkpoint
