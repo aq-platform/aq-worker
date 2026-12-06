@@ -533,7 +533,7 @@ fn salvage_fixture() -> (tempfile::TempDir, ResultHistory, Attempt) {
 const CONTAINER_ID: &str = "test-container-id";
 type Files<'a> = &'a [(&'a str, &'a [u8])];
 /// salvage_claim over one FakeBackend sandbox, stopped after it ran, whose /aq/work holds `files`.
-async fn claim(h: &ResultHistory, files: Files<'_>) -> Result<local::Submission, &'static str> {
+async fn claim(h: &ResultHistory, files: Files<'_>) -> Result<local::Submission, Hold> {
     let file = |&(path, data): &(&str, &[u8])| TreeEntry::File {
         path: path.to_string(),
         mode: 0o644,
@@ -554,12 +554,13 @@ async fn a_refused_copy_back_is_held_and_every_retry_leaves_the_work_untouched()
     let (_channel, original) = crate::native::result::tests::pending_submission(&mut h);
     for bad in ["../escape.txt", "/abs.txt"].into_iter().cycle().take(4) {
         let files: Files = &[("kept.txt", b"changed"), (bad, b"x")];
-        assert_eq!(claim(&h, files).await.err(), Some("copy_back_refused"));
+        let held = Some(("copy_back_refused", Some(bad.into()))); // names the path
+        assert_eq!(claim(&h, files).await.err(), held);
     }
     let cap = anyhow::Error::from(B::ArchiveRefused("read cap")).context("project 1");
     let transport = anyhow::Error::from(B::Unavailable(BackendUnavailable::Transport));
     let changed = anyhow::anyhow!("sandbox container changed during salvage");
-    let held = Some("copy_back_refused");
+    let held = Some(("copy_back_refused", None));
     for (e, code) in [
         (cap, held),
         (
@@ -606,7 +607,7 @@ async fn salvage_never_reads_unstaged_source_even_with_a_pending_submission() {
     let refused = salvage_claim(&h, restart, (sandboxes, Some(CONTAINER_ID)), never)
         .await
         .unwrap();
-    assert_eq!(refused.err(), Some("sandbox_staging_unproven"));
+    assert_eq!(refused.err(), Some(("sandbox_staging_unproven", None)));
     driver::staging::record(
         &h.scope.workspace.path,
         &sandbox,
@@ -629,7 +630,7 @@ async fn salvage_never_reads_unstaged_source_even_with_a_pending_submission() {
     )
     .await
     .unwrap();
-    assert_eq!(refused.err(), Some("sandbox_staging_unproven"));
+    assert_eq!(refused.err(), Some(("sandbox_staging_unproven", None)));
     assert_eq!(
         std::fs::read(dir.path().join("work/kept.txt")).unwrap(),
         b"base"
@@ -755,7 +756,7 @@ async fn salvage_without_sandbox_is_unsalvageable() {
     let never =
         async |_: &SandboxIdentity| -> Result<Vec<TreeEntry>> { panic!("no sandbox to archive") };
     let refused = salvage_claim(&h, restart, (&[], None), never).await;
-    assert_eq!(refused.unwrap().err(), Some("sandbox_absent"));
+    assert_eq!(refused.unwrap().err(), Some(("sandbox_absent", None)));
     assert_eq!(
         std::fs::read_dir(dir.path().join("work")).unwrap().count(),
         1
@@ -777,7 +778,7 @@ async fn salvage_refuses_workspace_holding_agent_credential() {
         &[("kept.txt", b"changed"), ("leak.env", secret.as_bytes())],
     )
     .await;
-    assert_eq!(refused.err(), Some("credential_in_workspace"));
+    assert_eq!(refused.err(), Some(("credential_in_workspace", None)));
     // Nothing the sandbox produced reaches the workspace.
     assert_eq!(
         std::fs::read(dir.path().join("work/kept.txt")).unwrap(),
@@ -791,7 +792,7 @@ async fn salvage_refuses_workspace_holding_claude_token_shape() {
     let (dir, h, _) = salvage_fixture();
     let secret = format!("export T=sk-ant-oat01-{}", "Ab_9-".repeat(8));
     let refused = claim(&h, &[("notes.sh", secret.as_bytes())]).await;
-    assert_eq!(refused.err(), Some("credential_in_workspace"));
+    assert_eq!(refused.err(), Some(("credential_in_workspace", None)));
     assert!(!dir.path().join("work/notes.sh").exists());
 }
 
@@ -807,3 +808,4 @@ fn salvage_of_unstarted_launch_is_not_started() {
     fn send<T: Send>(_: T) {}
     send(salvage_interrupted(&worker, &c, Uuid::new_v4())); // the service runs it on its tasks
 }
+include!("../../../../tests/support/recovery_dependency_link.rs");

@@ -66,7 +66,7 @@ impl StoppedArchive {
         &mut self,
         h: &ResultHistory,
         archive: impl AsyncFnOnce(&SandboxIdentity) -> Result<Vec<TreeEntry>>,
-    ) -> Result<Result<local::Submission, &'static str>> {
+    ) -> Result<Result<local::Submission, Hold>> {
         let restart = (aq_protocol::HandoffReason::Restart, None);
         let result =
             salvage_claim(h, restart, (&self.sandboxes, Some(CONTAINER_ID)), archive).await;
@@ -80,6 +80,6 @@ impl StoppedArchive {
 pub(crate) async fn claim_archive(
     h: &ResultHistory,
     archive: impl AsyncFnOnce(&SandboxIdentity) -> Result<Vec<TreeEntry>>,
-) -> Result<Result<local::Submission, &'static str>> {
+) -> Result<Result<local::Submission, Hold>> {
     StoppedArchive::new(h).await.claim(h, archive).await
 }
