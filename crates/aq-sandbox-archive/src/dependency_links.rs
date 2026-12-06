@@ -8,11 +8,11 @@
 //! ([`RefusedPath`]), before any write, so the stopped sandbox stays as it is.
 //!
 //! The link is never followed: only its archive entry (its name, its kind and that nothing in
-//! the archive sits below it) is read. The generic checks ([`check_tree`]) are unchanged and
+//! the archive sits below it) is read. The generic checks ([`check_tree_in`]) are unchanged and
 //! still apply to every other entry.
 use crate::{
     tar::TreeEntry,
-    workspace::{CopyBackRefused, RefusedPath, check_tree},
+    workspace::{CopyBackRefused, RefusedPath, check_tree_in},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -73,7 +73,7 @@ pub fn salvage_tree(
 ) -> Result<Vec<TreeEntry>> {
     let git = node.map_or(Path::new("git"), |node| node.git.as_path());
     let (entries, omitted) = omit_install_links(git, checkout, entries)?;
-    check_tree(&entries)?;
+    check_tree_in(checkout, &entries)?;
     if !omitted.is_empty() {
         tracing::warn!(
             ?omitted,

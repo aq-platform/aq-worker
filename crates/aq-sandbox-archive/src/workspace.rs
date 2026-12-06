@@ -66,7 +66,7 @@ pub fn collect_tree(root: &Path, max_bytes: u64) -> Result<Vec<TreeEntry>> {
     Ok(entries)
 }
 
-fn git_path(path: &str) -> bool {
+pub(crate) fn git_path(path: &str) -> bool {
     path == ".git" || path.starts_with(".git/")
 }
 
@@ -149,71 +149,98 @@ pub fn salvage_hold(e: &anyhow::Error) -> Option<Hold> {
 
 /// Make `root` (except `.git`) hold exactly `entries`. Writes never follow an
 /// existing symlink; removed paths are deleted. Returns the changed paths.
+///
+/// An entry the path checks refuse at a path `root`'s Git ignores and does not track (an
+/// install tree such as pnpm's `node_modules`) is left out, and `root`'s own paths there are
+/// left as they are ([`crate::ignored_paths`]); any other refused entry refuses the whole
+/// copy-back before any write.
 pub fn sync_tree(root: &Path, entries: &[TreeEntry]) -> Result<Vec<String>> {
-    let wanted = check_tree(entries)?;
+    let (wanted, omitted) = planned(root, entries)?;
+    if !omitted.is_empty() {
+        let first: Vec<_> = omitted.iter().take(3).collect();
+        tracing::warn!(
+            count = omitted.len(),
+            ?first,
+            "copy-back omits refused links at untracked, Git-ignored paths (not followed)"
+        );
+    }
     // From here the worktree changes: a failure leaves part of the tree behind.
-    apply_tree(root, entries, &wanted).context(CopyBackIncomplete)
+    apply_tree(root, entries, &wanted, &omitted).context(CopyBackIncomplete)
 }
-/// The path checks of `sync_tree`, without writing: the paths it would keep, or an error
-/// carrying [`CopyBackRefused`].
+/// The path checks of `sync_tree` into `root`, without writing: an error carrying
+/// [`CopyBackRefused`] when `sync_tree` would refuse `entries`.
+pub fn check_tree_in(root: &Path, entries: &[TreeEntry]) -> Result<()> {
+    planned(root, entries).map(drop)
+}
+/// The paths a copy-back into `root` writes, and the refused ones it leaves out.
+fn planned(root: &Path, entries: &[TreeEntry]) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let omitted = crate::ignored_paths::omissible(root, entries);
+    let wanted = checked_paths(entries, &omitted).context(CopyBackRefused)?;
+    Ok((wanted, omitted))
+}
+/// The path checks of `sync_tree` without a worktree (nothing is left out): the paths it
+/// would keep, or an error carrying [`CopyBackRefused`].
 pub fn check_tree(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
-    checked_paths(entries).context(CopyBackRefused)
+    checked_paths(entries, &BTreeSet::new()).context(CopyBackRefused)
 }
-fn checked_paths(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
+fn checked_paths(entries: &[TreeEntry], omitted: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     let mut wanted = BTreeSet::new();
-    for entry in entries {
+    let kept = || entries.iter().filter(|e| !omitted.contains(e.path()));
+    for entry in kept() {
         let rel = entry.path();
         checked_entry(entry).with_context(|| RefusedPath::new(rel))?;
         if !git_path(rel) {
             wanted.insert(rel.to_owned());
         }
     }
-    validate_parents(entries)?;
+    // No entry may sit below a path the archive itself makes a symlink: a
+    // later write would otherwise go through that link.
+    let links = archive_links(entries);
+    if let Some(entry) = kept().find(|e| below_link(e.path(), &links)) {
+        let below = anyhow::anyhow!(
+            "copy-back entry below a symlinked parent (only an untracked, Git-ignored path is left out)"
+        );
+        return Err(below.context(RefusedPath::new(entry.path())));
+    }
     Ok(wanted)
 }
 pub(crate) fn checked_entry(entry: &TreeEntry) -> Result<()> {
     let rel = entry.path();
-    ensure!(
-        Path::new(rel)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_))),
-        "copy-back path shape"
-    );
+    ensure!(plain_path(rel), "copy-back path shape");
     if git_path(rel) {
         return Ok(());
     }
-    if let TreeEntry::Symlink { target, .. } = entry {
-        // A link may only point inside the workspace, relatively.
-        let target = Path::new(target);
-        ensure!(
-            !target.is_absolute()
-                && target
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-            "copy-back symlink target must be relative and stay inside the workspace"
-        );
-    }
+    ensure!(
+        !escaping_link(entry),
+        "copy-back symlink target must be relative and stay inside the workspace (only an untracked, Git-ignored path is left out)"
+    );
     Ok(())
 }
-fn validate_parents(entries: &[TreeEntry]) -> Result<()> {
-    // No entry may sit below a path the archive itself makes a symlink: a
-    // later write would otherwise go through that link.
-    let links: BTreeSet<&str> = entries
-        .iter()
+/// A path of plain components only.
+pub(crate) fn plain_path(rel: &str) -> bool {
+    (Path::new(rel).components()).all(|c| matches!(c, Component::Normal(_)))
+}
+/// A link that does not point inside the workspace, relatively and without `..`.
+pub(crate) fn escaping_link(entry: &TreeEntry) -> bool {
+    let TreeEntry::Symlink { target, .. } = entry else {
+        return false;
+    };
+    let target = Path::new(target);
+    target.is_absolute()
+        || !(target.components()).all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+/// The paths the archive makes symlinks.
+pub(crate) fn archive_links(entries: &[TreeEntry]) -> BTreeSet<&str> {
+    (entries.iter())
         .filter(|e| matches!(e, TreeEntry::Symlink { .. }))
-        .map(|e| e.path())
-        .collect();
-    for entry in entries {
-        let mut parents = Path::new(entry.path())
-            .ancestors()
-            .skip(1)
-            .take_while(|path| !path.as_os_str().is_empty());
-        if parents.any(|path| links.contains(path.to_str().unwrap_or_default())) {
-            let below = anyhow::anyhow!("copy-back entry below a symlinked parent");
-            return Err(below.context(RefusedPath::new(entry.path())));
-        }
-    }
-    Ok(())
+        .map(TreeEntry::path)
+        .collect()
+}
+/// Whether `rel` sits below one of the archive's `links`.
+pub(crate) fn below_link(rel: &str, links: &BTreeSet<&str>) -> bool {
+    let mut parents =
+        (Path::new(rel).ancestors().skip(1)).take_while(|path| !path.as_os_str().is_empty());
+    parents.any(|path| links.contains(path.to_str().unwrap_or_default()))
 }
 
 fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
@@ -224,13 +251,23 @@ fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
     }
 }
 
-fn remove_stale(root: &Path, wanted: &BTreeSet<String>) -> Result<Vec<String>> {
-    // Remove what the sandbox no longer has (deepest first).
+/// Whether `rel` is one of the `omitted` paths or below one.
+fn left_out(rel: &str, omitted: &BTreeSet<String>) -> bool {
+    !omitted.is_empty()
+        && (Path::new(rel).ancestors()).any(|p| omitted.contains(p.to_str().unwrap_or_default()))
+}
+
+fn remove_stale(
+    root: &Path,
+    wanted: &BTreeSet<String>,
+    omitted: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    // Remove what the sandbox no longer has (deepest first); a path left out stays as it is.
     let current = collect_tree(root, u64::MAX)?;
     let mut stale: Vec<_> = current
         .iter()
         .map(|e| e.path().to_owned())
-        .filter(|p| !wanted.contains(p))
+        .filter(|p| !wanted.contains(p) && !left_out(p, omitted))
         .collect();
     stale.sort_by_key(|p| std::cmp::Reverse(p.len()));
     for rel in &stale {
@@ -244,15 +281,16 @@ fn apply_tree(
     root: &Path,
     entries: &[TreeEntry],
     wanted: &BTreeSet<String>,
+    omitted: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let mut changed = remove_stale(root, wanted)?;
+    let mut changed = remove_stale(root, wanted, omitted)?;
     let current: BTreeMap<String, TreeEntry> = collect_tree(root, u64::MAX)?
         .into_iter()
         .map(|e| (e.path().to_owned(), e))
         .collect();
     for entry in entries {
         let rel = entry.path();
-        if git_path(rel) {
+        if git_path(rel) || omitted.contains(rel) {
             continue;
         }
         let path = root.join(rel);

@@ -2,7 +2,7 @@
 use crate::{
     docker_engine::WorkspaceBindPaths,
     tar::TreeEntry,
-    workspace::{check_tree, collect_tree, sync_tree},
+    workspace::{check_tree_in, collect_tree, sync_tree},
 };
 use anyhow::{Context, Result};
 use aq_node_git::workspaces::{self, Access};
@@ -149,7 +149,7 @@ where
 /// sibling leaves every checkout as it was (the error carries `CopyBackRefused`).
 pub fn check(trees: &[ProjectTree]) -> Result<()> {
     for tree in trees {
-        check_tree(&tree.entries)
+        check_tree_in(&tree.path, &tree.entries)
             .with_context(|| format!("copy-back of project {}", tree.project))?;
     }
     Ok(())
