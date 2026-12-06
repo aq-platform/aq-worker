@@ -57,6 +57,8 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
     }
     if config.agent_channel {
         prompt.extend_from_slice(CHANNEL_NOTE.as_bytes());
+        let commits = aq_node_git::commit_note(config.workspace).unwrap_or_default();
+        prompt.extend_from_slice(commits.as_bytes());
     }
     let bundle = config.codex_runtime_bundle;
     let mut entries = bundle

@@ -109,7 +109,7 @@ struct Shared {
     stale: StaleSignal,
     not_after_ms: u64,
     #[cfg(feature = "environment-try")]
-    checkpoint: RwLock<Option<crate::Checkpoint>>,
+    checkpoint: RwLock<Option<(crate::Checkpoint, bool)>>,
     #[cfg(feature = "environment-try")]
     checkpointing: Arc<tokio::sync::Mutex<()>>,
 }
@@ -137,14 +137,18 @@ impl Credentials for Shared {
     /// Bounded by the request timeout, so it fails as `checkpoint_push_failed`
     /// before the exchange itself times out.
     #[cfg(feature = "environment-try")]
-    fn checkpoint(&self) -> Option<crate::CheckpointFuture> {
-        let push = self.checkpoint.read().ok()?.clone()?;
+    fn checkpoint(&self, record: Option<String>) -> Option<crate::CheckpointFuture> {
+        let (push, record_only) = self.checkpoint.read().ok()?.clone()?;
+        if record_only && record.is_none() {
+            return None;
+        }
         let Ok(guard) = self.checkpointing.clone().try_lock_owned() else {
             return Some(Box::pin(async { Err(crate::CheckpointError::Busy) }));
         };
         Some(Box::pin(async move {
             let late = Err(crate::CheckpointError::PushFailed);
-            tokio::time::timeout(REQUEST_TIMEOUT, push(crate::CheckpointGuard(guard)))
+            let pushed = push(crate::CheckpointGuard(guard), record);
+            tokio::time::timeout(REQUEST_TIMEOUT, pushed)
                 .await
                 .unwrap_or(late)
         }))
@@ -423,8 +427,17 @@ impl AgentChannel {
     /// §6.2). Without one, a try's `commit` is dropped before forwarding.
     #[cfg(feature = "environment-try")]
     pub fn set_checkpoint(&self, checkpoint: crate::Checkpoint) {
+        self.set_snapshot(checkpoint, false);
+    }
+    /// Installs local commit recording without attesting an environment try.
+    #[cfg(feature = "environment-try")]
+    pub fn set_recorder(&self, checkpoint: crate::Checkpoint) {
+        self.set_snapshot(checkpoint, true);
+    }
+    #[cfg(feature = "environment-try")]
+    fn set_snapshot(&self, checkpoint: crate::Checkpoint, record_only: bool) {
         if let Ok(mut held) = self.shared.checkpoint.write() {
-            *held = Some(checkpoint);
+            *held = Some((checkpoint, record_only));
         }
     }
     /// Stop accepting (cancel, closure, revocation). Never blocks.
@@ -549,6 +562,27 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
             502,
             "checkpoint_push_failed",
             "a try is already in progress for this attempt; nothing was sent to aq-server",
+            "not_applied",
+        ),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::Refused) => (
+            422,
+            "commit_refused",
+            "the commit message or workspace contains refused content",
+            "not_applied",
+        ),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::PushFailed) => (
+            502,
+            "commit_failed",
+            "the node could not confirm the workspace commit; retry the same snapshot",
+            "unknown",
+        ),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::Busy) => (
+            502,
+            "commit_failed",
+            "a try or commit is already in progress for this attempt; nothing was recorded",
             "not_applied",
         ),
         Failure::Upstream => (

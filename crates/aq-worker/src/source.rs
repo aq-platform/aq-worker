@@ -1,34 +1,24 @@
-//! Trusted local aq-git socket adapter. Never accepts operations or paths from an agent.
+//! Worker journal and source orchestration through the trusted local aq-git client.
 use anyhow::{Context, Result, ensure};
+pub use aq_node_git::{client::GitClient, service::GitService};
 #[cfg(feature = "synthetic-runtime")]
 use aq_worker_protocol::ObjectId;
+use aq_worker_protocol::SourceBinding;
+#[cfg(feature = "synthetic-runtime")]
+use aq_worker_protocol::Validate;
 pub use aq_worker_protocol::retained_git::{
     Checkpoint, GitAction, GitManifest, PendingGitOperation, RetainedRef, Workspace,
 };
-use aq_worker_protocol::{SourceBinding, Validate};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "synthetic-runtime")]
+use serde_json::json;
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    time::Duration,
 };
 use uuid::Uuid;
-const MAX_REPLY: u64 = 8 * 1024 * 1024;
-#[derive(Debug, Clone)]
-pub struct GitClient {
-    socket: PathBuf,
-    root: PathBuf,
-    maximum_source_disk_bytes: u64,
-    maximum_artifact_bytes: u64,
-    maximum_pool_bytes: u64,
-    native_inspection: bool,
-    checkpoint_author: bool,
-    /// Central aq-git through the node's own repository.
-    pub node: Option<std::sync::Arc<aq_node_git::Node>>,
-}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceState {
@@ -82,237 +72,6 @@ impl SourceState {
         }
     }
 }
-fn validate_git_paths(socket: &Path, root: &Path) -> Result<PathBuf> {
-    ensure!(
-        socket.is_absolute() && root.is_absolute(),
-        "aq-git paths must be absolute"
-    );
-    let root = std::fs::canonicalize(root)?;
-    ensure!(
-        !std::fs::symlink_metadata(socket)?.file_type().is_symlink(),
-        "aq-git socket symlink refused"
-    );
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    let meta = std::fs::metadata(socket)?;
-    ensure!(
-        meta.file_type().is_socket()
-            && meta.uid() == unsafe { libc::geteuid() }
-            && meta.permissions().mode() & 0o077 == 0,
-        "untrusted aq-git socket"
-    );
-    let root_metadata = std::fs::metadata(&root)?;
-    ensure!(
-        root_metadata.uid() == unsafe { libc::geteuid() }
-            && root_metadata.permissions().mode() & 0o077 == 0,
-        "aq-git root must be private"
-    );
-    Ok(root)
-}
-
-fn exchange(socket: &Path, request: &Value) -> Result<Value> {
-    let mut stream =
-        UnixStream::connect(socket).context("aq-git unavailable; retain operation identity")?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let bytes = serde_json::to_vec(request)?;
-    ensure!(bytes.len() <= 1024 * 1024, "aq-git request too large");
-    stream.write_all(&bytes)?;
-    stream.write_all(b"\n")?;
-    use std::io::Read;
-    let mut frame = Vec::new();
-    BufReader::new(stream)
-        .take(MAX_REPLY + 1)
-        .read_until(b'\n', &mut frame)?;
-    ensure!(
-        frame.len() as u64 <= MAX_REPLY && frame.last() == Some(&b'\n'),
-        "invalid/oversized aq-git reply; outcome unknown"
-    );
-    let response: Value = serde_json::from_slice(&frame)?;
-    ensure!(
-        response["protocol_version"] == 1 && response["request_id"] == request["request_id"],
-        "aq-git reply binding/version mismatch; outcome unknown"
-    );
-    if let Some(id) = response.get("operation_id") {
-        ensure!(
-            Some(id) == request.get("operation_id"),
-            "aq-git operation reply mismatch"
-        );
-    }
-    ensure!(
-        response["ok"].as_bool().is_some()
-            && response.get("result").is_some() != response.get("error").is_some(),
-        "contradictory aq-git reply"
-    );
-    if response["ok"] == true && request.get("operation_id").is_some() {
-        ensure!(
-            response.get("operation_id") == request.get("operation_id"),
-            "successful aq-git mutation lacks matching operation identity"
-        );
-    }
-    ensure!(
-        response["ok"] == true,
-        "aq-git refused: {} {}",
-        response["error"]["code"],
-        response["error"]["message"]
-    );
-    response
-        .get("result")
-        .cloned()
-        .context("missing aq-git result")
-}
-
-impl GitClient {
-    /// Operator-owned runtime paths only. A caller cannot select a socket per assignment.
-    pub fn new(socket: &Path, root: &Path) -> Result<Self> {
-        let root = validate_git_paths(socket, root)?;
-        let capabilities = exchange(
-            socket,
-            &json!({
-                "protocol_version": 1, "request_id": Uuid::new_v4().to_string(),
-                "operation": "capabilities", "params": {}
-            }),
-        )?;
-        Self::from_capabilities(socket, root, &capabilities)
-    }
-
-    fn from_capabilities(socket: &Path, root: PathBuf, capabilities: &Value) -> Result<Self> {
-        ensure!(
-            capabilities["protocol_version"] == 1
-                && capabilities["artifact_format_version"] == 1
-                && capabilities["git"]["checkout_profile"] == "no_attributes_v1",
-            "unsupported aq-git profile"
-        );
-        let operations = capabilities["operations"]
-            .as_array()
-            .context("missing aq-git operation capabilities")?;
-        let supports =
-            |required: &[&str]| required.iter().all(|op| operations.iter().any(|v| v == op));
-        ensure!(
-            supports(&[
-                "repo.show",
-                "artifact.import",
-                "workspace.create",
-                "workspace.checkpoint",
-                "workspace.retire",
-                "artifact.export",
-                "retention.release",
-                "repo.cache-evict"
-            ]),
-            "aq-git lacks required workspace operations"
-        );
-        let checkpoint_author = capabilities["git"]["checkpoint_author"] == true;
-        let native_inspection = supports(&["workspace.inspect", "retention.inspect"]);
-        let expanded = capabilities["limits"]["artifact"]["max_expanded_bytes"]
-            .as_u64()
-            .context("aq-git must advertise expanded source bound")?;
-        let bundle = capabilities["limits"]["artifact"]["max_bundle_bytes"]
-            .as_u64()
-            .context("aq-git must advertise bundle bound")?;
-        let maximum_artifact_bytes = bundle
-            .checked_add(1024 * 1024)
-            .context("artifact reservation overflow")?;
-        let maximum_source_disk_bytes = expanded
-            .checked_add(maximum_artifact_bytes)
-            .context("source reservation overflow")?;
-        Ok(Self {
-            socket: socket.into(),
-            root,
-            maximum_source_disk_bytes,
-            maximum_artifact_bytes,
-            maximum_pool_bytes: expanded,
-            native_inspection,
-            checkpoint_author,
-            node: None,
-        })
-    }
-    pub fn validate_storage_profile(&self, max_bundle: u64, max_expanded: u64) -> Result<()> {
-        ensure!(
-            self.maximum_artifact_bytes <= max_bundle.saturating_add(1024 * 1024)
-                && self.maximum_pool_bytes <= max_expanded,
-            "aq-git storage capabilities exceed configured source profile; install documented artifact_limits.json while admission is stopped"
-        );
-        Ok(())
-    }
-    pub fn supports_checkpoint_author(&self) -> bool {
-        self.checkpoint_author
-    }
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-    pub(crate) fn workspace_byte_limit(&self) -> u64 {
-        self.maximum_pool_bytes
-    }
-    pub(crate) fn transfer_byte_limit(&self) -> u64 {
-        self.maximum_artifact_bytes
-    }
-    /// Conservative native charge: workspace + retained object pool + full artifact.
-    /// This is a logical admission bound, not a physical free-space guarantee.
-    pub fn native_reservation_bytes(&self) -> Result<u64> {
-        ensure!(
-            self.native_inspection,
-            "aq-git lacks native inspection capabilities"
-        );
-        self.maximum_source_disk_bytes
-            .checked_add(self.maximum_pool_bytes)
-            .context("native source reservation overflow")
-    }
-    pub fn exchange(&self, request: &Value) -> Result<Value> {
-        exchange(&self.socket, request)
-    }
-    pub fn query(&self, b: &SourceBinding, operation: &str, params: Value) -> Result<Value> {
-        ensure!(
-            matches!(
-                operation,
-                "repo.show" | "workspace.inspect" | "retention.inspect" | "inspect"
-            ),
-            "unsupported local query"
-        );
-        self.exchange(&json!({"protocol_version":1,"request_id":Uuid::new_v4().to_string(),"operation":operation,"repository_id":b.repository_id,"expected_binding_generation":b.binding_generation,"params":params}))
-    }
-    pub fn validate_workspace(&self, w: &Workspace) -> Result<()> {
-        ensure!(
-            !w.workspace_id.is_nil() && w.generation > 0,
-            "invalid workspace response"
-        );
-        let path = std::fs::canonicalize(&w.path)?;
-        ensure!(
-            path.starts_with(self.root.join("workspaces")) && path != self.root.join("workspaces"),
-            "workspace outside aq-git managed root"
-        );
-        Ok(())
-    }
-    pub fn base_available(&self, b: &SourceBinding) -> Result<()> {
-        self.validate_binding(b)?;
-        self.query(b, "inspect", json!({"oid":b.base})).map(drop)
-    }
-    /// Runs `read`; when aq-git refuses it (a repository it has not seen), registers the
-    /// repository from the offer's own binding and reads again. One already registered
-    /// (earlier, or by a concurrent caller) is refused here and judged by the second read.
-    pub fn registering<T>(&self, b: &SourceBinding, read: impl Fn() -> Result<T>) -> Result<T> {
-        read().or_else(|_| {
-            let registered = self.exchange(&GitAction::Register.request(b, Uuid::new_v4()));
-            match (read(), registered) {
-                (Err(e), Err(refused)) => Err(e.context(refused)),
-                (read, _) => read,
-            }
-        })
-    }
-    pub fn validate_binding(&self, b: &SourceBinding) -> Result<()> {
-        b.validate()?;
-        Self::same_binding(b, &self.query(b, "repo.show", json!({}))?)
-    }
-    pub fn same_binding(b: &SourceBinding, r: &Value) -> Result<()> {
-        ensure!(
-            r["repository_id"] == b.repository_id.to_string()
-                && r["binding_generation"] == b.binding_generation
-                && r["identity"] == b.logical_identity
-                && r["mode"] == "worker",
-            "local repository binding mismatch"
-        );
-        Ok(())
-    }
-}
-
 #[cfg(feature = "synthetic-runtime")]
 impl crate::journal::State {
     pub(crate) fn attempt_source_mut(&mut self, id: Uuid) -> &mut SourceState {
@@ -346,7 +105,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
                     == Some(git.root()),
                 "changed source runtime root"
             );
-            return self.reserve_inner(offer, true, git.maximum_artifact_bytes);
+            return self.reserve_inner(offer, true, git.transfer_byte_limit());
         }
         let binding = offer
             .spec
@@ -355,11 +114,11 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             .and_then(|b| b.source.clone())
             .context("source binding required")?;
         ensure!(
-            offer.spec.resources.disk_bytes >= git.maximum_source_disk_bytes,
+            offer.spec.resources.disk_bytes >= git.workspace_and_artifact_byte_limit(),
             "source disk reservation below conservative aq-git pool/workspace/artifact bound"
         );
         ensure!(
-            self.journal.limits().max_pending_bytes >= git.maximum_artifact_bytes,
+            self.journal.limits().max_pending_bytes >= git.transfer_byte_limit(),
             "pending source budget below aq-git artifact bound"
         );
         let has_pool = self.journal.state().attempts.values().any(|r| {
@@ -369,7 +128,11 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
                     && !s.cache_evicted
             })
         });
-        let pool = if has_pool { 0 } else { git.maximum_pool_bytes };
+        let pool = if has_pool {
+            0
+        } else {
+            git.workspace_byte_limit()
+        };
         let projected = offer
             .spec
             .resources
@@ -391,7 +154,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
         // Preserve the frozen offer/digest: the common admission path is told this
         // capability has been checked, using the internal variant below.
         let id = offer.attempt.attempt_id;
-        let acceptance = self.reserve_inner(offer, true, git.maximum_artifact_bytes)?;
+        let acceptance = self.reserve_inner(offer, true, git.transfer_byte_limit())?;
         self.journal.transaction(|s| {
             let r = s.attempts.get_mut(&id).unwrap();
             if let Some(prior) = &r.source {
@@ -407,7 +170,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
                 r.source = Some(SourceState::new(binding));
             }
             r.source.as_mut().unwrap().managed_root = Some(git.root().to_path_buf());
-            r.source.as_mut().unwrap().pool_reservation_bytes = git.maximum_pool_bytes;
+            r.source.as_mut().unwrap().pool_reservation_bytes = git.workspace_byte_limit();
             Ok(())
         })?;
         Ok(acceptance)
@@ -502,7 +265,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             let r = s.attempts.get_mut(&id).unwrap();
             r.source.as_mut().unwrap().workspace = Some(workspace.clone());
             r.source.as_mut().unwrap().workspace_bytes = bytes;
-            r.phase = if bytes <= git.maximum_pool_bytes {
+            r.phase = if bytes <= git.workspace_byte_limit() {
                 aq_worker_protocol::Phase::Authorized
             } else {
                 aq_worker_protocol::Phase::Preparing
@@ -510,7 +273,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             Ok(())
         })?;
         ensure!(
-            bytes <= git.maximum_pool_bytes,
+            bytes <= git.workspace_byte_limit(),
             "workspace footprint exceeds configured expanded source profile; preserved without launch"
         );
         Ok(workspace)
@@ -548,7 +311,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             Ok(())
         })?;
         ensure!(
-            bytes <= git.maximum_pool_bytes,
+            bytes <= git.workspace_byte_limit(),
             "stopped workspace exceeds expanded source profile; work retained"
         );
         let inspect = git.query(
@@ -611,7 +374,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
                 && manifest.repository_id == source.binding.repository_id,
             "export manifest binding mismatch"
         );
-        let directory = git.root.join("artifacts").join(handle.to_string());
+        let directory = git.root().join("artifacts").join(handle.to_string());
         let manifest_bytes = std::fs::read(directory.join("manifest.json"))?;
         let bytes = (manifest_bytes.len() as u64)
             .checked_add(manifest.bundle_size)
@@ -827,7 +590,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             return Ok(());
         }
         let manifest_path = git
-            .root
+            .root()
             .join("artifacts/incoming")
             .join(artifact_handle.to_string())
             .join("manifest.json");
@@ -866,7 +629,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             Ok(())
         })?;
         let incoming = git
-            .root
+            .root()
             .join("artifacts/incoming")
             .join(artifact_handle.to_string());
         ensure!(
@@ -994,7 +757,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             .and_then(Value::as_str)
         {
             staged.push(
-                git.root
+                git.root()
                     .join("artifacts")
                     .join(Uuid::parse_str(id)?.to_string()),
             );
@@ -1005,7 +768,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             .filter_map(|key| key.strip_prefix("import-base-"))
         {
             staged.push(
-                git.root
+                git.root()
                     .join("artifacts/incoming")
                     .join(Uuid::parse_str(key)?.to_string()),
             );
@@ -1038,125 +801,6 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
     }
 }
 
-/// Explicit operator-selected executable pin. No service starts implicitly during polling.
-pub struct GitService {
-    child: std::process::Child,
-    pub client: GitClient,
-}
-
-fn wait_for_service(
-    child: &mut std::process::Child,
-    socket: &Path,
-    root: &Path,
-) -> Result<GitClient> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    wait_for_service_with(child, socket, root, || {
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "aq-git service readiness deadline"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-        Ok(())
-    })
-}
-
-fn wait_for_service_with(
-    child: &mut std::process::Child,
-    socket: &Path,
-    root: &Path,
-    mut wait: impl FnMut() -> Result<()>,
-) -> Result<GitClient> {
-    loop {
-        ensure!(
-            child.try_wait()?.is_none(),
-            "aq-git service failed startup; inspect fence/configuration"
-        );
-        match validate_git_paths(socket, root) {
-            Ok(_) => return GitClient::new(socket, root),
-            // aq-git binds before chmod(0600). Existence alone is not readiness;
-            // never connect until all of the usual trust checks succeed.
-            Err(error) => wait().with_context(|| format!("aq-git endpoint not ready: {error}"))?,
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "../tests/source/service_startup.rs"]
-mod service_startup;
-
-impl GitService {
-    pub fn start(executable: &Path, expected_sha256: &str, root: &Path) -> Result<Self> {
-        Self::start_with_git(executable, expected_sha256, root, Path::new("/usr/bin/git"))
-    }
-    pub fn start_with_git(
-        executable: &Path,
-        expected_sha256: &str,
-        root: &Path,
-        git_executable: &Path,
-    ) -> Result<Self> {
-        use sha2::{Digest, Sha256};
-        ensure!(
-            git_executable.is_absolute() && std::fs::metadata(git_executable)?.is_file(),
-            "trusted absolute Git executable required"
-        );
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        ensure!(
-            executable.is_absolute() && root.is_absolute() && expected_sha256.len() == 64,
-            "absolute trusted paths and binary SHA256 required"
-        );
-        let executable = std::fs::canonicalize(executable)?;
-        ensure!(
-            std::fs::metadata(&executable)?.permissions().mode() & 0o022 == 0,
-            "aq-git binary writable by another identity"
-        );
-        ensure!(
-            format!("{:x}", Sha256::digest(std::fs::read(&executable)?)) == expected_sha256,
-            "aq-git executable pin mismatch"
-        );
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root)?;
-        ensure!(
-            !std::fs::symlink_metadata(root)?.file_type().is_symlink()
-                && std::fs::metadata(root)?.permissions().mode() & 0o077 == 0,
-            "aq-git root must be private"
-        );
-        let socket = root.join(format!("git-{}.sock", Uuid::new_v4()));
-        let mut child =
-            aq_node_git::service::spawn_service(&executable, git_executable, root, &socket)?;
-        match wait_for_service(&mut child, &socket, root) {
-            Ok(client) => Ok(Self { child, client }),
-            Err(e) => {
-                stop_service(&mut child);
-                Err(e)
-            }
-        }
-    }
-}
-impl Drop for GitService {
-    fn drop(&mut self) {
-        stop_service(&mut self.child);
-    }
-}
-
-fn stop_service(child: &mut std::process::Child) {
-    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Err(_) => return,
-            Ok(None) => {}
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
 #[cfg(feature = "synthetic-runtime")]
 impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
     pub fn bind_source_transfer(
@@ -1225,45 +869,42 @@ pub(crate) fn workspace_bytes(root: &Path) -> Result<u64> {
     }
     Ok(bytes)
 }
-impl GitClient {
-    #[cfg(feature = "synthetic-runtime")]
-    fn staged_bytes(&self, source: &SourceState, extra: Option<Uuid>) -> Result<u64> {
-        let mut handles = std::collections::BTreeSet::new();
-        if let Some(id) = extra {
-            handles.insert(id);
-        }
-        for key in source
-            .operations
-            .keys()
-            .filter_map(|k| k.strip_prefix("import-base-"))
-        {
-            handles.insert(Uuid::parse_str(key)?);
-        }
-        let mut total = 0u64;
-        for handle in handles {
-            for file in ["manifest.json", "objects.bundle"] {
-                let path = self
-                    .root
-                    .join("artifacts/incoming")
-                    .join(handle.to_string())
-                    .join(file);
-                match std::fs::symlink_metadata(path) {
-                    Ok(meta) => {
-                        ensure!(
-                            meta.file_type().is_file(),
-                            "incoming artifact file must be regular"
-                        );
-                        total = total
-                            .checked_add(meta.len())
-                            .context("incoming byte accounting overflow")?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
+#[cfg(feature = "synthetic-runtime")]
+fn staged_bytes(root: &Path, source: &SourceState, extra: Option<Uuid>) -> Result<u64> {
+    let mut handles = std::collections::BTreeSet::new();
+    if let Some(id) = extra {
+        handles.insert(id);
+    }
+    for key in source
+        .operations
+        .keys()
+        .filter_map(|k| k.strip_prefix("import-base-"))
+    {
+        handles.insert(Uuid::parse_str(key)?);
+    }
+    let mut total = 0u64;
+    for handle in handles {
+        for file in ["manifest.json", "objects.bundle"] {
+            let path = root
+                .join("artifacts/incoming")
+                .join(handle.to_string())
+                .join(file);
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    ensure!(
+                        meta.file_type().is_file(),
+                        "incoming artifact file must be regular"
+                    );
+                    total = total
+                        .checked_add(meta.len())
+                        .context("incoming byte accounting overflow")?;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
         }
-        Ok(total)
     }
+    Ok(total)
 }
 #[cfg(feature = "synthetic-runtime")]
 impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
@@ -1275,11 +916,11 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             .get(&id)
             .and_then(|r| r.source.as_ref())
             .context("source absent")?;
-        let incoming = git.staged_bytes(source, extra)?;
+        let incoming = staged_bytes(git.root(), source, extra)?;
         let outgoing = if let Some(exported) = &source.exported {
             let handle: Uuid = serde_json::from_value(exported["artifact_handle"].clone())?;
             std::fs::metadata(
-                git.root
+                git.root()
                     .join("artifacts")
                     .join(handle.to_string())
                     .join("manifest.json"),
@@ -1292,7 +933,7 @@ impl<C: crate::clock::Clock> crate::runtime::Runtime<C> {
             )
             .context("outgoing byte accounting overflow")?
         } else {
-            git.maximum_artifact_bytes
+            git.transfer_byte_limit()
         };
         let bytes = incoming
             .checked_add(outgoing)
