@@ -90,6 +90,36 @@ impl std::fmt::Display for CredentialRefused {
         f.write_str("credential check refused the stopped sandbox")
     }
 }
+/// The path a refused copy-back names ([`CopyBackRefused`]), bounded for a slot's hold reason:
+/// at most [`RefusedPath::BOUND`] bytes of printable ASCII, anything else shown as `?`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPath(String);
+impl RefusedPath {
+    pub const BOUND: usize = 160;
+    pub fn new(path: &str) -> Self {
+        let shown = path
+            .chars()
+            .map(|c| if c.is_ascii_graphic() { c } else { '?' });
+        let mut shown: String = shown.take(Self::BOUND + 1).collect();
+        if shown.len() > Self::BOUND {
+            shown.truncate(Self::BOUND - 3);
+            shown.push_str("...");
+        }
+        Self(shown)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Display for RefusedPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused path {}", self.0)
+    }
+}
+/// The bounded path a copy-back refusal names, if it names one.
+pub fn refused_path(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<RefusedPath>().map(RefusedPath::as_str)
+}
 /// The hold reason for a salvage the stopped sandbox's own content refuses
 /// ([`CredentialRefused`], [`CopyBackRefused`]): a retry reads the same content and refuses
 /// it again, so recovery holds the slot instead. `None`: any other error, which is retried
@@ -102,6 +132,19 @@ pub fn refusal_code(e: &anyhow::Error) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Why a salvage is held: its code and, for a refused copy-back path, that path (bounded).
+pub type Hold = (&'static str, Option<String>);
+/// A salvage the stopped sandbox's own content refuses is unsalvageable, held with its reason:
+/// the copy-back's checks ([`refusal_code`], all before the first write, with the path they
+/// name) or a tree the backend refuses to read (`ArchiveRefused`: its archive shape, a path,
+/// its size). `None`: any other error, which is retried.
+pub fn salvage_hold(e: &anyhow::Error) -> Option<Hold> {
+    use crate::placement_api::BackendError;
+    let unread = matches!(e.downcast_ref(), Some(BackendError::ArchiveRefused(_)));
+    let code = refusal_code(e).or(unread.then_some("copy_back_refused"))?;
+    Some((code, refused_path(e).map(str::to_owned)))
 }
 
 /// Make `root` (except `.git`) hold exactly `entries`. Writes never follow an
@@ -120,30 +163,37 @@ fn checked_paths(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
     let mut wanted = BTreeSet::new();
     for entry in entries {
         let rel = entry.path();
-        ensure!(
-            Path::new(rel)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_))),
-            "copy-back path shape"
-        );
-        if git_path(rel) {
-            continue;
+        checked_entry(entry).with_context(|| RefusedPath::new(rel))?;
+        if !git_path(rel) {
+            wanted.insert(rel.to_owned());
         }
-        if let TreeEntry::Symlink { target, .. } = entry {
-            // A link may only point inside the workspace, relatively.
-            let target = Path::new(target);
-            ensure!(
-                !target.is_absolute()
-                    && target
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-                "copy-back symlink target must be relative and stay inside the workspace"
-            );
-        }
-        wanted.insert(rel.to_owned());
     }
     validate_parents(entries)?;
     Ok(wanted)
+}
+pub(crate) fn checked_entry(entry: &TreeEntry) -> Result<()> {
+    let rel = entry.path();
+    ensure!(
+        Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_))),
+        "copy-back path shape"
+    );
+    if git_path(rel) {
+        return Ok(());
+    }
+    if let TreeEntry::Symlink { target, .. } = entry {
+        // A link may only point inside the workspace, relatively.
+        let target = Path::new(target);
+        ensure!(
+            !target.is_absolute()
+                && target
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+            "copy-back symlink target must be relative and stay inside the workspace"
+        );
+    }
+    Ok(())
 }
 fn validate_parents(entries: &[TreeEntry]) -> Result<()> {
     // No entry may sit below a path the archive itself makes a symlink: a
@@ -158,10 +208,10 @@ fn validate_parents(entries: &[TreeEntry]) -> Result<()> {
             .ancestors()
             .skip(1)
             .take_while(|path| !path.as_os_str().is_empty());
-        ensure!(
-            parents.all(|path| !links.contains(path.to_str().unwrap_or_default())),
-            "copy-back entry below a symlinked parent"
-        );
+        if parents.any(|path| links.contains(path.to_str().unwrap_or_default())) {
+            let below = anyhow::anyhow!("copy-back entry below a symlinked parent");
+            return Err(below.context(RefusedPath::new(entry.path())));
+        }
     }
     Ok(())
 }
@@ -374,6 +424,41 @@ mod tests {
         ] {
             assert_eq!(held(retried), None);
         }
+    }
+
+    /// A salvage hold names the path a copy-back refused, bounded and printable; an unread
+    /// archive holds without a path; anything else is retried.
+    #[test]
+    fn salvage_holds_name_the_refused_path() {
+        let link = |path: &str| TreeEntry::Symlink {
+            path: path.into(),
+            target: "/tmp/aq-dashboard-node_modules".into(),
+        };
+        let refused = check_tree(&[link("node_modules")]).unwrap_err();
+        let hold = salvage_hold(&refused.context("copy-back of project 1"));
+        assert_eq!(
+            hold,
+            Some(("copy_back_refused", Some("node_modules".into())))
+        );
+        let long = format!("a\nb {}", "x".repeat(400));
+        let (_, shown) = salvage_hold(&check_tree(&[link(&long)]).unwrap_err()).unwrap();
+        let shown = shown.unwrap();
+        assert!(
+            shown.starts_with("a?b?xxx") && shown.ends_with("..."),
+            "{shown}"
+        );
+        assert_eq!(shown.len(), RefusedPath::BOUND);
+        let unread = anyhow::Error::from(crate::placement_api::BackendError::ArchiveRefused("cap"));
+        assert_eq!(salvage_hold(&unread), Some(("copy_back_refused", None)));
+        let credential = anyhow::anyhow!("credential").context(CredentialRefused);
+        assert_eq!(
+            salvage_hold(&credential),
+            Some(("credential_in_workspace", None))
+        );
+        assert_eq!(
+            salvage_hold(&anyhow::anyhow!("sandbox container changed")),
+            None
+        );
     }
 
     #[test]

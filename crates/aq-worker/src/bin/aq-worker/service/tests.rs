@@ -465,7 +465,7 @@ fn status_reports_a_too_permissive_umask() {
 #[test]
 fn a_held_slot_names_its_attempt_recovery_and_the_usable_slots() {
     let attempt = Uuid::from_u128(0xfe52);
-    let refused = || Ok(SalvageDisposition::Unsalvageable("copy_back_refused"));
+    let refused = || Ok(SalvageDisposition::Unsalvageable("copy_back_refused", None));
     let held = recovery::disposition(attempt, refused()).unwrap();
     assert_eq!(held, recovery::disposition(attempt, refused()).unwrap());
     let RecoverOutcome::Held(why) = held else {
@@ -475,6 +475,24 @@ fn a_held_slot_names_its_attempt_recovery_and_the_usable_slots() {
     assert_eq!(
         (hold_code(&why), hold_attempt(&why)),
         ("copy_back_refused", Some(attempt))
+    );
+    // A refused path is named after the attempt; the code and attempt still read back.
+    let path = Some("node_modules".to_owned());
+    let named = recovery::disposition(
+        attempt,
+        Ok(SalvageDisposition::Unsalvageable("copy_back_refused", path)),
+    );
+    let RecoverOutcome::Held(named) = named.unwrap() else {
+        panic!("not held")
+    };
+    assert_eq!(named, format!("{why}: path node_modules"));
+    assert_eq!(
+        (hold_code(&named), hold_attempt(&named)),
+        ("copy_back_refused", Some(attempt))
+    );
+    assert_eq!(
+        recovery_action("local", 1, 2, &named),
+        recovery_action("local", 1, 2, &why)
     );
     assert_eq!(
         (hold_code("sandbox_absent"), hold_attempt("sandbox_absent")),

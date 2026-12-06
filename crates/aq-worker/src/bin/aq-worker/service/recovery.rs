@@ -154,7 +154,11 @@ pub(super) fn disposition(
     Ok(match salvaged? {
         // The reason names its attempt, so `service status` gives the owner the exact
         // recovery command (`hold_code` reads the reason back).
-        SalvageDisposition::Unsalvageable(why) => RecoverOutcome::Held(held_attempt(why, attempt)),
+        // A refused copy-back also names its (bounded, printable) path for the owner.
+        SalvageDisposition::Unsalvageable(why, path) => RecoverOutcome::Held(match path {
+            Some(path) => format!("{}: path {path}", held_attempt(why, attempt)),
+            None => held_attempt(why, attempt),
+        }),
         SalvageDisposition::Salvaged => RecoverOutcome::Salvaged,
         SalvageDisposition::AlreadyReported | SalvageDisposition::NotStarted => {
             RecoverOutcome::Reported

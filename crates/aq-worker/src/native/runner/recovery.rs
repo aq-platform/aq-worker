@@ -2,11 +2,12 @@
 use super::codex::ExecutorConfig;
 use super::*;
 use crate::backend::{
-    BackendError, SandboxIdentity, SandboxState,
+    SandboxIdentity, SandboxState,
     docker_local::{DockerLocalBackend, tar::TreeEntry},
 };
 use crate::native::journal::{Attempt, RecoveryHold};
 use crate::sandbox_driver as driver;
+use SalvageDisposition::Unsalvageable;
 use aq_admission::{
     control::{CurrentPhase, FailureCode, ReconcileEntry},
     result_record,
@@ -14,6 +15,7 @@ use aq_admission::{
 };
 use aq_agent_result_local as local;
 use aq_handoff_note::{preserved_claim_bytes as preserved, salvage_note};
+use aq_sandbox_archive::{dependency_links::salvage_tree, workspace::Hold};
 use profile::TerminalProfile;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -159,7 +161,7 @@ pub enum SalvageDisposition {
     AlreadyReported,
     NotStarted,
     Salvaged,
-    Unsalvageable(&'static str),
+    Unsalvageable(&'static str, Option<String>),
 }
 /// W4: after a crash or reboot, reports an interrupted docker-local attempt as a
 /// Failed handoff result carrying the workspace its stopped sandbox saved, so its
@@ -176,7 +178,7 @@ pub async fn salvage_interrupted(
     }
     let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &config.executor
     else {
-        return Ok(SalvageDisposition::Unsalvageable("no_sandbox_executor"));
+        return Ok(Unsalvageable("no_sandbox_executor", None));
     };
     let held = lock_recovery_scope(config)?;
     let root = config.state_dir.join("journal");
@@ -187,7 +189,7 @@ pub async fn salvage_interrupted(
         .get(&attempt)
         .context("native recovery attempt absent")?;
     let (Some(h), Some(host)) = (a.result.clone().map(Box::new), a.native_host.as_ref()) else {
-        return Ok(SalvageDisposition::Unsalvageable("result_scope_absent"));
+        return Ok(Unsalvageable("result_scope_absent", None));
     };
     let roots = crate::native::result::salvage_roots(&h)?;
     // A handoff the service requested before the cut keeps its reason.
@@ -218,7 +220,7 @@ pub async fn salvage_interrupted(
                 container_id.as_deref(),
             )
         {
-            return Ok(SalvageDisposition::Unsalvageable(reason));
+            return Ok(Unsalvageable(reason, None));
         }
         let max = settings.host.max_workspace_bytes;
         let backend = &backend;
@@ -238,8 +240,8 @@ pub async fn salvage_interrupted(
                 "sandbox container changed during salvage"
             );
             // Every tree passes its path checks before any checkout is written (`apply`
-            // checks every sibling before its first write).
-            aq_sandbox_archive::workspace::check_tree(&entries)?;
+            // checks every sibling before its first write); disposable install links are dropped.
+            let entries = salvage_tree(&h.scope.workspace.path, entries, config.node_git.as_ref())?;
             driver::projects::apply(&siblings)?;
             Ok(entries)
         };
@@ -256,7 +258,7 @@ pub async fn salvage_interrupted(
             .await?
             {
                 Ok(claim) => Some(claim),
-                Err(why) => return Ok(SalvageDisposition::Unsalvageable(why)),
+                Err((why, path)) => return Ok(Unsalvageable(why, path)),
             }
         }
     };
@@ -299,11 +301,11 @@ async fn salvage_claim(
     (reason, proof): (aq_protocol::HandoffReason, Option<&Option<String>>),
     (sandboxes, container_id): (&[SandboxIdentity], Option<&str>),
     archive: impl AsyncFnOnce(&SandboxIdentity) -> Result<Vec<TreeEntry>>,
-) -> Result<Result<local::Submission, &'static str>> {
+) -> Result<Result<local::Submission, Hold>> {
     let (sandbox, phase) =
         match driver::staging::recoverable(&h.scope.workspace.path, sandboxes, container_id) {
             Ok(proven) => proven,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => return Ok(Err((reason, None))),
         };
     let changed = match phase {
         driver::staging::Phase::PrepareFailed => Vec::new(),
@@ -311,6 +313,7 @@ async fn salvage_claim(
             let copied = async {
                 let entries = archive(sandbox).await?;
                 driver::projects::refuse_credentials(&entries, &[])?;
+                let entries = salvage_tree(&h.scope.workspace.path, entries, None)?;
                 driver::sync_tree(&h.scope.workspace.path, &entries)
             };
             match copied.await {
@@ -330,18 +333,13 @@ async fn salvage_claim(
     Ok(Ok(local::Submission::new(h.scope.binding.clone(), input)?))
 }
 
-/// A salvage the stopped sandbox's own content refuses is unsalvageable, held with its reason:
-/// the copy-back's checks (`refusal_code`, all before the first write) or a tree the backend
-/// refuses to read (`ArchiveRefused`: its archive shape, a path, its size). Others are retried.
-fn refusal<T>(sandbox: &SandboxIdentity, e: anyhow::Error) -> Result<Result<T, &'static str>> {
-    let unread = matches!(e.downcast_ref(), Some(BackendError::ArchiveRefused(_)));
-    let held = aq_sandbox_archive::workspace::refusal_code(&e);
-    let Some(why) = held.or(unread.then_some("copy_back_refused")) else {
+/// Holds a salvage the stopped sandbox's own content refuses (`workspace::salvage_hold`).
+fn refusal<T>(sandbox: &SandboxIdentity, e: anyhow::Error) -> Result<Result<T, Hold>> {
+    let Some(held) = aq_sandbox_archive::workspace::salvage_hold(&e) else {
         return Err(e);
     };
-    let attempt_id = sandbox.owner.attempt_id;
-    tracing::error!(%attempt_id, backend_id = %sandbox.backend_id, "salvage refused, the sandbox stays stopped: {why}: {e:#}");
-    Ok(Err(why))
+    tracing::error!(attempt_id = %sandbox.owner.attempt_id, backend_id = %sandbox.backend_id, "salvage refused, the sandbox stays stopped: {}: {e:#}", held.0);
+    Ok(Err(held))
 }
 
 /// Stops any still-running docker-local sandbox of a Claude docker attempt
