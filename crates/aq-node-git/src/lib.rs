@@ -254,6 +254,15 @@ pub fn main_note(path: &Path) -> Option<String> {
     ))
 }
 
+/// How an agent with a channel records a commit ([`NodeGit::record`]); its
+/// route is aq-agent-channel's `COMMIT_PATH`.
+pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test committed before its fix), have AQ record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit. When your turn ends AQ commits the final /aq/work on top of the commits you recorded. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\n";
+
+/// [`COMMIT_NOTE`] when the node records commits for the attempt's worktree at `path`.
+pub fn commit_note(path: &Path) -> Option<&'static str> {
+    (cfg!(feature = "environment-try") && NodeGit::open(path).is_ok()).then_some(COMMIT_NOTE)
+}
+
 /// `refs/aq/unpushed/<attempt>`: in the node's shared repository, the commit of
 /// an attempt whose push met a moved task ref ([`Pushed::Conflict`]). Never
 /// pushed, fetched or pruned; it keeps the edits after the worktree ends.
@@ -452,14 +461,15 @@ impl Node {
         })
         .await
     }
-    /// [`NodeGit::checkpoint`] of the attempt's worktree at `path`. `held`
+    /// [`NodeGit::checkpoint`] of the attempt's worktree at `path` as `AQ
+    /// attempt <id>`, or with a `record` message [`NodeGit::record`]. `held`
     /// (the caller's guard) is dropped only when the git work has ended, even
     /// when the caller stopped waiting.
     #[cfg(feature = "environment-try")]
     pub async fn checkpoint(
         &self,
         path: PathBuf,
-        message: String,
+        record: Option<String>,
         author: Option<GitAuthor>,
         fill: impl FnOnce(&Path) -> Result<()> + Send + 'static,
         held: impl Send + 'static,
@@ -469,7 +479,13 @@ impl Node {
             let _held = held;
             let worktree = NodeGit::open(&path)?;
             let author = author.as_ref().map(GitAuthor::identity);
-            git.checkpoint(&remote, &worktree, &message, author, fill)
+            match record {
+                Some(message) => git.record(&worktree, &message, author, fill),
+                None => {
+                    let message = format!("AQ attempt {}", worktree.attempt);
+                    git.checkpoint(&remote, &worktree, &message, author, fill)
+                }
+            }
         })
         .await
     }
@@ -890,6 +906,51 @@ impl NodeGit {
         author: Option<(&str, &str)>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
+        self.snapshot(worktree, message, author, fill, |_, commit| {
+            let target = try_ref(worktree.attempt);
+            match self.push(remote, worktree, "--force", &target, commit)? {
+                Pushed::Pushed { commit, .. } => Ok(commit),
+                Pushed::Conflict => bail!("a forced push met a lease"),
+            }
+        })
+    }
+
+    /// The agent's recorded commit (for example a failing test before its
+    /// fix): the live tree committed as [`NodeGit::checkpoint`] commits it, then
+    /// the attempt's HEAD moved to it only if HEAD has not moved since. Nothing
+    /// is pushed and the worktree's files and index stay as they are: the
+    /// result ([`NodeGit::finish_as`]) commits the copied-back tree on this
+    /// HEAD, so the recorded commit is an ancestor of the delivered one. A tree
+    /// equal to HEAD's records nothing and answers HEAD, so a repeat is a no-op.
+    #[cfg(feature = "environment-try")]
+    pub fn record(
+        &self,
+        worktree: &Worktree,
+        message: &str,
+        author: Option<(&str, &str)>,
+        fill: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<String> {
+        self.snapshot(worktree, message, author, fill, |head, commit| {
+            if commit != head {
+                let set = ["update-ref", "--no-deref", "HEAD", &commit, head];
+                self.ok(&worktree.path, &set, None)?;
+            }
+            Ok(commit)
+        })
+    }
+
+    /// `fill` a second worktree at the attempt's HEAD (`<path>.try`), commit
+    /// it and hand HEAD and the commit to `keep`; the second worktree is
+    /// removed whatever happened. One snapshot per attempt at a time.
+    #[cfg(feature = "environment-try")]
+    fn snapshot(
+        &self,
+        worktree: &Worktree,
+        message: &str,
+        author: Option<(&str, &str)>,
+        fill: impl FnOnce(&Path) -> Result<()>,
+        keep: impl FnOnce(&str, String) -> Result<String>,
+    ) -> Result<String> {
         let (repo, tree) = (&worktree.repository, checkpoint_tree(&worktree.path));
         // One checkpoint per attempt at a time, even one its caller gave up on.
         let one = std::fs::File::open(record(&worktree.path))?;
@@ -902,17 +963,10 @@ impl NodeGit {
             let add = ["worktree", "add", "--quiet", "--detach", target, &head];
             self.ok(repo, &add, None)?;
         }
-        let pushed = fill(&tree).and_then(|()| {
-            let commit = self.commit(&tree, message, author)?;
-            let target = try_ref(worktree.attempt);
-            self.push(remote, worktree, "--force", &target, commit)
-        });
+        let kept = fill(&tree).and_then(|()| keep(&head, self.commit(&tree, message, author)?));
         let _lock = self.lock(worktree.grant.repository_id)?;
         self.remove_worktree(repo, &tree)?;
-        match pushed? {
-            Pushed::Pushed { commit, .. } => Ok(commit),
-            Pushed::Conflict => bail!("a forced push met a lease"),
-        }
+        kept
     }
 
     /// Removes the attempt's worktree and its record, then lets git pack and

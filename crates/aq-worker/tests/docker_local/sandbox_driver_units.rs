@@ -136,6 +136,11 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
     worktree.conflicts.clear();
     std::fs::write(&record, serde_json::to_vec(&worktree).unwrap()).unwrap();
     assert!(prompt(&config).contains("The merge was clean"));
+    // Through the channel, the agent of a node worktree can record a commit.
+    assert!(!prompt(&config).contains(aq_node_git::COMMIT_NOTE));
+    config.agent_channel = true;
+    assert!(prompt(&config).ends_with(aq_node_git::COMMIT_NOTE));
+    config.agent_channel = false;
 
     worktree.grant.update_from_main = false;
     std::fs::write(record, serde_json::to_vec(&worktree).unwrap()).unwrap();

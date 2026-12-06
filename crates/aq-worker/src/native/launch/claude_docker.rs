@@ -254,7 +254,7 @@ impl ClaudeDockerHostProfile {
 }
 /// `aq environment try` (aq-server spec 0017 §6.2): the running sandbox's
 /// `/aq/work`, read as the copy-back reads it, refused on a credential shape,
-/// then committed and pushed to the attempt's try ref (aq-node-git).
+/// then committed and pushed to the attempt's try ref, or recorded (aq-node-git).
 #[cfg(feature = "project_environments")]
 fn try_checkpoint(
     profile: &ClaudeDockerHostProfile,
@@ -269,7 +269,7 @@ fn try_checkpoint(
         profile.config.docker_local.clone(),
         profile.config.max_workspace_bytes,
     );
-    Arc::new(move |guard| {
+    Arc::new(move |guard, record: Option<String>| {
         let (docker, node, workspace) = (docker.clone(), node.clone(), workspace.clone());
         let author = author.clone();
         Box::pin(async move {
@@ -312,8 +312,7 @@ fn try_checkpoint(
             }
             let fill =
                 move |tree: &Path| crate::sandbox_driver::sync_tree(tree, &entries).map(drop);
-            let message = format!("AQ attempt {attempt}");
-            node.checkpoint(workspace, message, author, fill, guard)
+            node.checkpoint(workspace, record, author, fill, guard)
                 .await
                 .map_err(failed)
         })
