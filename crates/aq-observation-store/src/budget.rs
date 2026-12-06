@@ -50,6 +50,17 @@ pub(super) fn catalog_digest() -> Digest {
     });
     D.clone()
 }
+// Exact format-5 catalog at worker 661f58e750e6ea4a6b2f1479581409d4eae722b7.
+// Recovery changes validation only; retained codecs and control parsers stay intact.
+pub(super) fn retained_catalog() -> Digest {
+    serde_json::from_value(serde_json::json!(
+        "bcb7569a445f458e500301921ac2925008e9ba8a1722d0ce64dc2d3c9c4ae92c"
+    ))
+    .unwrap()
+}
+pub(super) fn supported_catalog(catalog: &Digest) -> bool {
+    *catalog == catalog_digest() || *catalog == retained_catalog()
+}
 pub(super) fn reserved_parser(parser: &ArtifactRef) -> bool {
     matches!(
         parser.id.as_str(),

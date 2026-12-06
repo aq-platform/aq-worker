@@ -681,6 +681,23 @@ impl<P: NodePeer> Service<P> {
         });
         match reply {
             Ok(reply) => {
+                let Message::Batch(batch) = &packet.body.message else {
+                    anyhow::bail!("delivery packet class")
+                };
+                // Log before ACK removes evidence, including orphan sources that
+                // have no running attempt. Lost replies replay this disposition.
+                for refused in &reply.refused_sources {
+                    (self.log)(format!(
+                        "observation source {} generation {} refused by the server: {:?}; batch {} digest {} sequence {}..={}; receipt acknowledges range, source accounting incomplete",
+                        refused.source_id,
+                        refused.generation,
+                        refused.reason,
+                        packet.body.message_id,
+                        packet.body_digest.as_str(),
+                        batch.first_sequence,
+                        batch.last_sequence
+                    ));
+                }
                 store.acknowledge(&reply.receipt)?;
                 // The server dropped these sources' records and advanced past
                 // them: stop collecting each, keep the others going.
