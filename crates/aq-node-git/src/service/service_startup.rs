@@ -1,6 +1,9 @@
 use super::*;
+use serde_json::{Value, json};
 use std::{
+    io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::PathBuf,
     process::{Child, Command, Stdio},
 };
 
@@ -239,7 +242,7 @@ signal.pause()
     mode(&executable, 0o700);
     let pin = format!("{:x}", Sha256::digest(script.as_bytes()));
     let root = temp.path().join("state");
-    let git = aq_node_git::test_support::git_executable();
+    let git = crate::test_support::git_executable();
     let service = GitService::start_with_git(&executable, &pin, &root, Path::new(git)).unwrap();
     let settings: Value =
         serde_json::from_slice(&std::fs::read(root.join("settings")).unwrap()).unwrap();

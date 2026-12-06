@@ -13,6 +13,9 @@ use aq_worker_protocol::{AttemptRef, NodeIdentity, SourceRole, TransferManifest,
 use export::verify_export;
 use sha2::{Digest as _, Sha256};
 use std::io::Read;
+#[cfg(test)]
+#[path = "../../../tests/source/managed_recording.rs"]
+mod managed_recording;
 impl InputPipeline {
     /// Only an actual stopped owner can checkpoint/export. Fresh current grant
     /// is intentionally unnecessary for preserving already-produced source.
@@ -263,17 +266,17 @@ async fn checkpoint_observation<O: StoppedOwner>(
     tokio::task::spawn_blocking(move || -> Result<_> {
         roots.verify()?;
         let bytes = crate::source::workspace_bytes(&workspace.path)?;
-        let value = git.query(
-            &binding,
-            "workspace.inspect",
-            serde_json::json!({"workspace_id":workspace.workspace_id}),
-        )?;
-        let head = inspect_checkpoint_workspace(&value, &original, &scope)?;
+        ensure!(
+            bytes <= scope.workspace_limit_bytes,
+            "stopped workspace exceeds original reservation"
+        );
+        let head = git.stopped_checkpoint_head(&binding, &workspace, &original)?;
         roots.verify()?;
         Ok((head, bytes))
     })
     .await?
 }
+
 fn freeze_operation(
     h: &mut ResultHistory,
     key: &str,
@@ -429,115 +432,10 @@ fn start_upload(h: &mut ResultHistory) -> Result<()> {
     });
     Ok(())
 }
-/// aq-git's active inspection is an envelope containing the complete workspace
-/// record. Compare it with the original allocation, then use the current HEAD;
-/// dirty contents are precisely what this stopped checkpoint must preserve.
-fn inspect_checkpoint_workspace(
-    value: &serde_json::Value,
-    original: &serde_json::Value,
-    scope: &ScopeRecord,
-) -> Result<aq_worker_protocol::ObjectId> {
-    ensure!(
-        original.is_object()
-            && value.get("workspace") == Some(original)
-            && original["workspace_id"] == scope.workspace.workspace_id.to_string()
-            && original["generation"] == scope.workspace.generation
-            && original["path"] == serde_json::to_value(&scope.workspace.path)?
-            && same_workspace_source(original, &scope.source)
-            && original["lifecycle"] == "active",
-        "result workspace changed before checkpoint"
-    );
-    let head: aq_worker_protocol::ObjectId = serde_json::from_value(value["head"].clone())?;
-    head.validate()?;
-    Ok(head)
-}
-
-fn same_workspace_source(
-    original: &serde_json::Value,
-    source: &aq_worker_protocol::SourceBinding,
-) -> bool {
-    original["repository_id"] == source.repository_id.to_string()
-        && original["binding_generation"] == source.binding_generation
-        && original["base"] == source.base.hex
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    // Exact active envelope emitted by aq-git WorkspaceManager::workspace.inspect,
-    // including its full allocation record (not the worker's three-field view).
-    fn inspection() -> (ResultHistory, serde_json::Value, serde_json::Value) {
-        let h = super::super::tests::history();
-        let original = serde_json::json!({
-            "format_version":1,"workspace_id":h.scope.workspace.workspace_id,
-            "repository_id":h.scope.source.repository_id,
-            "binding_generation":h.scope.source.binding_generation,
-            "generation":h.scope.workspace.generation,"base":h.scope.source.base.hex,
-            "path":h.scope.workspace.path,"lifecycle":"active",
-            "allocating_operation":Uuid::new_v4(),"last_checkpoint":null,
-            "retiring_operation":null,"config_digest":"a".repeat(64)
-        });
-        let value = serde_json::json!({"workspace":original,
-            "head":{"algorithm":"sha1","hex":"b".repeat(40)},
-            "clean":false,"status_encoding":"hex","status":"31204d20736565642e74787400"});
-        (h, original, value)
-    }
-    #[test]
-    fn checkpoint_inspection_accepts_actual_nested_dirty_workspace_and_current_head() {
-        let (h, original, value) = inspection();
-        let head = inspect_checkpoint_workspace(&value, &original, &h.scope).unwrap();
-        assert_eq!(head.hex, "b".repeat(40));
-        assert_ne!(
-            head, h.scope.source.base,
-            "preserve current committed HEAD too"
-        );
-        assert_eq!(value["clean"], false, "stopped edits need not be clean");
-    }
-    #[test]
-    fn checkpoint_inspection_refuses_flat_inactive_and_changed_full_allocation() {
-        let (h, original, value) = inspection();
-        let mut flat = original.clone();
-        flat["head"] = value["head"].clone();
-        assert!(inspect_checkpoint_workspace(&flat, &original, &h.scope).is_err());
-        for field in [
-            "workspace_id",
-            "repository_id",
-            "binding_generation",
-            "generation",
-            "base",
-            "path",
-            "lifecycle",
-            "allocating_operation",
-            "last_checkpoint",
-            "retiring_operation",
-            "config_digest",
-        ] {
-            let mut changed = value.clone();
-            changed["workspace"][field] = serde_json::json!("changed");
-            assert!(
-                inspect_checkpoint_workspace(&changed, &original, &h.scope).is_err(),
-                "full original allocation field {field} must remain exact"
-            );
-        }
-        let mut inactive = original;
-        inactive["lifecycle"] = serde_json::json!("retired");
-        let mut same = value;
-        same["workspace"] = inactive.clone();
-        assert!(inspect_checkpoint_workspace(&same, &inactive, &h.scope).is_err());
-    }
-    #[test]
-    fn checkpoint_inspection_refuses_wrong_scope_or_malformed_current_head() {
-        let (mut h, original, mut value) = inspection();
-        h.scope.workspace.workspace_id = Uuid::new_v4();
-        assert!(inspect_checkpoint_workspace(&value, &original, &h.scope).is_err());
-        let (h, original, _) = inspection();
-        // Use matching full allocation but an invalid object ID.
-        value["workspace"] = original.clone();
-        value["head"] = serde_json::json!({"algorithm":"sha1","hex":"not-an-oid"});
-        assert!(inspect_checkpoint_workspace(&value, &original, &h.scope).is_err());
-        value.as_object_mut().unwrap().remove("head");
-        assert!(inspect_checkpoint_workspace(&value, &original, &h.scope).is_err());
-    }
     fn export() -> (tempfile::TempDir, ResultHistory, serde_json::Value, Vec<u8>) {
         let root = tempfile::tempdir().unwrap();
         let mut h = super::super::tests::history();
