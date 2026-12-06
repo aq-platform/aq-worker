@@ -1,0 +1,11 @@
+PostgreSQL bytes used by probe.sh (PGDG bookworm-pgdg, fetched 2026-12-06)
+  gpgv: Signature made Sat Dec  5 13:27:58 2026 UTC
+  gpgv:                using RSA key B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+  gpgv: Good signature from "PostgreSQL Debian Repository"
+  main/binary-amd64/Packages.gz sha256 (listed in the signed InRelease):
+    57c067aeee3860da3d75742e4c57aabd5f7d2dc7590de4986cbec2bc688e5a15  Packages.gz
+    matches InRelease entries: 1
+  packages (sha256 checked against that Packages index):
+    2cdde71d22599be7a0a37821018b61fd38d4782a5109a0aa5c567087ff1971cf  libpq5_19.0-2.pgdg12+1_amd64.deb
+    40b74e0b676bab321b3d41acf7d5bed9a34ade59ac640b3e24c2fa87905e2ffd  postgresql-17_17.12-1.pgdg12+1_amd64.deb
+    6c572106b1caedd8e8357ac932f52860f8f6dcec186579a56431ea964437ae32  postgresql-client-17_17.12-1.pgdg12+1_amd64.deb

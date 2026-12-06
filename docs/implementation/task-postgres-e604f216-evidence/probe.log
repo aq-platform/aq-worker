@@ -1,0 +1,27 @@
+== identity
+2026-12-06T00:29:21Z
+task user: uid=0(root) gid=0(root) groups=0(root),65534(nogroup) uid_map:  0 1000 1;
+CapEff: 0000000000000000
+NoNewPrivs: 1
+00bb16b15c7cd1a9bdc6028545cb564a58026e1fa44a524d0416f6d49119b7bf  task-postgres.sh
+f84a7628482336ef7cca49747e946809f6c9130965303653198b11720abe4fb2  task-postgres-gate.sh
+postgres (PostgreSQL) 17.12 (Debian 17.12-1.pgdg12+1)
+psql (PostgreSQL) 17.12 (Debian 17.12-1.pgdg12+1)
+== A. real gate here (expect 95 at once on a single-UID sandbox)
+aq-runner: postgres_capability_missing (no UID mapping for the database account; single-UID sandbox daemon)
+rc=95 after 8 ms
+== B. unchanged setup as the sandbox root (expect status 95: never as root)
+rc=95 status=95
+== C. multi-UID path: setup as a non-root account, gate, harness SQL round-trip
+setup rc=0 status=0
+aq-runner: task PostgreSQL ready on a private Unix socket
+CREATE TABLE
+INSERT 0 1
+42|postgres|127.0.0.1|127.0.0.1
+0
+gate rc=0
+server process owner seen by the task user: 0
+== D. cleanup
+no postgres process
+/run/aq-postgres removed
+port 5432 closed
