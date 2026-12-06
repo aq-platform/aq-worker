@@ -3,7 +3,6 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
-    path::Path,
     process::Stdio,
 };
 use tokio::{
@@ -16,40 +15,6 @@ pub struct Pty {
     _child: Child,
 }
 impl Pty {
-    pub fn attach(
-        exe: &Path,
-        socket: &Path,
-        container: &str,
-        (columns, rows): (u16, u16),
-    ) -> Result<Self> {
-        let mut cmd = Command::new(exe);
-        cmd.args(["--remote", "--url"])
-            .arg(format!("unix://{}", socket.display()))
-            .args([
-                "exec",
-                "--env",
-                "TERM=xterm-256color",
-                "--env",
-                "COLORTERM=truecolor",
-                "-it",
-                container,
-                "tmux",
-                "-u",
-                "-S",
-                "/aq/out/manual.sock",
-                "set-window-option",
-                "-t",
-                "aq",
-                "window-size",
-                "latest",
-                ";",
-                "attach-session",
-                "-E",
-                "-t",
-                "aq",
-            ]);
-        Self::command(cmd, columns, rows)
-    }
     pub fn command(mut cmd: Command, columns: u16, rows: u16) -> Result<Self> {
         let (mut master, mut slave) = (-1, -1);
         ensure!(
@@ -183,7 +148,13 @@ mod tests {
             &executable,
             b"#!/bin/sh\nstty size\nprintf '\\033[3;6Hready'\nexec cat\n",
         );
-        let p = Pty::attach(&executable, Path::new("/unused"), "fixture", (90, 31)).unwrap();
+        let tmux = crate::Tmux::container(
+            &executable,
+            std::path::Path::new("/unused"),
+            "fixture",
+            "/aq/out/manual.sock",
+        );
+        let p = tmux.viewer("aq", (90, 31)).unwrap();
         let mut output = Vec::new();
         while !output.ends_with(b"ready") {
             output.extend(

@@ -1,0 +1,36 @@
+$ python3 -I cursor_probe.py /usr/bin/tmux /tmp/vs16.sock
+tmux 3.3a | U+26A0 U+FE0F -> cursor_x 1
+tmux 3.3a | U+26A0 U+FE0F X -> cursor_x 2
+tmux 3.3a | U+26A0 -> cursor_x 1
+tmux 3.3a | U+2705 (wide) -> cursor_x 2
+$ python3 -I redraw_probe.py /usr/bin/tmux /tmp/vs16.sock
+version tmux 3.3a
+cursor after row1: 3,1
+capture: ['⚠️X|', '⚠Y|']
+attach bytes around first U+26A0: b';4H\x1b[?25l\x1b[H\xe2\x9a\xa0\xef\xb8\x8fX|\x1b[K\r\n\xe2\x9a\xa0Y|\x1b[K\r\n\x1b[K\x1b[30m\x1b[42m\r\n[a'
+$ python3 -I live_probe.py /usr/bin/tmux /tmp/vs16.sock
+tmux 3.3a live bytes: b'\xe2\x9a\xa0\x1b[H\xe2\x9a\xa0\xef\xb8\x8fX|\x1b[?25l\x1b[30m\x1b[42m\x1b[4;1H[aq] 19:04 06-Dec-26\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[1;4H'
+$ python3 -I cursor_probe.py /tmp/tmux34-build/tmux /tmp/vs16.sock
+tmux 3.4 | U+26A0 U+FE0F -> cursor_x 2
+tmux 3.4 | U+26A0 U+FE0F X -> cursor_x 3
+tmux 3.4 | U+26A0 -> cursor_x 1
+tmux 3.4 | U+2705 (wide) -> cursor_x 2
+$ python3 -I redraw_probe.py /tmp/tmux34-build/tmux /tmp/vs16.sock
+version tmux 3.4
+cursor after row1: 3,1
+capture: ['⚠️ X|', '⚠Y|']
+attach bytes around first U+26A0: b';4H\x1b[?25l\x1b[H\xe2\x9a\xa0\xef\xb8\x8f\x1b[1X\x1b[CX|\x1b[K\r\n\xe2\x9a\xa0Y|\x1b[K\r\n\x1b[K\x1b[30m\x1b['
+$ python3 -I live_probe.py /tmp/tmux34-build/tmux /tmp/vs16.sock
+tmux 3.4 live bytes: b'\xe2\x9a\xa0\x1b[H\xe2\x9a\xa0\xef\xb8\x8f\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;4r\x1b[1;3HX|'
+$ python3 -I cursor_probe.py /tmp/tmux35-build/tmux /tmp/vs16.sock
+tmux 3.5a | U+26A0 U+FE0F -> cursor_x 2
+tmux 3.5a | U+26A0 U+FE0F X -> cursor_x 3
+tmux 3.5a | U+26A0 -> cursor_x 1
+tmux 3.5a | U+2705 (wide) -> cursor_x 2
+$ python3 -I redraw_probe.py /tmp/tmux35-build/tmux /tmp/vs16.sock
+version tmux 3.5a
+cursor after row1: 3,1
+capture: ['⚠️X|', '⚠Y|']
+attach bytes around first U+26A0: b';4H\x1b[?25l\x1b[H\xe2\x9a\xa0\xef\xb8\x8fX|\x1b[K\r\n\xe2\x9a\xa0Y|\x1b[K\r\n\x1b[K\x1b[30m\x1b[42m\r\n[a'
+$ python3 -I live_probe.py /tmp/tmux35-build/tmux /tmp/vs16.sock
+tmux 3.5a live bytes: b'\xe2\x9a\xa0\x1b[H\xe2\x9a\xa0\xef\xb8\x8f\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[1;1H\x1b[1;4r\x1b[1;3HX|\x1b[?25l\x1b[30m\x1b[42m\x1b[4;1H[aq] 19:04 06-Dec-26\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[1;5H'
