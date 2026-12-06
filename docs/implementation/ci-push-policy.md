@@ -56,17 +56,16 @@ The retained [API evidence](ci-push-policy-evidence.json) was read on
 | Property | Push 47666326953 | PR 47666331598 |
 | --- | --- | --- |
 | API source `head_sha` | `d4b440bf6ac164cc91695a874f0e617eb94697d9` | Same source head |
-| Expected checkout commit | `d4b440bf6ac164cc91695a874f0e617eb94697d9` | `233503a267389f95c87c3e7d2566f5927c413b3e` (PR API merge commit) |
+| Observed checkout commit | `d4b440bf6ac164cc91695a874f0e617eb94697d9` | `233503a267389f95c87c3e7d2566f5927c413b3e` (PR API merge commit) |
 | Commit tree | `8484b47d29bc89bbb1dc12309341fce9cca5e57b` | Same tree |
 | `check.yml` blob | `058946fc3a77932aa16d2cf2f0d018629bb70e64` | Same workflow blob |
 
 The merge commit's parents are main
 `aae470d4d18d374022f52e51b87cc5659cd96268` and the source head.
-Thus identical API source heads do not mean identical checkout commits. Here
-the commit API proves that the expected checkout commits have identical trees;
-that is not an assumption applicable to other PRs. Job logs returned HTTP 403,
-so the actual runner checkout SHA/tree could not be independently confirmed
-from logs; the PR merge ref could also advance after a run is scheduled.
+The completed [push run](https://github.com/aq-platform/aq-worker/actions/runs/47666326953)
+and [PR run](https://github.com/aq-platform/aq-worker/actions/runs/47666331598)
+record the checkout commits above in the Actions checkout step. Git tree IDs
+match for these commits. Other PRs can have different branch and merge trees.
 
 The active main ruleset `27756133` requires all three names from GitHub Actions
 (integration ID 15368), with `strict_required_status_checks_policy: true`.
