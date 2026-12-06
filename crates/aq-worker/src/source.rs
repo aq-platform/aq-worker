@@ -1083,21 +1083,39 @@ fn wait_for_service(
     root: &Path,
 ) -> Result<GitClient> {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        ensure!(
-            child.try_wait()?.is_none(),
-            "aq-git service failed startup; inspect fence/configuration"
-        );
-        if socket.exists() {
-            return GitClient::new(socket, root);
-        }
+    wait_for_service_with(child, socket, root, || {
         ensure!(
             std::time::Instant::now() < deadline,
             "aq-git service readiness deadline"
         );
         std::thread::sleep(Duration::from_millis(5));
+        Ok(())
+    })
+}
+
+fn wait_for_service_with(
+    child: &mut std::process::Child,
+    socket: &Path,
+    root: &Path,
+    mut wait: impl FnMut() -> Result<()>,
+) -> Result<GitClient> {
+    loop {
+        ensure!(
+            child.try_wait()?.is_none(),
+            "aq-git service failed startup; inspect fence/configuration"
+        );
+        match validate_git_paths(socket, root) {
+            Ok(_) => return GitClient::new(socket, root),
+            // aq-git binds before chmod(0600). Existence alone is not readiness;
+            // never connect until all of the usual trust checks succeed.
+            Err(error) => wait().with_context(|| format!("aq-git endpoint not ready: {error}"))?,
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/source/service_startup.rs"]
+mod service_startup;
 
 impl GitService {
     pub fn start(executable: &Path, expected_sha256: &str, root: &Path) -> Result<Self> {
