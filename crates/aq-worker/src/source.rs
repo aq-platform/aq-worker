@@ -1043,39 +1043,6 @@ pub struct GitService {
     child: std::process::Child,
     pub client: GitClient,
 }
-fn spawn_service(
-    executable: &Path,
-    git_executable: &Path,
-    root: &Path,
-    socket: &Path,
-) -> std::io::Result<std::process::Child> {
-    let mut command = std::process::Command::new(executable);
-    use std::os::unix::process::CommandExt;
-    let runtime_pid = std::process::id() as libc::pid_t;
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != runtime_pid {
-                libc::raise(libc::SIGTERM);
-            }
-            Ok(())
-        });
-    }
-    command
-        .arg("--state-dir")
-        .arg(root)
-        .arg("--listen")
-        .arg(socket)
-        .arg("--git-executable")
-        .arg(git_executable)
-        .arg("serve")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-}
 
 fn wait_for_service(
     child: &mut std::process::Child,
@@ -1156,7 +1123,8 @@ impl GitService {
             "aq-git root must be private"
         );
         let socket = root.join(format!("git-{}.sock", Uuid::new_v4()));
-        let mut child = spawn_service(&executable, git_executable, root, &socket)?;
+        let mut child =
+            aq_node_git::service::spawn_service(&executable, git_executable, root, &socket)?;
         match wait_for_service(&mut child, &socket, root) {
             Ok(client) => Ok(Self { child, client }),
             Err(e) => {
