@@ -1,9 +1,9 @@
 # Owned aq-git socket startup readiness — 2026-12-06
 
-Assignment `aeb95925-063c-5a5c-9b89-299c60116c28`, content revision 7.
+Assignment `aeb95925-063c-5a5c-9b89-299c60116c28`, content revision 11.
 This verification supersedes the previous attempt's evidence. The runner reports
-retained task revision `989e17ed02694b1f5882ac528b95de1737223ee8` with main
-`a7356d0529bab0a6763850d287bb9e8a3ef9482b` integrated at startup. This sandbox
+retained task revision `af87d83e5a045f21f99bb9c12ad64e9853994ec0` with main
+`2052f6f5c7879e31f047e654eb40e72ec945f199` integrated cleanly at startup. This sandbox
 has no `.git`; those revision identities are runner-provided. `/aq/main` is the
 runner's read-only copy of that main revision.
 
@@ -24,18 +24,17 @@ only the trusted endpoint receives a capabilities request. Other fixtures test a
 permanently invalid socket against the actual five-second deadline, child exit
 synchronized with a poll, non-socket files, symlinks and non-private roots.
 The foreign-owner branch cannot run here: `/proc/self/uid_map` contains only
-`0 1000 1`, so UID 1 is unmapped and chown returns EINVAL. The first startup run
-failed (4 passed, 1 failed) because the fixture accepted only EPERM as an
-unavailable ownership probe. This attempt also recognizes EINVAL for that probe;
-all other chown errors still fail the test. The production ownership validator
-is unchanged. The foreign-owner case remains explicitly unverified here.
+`0 1000 1`, so UID 1 is unmapped and chown returns EINVAL. The retained fixture
+recognizes EPERM and EINVAL as unavailable ownership probes; other errors still
+fail the test. The production ownership validator is unchanged. The foreign-owner
+case remains explicitly unverified here.
 
 A checksum-pinned Python child fixture exercises the supervisor's ordinary
 arguments, inherited umask, capabilities handshake and drop/reap behavior. This
 fixture listens before chmod, matching the listening socket returned by Rust's
 `UnixListener::bind`; a trusted fixture path therefore cannot appear before its
-listener is ready. This attempt retains the production fix, adjusts only the
-ownership fixture's handling of unmapped UIDs, and refreshes verification evidence.
+listener is ready. This attempt retains the production fix and fixtures without
+source edits and refreshes verification evidence against the supplied tree.
 
 Source identities (`sha256sum crates/aq-worker/src/source.rs crates/aq-worker/tests/source/service_startup.rs`):
 
@@ -48,21 +47,24 @@ All commands below run from `/aq/work`, without a timeout. Build artifacts and
 downloads remain outside the captured worktree:
 
 ```sh
-export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo
+export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo CARGO_INCREMENTAL=1
 umask 0022
 ```
 
 The shell initially used 0077; every test command explicitly selects the normal
 worker service umask 0022, without changing any service configuration.
 `rustc --version` reports 1.96.1; `cargo --version` reports 1.96.1.
+Before testing, refreshed the timestamps of local Rust sources and manifests in
+`crates`, `protocol` and `vendor`, forcing Cargo to rebuild this supplied tree
+instead of trusting retained artifacts with newer timestamps. Downloads and all
+build output are under `/tmp`; incremental compilation is enabled throughout.
 
 ```sh
 cargo test -p aq-worker --locked --all-features --lib source::service_startup -- --nocapture
-# Initial run: FAIL (exit 101), 4 passed, 1 failed: unmapped UID chown returned EINVAL.
-# Rerun after fixture correction: PASS, 5 passed, 0 failed; 5.01 s.
+# PASS (exit 0): 5 passed, 0 failed; 5.01 s. Fresh rebuild: 2 min 35 s.
 # Foreign-owner branch unavailable (EINVAL).
 cargo test -p aq-worker --locked --all-features --test source
-# PASS: 15 passed, 0 failed, 4 ignored; 1.68 s.
+# PASS (exit 0): 15 passed, 0 failed, 4 ignored; 1.64 s.
 # Also freshly builds /tmp/aq-target/debug/aq-worker from this supplied tree.
 ```
 
@@ -81,14 +83,16 @@ umask
 # 0022
 sha256sum "$AQ_GIT_TEST_BINARY" "$AQ_WORKER_TEST_BINARY"
 # aq-git:    3feca63cffa5065566f2c604fd00d4ad92e1bc367c62ec69bedd42c2b37f35d2
-# aq-worker: 12bd59ded2523935d8380b952f6a2aae238b06e1b492ae0cfee842057814c7a9
+# aq-worker: a086d4522026c0424b7f2fa0577c9ed9101cc820c147d80f9a60ede05338560e
 cargo test -p aq-worker --locked --all-features --lib recovery_refusals_preserve_durable_retention_and_pending_result_identity -- --ignored --nocapture
-# PASS: explicitly ran the ignored test; 1 passed, 0 failed; 9.15 s.
+# PASS (exit 0): explicitly ran the ignored test; 1 passed, 0 failed; 9.56 s.
 ```
 
 The recovery test starts both disposable Git services under ordinary inherited
 settings and preserves durable retention and pending result identity through
 recovery refusals. It uses the freshly built worker, not the installed executable.
+The worker's build timestamp was `2026-12-06 03:16:00.378605551 +0000`, after
+this attempt's source timestamp refresh and before this recovery run.
 
 ## Budget check and limitations
 
@@ -139,6 +143,12 @@ cargo test -p aq-node-service --locked --all-features --lib installed_unit_runs_
 # PASS: 1 passed, 0 failed; installed unit retains UMask=0022.
 cargo fmt -- --check
 # PASS (exit 0).
+cmp protocol/execution-v2.schema.json crates/aq-worker-protocol/fixtures/execution-v2.schema.json
+# PASS (exit 0).
+cmp protocol/conformance-v2.json crates/aq-worker-protocol/fixtures/conformance-v2.json
+# PASS (exit 0).
+python3 scripts/package-admission.py --check
+# PASS (exit 0): 120 files, SHA256 89cc29b239d849ac968d3a57d86420961062009dc966928d47fd91411132e1d8.
 cmp build-budget.toml /aq/main/build-budget.toml
 # PASS (exit 0): budget file unchanged.
 test ! -d /aq/work/target
@@ -154,5 +164,5 @@ Reviewed the production source diff against `/aq/main` and both added files in
 full (`diff -u` against main or `/dev/null`). `diff -qr /aq/main .` reports only
 `source.rs`, the startup fixture module and this evidence file; exit 1 denotes
 those expected differences. The production source is unchanged from the retained
-task implementation. This attempt changes only ownership fixture portability and
-this evidence file. No source was removed or moved to satisfy the budget.
+task implementation. This attempt changes only this evidence file. No source was
+removed or moved to satisfy the budget.
