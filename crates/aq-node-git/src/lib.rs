@@ -14,6 +14,8 @@
 //! fetch is the node's seed of the repository ([`seed`]): fetched in steps
 //! that survive a stopped fetch, and stopped only when nothing arrives.
 //! [`NodeGit`] blocks (it runs git); [`Node`] is its async face.
+pub mod client;
+pub mod managed;
 pub mod seed;
 pub mod service;
 pub mod transport;
@@ -260,7 +262,9 @@ pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the 
 
 /// [`COMMIT_NOTE`] when the node records commits for the attempt's worktree at `path`.
 pub fn commit_note(path: &Path) -> Option<&'static str> {
-    (cfg!(feature = "environment-try") && NodeGit::open(path).is_ok()).then_some(COMMIT_NOTE)
+    (cfg!(feature = "environment-try")
+        && (NodeGit::open(path).is_ok() || managed::available(path).is_some()))
+    .then_some(COMMIT_NOTE)
 }
 
 /// `refs/aq/unpushed/<attempt>`: in the node's shared repository, the commit of

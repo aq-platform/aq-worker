@@ -145,6 +145,27 @@ async fn an_agent_supplied_commit_is_overwritten() {
 }
 
 #[tokio::test]
+async fn a_managed_recording_cannot_attest_an_environment_try() {
+    let (origin, seen) = recorder().await;
+    let root = tempfile::tempdir().unwrap();
+    let channel = open(&origin, root.path()).await;
+    let socket = channel.socket_path();
+    let (checkpoint, calls) = fake(Ok(PUSHED));
+    channel.set_recorder(checkpoint);
+    let (status, answer) = send(&socket, "POST", crate::COMMIT_PATH, r#"{"message":"red"}"#).await;
+    assert_eq!(status, 200);
+    assert_eq!(json(answer.as_bytes())["commit"], PUSHED);
+    assert!(seen.lock().unwrap().is_empty());
+    let attempt = format!(r#"{{"api_version":1,"name":"rust","commit":"{PUSHED}"}}"#);
+    assert_eq!(send(&socket, "POST", TRY_PATH, &attempt).await.0, 200);
+    assert_eq!(
+        json(&seen.lock().unwrap()[0].2),
+        serde_json::json!({"api_version":1,"name":"rust"})
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_failed_checkpoint_push_is_reported_and_not_forwarded() {
     let (origin, seen) = recorder().await;
     let root = tempfile::tempdir().unwrap();
@@ -482,16 +503,27 @@ async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
         assert_eq!(send(&socket, "POST", path, body).await.0, status, "{body}");
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no snapshot ran");
-    for (outcome, status, code) in [
-        (Err(CheckpointError::Refused), 422, "commit_refused"),
-        (Err(CheckpointError::PushFailed), 502, "commit_failed"),
-        (Ok("HEAD"), 502, "commit_failed"),
+    for (outcome, status, code, effect) in [
+        (
+            Err(CheckpointError::Refused),
+            422,
+            "commit_refused",
+            "not_applied",
+        ),
+        (
+            Err(CheckpointError::PushFailed),
+            502,
+            "commit_failed",
+            "unknown",
+        ),
+        (Ok("HEAD"), 502, "commit_failed", "unknown"),
     ] {
         channel.set_checkpoint(fake(outcome).0);
         let (got, answer) = send(&socket, "POST", path, r#"{"message":"m"}"#).await;
+        let answer = json(answer.as_bytes());
         assert_eq!(
-            (got, json(answer.as_bytes())["code"].as_str()),
-            (status, Some(code))
+            (got, answer["code"].as_str(), answer["effect"].as_str()),
+            (status, Some(code), Some(effect))
         );
     }
     assert!(seen.lock().unwrap().is_empty(), "nothing was forwarded");
