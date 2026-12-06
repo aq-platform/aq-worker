@@ -359,11 +359,12 @@ impl Store {
         )?;
         ensure!(
             meta.version == budget::FORMAT
-                && meta.control_catalog == budget::catalog_digest()
+                && budget::supported_catalog(&meta.control_catalog)
                 && meta.limits == store.limits
                 && (meta.managed.is_none() || managed_open),
             "store version/identity/limits"
         );
+        backend::verify_format(&store._directory, Some(&meta.control_catalog))?;
         drop(table);
         drop(tx);
         store.audit()?;
@@ -892,14 +893,35 @@ impl Store {
                     .context("fact source absent")?
                     .value(),
             )?;
+            let binding = e.body.binding == row.source.binding;
+            let generation = row
+                .generations
+                .contains(&e.body.provenance.source_generation);
+            let parser = row.parsers.contains(&e.body.provenance.parser);
+            // Generation-1 launches admitted both the native transcript identity
+            // and the canonical attempt key. Retained records can carry the native
+            // identity. This evidence belongs only to this exact registration;
+            // never use another source's keys or relax fresh append validation.
+            let legacy_key = row.source.generation == 1
+                && e.body.provenance.source_generation == 1
+                && e.body.provenance.native_session_key == row.source.native_session_key
+                && row
+                    .source
+                    .registered_session_key
+                    .as_ref()
+                    .is_some_and(|key| {
+                        key.as_str() == format!("aq.attempt/{}/1", row.source.binding.attempt_id)
+                    });
+            let key = &e.body.provenance.native_session_key == row.source.provenance_session_key()
+                || legacy_key;
             ensure!(
-                e.body.binding == row.source.binding
-                    && row
-                        .generations
-                        .contains(&e.body.provenance.source_generation)
-                    && &e.body.provenance.native_session_key == row.source.provenance_session_key()
-                    && row.parsers.contains(&e.body.provenance.parser),
-                "fact source scope"
+                binding && generation && key && parser,
+                "fact source scope: recovery held; sequence {} source {} generation {} event {} digest {}; matches binding={binding} generation={generation} key={key} parser={parser}; retained evidence preserved",
+                sequence,
+                row.source.source_id,
+                e.body.provenance.source_generation,
+                e.event_id,
+                e.body_digest.as_str()
             );
             let digest: Digest = decode(
                 ids.get(e.event_id.as_bytes().as_slice())?

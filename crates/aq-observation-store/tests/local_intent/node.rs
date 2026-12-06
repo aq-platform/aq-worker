@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use aq_lifecycle_protocol::*;
 use aq_observation_admission::{
-    self as a, BatchReply, Operation, Owner, RefusalReason, RefusedSource, Reply, Request, Status,
+    self as a, BatchReply, Operation, Owner, RefusalReason, Reply, Request, Status,
 };
 use aq_observation_engine::Format;
 use aq_observation_store::{
@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+#[path = "node/recovery.rs"]
+mod recovery;
 
 const NODE: Uuid = Uuid::from_u128(5);
 #[derive(Default)]
@@ -36,6 +39,8 @@ struct State {
     /// Sources whose records the server drops and lists as refused.
     refuse: BTreeSet<Uuid>,
     events: Vec<ObservationRecord>,
+    /// Optional enrollment projection, checked by the shared server reducer.
+    enrolled: BTreeMap<Uuid, aq_observation_engine::Source>,
     /// Every upload as sent, retries included.
     posts: Vec<Vec<u8>>,
 }
@@ -113,27 +118,31 @@ impl NodePeer for Server {
             return Ok(old.clone());
         }
         ensure!(batch.first_sequence == s.through + 1, "sequence conflict");
-        // aq-server: a refused source loses its records, the batch still lands.
-        let refused: BTreeSet<Uuid> = (batch.events.iter())
-            .map(|e| e.body.provenance.source_id)
-            .filter(|id| s.refuse.contains(id))
-            .collect();
+        let mut refusals = a::Refusals::default();
+        for event in &batch.events {
+            let id = event.body.provenance.source_id;
+            if s.refuse.contains(&id) {
+                refusals.refuse(event, RefusalReason::Parser, true);
+            } else if !s.enrolled.is_empty() {
+                match s.enrolled.get(&id) {
+                    Some(source) => refusals.check(
+                        event,
+                        true,
+                        &source.binding,
+                        source.provenance_session_key(),
+                        source.parser() == event.body.provenance.parser,
+                    ),
+                    None => refusals.refuse(event, RefusalReason::UnknownSource, false),
+                }
+            }
+        }
         let receipt = BatchReply {
             receipt: super::support::receipt(packet),
-            refused_sources: (refused.iter())
-                .map(|id| RefusedSource {
-                    source_id: *id,
-                    generation: 1,
-                    reason: RefusalReason::Parser,
-                })
-                .collect(),
+            refused_sources: refusals.list(),
         };
         s.through = batch.last_sequence;
-        s.events.extend(
-            (batch.events.iter())
-                .filter(|e| !refused.contains(&e.body.provenance.source_id))
-                .cloned(),
-        );
+        s.events
+            .extend(refusals.admitted(batch).into_iter().cloned());
         s.acked.insert(packet.body.message_id, receipt.clone());
         if s.lose {
             s.lose = false;
