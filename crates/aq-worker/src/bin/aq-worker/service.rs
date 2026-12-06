@@ -705,9 +705,17 @@ fn status(profile: &str) -> Result<()> {
                     ""
                 }
             );
-            for slot in view.existing_slots() {
+            let slots = view.existing_slots();
+            for &slot in &slots {
                 println!("  {}", slot_line(&view, slot));
+                if let Some(action) = view
+                    .held_reason(slot)
+                    .map(|why| recovery_action(profile, node, slot, &why))
+                {
+                    println!("    {action}");
+                }
             }
+            println!("  {}", usable_line(&view, &slots));
         }
         // One repository per project for the whole profile: its first fetch runs once
         // for every slot, and may take hours.
@@ -744,6 +752,54 @@ fn slot_line(layout: &Layout, slot: u32) -> String {
     } else {
         format!("slot {slot}: not held")
     }
+}
+/// The reason code of a slot hold: the text before its first `:`, as `recover-checkout`
+/// compares it (a hold written before reasons named their attempt is the bare code).
+pub(crate) fn hold_code(why: &str) -> &str {
+    why.split(':').next().unwrap_or_default().trim()
+}
+/// The attempt a hold names (`<code>: attempt <id>`), if it names one.
+pub(crate) fn hold_attempt(why: &str) -> Option<Uuid> {
+    let (_, rest) = why.split_once("attempt ")?;
+    Uuid::parse_str(rest.get(..36)?).ok()
+}
+/// The hold reason recovery records for an unsalvageable attempt: its code and the attempt.
+pub(crate) fn held_attempt(code: &str, attempt: Uuid) -> String {
+    format!("{code}: attempt {attempt}")
+}
+/// What the owner can do about a held slot. Local automated recovery stopped because it is
+/// unsafe (the work cannot be copied back, or there is none to copy); the supported command
+/// records exactly one failed handoff for the named attempt and keeps the stopped sandbox.
+/// A hold with no local command is escalated to the AQ owner with its reason.
+fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
+    let attempt = hold_attempt(why).map_or_else(|| "<attempt>".to_owned(), |a| a.to_string());
+    let command = |source: &str, flag: &str| {
+        format!(
+            "recovery: verify {source}, then run `aq-worker service recover-checkout --profile {profile} --node {node} --slot {slot} --attempt-id {attempt} --expected-head <commit>{flag}` to record one failed handoff; the stopped sandbox is kept for `service release-sandbox`"
+        )
+    };
+    match hold_code(why) {
+        "sandbox_absent" => command("the retained checkout's commit", ""),
+        "credential_in_workspace" | "copy_back_refused" => command(
+            "the attempt's original input checkpoint",
+            " --original-checkpoint",
+        ),
+        code => format!(
+            "recovery: no local recovery command for {code}; escalate to the AQ owner with this slot's reason (the slot takes no work until then)"
+        ),
+    }
+}
+/// How many of the node's slots can take work: the slots that recovery does not hold.
+fn usable_line(layout: &Layout, slots: &[u32]) -> String {
+    let held = slots
+        .iter()
+        .filter(|slot| layout.held_reason(**slot).is_some())
+        .count();
+    format!(
+        "usable slots: {} of {} ({held} held for the owner)",
+        slots.len() - held,
+        slots.len()
+    )
 }
 /// `service release-sandbox`: the operator release of a sandbox one of the slot's attempts
 /// preserved, through the slot's own node and the profile's native template.

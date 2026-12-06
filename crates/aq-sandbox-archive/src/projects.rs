@@ -2,7 +2,7 @@
 use crate::{
     docker_engine::WorkspaceBindPaths,
     tar::TreeEntry,
-    workspace::{collect_tree, sync_tree},
+    workspace::{check_tree, collect_tree, sync_tree},
 };
 use anyhow::{Context, Result};
 use aq_node_git::workspaces::{self, Access};
@@ -145,7 +145,18 @@ where
     Ok(trees)
 }
 
+/// Every tree passes the copy-back path checks before any of them is written: a refused
+/// sibling leaves every checkout as it was (the error carries `CopyBackRefused`).
+pub fn check(trees: &[ProjectTree]) -> Result<()> {
+    for tree in trees {
+        check_tree(&tree.entries)
+            .with_context(|| format!("copy-back of project {}", tree.project))?;
+    }
+    Ok(())
+}
+
 pub fn apply(trees: &[ProjectTree]) -> Result<Vec<String>> {
+    check(trees)?;
     let mut changed = Vec::new();
     for tree in trees {
         changed.extend(
@@ -182,13 +193,48 @@ pub fn note(primary: &Path) -> Result<String> {
 
 /// Verify every recovered tree before a checkout is modified.
 pub fn refuse_credentials(primary: &[TreeEntry], siblings: &[ProjectTree]) -> Result<()> {
-    use crate::workspace::credential_shaped;
-    anyhow::ensure!(
-        !credential_shaped(primary)
-            && siblings
-                .iter()
-                .all(|tree| !credential_shaped(&tree.entries)),
-        "credential in stopped workspace",
-    );
+    use crate::workspace::{CredentialRefused, credential_shaped};
+    let leaked =
+        credential_shaped(primary) || siblings.iter().any(|tree| credential_shaped(&tree.entries));
+    if leaked {
+        let e = anyhow::anyhow!("credential in stopped workspace");
+        return Err(e.context(CredentialRefused));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+    use crate::workspace::CopyBackRefused;
+
+    /// One sibling's refused path leaves every sibling checkout as it was.
+    #[test]
+    fn a_refused_sibling_writes_no_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = |name: &str, path: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            ProjectTree {
+                project: uuid::Uuid::new_v4(),
+                path: root,
+                entries: vec![TreeEntry::File {
+                    path: path.into(),
+                    mode: 0o644,
+                    data: b"x".to_vec(),
+                }],
+                target: format!("/aq/projects/{name}"),
+            }
+        };
+        let trees = [tree("good", "ok.txt"), tree("bad", "../escape.txt")];
+        let refused = apply(&trees).unwrap_err();
+        assert!(
+            refused.downcast_ref::<CopyBackRefused>().is_some(),
+            "{refused:#}"
+        );
+        assert!(check(&trees).is_err());
+        assert!(!dir.path().join("good/ok.txt").exists());
+        assert!(!dir.path().join("escape.txt").exists());
+        assert_eq!(apply(&trees[..1]).unwrap(), ["/aq/projects/good/ok.txt"]);
+    }
 }

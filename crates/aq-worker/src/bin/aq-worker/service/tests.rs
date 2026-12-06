@@ -458,6 +458,66 @@ fn status_reports_a_too_permissive_umask() {
         "{line}"
     );
 }
+/// MS1 2026-12-05: an unsalvageable attempt holds its slot with a reason that names the
+/// attempt; a retried recovery records the same single reason (no second disposition), and
+/// `service status` names the supported recovery command, the attempt and the slots that
+/// can really take work. A hold with no local command is escalated with its reason.
+#[test]
+fn a_held_slot_names_its_attempt_recovery_and_the_usable_slots() {
+    let attempt = Uuid::from_u128(0xfe52);
+    let refused = || Ok(SalvageDisposition::Unsalvageable("copy_back_refused"));
+    let held = recovery::disposition(attempt, refused()).unwrap();
+    assert_eq!(held, recovery::disposition(attempt, refused()).unwrap());
+    let RecoverOutcome::Held(why) = held else {
+        panic!("{held:?}")
+    };
+    assert_eq!(why, format!("copy_back_refused: attempt {attempt}"));
+    assert_eq!(
+        (hold_code(&why), hold_attempt(&why)),
+        ("copy_back_refused", Some(attempt))
+    );
+    assert_eq!(
+        (hold_code("sandbox_absent"), hold_attempt("sandbox_absent")),
+        ("sandbox_absent", None)
+    );
+    let action = recovery_action("local", 1, 2, &why);
+    assert!(
+        action.contains(&format!(
+            "aq-worker service recover-checkout --profile local --node 1 --slot 2 --attempt-id {attempt}"
+        )) && action.contains("--original-checkpoint")
+            && action.contains("one failed handoff"),
+        "{action}"
+    );
+    let absent = recovery_action("local", 1, 1, &held_attempt("sandbox_absent", attempt));
+    assert!(
+        absent.contains("recover-checkout") && !absent.contains("--original-checkpoint"),
+        "{absent}"
+    );
+    let unknown = recovery_action("local", 1, 3, "journal_inconsistent: host without history");
+    assert!(
+        unknown.contains("escalate to the AQ owner") && unknown.contains("journal_inconsistent"),
+        "{unknown}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout {
+        node: None,
+        config_dir: dir.path().join("config"),
+        state_root: dir.path().join("state"),
+        runtime_root: dir.path().join("run"),
+    };
+    let usable = |slots: &[u32]| usable_line(&layout, slots);
+    assert_eq!(
+        usable(&[1, 2, 3]),
+        "usable slots: 3 of 3 (0 held for the owner)"
+    );
+    write_private(&layout.slot_held(1), b"sandbox_absent").unwrap();
+    write_private(&layout.slot_held(2), why.as_bytes()).unwrap();
+    assert_eq!(
+        usable(&[1, 2, 3]),
+        "usable slots: 1 of 3 (2 held for the owner)"
+    );
+}
 /// #51 review M4: `release-sandbox` refuses a sandbox whose attempt the slot's recovery still
 /// holds for salvage (or cannot tell: the service owns the journal), unless it went through
 /// the lost path or the slot has no journal.

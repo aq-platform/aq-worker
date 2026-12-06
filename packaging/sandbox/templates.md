@@ -183,6 +183,12 @@ PostgreSQL 17 in the recipe to match CI's `postgres:17-bookworm`. The database
 runs within the task's resource limits and its data is discarded when the
 sandbox stops, including on handoff.
 
+The `agent` account needs a UID mapped in the sandbox's user namespace, so only
+a multi-UID daemon can run the service. On a single-UID daemon
+(`AQ_SANDBOX_SINGLE_UID=1`) the runner gate refuses at once with 95. Which
+nodes are eligible, the operator steps and the fallback are in
+[docs/operations/task-postgres.md](../../docs/operations/task-postgres.md).
+
 ## Current main at `/aq/main`
 
 Each docker-local attempt also gets a copy of the project's current main at

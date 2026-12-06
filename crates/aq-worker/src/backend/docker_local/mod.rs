@@ -500,7 +500,7 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             return Err(BackendError::InvalidState);
         }
         aq_sandbox_archive::tar::read_named_tree(&raw, max, &project.to_string())
-            .map_err(|error| BackendError::InvalidRequest(error.0))
+            .map_err(|error| BackendError::ArchiveRefused(error.0))
     }
 
     pub async fn stopped_work_tree(
@@ -528,7 +528,7 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             return Err(BackendError::InvalidState);
         }
         aq_sandbox_archive::tar::read_workspace_tree(&raw, max, observed.container)
-            .map_err(|error| BackendError::InvalidRequest(error.0))
+            .map_err(|error| BackendError::ArchiveRefused(error.0))
     }
 
     async fn download_archive(
@@ -540,7 +540,7 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             .archive(path, max)
             .await
             .map_err(|error| match error {
-                CallError::TooLarge => BackendError::InvalidRequest("archive exceeds read cap"),
+                CallError::TooLarge => BackendError::ArchiveRefused("archive exceeds read cap"),
                 other => other.into(),
             })
     }

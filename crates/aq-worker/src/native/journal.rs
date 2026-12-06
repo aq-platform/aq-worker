@@ -615,10 +615,6 @@ impl Journal {
     pub fn inject_fault(&mut self, fault: WriteFault) {
         self.fault = Some(fault);
     }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn pause_after_file_sync(&mut self, pause: &WritePause) {
-        self.pause = Some(pause.gate.clone());
-    }
     #[cfg(test)]
     pub(crate) fn set_pause_gate(&mut self, gate: std::sync::Arc<pause::Gate>) {
         self.pause = Some(gate);

@@ -2,7 +2,7 @@
 use super::codex::ExecutorConfig;
 use super::*;
 use crate::backend::{
-    SandboxIdentity, SandboxState,
+    BackendError, SandboxIdentity, SandboxState,
     docker_local::{DockerLocalBackend, tar::TreeEntry},
 };
 use crate::native::journal::{Attempt, RecoveryHold};
@@ -237,6 +237,9 @@ pub async fn salvage_interrupted(
                 container_id.is_some() && backend.container_id(s).await? == container_id,
                 "sandbox container changed during salvage"
             );
+            // Every tree passes its path checks before any checkout is written (`apply`
+            // checks every sibling before its first write).
+            aq_sandbox_archive::workspace::check_tree(&entries)?;
             driver::projects::apply(&siblings)?;
             Ok(entries)
         };
@@ -305,11 +308,15 @@ async fn salvage_claim(
     let changed = match phase {
         driver::staging::Phase::PrepareFailed => Vec::new(),
         driver::staging::Phase::Started => {
-            let entries = archive(sandbox).await?;
-            if aq_sandbox_archive::workspace::credential_shaped(&entries) {
-                return Ok(Err("credential_in_workspace"));
+            let copied = async {
+                let entries = archive(sandbox).await?;
+                driver::projects::refuse_credentials(&entries, &[])?;
+                driver::sync_tree(&h.scope.workspace.path, &entries)
+            };
+            match copied.await {
+                Ok(changed) => changed,
+                Err(e) => return refusal(sandbox, e),
             }
-            driver::sync_tree(&h.scope.workspace.path, &entries)?
         }
     };
     if let Ok(Some(original)) = crate::native::result::retained_submission(&h.scope) {
@@ -321,6 +328,20 @@ async fn salvage_claim(
         conclusion,
     };
     Ok(Ok(local::Submission::new(h.scope.binding.clone(), input)?))
+}
+
+/// A salvage the stopped sandbox's own content refuses is unsalvageable, held with its reason:
+/// the copy-back's checks (`refusal_code`, all before the first write) or a tree the backend
+/// refuses to read (`ArchiveRefused`: its archive shape, a path, its size). Others are retried.
+fn refusal<T>(sandbox: &SandboxIdentity, e: anyhow::Error) -> Result<Result<T, &'static str>> {
+    let unread = matches!(e.downcast_ref(), Some(BackendError::ArchiveRefused(_)));
+    let held = aq_sandbox_archive::workspace::refusal_code(&e);
+    let Some(why) = held.or(unread.then_some("copy_back_refused")) else {
+        return Err(e);
+    };
+    let attempt_id = sandbox.owner.attempt_id;
+    tracing::error!(%attempt_id, backend_id = %sandbox.backend_id, "salvage refused, the sandbox stays stopped: {why}: {e:#}");
+    Ok(Err(why))
 }
 
 /// Stops any still-running docker-local sandbox of a Claude docker attempt
@@ -482,5 +503,10 @@ async fn close_unstarted(
     Ok(ReconcileDisposition::LaunchClosed)
 }
 
+#[cfg(test)]
+#[path = "../../../tests/support/recovery_archive.rs"]
+mod test_archive;
+#[cfg(test)]
+pub(crate) use test_archive::{StoppedArchive, claim_archive};
 #[cfg(test)]
 mod tests;

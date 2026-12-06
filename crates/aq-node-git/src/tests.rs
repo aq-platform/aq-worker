@@ -188,7 +188,71 @@ fn a_task_ref_moved_since_the_offer_is_a_push_conflict_and_never_forced() {
         );
         assert_eq!(central.head("refs/heads/aq/c1"), Some(other.clone()));
         node.end(&wt).unwrap();
+        // The unpushed edits outlive the worktree, under a local ref only.
+        let kept = unpushed_ref(Uuid::from_u128(20 + n as u128));
+        let repo = node.repository(Uuid::from_u128(7));
+        git(&repo, &["gc", "--quiet", "--prune=now"]);
+        assert_eq!(git(&repo, &["show", &format!("{kept}:d.txt")]), "four");
+        assert_eq!(central.head(&kept), None);
     }
+}
+
+/// A handoff of two changed files: the push is confirmed only when central's
+/// task ref is at the commit, and the successor starts with both edits. A push
+/// central never confirms is an error (no `Pushed`), and the edits stay in the
+/// worktree for the retry, which confirms the same commit.
+#[test]
+fn a_handoff_of_two_changed_files_is_confirmed_and_the_successor_reads_both() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let path = at(state.path(), 50);
+    let first = node
+        .start(
+            &remote,
+            &central.grant("h2", None),
+            Uuid::from_u128(50),
+            &path,
+        )
+        .unwrap();
+    std::fs::create_dir_all(path.join(".github/workflows")).unwrap();
+    std::fs::write(path.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+    std::fs::write(path.join("README.md"), "# handoff\n").unwrap();
+    central.refuse.store(true, Ordering::SeqCst);
+    assert!(node.finish(&remote, &first, "handoff").is_err());
+    assert_eq!(central.head("refs/heads/aq/h2"), None, "not confirmed");
+    assert!(path.join("README.md").exists() && path.join(".github/workflows/ci.yml").exists());
+    central.refuse.store(false, Ordering::SeqCst);
+    let Pushed::Pushed { task_ref, commit } = node.finish(&remote, &first, "handoff").unwrap()
+    else {
+        panic!("the retried handoff push conflicted")
+    };
+    assert_eq!(central.head(&task_ref).as_ref(), Some(&commit));
+    let changed = git(
+        &central.remote(),
+        &["diff", "--name-only", &format!("{commit}^"), &commit],
+    );
+    assert_eq!(changed, ".github/workflows/ci.yml\nREADME.md");
+    node.end(&first).unwrap();
+    let next = at(state.path(), 51);
+    let successor = node
+        .start(
+            &remote,
+            &central.grant("h2", Some(commit.clone())),
+            Uuid::from_u128(51),
+            &next,
+        )
+        .unwrap();
+    assert_eq!(successor.start, commit);
+    assert_eq!(
+        std::fs::read_to_string(next.join("README.md")).unwrap(),
+        "# handoff\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(next.join(".github/workflows/ci.yml")).unwrap(),
+        "on: push\n"
+    );
+    node.end(&successor).unwrap();
 }
 
 #[test]
