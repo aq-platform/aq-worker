@@ -1,0 +1,205 @@
+{
+  "observed_on": "2026-12-06",
+  "repository": "aq-platform/aq-worker",
+  "runs": [
+    {
+      "id": 47666326953,
+      "event": "push",
+      "jobs_endpoint": "https://api.github.com/repos/aq-platform/aq-worker/actions/runs/47666326953/jobs?per_page=100",
+      "jobs": [
+        {
+          "name": "worker installer",
+          "conclusion": "success",
+          "started_at": "2026-12-06T15:20:39Z",
+          "completed_at": "2026-12-06T15:20:59Z",
+          "runner_seconds": 20.0
+        },
+        {
+          "name": "tests",
+          "conclusion": null,
+          "started_at": "2026-12-06T15:20:40Z",
+          "completed_at": null,
+          "runner_seconds": null
+        },
+        {
+          "name": "fmt, clippy and contracts",
+          "conclusion": "success",
+          "started_at": "2026-12-06T15:20:40Z",
+          "completed_at": "2026-12-06T15:22:17Z",
+          "runner_seconds": 97.0
+        }
+      ],
+      "completed_runner_seconds": 117.0,
+      "all_jobs_completed": false,
+      "source_head_sha": "d4b440bf6ac164cc91695a874f0e617eb94697d9"
+    },
+    {
+      "id": 47666331598,
+      "event": "pull_request",
+      "jobs_endpoint": "https://api.github.com/repos/aq-platform/aq-worker/actions/runs/47666331598/jobs?per_page=100",
+      "jobs": [
+        {
+          "name": "tests",
+          "conclusion": null,
+          "started_at": "2026-12-06T15:20:42Z",
+          "completed_at": null,
+          "runner_seconds": null
+        },
+        {
+          "name": "fmt, clippy and contracts",
+          "conclusion": "success",
+          "started_at": "2026-12-06T15:20:42Z",
+          "completed_at": "2026-12-06T15:21:47Z",
+          "runner_seconds": 65.0
+        },
+        {
+          "name": "worker installer",
+          "conclusion": "success",
+          "started_at": "2026-12-06T15:20:42Z",
+          "completed_at": "2026-12-06T15:20:59Z",
+          "runner_seconds": 17.0
+        }
+      ],
+      "completed_runner_seconds": 82.0,
+      "all_jobs_completed": false,
+      "source_head_sha": "d4b440bf6ac164cc91695a874f0e617eb94697d9"
+    },
+    {
+      "id": 47648529925,
+      "event": "push",
+      "jobs_endpoint": "https://api.github.com/repos/aq-platform/aq-worker/actions/runs/47648529925/jobs?per_page=100",
+      "jobs": [
+        {
+          "name": "worker installer",
+          "conclusion": "success",
+          "started_at": "2026-12-06T12:18:44Z",
+          "completed_at": "2026-12-06T12:19:05Z",
+          "runner_seconds": 21.0
+        },
+        {
+          "name": "tests",
+          "conclusion": "success",
+          "started_at": "2026-12-06T12:18:44Z",
+          "completed_at": "2026-12-06T12:24:19Z",
+          "runner_seconds": 335.0
+        },
+        {
+          "name": "fmt, clippy and contracts",
+          "conclusion": "success",
+          "started_at": "2026-12-06T12:18:44Z",
+          "completed_at": "2026-12-06T12:20:04Z",
+          "runner_seconds": 80.0
+        }
+      ],
+      "completed_runner_seconds": 436.0,
+      "all_jobs_completed": true,
+      "source_head_sha": "e8de014414bd73b022312127224af9227809a752"
+    },
+    {
+      "id": 47648533954,
+      "event": "pull_request",
+      "jobs_endpoint": "https://api.github.com/repos/aq-platform/aq-worker/actions/runs/47648533954/jobs?per_page=100",
+      "jobs": [
+        {
+          "name": "tests",
+          "conclusion": "success",
+          "started_at": "2026-12-06T12:18:47Z",
+          "completed_at": "2026-12-06T12:25:33Z",
+          "runner_seconds": 406.0
+        },
+        {
+          "name": "fmt, clippy and contracts",
+          "conclusion": "success",
+          "started_at": "2026-12-06T12:18:47Z",
+          "completed_at": "2026-12-06T12:20:28Z",
+          "runner_seconds": 101.0
+        },
+        {
+          "name": "worker installer",
+          "conclusion": "success",
+          "started_at": "2026-12-06T12:18:47Z",
+          "completed_at": "2026-12-06T12:19:02Z",
+          "runner_seconds": 15.0
+        }
+      ],
+      "completed_runner_seconds": 522.0,
+      "all_jobs_completed": true,
+      "source_head_sha": "e8de014414bd73b022312127224af9227809a752"
+    }
+  ],
+  "commits": {
+    "head": {
+      "sha": "d4b440bf6ac164cc91695a874f0e617eb94697d9",
+      "tree": "8484b47d29bc89bbb1dc12309341fce9cca5e57b",
+      "parents": [
+        "e8de014414bd73b022312127224af9227809a752",
+        "23638714eaef14b3e9c69153215b4cfbf040e185"
+      ],
+      "workflow_blob": "058946fc3a77932aa16d2cf2f0d018629bb70e64"
+    },
+    "merge": {
+      "sha": "233503a267389f95c87c3e7d2566f5927c413b3e",
+      "tree": "8484b47d29bc89bbb1dc12309341fce9cca5e57b",
+      "parents": [
+        "aae470d4d18d374022f52e51b87cc5659cd96268",
+        "d4b440bf6ac164cc91695a874f0e617eb94697d9"
+      ],
+      "workflow_blob": "058946fc3a77932aa16d2cf2f0d018629bb70e64"
+    }
+  },
+  "ruleset": {
+    "id": 27756133,
+    "name": "AQ delivery checks on main",
+    "target": "branch",
+    "source_type": "Repository",
+    "source": "aq-platform/aq-worker",
+    "enforcement": "active",
+    "conditions": {
+      "ref_name": {
+        "exclude": [],
+        "include": [
+          "refs/heads/main"
+        ]
+      }
+    },
+    "rules": [
+      {
+        "type": "required_status_checks",
+        "parameters": {
+          "strict_required_status_checks_policy": true,
+          "do_not_enforce_on_create": false,
+          "required_status_checks": [
+            {
+              "context": "fmt, clippy and contracts",
+              "integration_id": 15368
+            },
+            {
+              "context": "tests",
+              "integration_id": 15368
+            },
+            {
+              "context": "worker installer",
+              "integration_id": 15368
+            }
+          ]
+        }
+      }
+    ],
+    "node_id": "RRS_lACqUmVwb3NpdG9yec5WBi6-zgGnhmU",
+    "created_at": "2026-11-20T19:29:02.004Z",
+    "updated_at": "2026-11-23T22:04:39.564Z",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/aq-platform/aq-worker/rulesets/27756133"
+      },
+      "html": {
+        "href": "https://github.com/aq-platform/aq-worker/rules/27756133"
+      }
+    }
+  },
+  "access_limits": {
+    "checkout_job_logs": 403,
+    "classic_branch_protection_endpoint": 401,
+    "merge_method_settings": "not exposed in returned repository metadata"
+  }
+}
