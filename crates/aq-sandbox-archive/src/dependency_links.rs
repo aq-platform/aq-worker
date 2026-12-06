@@ -31,12 +31,8 @@ const IGNORE_FILE_BOUND: u64 = 1 << 20;
 ///
 /// A top-level `node_modules` symlink is dropped when all of these hold:
 /// - the source checkout (`checkout`, the node's clean checkout of the attempt's base, which
-<<<<<<< HEAD
 ///   the sandbox never writes) has nothing at that path, and neither its Git HEAD nor its
 ///   index tracks it or a descendant: dropping it neither deletes nor replaces a tracked path;
-=======
-///   the sandbox never writes), its index and its HEAD tree have nothing at that path;
->>>>>>> refs/remotes/central/main
 /// - nothing in the archive sits below it;
 /// - the root `.gitignore` in HEAD, the checkout and the returned tree ignore that name. A
 ///   directory-only rule (`node_modules/`) counts as the project's intent, although Git would
@@ -75,7 +71,7 @@ pub fn salvage_tree(
     entries: Vec<TreeEntry>,
     node: Option<&aq_node_git::Config>,
 ) -> Result<Vec<TreeEntry>> {
-    let git = node.map_or(Path::new("/usr/bin/git"), |node| node.git.as_path());
+    let git = node.map_or(Path::new("git"), |node| node.git.as_path());
     let (entries, omitted) = omit_install_links(git, checkout, entries)?;
     check_tree(&entries)?;
     if !omitted.is_empty() {
@@ -92,20 +88,12 @@ fn disposable(git: &Path, checkout: &Path, entries: &[TreeEntry], link: &str) ->
         entries.iter().filter(|entry| entry.path() == link).count() == 1,
         "conflicting entries for {link}"
     );
-    verify_untracked(git, checkout, link)?;
     match std::fs::symlink_metadata(checkout.join(link)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Ok(_) => bail!("the source checkout holds {link}: it may be tracked"),
         Err(e) => return Err(e).context("read the source checkout"),
     }
-    baseline_allows(checkout, link)?;
-    // Do not let filtering hide conflicting file kinds, duplicate links or ignore rules.
-    for path in [link, ".gitignore"] {
-        ensure!(
-            entries.iter().filter(|e| e.path() == path).count() == 1,
-            "the stopped tree has missing or duplicate {path} entries"
-        );
-    }
+    baseline_allows(git, checkout, link)?;
     let below = format!("{link}/");
     ensure!(
         !entries.iter().any(|e| e.path().starts_with(&below)),
@@ -128,55 +116,17 @@ fn disposable(git: &Path, checkout: &Path, entries: &[TreeEntry], link: &str) ->
     Ok(())
 }
 
-/// Recoveries may revisit a checkout after a partial copy. An absent file alone
-/// cannot identify an untracked path. Check both the index and the committed tree.
-fn verify_untracked(git: &Path, checkout: &Path, link: &str) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(checkout.join(".git"))?;
-    ensure!(
-        metadata.is_dir() || metadata.is_file(),
-        "expected the node's Git worktree"
-    );
-    let command = || {
-        let mut cmd = Command::new(git);
-        cmd.env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
-            .current_dir(checkout)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        cmd
-    };
-    let in_index = command()
-        .args(["ls-files", "--cached", "--error-unmatch", "--", link])
-        .stdout(Stdio::null())
-        .status()?;
-    ensure!(
-        in_index.code() == Some(1),
-        "cannot establish that {link} is absent from the index"
-    );
-    let head = command()
-        .args(["ls-tree", "-z", "--name-only", "HEAD", "--", link])
-        .output()?;
-    ensure!(
-        head.status.success() && head.stdout.is_empty(),
-        "cannot establish that {link} is absent from HEAD"
-    );
-    Ok(())
-}
-
 /// Filesystem absence alone is insufficient (deleted or sparse tracked paths). The node's
 /// Git metadata is authoritative, including ignore intent before any partial copy-back.
-fn baseline_allows(checkout: &Path, link: &str) -> Result<()> {
-    let git = std::fs::symlink_metadata(checkout.join(".git"))?;
+fn baseline_allows(git: &Path, checkout: &Path, link: &str) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(checkout.join(".git"))?;
     ensure!(
-        git.is_file() || git.is_dir(),
+        metadata.is_file() || metadata.is_dir(),
         "source Git metadata is not local"
     );
     let run = |args: &[&str]| {
-        Command::new("git")
+        Command::new(git)
+            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
             .arg("-C")
             .arg(checkout)
             .args(args)
@@ -184,6 +134,7 @@ fn baseline_allows(checkout: &Path, link: &str) -> Result<()> {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
@@ -315,7 +266,7 @@ mod tests {
     const TARGET: &str = "/tmp/aq-dashboard-node_modules";
 
     fn test_git(checkout: &Path, args: &[&str]) {
-        let output = Command::new("/usr/bin/git")
+        let output = Command::new("git")
             .current_dir(checkout)
             .args([
                 "-c",
@@ -385,12 +336,7 @@ mod tests {
     /// A clean checkout of a project that ignores `node_modules/`.
     fn checkout(ignore: &[u8]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-<<<<<<< HEAD
         git(dir.path(), &["init", "--quiet"]);
-=======
-        test_git(dir.path(), &["init", "-q"]);
-        test_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "base"]);
->>>>>>> refs/remotes/central/main
         std::fs::write(dir.path().join(".gitignore"), ignore).unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/app.js"), b"base\n").unwrap();
@@ -453,7 +399,7 @@ mod tests {
             let dir = checkout(ignore);
             let entries = stopped(ignore);
             let (kept, omitted) =
-                omit_install_links(Path::new("/usr/bin/git"), dir.path(), entries.clone()).unwrap();
+                omit_install_links(Path::new("git"), dir.path(), entries.clone()).unwrap();
             assert_eq!(omitted, ["node_modules"]);
             assert_eq!(kept, entries[..3]);
             let kept = salvage_tree(dir.path(), entries, None).unwrap();
@@ -617,7 +563,7 @@ mod tests {
             file("node_modules/x.js", b"x"),
         ];
         let (kept, omitted) =
-            omit_install_links(Path::new("/usr/bin/git"), dir.path(), directory.clone()).unwrap();
+            omit_install_links(Path::new("git"), dir.path(), directory.clone()).unwrap();
         assert!(omitted.is_empty() && kept == directory);
         for (entries, path) in [
             (vec![link("web/node_modules", TARGET)], "web/node_modules"),

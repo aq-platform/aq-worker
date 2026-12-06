@@ -268,8 +268,9 @@ index may track it or its descendants, and the root `.gitignore` in HEAD,
 the node checkout and the returned tree must ignore it. A directory-only
 `node_modules/` rule counts as install intent even though Git would not ignore
 a symlink with that name.
-Git must be available on the node's PATH; missing or unreadable tracking
-evidence, duplicate entries, changed ignore intent or another unsafe path
+Recovery uses the configured node Git executable, or Git on the worker's
+PATH when none is configured. Missing or unreadable tracking evidence,
+duplicate entries, changed ignore intent or another unsafe path
 refuses recovery before copy-back writes. Credentials and sandbox ownership
 still pass the existing checks. Refusals retain the stopped workspace and
 show `copy_back_refused: attempt ATTEMPT: path PATH` in `service status`, with

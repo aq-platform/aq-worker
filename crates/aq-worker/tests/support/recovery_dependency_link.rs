@@ -141,11 +141,9 @@ async fn the_salvage_note_omits_the_link_and_ambiguous_links_are_held() {
     let (dir, h, _) = salvage_fixture();
     let work = dir.path().join("work");
     node_git::git(&work, &["init", "-q"]);
-    node_git::git(&work, &["-c", "commit.gpgSign=false", "--no-optional-locks", "commit", "-q", "--allow-empty", "-m", "base"]);
     let gitignore = work.join(".gitignore");
     std::fs::write(&gitignore, b"node_modules/\n").unwrap();
     std::fs::set_permissions(&gitignore, std::fs::Permissions::from_mode(0o644)).unwrap();
-    node_git::git(&work, &["init", "--quiet"]);
     node_git::git(&work, &["add", "."]);
     node_git::git(&work, &["commit", "--quiet", "-m", "base"]);
     let edit = ("kept.txt", &b"edited"[..]);
