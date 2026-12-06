@@ -2,6 +2,7 @@
 //! Hand-started agents are attached through their sandbox's own tmux; queued
 //! (sandboxed) attempts through the attempt's session-host tmux, whose pane shows
 //! the harness TUI that the node driver relays from the sandbox.
+//! Both follow one resize policy, `docs/operations/terminal-stream.md`.
 mod connection;
 mod discovery;
 use connection::relay;
@@ -161,12 +162,13 @@ impl Attempt {
             .context("attempt pane dimensions missing")?;
         Ok((columns.parse()?, rows.parse()?))
     }
-    async fn attach(&self, tmux: &Path, read_only: bool) -> Result<(pty::Pty, (u16, u16))> {
-        let (columns, rows) = self.pane_size(tmux).await?;
-        Ok((
-            pty::Pty::command(self.viewer(tmux, read_only), columns, rows)?,
-            (columns, rows),
-        ))
+    fn attach(
+        &self,
+        tmux: &Path,
+        read_only: bool,
+        (columns, rows): (u16, u16),
+    ) -> Result<pty::Pty> {
+        pty::Pty::command(self.viewer(tmux, read_only), columns, rows)
     }
     /// Resize the shared pane itself (viewers attach with `ignore-size`, so only this
     /// call changes it), then confirm what tmux reports.
@@ -229,37 +231,40 @@ fn attempts(runtime: &Path) -> Vec<Attempt> {
     }
     found
 }
+/// The pane a relay shows. Both kinds follow one resize policy
+/// (`docs/operations/terminal-stream.md`): the pane is the only size authority, and every
+/// viewer is a fresh `ignore-size` attach at the pane's confirmed size.
 enum Attachment<'a> {
+    /// A queued attempt's agent pane in its session host's tmux.
     Attempt {
         attempt: &'a Attempt,
         tmux: &'a Path,
     },
-    Manual {
-        executable: &'a Path,
-        socket: &'a Path,
-        container: &'a str,
-    },
+    /// A hand-started session (such as a supervisor) in its sandbox's own tmux.
+    Manual { tmux: aq_manual_session::Tmux },
 }
 impl Attachment<'_> {
-    async fn open(
-        &self,
-        size: Option<(u16, u16)>,
-        read_only: bool,
-    ) -> Result<(pty::Pty, (u16, u16))> {
+    async fn pane_size(&self) -> Result<(u16, u16)> {
         match self {
-            Self::Attempt { attempt, tmux } => attempt.attach(tmux, read_only).await,
-            Self::Manual {
-                executable,
-                socket,
-                container,
-            } => {
-                let (columns, rows) = size.context("manual terminal size")?;
-                let pty = pty::Pty::attach(executable, socket, container, (columns, rows))?;
-                Ok((pty, (columns, rows)))
-            }
+            Self::Attempt { attempt, tmux } => attempt.pane_size(tmux).await,
+            Self::Manual { tmux } => tmux.pane_size(MANUAL_SESSION).await,
+        }
+    }
+    async fn resize_pane(&self, (columns, rows): (u16, u16)) -> Result<(u16, u16)> {
+        match self {
+            Self::Attempt { attempt, tmux } => attempt.resize_pane(tmux, columns, rows).await,
+            Self::Manual { tmux } => tmux.resize_pane(MANUAL_SESSION, columns, rows).await,
+        }
+    }
+    fn open(&self, size: (u16, u16), read_only: bool) -> Result<pty::Pty> {
+        match self {
+            Self::Attempt { attempt, tmux } => attempt.attach(tmux, read_only, size),
+            Self::Manual { tmux } => tmux.viewer(MANUAL_SESSION, size),
         }
     }
 }
+/// The tmux session a hand-started sandbox runs its agent in.
+const MANUAL_SESSION: &str = "aq";
 fn size(v: &Value) -> Result<(u16, u16)> {
     let (c, r) = (
         v["columns"].as_u64().context("terminal columns")?,
@@ -321,14 +326,15 @@ mod tests {
             .extend(extra.as_object().unwrap().clone());
         Message::Text(v.to_string().into())
     }
+    const TMUX: &str = "/usr/bin/tmux";
     async fn pane(attempt: &Attempt) -> (u16, u16) {
-        attempt.pane_size(Path::new("/usr/bin/tmux")).await.unwrap()
+        attempt.pane_size(Path::new(TMUX)).await.unwrap()
     }
     type Server = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
-    async fn start_pane(root: &Path, tmux: &Path) {
+    async fn start_pane(root: &Path) {
         // `Attempt::tmux` passes -N (never start a server), so start it directly.
-        let started = tokio::process::Command::new(tmux)
+        let started = tokio::process::Command::new(TMUX)
             .arg("-S")
             .arg(root.join("tmux.sock"))
             .args([
@@ -347,7 +353,45 @@ mod tests {
             .unwrap();
         assert!(started.status.success());
     }
-    async fn serve_pane(attempt: Attempt) -> (Server, JoinHandle<Result<()>>) {
+    /// The session host's own pane settings (`aq-session-host` lifecycle): no status row,
+    /// and no client ever sizes the window.
+    async fn as_session_host(root: &Path) {
+        query(root, &["set-option", "-g", "status", "off"]).await;
+        query(
+            root,
+            &["set-window-option", "-t", "aq", "window-size", "manual"],
+        )
+        .await;
+    }
+    async fn query(root: &Path, args: &[&str]) -> String {
+        let output = tokio::process::Command::new(TMUX)
+            .arg("-S")
+            .arg(root.join("tmux.sock"))
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+    /// The one viewer tmux has attached draws at exactly the pane's size: the PTY the
+    /// relay reported in `ready` and the pane never differ. A replaced viewer is killed
+    /// on drop, so tmux may list it briefly: poll until it alone remains.
+    async fn assert_viewer_matches_pane(root: &Path, dimensions: (u16, u16)) {
+        let format = "#{pane_width}x#{pane_height}";
+        let pane = query(root, &["display-message", "-p", "-t", "aq", format]).await;
+        assert_eq!(pane.trim(), format!("{}x{}", dimensions.0, dimensions.1));
+        let mut clients = String::new();
+        for _ in 0..100 {
+            let format = "#{client_width}x#{client_height}";
+            clients = query(root, &["list-clients", "-F", format]).await;
+            if clients == pane {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("viewer {clients:?} differs from pane {pane:?}");
+    }
+    async fn serve(target: impl FnOnce() -> Attachment<'static> + Send + 'static) -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let client = tokio::spawn(async move {
@@ -357,116 +401,133 @@ mod tests {
         let (stream, _) = listener.accept().await.unwrap();
         let server = tokio_tungstenite::accept_async(stream).await.unwrap();
         let socket = client.await.unwrap();
-        let task = tokio::spawn(async move {
-            relay(
-                socket,
-                attempt.id,
-                Attachment::Attempt {
-                    attempt: &attempt,
-                    tmux: Path::new("/usr/bin/tmux"),
-                },
-            )
-            .await
-        });
-        (server, task)
+        tokio::spawn(async move { relay(socket, Uuid::from_u128(3), target()).await });
+        server
     }
-    async fn expect_ready(server: &mut Server, dimensions: (u64, u64)) {
+    /// The next text frame is `ready` with these dimensions.
+    async fn expect_ready(server: &mut Server, dimensions: (u16, u16)) {
         loop {
             let next = tokio::time::timeout(Duration::from_secs(5), server.next())
                 .await
                 .unwrap();
             if let Some(Ok(Message::Text(text))) = next {
                 let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply["kind"], "ready");
                 assert_eq!(
                     (reply["columns"].as_u64(), reply["rows"].as_u64()),
-                    (Some(dimensions.0), Some(dimensions.1))
+                    (Some(dimensions.0.into()), Some(dimensions.1.into()))
                 );
                 return;
             }
         }
     }
-    /// A real tmux pane: only the current writable controller changes its dimensions;
-    /// stale connections or generations and watchers (attach, repaint, reconnect) never do.
+    fn resize(connection: Uuid, generation: u64, (columns, rows): (u16, u16)) -> Message {
+        let size = json!({"columns": columns, "rows": rows});
+        frame("resize", connection, generation, size)
+    }
+    /// A real tmux agent pane under the resize policy: only the current writable
+    /// controller changes its size, and pane and viewer change together. Every attach,
+    /// repaint and current resize is answered by one `ready` with the pane's size; stale
+    /// connections or generations get no answer and change nothing.
     #[tokio::test]
-    async fn managed_pane_resizes_only_for_its_current_writable_controller() {
-        let tmux = Path::new("/usr/bin/tmux");
+    async fn agent_pane_and_viewer_resize_together_only_for_the_writable_controller() {
         let root = tempfile::tempdir().unwrap();
-        let attempt = Attempt {
+        let attempt: &'static Attempt = Box::leak(Box::new(Attempt {
             id: Uuid::from_u128(3),
             node: Uuid::from_u128(1),
             host: root.path().to_path_buf(),
             driver: root.path().join("driver"),
-        };
-        start_pane(root.path(), tmux).await;
-        let (mut server, relay_task) = serve_pane(attempt.clone()).await;
+        }));
+        start_pane(root.path()).await;
+        as_session_host(root.path()).await;
+        let tmux = Path::new(TMUX);
+        let mut server = serve(move || Attachment::Attempt { attempt, tmux }).await;
         let (controller, watcher) = (Uuid::from_u128(10), Uuid::from_u128(11));
-        let resize = |c, g, columns: u64, rows: u64| {
-            frame("resize", c, g, json!({"columns": columns, "rows": rows}))
-        };
+        let writable = json!({"read_only": false});
+        let view_only = json!({"read_only": true});
         server
-            .send(frame("attach", controller, 1, json!({"read_only": false})))
+            .send(frame("attach", controller, 1, writable.clone()))
             .await
             .unwrap();
         expect_ready(&mut server, (80, 24)).await;
+        assert_viewer_matches_pane(root.path(), (80, 24)).await;
         // The viewer process sets `mouse on` itself, possibly after `ready` is sent: poll for it.
-        let mut mouse = Vec::new();
+        let mut mouse = String::new();
         for _ in 0..100 {
-            mouse = attempt
-                .tmux(tmux)
-                .args(["show-options", "-v", "-t", "aq", "mouse"])
-                .output()
-                .await
-                .unwrap()
-                .stdout;
-            if mouse == b"on\n" {
+            mouse = query(root.path(), &["show-options", "-v", "-t", "aq", "mouse"]).await;
+            if mouse == "on\n" {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(mouse, b"on\n", "the viewer's wheel scrolls the pane");
-        // Controller resize reaches the real pane.
-        server.send(resize(controller, 1, 100, 30)).await.unwrap();
-        // Stale generation and an unattached connection change nothing.
-        server.send(resize(controller, 0, 120, 40)).await.unwrap();
-        server.send(resize(watcher, 1, 130, 50)).await.unwrap();
-        // A repaint is a no-op for the size; the ready frame follows the earlier resize.
+        assert_eq!(mouse, "on\n", "the viewer's wheel scrolls the pane");
+        // Controller resize reaches the real pane and the viewer, and is answered at once.
+        server.send(resize(controller, 1, (100, 30))).await.unwrap();
+        expect_ready(&mut server, (100, 30)).await;
+        assert_viewer_matches_pane(root.path(), (100, 30)).await;
+        // Stale generation and an unattached connection change nothing and get no answer:
+        // the next `ready` is the repaint's.
+        server.send(resize(controller, 0, (120, 40))).await.unwrap();
+        server.send(resize(watcher, 1, (130, 50))).await.unwrap();
         server
             .send(frame("repaint", controller, 1, json!({})))
             .await
             .unwrap();
         expect_ready(&mut server, (100, 30)).await;
-        assert_eq!(pane(&attempt).await, (100, 30));
-        // A view-only watcher observes the pane unchanged and cannot resize it.
+        assert_eq!(pane(attempt).await, (100, 30));
+        // A view-only watcher cannot resize the pane: its resize is answered with the
+        // pane's size, so it fits itself to the pane instead.
         server
-            .send(frame("attach", watcher, 2, json!({"read_only": true})))
+            .send(frame("attach", watcher, 2, view_only))
             .await
             .unwrap();
         expect_ready(&mut server, (100, 30)).await;
-        server.send(resize(watcher, 2, 60, 20)).await.unwrap();
-        server
-            .send(frame("repaint", watcher, 2, json!({})))
-            .await
-            .unwrap();
+        server.send(resize(watcher, 2, (60, 20))).await.unwrap();
         expect_ready(&mut server, (100, 30)).await;
-        assert_eq!(pane(&attempt).await, (100, 30));
+        assert_viewer_matches_pane(root.path(), (100, 30)).await;
         // The old controller connection was replaced by the watcher: no resize either.
-        server.send(resize(controller, 1, 70, 25)).await.unwrap();
+        server.send(resize(controller, 1, (70, 25))).await.unwrap();
         // Reconnect as controller: dimensions are confirmed from the real pane.
         server
-            .send(frame("attach", controller, 3, json!({"read_only": false})))
+            .send(frame("attach", controller, 3, writable))
             .await
             .unwrap();
         expect_ready(&mut server, (100, 30)).await;
-        server.send(resize(controller, 3, 90, 33)).await.unwrap();
+        server.send(resize(controller, 3, (90, 33))).await.unwrap();
+        expect_ready(&mut server, (90, 33)).await;
+        assert_viewer_matches_pane(root.path(), (90, 33)).await;
+        drop(server);
+        let _ = query(root.path(), &["kill-server"]).await;
+    }
+    /// A hand-started (supervisor) pane follows the same policy. Its one writable viewer
+    /// brings its size on attach; the pane is resized to it first, the viewer attaches at
+    /// the confirmed size without a status row, and repaint and resize answer `ready`.
+    #[tokio::test]
+    async fn supervisor_pane_and_viewer_resize_together() {
+        let root = tempfile::tempdir().unwrap();
+        start_pane(root.path()).await;
+        let tmux = aq_manual_session::Tmux::local(Path::new(TMUX), &root.path().join("tmux.sock"));
+        let mut server = serve(move || Attachment::Manual { tmux }).await;
+        let viewer = Uuid::from_u128(12);
+        let size = json!({"columns": 100, "rows": 30});
+        server.send(frame("attach", viewer, 1, size)).await.unwrap();
+        expect_ready(&mut server, (100, 30)).await;
+        assert_viewer_matches_pane(root.path(), (100, 30)).await;
+        let status = query(root.path(), &["show-options", "-v", "-t", "aq", "status"]).await;
+        assert_eq!(status, "off\n", "no status row hides a pane row");
+        server.send(resize(viewer, 1, (90, 33))).await.unwrap();
+        expect_ready(&mut server, (90, 33)).await;
+        assert_viewer_matches_pane(root.path(), (90, 33)).await;
+        // A stale generation changes nothing; a repaint re-attaches at the pane's size.
+        server.send(resize(viewer, 0, (60, 20))).await.unwrap();
         server
-            .send(frame("repaint", controller, 3, json!({})))
+            .send(frame("repaint", viewer, 1, json!({})))
             .await
             .unwrap();
         expect_ready(&mut server, (90, 33)).await;
-        assert_eq!(pane(&attempt).await, (90, 33));
+        assert_viewer_matches_pane(root.path(), (90, 33)).await;
         drop(server);
-        let _ = relay_task.await;
-        let _ = attempt.tmux(tmux).arg("kill-server").output().await;
+        let _ = query(root.path(), &["kill-server"]).await;
     }
     #[test]
     fn terminal_dimension_bounds_are_two_to_five_hundred_by_one_to_three_hundred() {

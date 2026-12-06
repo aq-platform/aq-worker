@@ -103,9 +103,12 @@ impl ManualRelay {
                 && let Ok(socket) = link.terminal_stream(self.id).await
             {
                 let target = Attachment::Manual {
-                    executable: &self.executable,
-                    socket: &self.socket,
-                    container: &sandbox.backend_id,
+                    tmux: aq_manual_session::Tmux::container(
+                        &self.executable,
+                        &self.socket,
+                        &sandbox.backend_id,
+                        crate::manual::SOCKET,
+                    ),
                 };
                 let _ = relay(socket, self.id, target).await;
             }

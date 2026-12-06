@@ -21,6 +21,7 @@ Per-change evidence is in [docs/implementation](docs/implementation/README.md). 
 - [Worker protocol ownership](protocol/README.md)
 - [Qualified opt-in Docker settings for Codex workspace tools](docs/operations/codex-docker-security.md)
 - [Installing the worker as a service](docs/operations/install-service.md)
+- [Terminal stream resize policy and emoji widths](docs/operations/terminal-stream.md)
 - [Local source workspaces](docs/source-workspaces.md)
 - [Resumable source transfer candidate](docs/source-transfers.md)
 - [Scoped agent client and protected provisioning](crates/aq-agent-client/README.md)
