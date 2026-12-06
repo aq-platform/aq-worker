@@ -53,7 +53,7 @@ const PUSHED: &str = "0123456789abcdef0123456789abcdef01234567";
 fn fake(outcome: Result<&'static str, CheckpointError>) -> (crate::Checkpoint, Arc<AtomicU64>) {
     let calls = Arc::new(AtomicU64::new(0));
     let counted = calls.clone();
-    let checkpoint: crate::Checkpoint = Arc::new(move |_guard| {
+    let checkpoint: crate::Checkpoint = Arc::new(move |_guard, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         let outcome = outcome.map(str::to_owned);
         Box::pin(async move { outcome })
@@ -79,12 +79,12 @@ fn try_pushes_the_workspace_and_forwards_the_pushed_commit() {
         let (origin, seen) = recorder().await;
         let root = tempfile::tempdir().unwrap();
         let channel = open(&origin, root.path()).await;
-        let checkpoint: crate::Checkpoint = Arc::new(move |guard| {
+        let checkpoint: crate::Checkpoint = Arc::new(move |guard, _| {
             let (node, path) = (node.clone(), path.clone());
             Box::pin(async move {
                 let live =
                     |tree: &std::path::Path| Ok(std::fs::write(tree.join("b.txt"), "live\n")?);
-                let pushed = node.checkpoint(path, "AQ attempt".into(), None, live, guard);
+                let pushed = node.checkpoint(path, None, None, live, guard);
                 pushed.await.map_err(|_| CheckpointError::PushFailed)
             })
         });
@@ -140,6 +140,27 @@ async fn an_agent_supplied_commit_is_overwritten() {
             serde_json::json!({"api_version":1,"name":"rust"}),
             serde_json::json!({"api_version":1,"name":"rust","commit":PUSHED}),
         ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_managed_recording_cannot_attest_an_environment_try() {
+    let (origin, seen) = recorder().await;
+    let root = tempfile::tempdir().unwrap();
+    let channel = open(&origin, root.path()).await;
+    let socket = channel.socket_path();
+    let (checkpoint, calls) = fake(Ok(PUSHED));
+    channel.set_recorder(checkpoint);
+    let (status, answer) = send(&socket, "POST", crate::COMMIT_PATH, r#"{"message":"red"}"#).await;
+    assert_eq!(status, 200);
+    assert_eq!(json(answer.as_bytes())["commit"], PUSHED);
+    assert!(seen.lock().unwrap().is_empty());
+    let attempt = format!(r#"{{"api_version":1,"name":"rust","commit":"{PUSHED}"}}"#);
+    assert_eq!(send(&socket, "POST", TRY_PATH, &attempt).await.0, 200);
+    assert_eq!(
+        json(&seen.lock().unwrap()[0].2),
+        serde_json::json!({"api_version":1,"name":"rust"})
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -234,7 +255,7 @@ async fn a_second_concurrent_try_is_refused_and_the_first_completes() {
         Arc::new(tokio::sync::Notify::new()),
     );
     let (counted, waited) = (calls.clone(), release.clone());
-    channel.set_checkpoint(Arc::new(move |guard| {
+    channel.set_checkpoint(Arc::new(move |guard, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         let waited = waited.clone();
         Box::pin(async move {
@@ -307,4 +328,208 @@ async fn an_encoded_environments_path_is_refused() {
     }
     assert!(seen.lock().unwrap().is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// Runs the fixture's regression test in `dir`: its exit status and stderr.
+fn run_test(dir: &std::path::Path) -> (bool, String) {
+    let out = std::process::Command::new("sh")
+        .arg("test.sh")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    (out.status.success(), String::from_utf8(out.stderr).unwrap())
+}
+
+/// A test-first attempt through the channel's commit route: the base has a
+/// bug, the agent records the regression test alone (failing), then fixes the
+/// bug and its turn ends with that edit outstanding. The delivered task ref is
+/// the passing revision, the recorded failing one its parent and the base its
+/// grandparent; both outcomes rerun from a fresh clone of central aq-git.
+/// Repeating the record and the publication changes nothing.
+#[test]
+fn a_recorded_failing_test_is_published_as_the_parent_of_the_passing_result() {
+    use aq_node_git::test_support::{self as git, Central};
+    let central = Central::start();
+    let main = central.head("refs/heads/main").unwrap();
+    let buggy = "add() { echo $(($1 - $2)); }\n";
+    let base = central.commit("refs/heads/main", &main, "calc.sh", buggy);
+    let test = ". ./calc.sh\ngot=$(add 2 3)\n[ \"$got\" = 5 ] || { echo \"add 2 3: expected 5, got $got\" >&2; exit 1; }\n";
+    let fixed = "add() { echo $(($1 + $2)); }\n";
+    let state = tempfile::tempdir().unwrap();
+    let node = Arc::new(git::config(state.path()).node(git::remote(&central)));
+    let (attempt, path) = (Uuid::from_u128(8), git::at(state.path(), 8));
+    // The sandbox's live /aq/work, as the snapshot reads it.
+    let live: Arc<Mutex<Vec<(&str, &str)>>> = Arc::new(Mutex::new(vec![("calc.sh", buggy)]));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (recorded, delivered) = runtime.block_on(async {
+        let grant = central.grant("r1", None);
+        assert_eq!(grant.base, base);
+        node.start(attempt, path.clone(), grant).await.unwrap();
+        let (origin, seen) = recorder().await;
+        let root = tempfile::tempdir().unwrap();
+        let channel = open(&origin, root.path()).await;
+        let (snapshot, held) = (node.clone(), live.clone());
+        let worktree = path.clone();
+        channel.set_checkpoint(Arc::new(move |guard, record| {
+            let (node, path) = (snapshot.clone(), worktree.clone());
+            let files = held.lock().unwrap().clone();
+            Box::pin(async move {
+                let fill = move |tree: &std::path::Path| {
+                    for (name, text) in files {
+                        std::fs::write(tree.join(name), text)?;
+                    }
+                    Ok(())
+                };
+                let recorded = node.checkpoint(path, record, None, fill, guard);
+                recorded.await.map_err(|_| CheckpointError::PushFailed)
+            })
+        }));
+        let socket = channel.socket_path();
+        live.lock().unwrap().push(("test.sh", test));
+        let body = r#"{"message":"Add failing test for add"}"#;
+        let (status, answer) = send(&socket, "POST", crate::COMMIT_PATH, body).await;
+        assert_eq!(status, 200, "{answer}");
+        let recorded = json(answer.as_bytes())["commit"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // A repeat of the same tree records nothing new.
+        let (status, again) = send(&socket, "POST", crate::COMMIT_PATH, body).await;
+        assert_eq!(
+            (status, json(again.as_bytes())["commit"].as_str()),
+            (200, Some(recorded.as_str()))
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "aq-server never sees a recorded commit"
+        );
+        assert_eq!(
+            central.head("refs/heads/aq/r1"),
+            None,
+            "recording publishes nothing"
+        );
+        assert_eq!(git::git(&path, &["rev-parse", "HEAD"]), recorded);
+
+        // The fix stays an outstanding edit until the turn ends; the copy-back
+        // writes the final tree into the worktree and the result is published.
+        live.lock().unwrap()[0].1 = fixed;
+        for (name, text) in live.lock().unwrap().iter() {
+            std::fs::write(path.join(name), text).unwrap();
+        }
+        let finish = || node.finish_as(path.clone(), "AQ attempt 8".into(), None);
+        let (_, aq_node_git::Pushed::Pushed { commit, .. }) = finish().await.unwrap() else {
+            panic!("the push conflicted")
+        };
+        let (_, replayed) = finish().await.unwrap();
+        assert_eq!(
+            replayed,
+            aq_node_git::Pushed::Pushed {
+                task_ref: "refs/heads/aq/r1".into(),
+                commit: commit.clone()
+            },
+            "a repeated publication is the same commit"
+        );
+        channel.stop().await.unwrap();
+        (recorded, commit)
+    });
+    assert_eq!(central.head("refs/heads/aq/r1").as_ref(), Some(&delivered));
+    let remote = central.remote();
+    let at = |args: &[&str]| git::git(&remote, args);
+    assert_eq!(at(&["rev-parse", &format!("{delivered}^")]), recorded);
+    assert_eq!(at(&["rev-parse", &format!("{recorded}^")]), base);
+    assert_eq!(
+        at(&["log", "-1", "--format=%s", &recorded]),
+        "Add failing test for add"
+    );
+    assert_eq!(at(&["diff", "--name-only", &base, &recorded]), "test.sh");
+    assert_eq!(
+        at(&["diff", "--name-only", &recorded, &delivered]),
+        "calc.sh"
+    );
+
+    // Independent reruns from a fresh clone of the delivered history.
+    let check = tempfile::tempdir().unwrap();
+    let source = remote.to_str().unwrap();
+    git::git(
+        check.path(),
+        &["clone", "--quiet", "--no-checkout", source, "c"],
+    );
+    let clone = check.path().join("c");
+    git::git(&clone, &["fetch", "--quiet", "origin", "refs/heads/aq/r1"]);
+    assert_eq!(git::git(&clone, &["rev-parse", "FETCH_HEAD"]), delivered);
+    git::git(
+        &clone,
+        &["merge-base", "--is-ancestor", &recorded, "FETCH_HEAD"],
+    );
+    git::git(&clone, &["checkout", "--quiet", "--detach", &recorded]);
+    let (passed, stderr) = run_test(&clone);
+    assert!(
+        !passed && stderr.contains("add 2 3: expected 5, got -1"),
+        "{stderr}"
+    );
+    git::git(&clone, &["checkout", "--quiet", "--detach", &delivered]);
+    assert_eq!(run_test(&clone), (true, String::new()));
+}
+
+#[tokio::test]
+async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
+    let (origin, seen) = recorder().await;
+    let root = tempfile::tempdir().unwrap();
+    let channel = open(&origin, root.path()).await;
+    let socket = channel.socket_path();
+    let path = crate::COMMIT_PATH;
+    let (status, answer) = send(&socket, "POST", path, r#"{"message":"m"}"#).await;
+    assert_eq!(
+        (status, json(answer.as_bytes())["code"].as_str()),
+        (403, Some("channel_refused"))
+    );
+    let (checkpoint, calls) = fake(Ok(PUSHED));
+    channel.set_checkpoint(checkpoint);
+    let credential = format!(r#"{{"message":"aqa_{}"}}"#, "Q".repeat(43));
+    let long = format!(
+        r#"{{"message":"{}"}}"#,
+        "m".repeat(crate::MAX_COMMIT_MESSAGE + 1)
+    );
+    for (body, status) in [
+        (r#"{"message":" "}"#, 403),
+        (r#"{"message":"a\u0000b"}"#, 403),
+        (credential.as_str(), 403),
+        (long.as_str(), 403),
+        (r#"{"message":"m","commit":"x"}"#, 400),
+        ("[1]", 400),
+    ] {
+        assert_eq!(send(&socket, "POST", path, body).await.0, status, "{body}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no snapshot ran");
+    for (outcome, status, code, effect) in [
+        (
+            Err(CheckpointError::Refused),
+            422,
+            "commit_refused",
+            "not_applied",
+        ),
+        (
+            Err(CheckpointError::PushFailed),
+            502,
+            "commit_failed",
+            "unknown",
+        ),
+        (Ok("HEAD"), 502, "commit_failed", "unknown"),
+    ] {
+        channel.set_checkpoint(fake(outcome).0);
+        let (got, answer) = send(&socket, "POST", path, r#"{"message":"m"}"#).await;
+        let answer = json(answer.as_bytes());
+        assert_eq!(
+            (got, answer["code"].as_str(), answer["effect"].as_str()),
+            (status, Some(code), Some(effect))
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty(), "nothing was forwarded");
+    let note = aq_node_git::COMMIT_NOTE;
+    assert!(
+        note.contains(crate::COMMIT_PATH)
+            && note.contains(crate::AQ_CHANNEL.trim_start_matches("unix:"))
+    );
 }
