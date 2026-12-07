@@ -513,6 +513,46 @@ in the dashboard build. Verify `/healthz` from the target WSL terminal before
 enrolling the first machine.
 
 
+### Standard supervisor deployment tool
+
+On the deployment host, install the tool from the reviewed worker checkout:
+
+```sh
+sh scripts/install-ms1-worker-deploy.sh
+~/.local/bin/ms1-worker-deploy.py --help
+```
+
+The setup replaces `~/.local/bin/ms1-worker-deploy.py` with this checkout's
+implementation (an optional first argument selects another bin directory).
+Point supervisor commands and any existing deployment timer at that installed
+path, using the existing `~/.config/agent-q/ms1-worker-deploy.toml` configuration.
+Rerun setup when updating the checkout so supervisors inherit rollout fixes.
+
+Rollout checks every node for active agents, manual sessions and authoritative
+allocations before draining, then reads them again after the generation-fenced
+machine drain. A claim acquired between those reads prevents installation until
+it ends. A busy sibling node prevents updating that whole machine. The selected
+receiver must still be fresh after the drain, and successful installation still
+requires the expected worker revision and a fresh capability inventory from all
+nodes. No journal, sandbox or quarantine cleanup is part of this tool.
+
+The linked Server prerequisite is task
+`eb1267c2-267c-4188-a158-cc747d368e01` (a draft contract handoff under worker
+task `733b6eff-de82-4c53-899d-b0c53e02d288`; server implementation and deployment
+remain separately owned). The requested `/api/v1/swarm` contract adds
+`nodes[].allocation` with `schema_version: 1`, nonnegative integer
+`compute_claims` and `manual_sessions`, and UTC RFC3339 `observed_at`.
+The server must count live compute claims even when no agent is visible, and
+manual allocations in pending, preparing, running or stopping states, from the
+same authoritative read as the machine control. Unknown or incomplete authority
+must return null or omit the field. The consumer requires both counts to be zero
+and the observation to be no older than `receiver_fresh_secs` relative to the
+swarm's `server_time`; future, stale or malformed evidence prevents updating.
+Until that Server change ships, an absent field retains the conservative
+`slots.occupied == 0` check. Recovery holds are never subtracted from occupied:
+a live claim can overlap a hold. A zero authoritative allocation allows recovery
+fixes to install while stopped custody stays intact.
+
 ### Push saved logins to a connected worker
 
 The hosted installer installs a user timer, `aq-login-sync-<profile>.timer`, alongside
