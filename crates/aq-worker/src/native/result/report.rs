@@ -104,19 +104,23 @@ async fn replay_report<J: ResultJournal>(
     client: &NativeClient,
 ) -> Result<result_record::Receipt> {
     let history = j
-        .journal(move |journal| {
-            journal
-                .state()
-                .attempts
-                .get(&id)
-                .and_then(|a| a.result.clone())
-                .context("result history absent")
-        })
+        .journal(move |j| j.state().result_history(id).cloned())
         .await?;
     history.validate()?;
     if let Some(receipt) = history.receipt {
         return Ok(receipt);
     }
+    let (expected, receipt) = send_report(client, &history).await?;
+    let saved = receipt.clone();
+    j.journal(move |journal| journal.retain_result_receipt(id, &expected, saved))
+        .await?;
+    Ok(receipt)
+}
+
+pub(in crate::native) async fn send_report(
+    client: &NativeClient,
+    history: &ResultHistory,
+) -> Result<(Digest, result_record::Receipt)> {
     let intent = history
         .report
         .as_ref()
@@ -137,9 +141,5 @@ async fn replay_report<J: ResultJournal>(
             history.source.pushed_headers(),
         )
         .await?;
-    let expected = intent.digest.clone();
-    let saved = receipt.clone();
-    j.journal(move |journal| journal.retain_result_receipt(id, &expected, saved))
-        .await?;
-    Ok(receipt)
+    Ok((intent.digest.clone(), receipt))
 }

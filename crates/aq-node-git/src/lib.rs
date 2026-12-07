@@ -486,6 +486,60 @@ impl Node {
         })
         .await
     }
+    /// Publishes the stopped result under the original attempt's lease, using the
+    /// exact commit frozen by the result journal before the first push.
+    pub async fn finish_result(
+        &self,
+        path: PathBuf,
+        attempt: Uuid,
+        author: Option<GitAuthor>,
+        frozen: Option<aq_worker_protocol::ObjectId>,
+        freeze: impl AsyncFnOnce(aq_worker_protocol::ObjectId) -> Result<()>,
+    ) -> Result<Pushed> {
+        let git = self.git.clone();
+        let (tree, head, new) = blocking(move || {
+            let tree = NodeGit::open(&path)?;
+            ensure!(
+                tree.attempt == attempt,
+                "result worktree belongs to another attempt"
+            );
+            let new = frozen.is_none();
+            let head = if let Some(head) = frozen {
+                if git.ok(&path, &["rev-parse", "HEAD"], None)? != head.hex {
+                    return Err(
+                        client::WorkspaceChanged("result worktree HEAD changed".into()).into(),
+                    );
+                }
+                head
+            } else {
+                let hex = git.commit(
+                    &path,
+                    &format!("AQ attempt {attempt}"),
+                    author.as_ref().map(GitAuthor::identity),
+                )?;
+                aq_worker_protocol::ObjectId {
+                    algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
+                    hex,
+                }
+            };
+            Ok((tree, head, new))
+        })
+        .await?;
+        if new {
+            freeze(head.clone()).await?;
+        }
+        let (git, remote) = (self.git.clone(), self.remote.clone());
+        blocking(move || {
+            if !new && git.task_ref_at(&remote, &tree, &head.hex)? {
+                return Ok(Pushed::Pushed {
+                    task_ref: tree.grant.task_ref,
+                    commit: head.hex,
+                });
+            }
+            git.push_task_ref(&remote, &tree, head.hex)
+        })
+        .await
+    }
     /// [`NodeGit::checkpoint`] of the attempt's worktree at `path` as `AQ
     /// attempt <id>`, or with a `record` message [`NodeGit::record`]. `held`
     /// (the caller's guard) is dropped only when the git work has ended, even
@@ -836,6 +890,15 @@ impl NodeGit {
         author: Option<(&str, &str)>,
     ) -> Result<Pushed> {
         let commit = self.commit(&worktree.path, message, author)?;
+        self.push_task_ref(remote, worktree, commit)
+    }
+
+    fn push_task_ref(
+        &self,
+        remote: &Remote,
+        worktree: &Worktree,
+        commit: String,
+    ) -> Result<Pushed> {
         let grant = &worktree.grant;
         let lease = format!(
             "--force-with-lease={}:{}",
@@ -850,6 +913,23 @@ impl NodeGit {
             self.ok(&worktree.path, &["update-ref", &kept, &commit], None)?;
         }
         Ok(pushed)
+    }
+
+    fn task_ref_at(&self, remote: &Remote, worktree: &Worktree, commit: &str) -> Result<bool> {
+        let grant = &worktree.grant;
+        let url = remote.url(&grant.endpoint);
+        let via = self.via(
+            &worktree.repository,
+            remote,
+            Scope::Attempt(worktree.attempt),
+            &grant.endpoint,
+        )?;
+        let refs = self.ok(
+            &worktree.path,
+            &["ls-remote", "--refs", &url, &grant.task_ref],
+            Some(via),
+        )?;
+        Ok(refs.split_once('\t') == Some((commit, grant.task_ref.as_str())))
     }
 
     /// Commits the whole tree at `dir` on its HEAD, as `workspace.checkpoint

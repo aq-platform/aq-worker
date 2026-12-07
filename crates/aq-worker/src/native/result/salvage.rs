@@ -20,6 +20,9 @@ pub(super) trait StoppedOwner: ResultJournal {
     fn verify(&self) -> Result<()>;
     fn roots(&self) -> Arc<roots::SourceRoots>;
     fn git(&self) -> GitClient;
+    fn source_lane(&self) -> Result<Option<tokio::sync::SemaphorePermit<'_>>> {
+        Ok(None)
+    }
 }
 impl ResultJournal for InputPipeline {
     fn journal<T: Send + 'static>(
@@ -53,6 +56,14 @@ impl StoppedOwner for Live<'_> {
     }
     fn git(&self) -> GitClient {
         self.1.custody.scope.inputs.workspace().git().clone()
+    }
+    fn source_lane(&self) -> Result<Option<tokio::sync::SemaphorePermit<'_>>> {
+        Ok(Some(
+            self.0
+                .bulk_slots
+                .try_acquire()
+                .context("native source capture or transfer overloaded")?,
+        ))
     }
 }
 
@@ -131,22 +142,10 @@ pub async fn finish_salvage(
 ) -> Result<aq_admission::result_record::Receipt> {
     journal.salvage_result(id, claim)?;
     let owner = Salvage::new(journal, id, roots, git)?;
-    if !super::source::push(&owner).await? {
-        super::source::capture(&owner).await?;
-        complete_upload(&owner, transfer).await?;
-    }
+    super::source::retain(&owner, transfer).await?;
     let receipt = super::report::record_report(&owner, client).await?;
     super::source::cleanup(&owner).await;
     Ok(receipt)
-}
-
-async fn complete_upload(owner: &Salvage, transfer: &TransferClient) -> Result<()> {
-    for _ in 0..super::source::transfer_bound(&snapshot(owner).await?)? {
-        if super::source::transfer_step(owner, transfer).await? {
-            return Ok(());
-        }
-    }
-    anyhow::bail!("salvage source transfer step bound exhausted")
 }
 
 /// Reconcile the original stopped upload through the node-authenticated transfer API.
@@ -188,7 +187,7 @@ async fn reconcile_upload(
         return Ok(receipt.clone());
     }
     super::source::verify_upload_replay(transfer, &h).await?;
-    complete_upload(owner, transfer).await?;
+    super::source::complete_upload(owner, transfer).await?;
     snapshot(owner)
         .await?
         .source

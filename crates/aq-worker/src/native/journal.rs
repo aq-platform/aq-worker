@@ -200,6 +200,9 @@ pub struct Journal {
     #[cfg(any(test, feature = "test-support"))]
     pause: Option<std::sync::Arc<pause::Gate>>,
 }
+#[cfg(test)]
+#[path = "../../tests/support/synthetic_journal.rs"]
+mod synthetic;
 fn canonical_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut value = serde_json::to_value(value)?;
     value.sort_all_objects();
@@ -365,6 +368,10 @@ impl State {
     }
     fn validate(&self, limits: &Limits) -> Result<()> {
         limits.validate()?;
+        #[cfg(test)]
+        if let Some(validated) = synthetic::validate(self) {
+            return validated;
+        }
         self.identity.validate()?;
         self.validate_header()?;
         let mut used = (0u32, 0u64, 0u64, 0u64);
