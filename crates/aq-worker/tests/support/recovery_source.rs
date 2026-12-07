@@ -1,0 +1,684 @@
+//! `SourceRetentionUnknown` recovery end to end through `reconcile_native`: a synthetic stopped
+//! attempt in a real slot journal, a loopback aq-git socket and a loopback AQ server with the
+//! source transfer and result routes. No live launch made the attempt, so the journal's
+//! whole-state checks are skipped (`Journal::insert_synthetic`); every result check still runs.
+use super::*;
+use crate::native::result::history::{ClaimRecord, StopAnchor};
+use crate::source::{Checkpoint, GitAction, PendingGitOperation};
+use aq_worker_protocol::{
+    CentralRetentionReceipt, ObjectAlgorithm, ObjectId, TransferManifest, TransferStatus,
+    TransferStatusRequest,
+};
+use axum::{body::Bytes, extract::Query, routing::put};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path as FsPath, PathBuf},
+};
+
+fn oid(c: &str) -> ObjectId {
+    ObjectId {
+        algorithm: ObjectAlgorithm::Sha1,
+        hex: c.repeat(40),
+    }
+}
+/// The workspace head the live owner froze before its checkpoint ("b") and the checkpoint ("c").
+const FROZEN_HEAD: &str = "b";
+const CHECKPOINT: &str = "c";
+const ARTIFACT: u128 = 81;
+
+/// A loopback aq-git: the frozen checkpoint and export each answer as aq-git would, the
+/// export writing its artifact under the managed root. Records every request.
+struct Git {
+    requests: Arc<Mutex<Vec<Value>>>,
+    head: Arc<Mutex<String>>,
+    checkpoint_applied: Arc<Mutex<Vec<Value>>>,
+    lose_checkpoint: Arc<Mutex<bool>>,
+}
+impl Git {
+    fn serve(socket: &FsPath, root: PathBuf, allocation: Value) -> Self {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let requests = Arc::new(Mutex::new(vec![]));
+        let head = Arc::new(Mutex::new(CHECKPOINT.repeat(40)));
+        let checkpoint_applied = Arc::new(Mutex::new(Vec::new()));
+        let lose_checkpoint = Arc::new(Mutex::new(false));
+        let (recorded, current) = (requests.clone(), head.clone());
+        let (applied, lose) = (checkpoint_applied.clone(), lose_checkpoint.clone());
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut line = String::new();
+                BufReader::new(conn.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                recorded.lock().unwrap().push(req.clone());
+                let head = current.lock().unwrap().clone();
+                let mut reply = serde_json::json!({"protocol_version":1,"request_id":req["request_id"],"ok":true});
+                if req["operation"] == "workspace.checkpoint" {
+                    let mut applied = applied.lock().unwrap();
+                    if !applied.contains(&req["operation_id"]) {
+                        if req["params"]["expected_head"]["hex"] != head {
+                            reply["ok"] = false.into();
+                            reply["error"] = serde_json::json!({"code":"workspace_changed","message":"workspace generation or HEAD changed"});
+                        } else {
+                            applied.push(req["operation_id"].clone());
+                            *current.lock().unwrap() = CHECKPOINT.repeat(40);
+                            if std::mem::take(&mut *lose.lock().unwrap()) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if reply["ok"] == true {
+                    reply["result"] = git_reply(&req, &root, &allocation, &head);
+                }
+                if let Some(id) = req.get("operation_id") {
+                    reply["operation_id"] = id.clone();
+                }
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                let _ = conn.write_all(&bytes);
+            }
+        });
+        Self {
+            requests,
+            head,
+            checkpoint_applied,
+            lose_checkpoint,
+        }
+    }
+    /// The operation IDs of every `operation` request.
+    fn operations(&self, operation: &str) -> Vec<Value> {
+        let requests = self.requests.lock().unwrap();
+        let matching = requests.iter().filter(|r| r["operation"] == operation);
+        matching.map(|r| r["operation_id"].clone()).collect()
+    }
+}
+fn git_reply(req: &Value, root: &FsPath, allocation: &Value, head: &str) -> Value {
+    match req["operation"].as_str().unwrap() {
+        "capabilities" => {
+            serde_json::json!({"protocol_version":1,"artifact_format_version":1,"limits":{"artifact":{"max_expanded_bytes":536870912_u64,"max_bundle_bytes":67108864_u64}},"git":{"checkout_profile":"no_attributes_v1"},"operations":["repo.show","artifact.import","workspace.create","workspace.checkpoint","workspace.retire","artifact.export","retention.release","repo.cache-evict","workspace.inspect","retention.inspect"]})
+        }
+        "repo.show" => {
+            serde_json::json!({"repository_id":Uuid::from_u128(20),"binding_generation":1,"identity":"fixture","mode":"worker"})
+        }
+        "workspace.inspect" => {
+            let mut workspace = allocation.clone();
+            if head == CHECKPOINT.repeat(40) {
+                workspace["generation"] = 2.into();
+            }
+            serde_json::json!({"workspace":workspace,"head":{"algorithm":"sha1","hex":head},"clean":true,"status":""})
+        }
+        "workspace.checkpoint" => serde_json::to_value(Checkpoint {
+            workspace_id: Uuid::from_u128(31),
+            workspace_generation: 2,
+            source: oid(CHECKPOINT),
+            retention_handle: Uuid::from_u128(80),
+        })
+        .unwrap(),
+        "artifact.export" => export_artifact(root),
+        other => panic!("unexpected aq-git operation {other}"),
+    }
+}
+/// The checkpoint's bundle as aq-git exports it: the same artifact on every replay.
+fn export_artifact(root: &FsPath) -> Value {
+    let artifact = Uuid::from_u128(ARTIFACT);
+    let bundle = b"stopped result checkpoint bundle".to_vec();
+    let manifest = serde_json::json!({
+        "format_version":1,"repository_id":Uuid::from_u128(20),
+        "repository_identity":"fixture","binding_generation":1,
+        "transfer_id":artifact,"object_format":"sha1",
+        "base":oid("a"),"source":oid(CHECKPOINT),
+        "prerequisites":[oid("a")],"bundle_size":bundle.len(),
+        "bundle_sha256":format!("{:x}",Sha256::digest(&bundle)),
+        "producer_installation_id":Uuid::from_u128(82),
+        "reference_only":false,"caller_correlation":{}
+    });
+    let directory = root.join("artifacts").join(artifact.to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    for (name, data) in [
+        ("manifest.json", serde_json::to_vec(&manifest).unwrap()),
+        ("objects.bundle", bundle),
+    ] {
+        let path = directory.join(name);
+        std::fs::write(&path, data).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    serde_json::json!({"artifact_handle":artifact,"manifest":manifest})
+}
+
+/// The loopback AQ server's transfer and result records. `lose` answers 502 once after
+/// applying the named request ("finalize", "report"); `down` refuses every transfer request.
+#[derive(Default)]
+struct Central {
+    manifest: Option<TransferManifest>,
+    status: Option<TransferStatus>,
+    uploaded: Vec<u8>,
+    receipts_created: u32,
+    calls: Vec<(String, Uuid)>,
+    reports: Vec<Vec<u8>>,
+    recorded: BTreeMap<Uuid, aq_admission::result_record::Receipt>,
+    lose: Vec<&'static str>,
+    down: bool,
+    stopped_receipt: Option<aq_session_protocol::ArtifactRef>,
+}
+type Shared = State<Arc<Mutex<Central>>>;
+fn lost(c: &mut Central, route: &'static str) -> bool {
+    let at = c.lose.iter().position(|r| *r == route);
+    at.map(|i| c.lose.remove(i)).is_some()
+}
+async fn begin(State(c): Shared, Json(r): Json<Value>) -> Response {
+    let mut c = c.lock().unwrap();
+    let operation = serde_json::from_value(r["operation_id"].clone()).unwrap();
+    c.calls.push(("begin".into(), operation));
+    if c.down {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let manifest: TransferManifest = serde_json::from_value(r["manifest"].clone()).unwrap();
+    let status = TransferStatus {
+        transfer_id: manifest.transfer_id,
+        manifest_offset: 0,
+        bundle_offset: 0,
+        receipt: None,
+    };
+    c.manifest.get_or_insert(manifest);
+    Json(c.status.get_or_insert(status).clone()).into_response()
+}
+async fn chunk(
+    State(c): Shared,
+    Path((_, file)): Path<(Uuid, String)>,
+    Query(q): Query<HashMap<String, String>>,
+    bytes: Bytes,
+) -> Response {
+    let mut c = c.lock().unwrap();
+    c.calls
+        .push((file.clone(), q["operation_id"].parse().unwrap()));
+    let offset: u64 = q["offset"].parse().unwrap();
+    let mut status = c.status.clone().unwrap();
+    let at = match file.as_str() {
+        "manifest" => &mut status.manifest_offset,
+        _ => &mut status.bundle_offset,
+    };
+    if *at == offset {
+        *at += bytes.len() as u64;
+        if file == "manifest" {
+            c.uploaded.extend_from_slice(&bytes);
+        }
+    }
+    c.status = Some(status.clone());
+    Json(status).into_response()
+}
+async fn finalize(State(c): Shared, Json(r): Json<TransferStatusRequest>) -> Response {
+    let mut c = c.lock().unwrap();
+    c.calls.push(("finalize".into(), r.operation_id));
+    let m = c.manifest.clone().unwrap();
+    let mut status = c.status.clone().unwrap();
+    assert_eq!(
+        (status.manifest_offset, status.bundle_offset),
+        (m.manifest_bytes, m.bundle_bytes)
+    );
+    if status.receipt.is_none() {
+        let native: crate::source::GitManifest = serde_json::from_slice(&c.uploaded).unwrap();
+        c.receipts_created += 1;
+        status.receipt = Some(CentralRetentionReceipt {
+            receipt_id: Uuid::from_u128(90),
+            transfer_id: m.transfer_id,
+            repository_id: m.source.repository_id,
+            binding_generation: m.source.binding_generation,
+            source: m.checkpoint.clone(),
+            retention_handle: m.artifact_id,
+            manifest_digest: native.canonical_digest().unwrap(),
+        });
+        c.status = Some(status.clone());
+    }
+    if lost(&mut c, "finalize") {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    Json(status).into_response()
+}
+async fn result(State(c): Shared, bytes: Bytes) -> Response {
+    let mut c = c.lock().unwrap();
+    let report: aq_admission::transport::ResultReport = serde_json::from_slice(&bytes).unwrap();
+    c.calls.push(("report".into(), report.operation_id));
+    c.reports.push(bytes.to_vec());
+    let receipt = aq_admission::result_record::Receipt {
+        schema_version: 1,
+        operation_id: report.operation_id,
+        report_id: report.report_id,
+        binding: report.binding.clone(),
+        report_digest: aq_admission::result_record::report_digest(&report).unwrap(),
+        expected_outcome: crate::native::result::tests::history()
+            .scope
+            .binding
+            .expected_outcome,
+        stopped_receipt: c.stopped_receipt.clone().unwrap(),
+        recorded_at_ms: 1,
+        disposition: aq_admission::result_record::Disposition::Recorded,
+    };
+    let recorded = c
+        .recorded
+        .entry(report.report_id)
+        .or_insert(receipt)
+        .clone();
+    if lost(&mut c, "report") {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    Json(recorded).into_response()
+}
+
+/// One polling slot holding stopped attempts: its native config, worker and peers.
+struct Slot {
+    _dir: tempfile::TempDir,
+    config: NativeConfig,
+    worker: WorkerConfig,
+    git: Git,
+    central: Arc<Mutex<Central>>,
+    _server: tokio::task::JoinHandle<()>,
+}
+impl Slot {
+    async fn new() -> Self {
+        let (dir, config) = super::super::super::tests::config();
+        std::fs::create_dir(&config.git_root).unwrap();
+        std::fs::set_permissions(&config.git_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = config.git_root.canonicalize().unwrap();
+        let git = Git::serve(&config.git_socket, root, allocation(&config.git_root));
+        let central = Arc::new(Mutex::new(Central::default()));
+        let app = Router::new()
+            .route("/v1/execution/sources/begin", post(begin))
+            .route("/v1/execution/sources/finalize", post(finalize))
+            .route("/v1/execution/sources/{transfer}/{file}", put(chunk))
+            .route("/v1/worker/profiled/results", post(result))
+            .with_state(central.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            worker: worker(&url, Uuid::from_u128(1)),
+            _dir: dir,
+            config,
+            git,
+            central,
+            _server: server,
+        }
+    }
+    /// Publishes the stopped attempts in a new slot journal.
+    fn journal(&self, attempts: Vec<(Uuid, Attempt)>) {
+        let root = self.config.state_dir.join("journal");
+        let capacity = self.config.capacity.clone();
+        let mut journal = Journal::create(&root, self.worker.node_id, capacity).unwrap();
+        let stop = attempts[0]
+            .1
+            .result
+            .as_ref()
+            .unwrap()
+            .stop
+            .as_ref()
+            .unwrap();
+        self.central.lock().unwrap().stopped_receipt = Some(stop.stopped_receipt.clone());
+        journal.insert_synthetic(10, attempts).unwrap();
+    }
+    async fn reconcile(&self, id: Uuid) -> Result<ReconcileDisposition> {
+        reconcile_native(&self.worker, &self.config, id).await
+    }
+    fn history(&self, id: Uuid) -> ResultHistory {
+        let root = self.config.state_dir.join("journal");
+        let journal = Journal::open(&root, self.worker.node_id, self.config.capacity.clone());
+        let journal = journal.unwrap();
+        journal.state().result_history(id).unwrap().clone()
+    }
+    fn calls(&self) -> Vec<(String, Uuid)> {
+        self.central.lock().unwrap().calls.clone()
+    }
+}
+/// aq-git's original allocation record of the attempt workspace `one`.
+fn allocation(git_root: &FsPath) -> Value {
+    let path = git_root.canonicalize().unwrap().join("workspaces/one");
+    serde_json::json!({"workspace_id":Uuid::from_u128(31),"generation":1,"path":path,
+        "repository_id":Uuid::from_u128(20),"binding_generation":1,"base":"a".repeat(40),"lifecycle":"active"})
+}
+
+/// A stopped attempt as the live owner left it when its source capture or transfer failed:
+/// its claim, stop and checkpoint intent (with its frozen head) are journaled, the failure
+/// is `SourceRetentionUnknown`, no report intent exists. With `checkpointed`, the checkpoint
+/// completed and the export intent is frozen; its export never completed.
+fn source_unknown(git_root: &FsPath, workspace: &str, checkpointed: bool) -> Attempt {
+    let mut a = stopped_attempt(false);
+    let f = fixture(false);
+    let host = a.native_host.as_mut().unwrap();
+    let t = host.terminal.as_mut().unwrap();
+    t.started.receipt = Some(serde_json::from_value(f["started_receipt"].clone()).unwrap());
+    let stopped = t.stopped.as_mut().unwrap();
+    stopped.receipt = Some(serde_json::from_value(f["stopped_receipt"].clone()).unwrap());
+    let stopped_receipt = stopped
+        .receipt
+        .as_ref()
+        .unwrap()
+        .original
+        .artifact()
+        .unwrap();
+    let proof_digest = host.stopped.as_ref().unwrap().proof_digest.clone();
+    let mut h = crate::native::result::tests::history();
+    let launch = &f["stopped_request"]["original"]["evidence"]["binding"];
+    h.scope.binding.launch = serde_json::from_value(launch.clone()).unwrap();
+    let root = git_root.canonicalize().unwrap();
+    let path = root.join("workspaces").join(workspace);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("result.txt"), b"stopped work").unwrap();
+    let pin = |p: &FsPath| {
+        let m = std::fs::metadata(p).unwrap();
+        crate::native::result::history::DirectoryPin {
+            device: m.dev(),
+            inode: m.ino(),
+        }
+    };
+    let s = &mut h.scope;
+    (s.git_pin, s.workspace_pin) = (pin(&root), pin(&path));
+    (s.managed_root, s.workspace.path) = (root.clone(), path);
+    s.root = root.with_file_name(format!("result-{workspace}"));
+    let claim = local::Submission::new(
+        s.binding.clone(),
+        local::SubmissionInput {
+            schema_version: 1,
+            conclusion: local::Conclusion::new("Change made; checks passed; no limits").unwrap(),
+        },
+    )
+    .unwrap();
+    let bytes = local::encode(&claim).unwrap();
+    h.claim = Some(ClaimRecord {
+        bytes_digest: aq_session_protocol::Digest::of(&bytes),
+        bytes,
+        submission_digest: claim.digest().unwrap(),
+        recorded_revision: 4,
+    });
+    h.intake_closed = true;
+    h.stop = Some(StopAnchor {
+        proof_digest,
+        native_stopped_revision: 4,
+        recorded_revision: 5,
+        stopped_receipt,
+        outcome: aq_admission::transport::ProcessOutcome::Success,
+    });
+    h.failure = Some(local::RecoveryCode::SourceRetentionUnknown);
+    let s = &h.scope;
+    let frozen = |key: &str, id, action: GitAction| {
+        let request = action.request_as(&s.source, id, None);
+        let operation = PendingGitOperation {
+            operation_id: id,
+            request,
+            result: None,
+        };
+        (key.to_string(), operation)
+    };
+    let (key, mut operation) = frozen(
+        "checkpoint",
+        s.operations.checkpoint,
+        GitAction::Checkpoint {
+            workspace_id: s.workspace.workspace_id,
+            generation: s.workspace.generation,
+            head: oid(FROZEN_HEAD),
+        },
+    );
+    let checkpoint = Checkpoint {
+        workspace_id: s.workspace.workspace_id,
+        workspace_generation: 2,
+        source: oid(CHECKPOINT),
+        retention_handle: Uuid::from_u128(80),
+    };
+    let export = frozen(
+        "export",
+        s.operations.export,
+        GitAction::Export {
+            source: checkpoint.source.clone(),
+            retention_handle: checkpoint.retention_handle,
+        },
+    );
+    (h.source.head, h.source.workspace_bytes) = (Some(oid(FROZEN_HEAD)), Some(12));
+    if checkpointed {
+        operation.result = Some(serde_json::to_value(&checkpoint).unwrap());
+        h.source.checkpoint = Some(checkpoint);
+        h.source.operations.extend([export]);
+    }
+    h.source.operations.insert(key, operation);
+    h.validate().unwrap();
+    // The original aq-git allocation, which the head check compares the workspace with.
+    let spec: Value = serde_json::from_slice(include_bytes!(
+        "../../../../vendor/aq-admission-0.1.7/artifacts/execution-spec.fixture.json"
+    ))
+    .unwrap();
+    let create = serde_json::json!({"operation_id":Uuid::from_u128(70),"request":{},"result":allocation(git_root)});
+    a.source = Some(serde_json::from_value(serde_json::json!({
+        "spec":spec["spec"],"spec_artifact":crate::native::result::tests::history().scope.contract,
+        "preparation":{"protocol":"phase","record":a.phase_preparation},
+        "created_revision":1,"created_ns":1,"root":root,"reserved_bytes":1,"discovery_id":Uuid::from_u128(71),
+        "manifest":null,"manifest_offset":0,"bundle_offset":0,"pending":null,"ranges":0,"verified":null,
+        "operations":{"create":create}
+    })).unwrap());
+    a.result = Some(h);
+    a
+}
+
+/// Criterion 1: a source transfer that failed after Stopped (`SourceRetentionUnknown`, no
+/// report intent) is retained by the next recovery pass, which then sends exactly one report
+/// naming that retained source and records it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_source_transfer_is_retained_and_reported_once_by_recovery() {
+    let slot = Slot::new().await;
+    let id = Uuid::from_u128(0x5e1);
+    slot.journal(vec![(
+        id,
+        source_unknown(&slot.config.git_root, "one", true),
+    )]);
+    // The AQ server is unreachable for the transfer: the source stays unretained.
+    slot.central.lock().unwrap().down = true;
+    let failed = slot.reconcile(id).await.unwrap_err();
+    assert!(
+        failed.downcast_ref::<RecoveryHold>().is_none(),
+        "{failed:#}"
+    );
+    let h = slot.history(id);
+    let failure = Some(local::RecoveryCode::SourceRetentionUnknown);
+    assert_eq!(h.failure, failure);
+    assert!(h.report.is_none() && h.source.receipt.is_none() && h.source.export.is_some());
+    assert!(
+        !h.source.upload.as_ref().unwrap().begun,
+        "the refused begin stays unconfirmed"
+    );
+    let begin = ("begin".to_string(), h.scope.operations.upload_begin);
+    assert_eq!(slot.calls(), std::slice::from_ref(&begin));
+
+    slot.central.lock().unwrap().down = false;
+    let recorded = slot.reconcile(id).await.unwrap();
+    assert_eq!(recorded, ReconcileDisposition::ResultRecorded);
+    let h = slot.history(id);
+    let receipt = h.source.receipt.clone().expect("retained source receipt");
+    assert_eq!(receipt.transfer_id, h.scope.operations.transfer);
+    {
+        let central = slot.central.lock().unwrap();
+        assert_eq!(central.calls[1], begin, "the original begin is sent again");
+        assert_eq!(central.reports.len(), 1, "exactly one B1 result report");
+        let sent: aq_admission::transport::ResultReport =
+            serde_json::from_slice(&central.reports[0]).unwrap();
+        assert_eq!(sent.source_receipt_ids, vec![receipt.receipt_id]);
+        assert_eq!(central.reports[0], h.report.as_ref().unwrap().bytes);
+        assert!(matches!(
+            sent.outcome,
+            aq_admission::transport::ProcessOutcome::Success
+        ));
+        assert_eq!(central.receipts_created, 1);
+        assert!(h.receipt.is_some(), "the journal records the result");
+    }
+    // Recorded: a further pass sends nothing.
+    let calls = slot.calls().len();
+    let again = slot.reconcile(id).await.unwrap();
+    assert_eq!(again, ReconcileDisposition::ResultRecorded);
+    assert_eq!(slot.calls().len(), calls);
+    assert_eq!(slot.git.operations("artifact.export").len(), 1);
+    assert!(slot.git.operations("workspace.checkpoint").is_empty());
+}
+
+/// Criterion 2: recovery interrupted after the export and transfer applied (finalize response
+/// lost), then after the report applied (its response lost), resumes from the journal: no
+/// second checkpoint or export, the original upload operations, one central receipt adopted,
+/// and the same report bytes and identity until it is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_recovery_resumes_with_the_original_operations_and_report_bytes() {
+    let slot = Slot::new().await;
+    let id = Uuid::from_u128(0x5e2);
+    slot.journal(vec![(
+        id,
+        source_unknown(&slot.config.git_root, "one", false),
+    )]);
+    *slot.git.head.lock().unwrap() = FROZEN_HEAD.repeat(40);
+    *slot.git.lose_checkpoint.lock().unwrap() = true;
+    slot.central.lock().unwrap().lose = vec!["finalize", "report"];
+    assert!(
+        slot.reconcile(id).await.is_err(),
+        "checkpoint response lost"
+    );
+    assert!(slot.history(id).source.checkpoint.is_none());
+    assert_eq!(*slot.git.head.lock().unwrap(), CHECKPOINT.repeat(40));
+    assert!(slot.reconcile(id).await.is_err(), "finalize response lost");
+    let h = slot.history(id);
+    assert!(h.source.receipt.is_none() && h.report.is_none());
+    assert!(slot.reconcile(id).await.is_err(), "report response lost");
+    let intent = slot
+        .history(id)
+        .report
+        .expect("report intent before the report");
+    let mut journal = Journal::open(
+        &slot.config.state_dir.join("journal"),
+        slot.worker.node_id,
+        slot.config.capacity.clone(),
+    )
+    .unwrap();
+    let h = journal.state().result_history(id).unwrap();
+    std::fs::remove_dir_all(&h.scope.workspace.path).unwrap();
+    journal
+        .update_result(id, &h.digest().unwrap(), |h, _| {
+            h.failure = Some(local::RecoveryCode::ReportUnknown);
+            Ok(())
+        })
+        .unwrap();
+    drop(journal);
+    let recorded = slot.reconcile(id).await.unwrap();
+    assert_eq!(recorded, ReconcileDisposition::ResultRecorded);
+
+    let h = slot.history(id);
+    let ops = &h.scope.operations;
+    assert_eq!(slot.git.operations("artifact.export"), [json(&ops.export)]);
+    assert_eq!(
+        slot.git.operations("workspace.checkpoint"),
+        vec![json(&ops.checkpoint); 2]
+    );
+    assert_eq!(
+        *slot.git.checkpoint_applied.lock().unwrap(),
+        [json(&ops.checkpoint)]
+    );
+    let central = slot.central.lock().unwrap();
+    let of = |route: &str| -> Vec<Uuid> {
+        let calls = central.calls.iter().filter(|(r, _)| r == route);
+        calls.map(|(_, op)| *op).collect()
+    };
+    assert_eq!(of("begin"), [ops.upload_begin]);
+    assert_eq!(of("finalize"), [ops.upload_finalize; 2]);
+    assert_eq!((of("manifest").len(), of("bundle").len()), (1, 1));
+    assert_eq!(
+        central.receipts_created, 1,
+        "the central receipt is adopted"
+    );
+    assert_eq!(central.reports.len(), 2);
+    assert!(central.reports.iter().all(|r| *r == intent.bytes));
+    assert_eq!(of("report"), [h.scope.binding.operation_id; 2]);
+    assert_eq!(central.recorded.len(), 1);
+    assert_eq!(h.report.unwrap().bytes, intent.bytes);
+    let receipt = h.source.receipt.unwrap().receipt_id;
+    let sent: aq_admission::transport::ResultReport =
+        serde_json::from_slice(&central.reports[1]).unwrap();
+    assert_eq!(sent.source_receipt_ids, vec![receipt]);
+}
+fn json(id: &Uuid) -> Value {
+    serde_json::to_value(id).unwrap()
+}
+
+/// Criterion 3: a stopped workspace that is gone, or whose head moved since its checkpoint was
+/// frozen, holds its attempt with a distinct reason and reports nothing, while another attempt
+/// of the same slot still recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_or_moved_workspace_holds_its_attempt_and_the_slot_recovers_the_others() {
+    let slot = Slot::new().await;
+    let root = &slot.config.git_root;
+    let (missing, moved, healthy) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    let gone = source_unknown(root, "gone", true);
+    let attempts = vec![
+        (missing, gone),
+        (moved, source_unknown(root, "one", false)),
+        (healthy, source_unknown(root, "other", true)),
+    ];
+    slot.journal(attempts);
+    let gone = slot.history(missing).scope.workspace.path;
+    std::fs::remove_dir_all(gone).unwrap();
+    *slot.git.head.lock().unwrap() = "d".repeat(40);
+    let hold = |e: anyhow::Error| e.downcast_ref::<RecoveryHold>().map(|h| h.0);
+    let before = slot.history(missing).digest().unwrap();
+    let e = slot.reconcile(missing).await.unwrap_err();
+    assert_eq!(hold(e), Some("result_source_workspace_missing"));
+    let e = slot.reconcile(moved).await.unwrap_err();
+    assert_eq!(hold(e), Some("result_source_workspace_changed"));
+    assert!(
+        slot.calls().is_empty(),
+        "nothing reported for a held attempt"
+    );
+    assert!(slot.git.checkpoint_applied.lock().unwrap().is_empty());
+    assert_eq!(slot.history(missing).digest().unwrap(), before);
+    assert!(slot.history(moved).report.is_none());
+
+    let e = slot.reconcile(healthy).await.unwrap_err();
+    assert_eq!(hold(e), Some("result_source_workspace_changed"));
+    assert!(slot.calls().is_empty());
+    *slot.git.head.lock().unwrap() = CHECKPOINT.repeat(40);
+    let recorded = slot.reconcile(healthy).await.unwrap();
+    assert_eq!(recorded, ReconcileDisposition::ResultRecorded);
+    assert!(slot.history(healthy).receipt.is_some());
+    // The moved workspace back at its frozen head: its frozen checkpoint is re-run.
+    *slot.git.head.lock().unwrap() = FROZEN_HEAD.repeat(40);
+    let e = slot.reconcile(missing).await.unwrap_err();
+    assert_eq!(hold(e), Some("result_source_workspace_missing"));
+    slot.central.lock().unwrap().down = true; // stop before the transfer: no second report
+    assert!(slot.reconcile(moved).await.is_err());
+    let checkpoint = slot.history(moved).scope.operations.checkpoint;
+    assert_eq!(
+        slot.git.operations("workspace.checkpoint"),
+        [json(&checkpoint), json(&checkpoint)]
+    );
+}
+
+/// Criterion 5: a result with a report intent (or `ReportUnknown`) is replayed as before; one
+/// without a failed source, or with a preserved claim, is not re-captured.
+#[test]
+fn only_a_failed_source_without_report_intent_is_recaptured() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let a = source_unknown(dir.path(), "one", true);
+    assert!(source_retention_unknown(&a));
+    for code in [None, Some(local::RecoveryCode::ReportUnknown)] {
+        let mut other = a.clone();
+        other.result.as_mut().unwrap().failure = code;
+        assert!(!source_retention_unknown(&other));
+    }
+    let mut reported = a.clone();
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../vendor/aq-admission-0.1.10/artifacts/result-record.fixture.json"
+    ))
+    .unwrap();
+    reported.result.as_mut().unwrap().report = Some(crate::native::result::history::ReportIntent {
+        request: serde_json::from_value(fixture["report"].clone()).unwrap(),
+        bytes: vec![],
+        digest: aq_session_protocol::Digest::of(b"report"),
+        recorded_revision: 6,
+    });
+    assert!(!source_retention_unknown(&reported));
+}
