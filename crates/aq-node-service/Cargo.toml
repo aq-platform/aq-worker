@@ -8,6 +8,7 @@ publish.workspace = true
 anyhow.workspace = true
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 aq-handoff-note = { path = "../aq-handoff-note" }
+aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol" }
 aq-protocol.workspace = true
 aq-machine-load = { path = "../aq-machine-load" }
 async-trait = "0.1"

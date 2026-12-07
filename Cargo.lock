@@ -295,6 +295,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aq-handoff-note",
+ "aq-lifecycle-protocol",
  "aq-machine-load",
  "aq-protocol",
  "async-trait",

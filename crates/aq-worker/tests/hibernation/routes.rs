@@ -25,6 +25,9 @@ struct AttemptQuery {
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
+    if headers.get("x-aq-request")?.to_str().ok()? != "1" {
+        return None;
+    }
     let value = headers.get("authorization")?.to_str().ok()?;
     Some(value.strip_prefix("Bearer ")?.to_owned())
 }

@@ -30,6 +30,7 @@ impl<'a> Suspension<'a> {
                 uploads: Vec::new(),
                 effects: None,
                 compute_released: false,
+                pending_parking: None,
                 parking: None,
                 disk: None,
             })
@@ -57,9 +58,18 @@ impl<'a> Suspension<'a> {
                 receipt: receipt.clone(),
             });
         }
+        if self.state.pending_parking.is_some() {
+            return self.park(None, aq);
+        }
 
         self.collect_checkpoint(ports, retention)?;
         let checkpoint = self.record_checkpoint(aq)?;
+        if let CheckpointClaim::Missing { reason } = &checkpoint.claim {
+            anyhow::bail!(
+                "cannot park without the agent's checkpoint: {}",
+                reason.as_str()
+            );
+        }
         let fence = self.close_input(ports)?;
         let stop = self.stop_writers(ports)?;
         if let StopObservation::Unknown { reason } = &stop {
@@ -68,7 +78,8 @@ impl<'a> Suspension<'a> {
                 aq,
             );
         }
-        self.retain_proof(&stop, retention)?;
+        self.retain_proof(&stop, retention)
+            .context("retain stopped-writer proof")?;
         let checkpoint_bytes = serde_json::to_vec(&checkpoint)?;
         self.snapshot(&checkpoint_bytes)?;
         self.scrub()?;
@@ -246,13 +257,22 @@ impl<'a> Suspension<'a> {
         fence: &InputFence,
         ports: &mut impl SuspensionPorts,
     ) -> Result<()> {
-        if self.state.effects.is_none() {
+        if !matches!(
+            self.state.effects,
+            Some(EffectsObservation::Reconciled { .. })
+        ) {
             let effects = ports.reconcile_effects(fence, pending_operations(Some(checkpoint)))?;
             effects.validate()?;
             self.state.effects = Some(effects);
             self.save("effects_recorded")?;
         }
-        Ok(())
+        require(
+            matches!(
+                self.state.effects,
+                Some(EffectsObservation::Reconciled { .. })
+            ),
+            "suspension held: reconcile the checkpoint's pending operations before releasing compute",
+        )
     }
     fn release_compute(
         &mut self,
@@ -303,8 +323,9 @@ impl<'a> Suspension<'a> {
             let upload = &self.state.uploads[index];
             let start = upload.offset as usize;
             let end = (start + self.owner.chunk_bytes).min(bytes.len());
-            let committed =
-                retention.upload_chunk(upload.operation_id, upload.offset, &bytes[start..end])?;
+            let committed = retention
+                .upload_chunk(upload.operation_id, upload.offset, &bytes[start..end])
+                .with_context(|| format!("upload {name} at offset {}", upload.offset))?;
             require(
                 committed == end as u64,
                 "retention acknowledged an unexpected offset",
@@ -314,12 +335,14 @@ impl<'a> Suspension<'a> {
         }
         if self.state.uploads[index].receipt.is_none() {
             let upload = &self.state.uploads[index];
-            let receipt = retention.commit(
-                upload.operation_id,
-                &upload.artifact,
-                role.clone(),
-                &self.owner.local,
-            )?;
+            let receipt = retention
+                .commit(
+                    upload.operation_id,
+                    &upload.artifact,
+                    role.clone(),
+                    &self.owner.local,
+                )
+                .with_context(|| format!("commit retained {name}"))?;
             receipt.validate()?;
             require(
                 receipt.artifact == upload.artifact
@@ -358,10 +381,7 @@ impl<'a> Suspension<'a> {
             Some(reason) => SuspensionDisposition::Held {
                 reason: text(reason)?,
             },
-            None if matches!(effects, EffectsObservation::Reconciled { .. }) => {
-                SuspensionDisposition::RetainedSuspended
-            }
-            None => SuspensionDisposition::StoppedRetaining,
+            None => SuspensionDisposition::RetainedSuspended,
         };
         let local = std::fs::metadata(self.owner.dir.join(SOURCE_FILE)).map_or(0, |m| m.len());
         let report = ParkingReport {
@@ -381,12 +401,21 @@ impl<'a> Suspension<'a> {
     }
 
     fn park(&mut self, hold: Option<String>, aq: &mut impl LifecycleApi) -> Result<Suspended> {
-        let report = self.report(hold)?;
+        if self.state.pending_parking.is_none() {
+            self.state.pending_parking = Some(self.report(hold)?);
+            self.save("parking_report_journaled")?;
+        }
+        let report = self
+            .state
+            .pending_parking
+            .clone()
+            .context("journaled parking report")?;
         let packet = Packet::seal(
             self.state.parking_message_id,
             Message::Parking(report.clone()),
         )?;
         let receipt = send_exact(aq, &packet)?;
+        self.state.pending_parking = None;
         self.state.parking = Some((report.clone(), receipt.clone()));
         self.save("parking_reported")?;
         Ok(Suspended { report, receipt })

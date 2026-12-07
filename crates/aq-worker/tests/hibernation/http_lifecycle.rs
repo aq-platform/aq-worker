@@ -108,10 +108,21 @@ impl HttpLifecycle {
         let pending = aq_a.directives(predecessor().attempt_id).unwrap();
         let directive = pending.suspend.expect("suspend directive pending");
         assert_eq!(directive, suspend_directive());
+        let crash = Suspender::new(&a.journal, predecessor(), a.layout.clone())
+            .with_chunk_bytes(4096)
+            .with_boundaries(Boundaries::crash_after("parking_report_journaled"))
+            .suspend(&directive, &mut self.ports, &mut aq_a, &mut self.retention)
+            .unwrap_err();
+        assert!(crash.downcast_ref::<Crashed>().is_some());
+        assert_eq!(self.retention.commits, 3);
+        assert_eq!(self.shared.lock().unwrap()["predecessor-permit"].posts, 1);
+        drop(aq_a);
+        let mut aq_a = HttpLifecycleApi::new(&self.base, "predecessor-permit").unwrap();
         let parked = Suspender::new(&a.journal, predecessor(), a.layout.clone())
             .with_chunk_bytes(4096)
             .suspend(&directive, &mut self.ports, &mut aq_a, &mut self.retention)
             .unwrap();
+        assert_eq!(self.retention.commits, 3);
         assert_eq!(
             parked.report.disposition,
             SuspensionDisposition::RetainedSuspended
@@ -240,4 +251,168 @@ fn conflicting_checkpoint(woken: &Woken, attachment: &ContinuationAttachment) ->
         }),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn lifecycle_transport_matches_server_fixtures_and_receipt_ranges() {
+    use aq_worker::hibernation::http::LifecycleClient;
+    use axum::{
+        Json, Router,
+        extract::{Path, Query, State},
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+    };
+    use std::sync::Arc;
+
+    // Frozen vectors from aq-server protocol/worker-lifecycle/v1/fixtures.json.
+    let fixtures: Arc<Value> =
+        Arc::new(serde_json::from_str(include_str!("server_lifecycle_fixtures.json")).unwrap());
+    let checkpoint = match serde_json::from_value::<Packet>(fixtures["checkpoint"].clone())
+        .unwrap()
+        .body
+        .message
+    {
+        Message::Checkpoint(checkpoint) => checkpoint,
+        _ => unreachable!(),
+    };
+    let wake: Packet = serde_json::from_value(fixtures["continuation_packet"].clone()).unwrap();
+    let attachment = attachment_of(&wake);
+    let reader = attachment.successor.clone();
+
+    fn authenticated(headers: &HeaderMap) -> bool {
+        [
+            ("authorization", "Bearer fixture-node"),
+            ("x-aq-request", "1"),
+            ("cf-access-client-id", "fixture-id"),
+            ("cf-access-client-secret", "fixture-access"),
+        ]
+        .into_iter()
+        .all(|(key, value)| headers.get(key).is_some_and(|v| v == value))
+    }
+
+    let bytes = Arc::new(vec![b'a'; 256 * 1024 + 17]);
+    let mut receipt = attachment.retained[0].clone();
+    receipt.artifact.digest = Digest::of(&bytes);
+    receipt.bytes = bytes.len() as u64;
+    let receipt_id = receipt.receipt_id;
+    let reader_id = reader.attempt_id;
+    let expected = bytes.clone();
+    let app =
+        Router::new()
+            .route(
+                "/v1/worker/lifecycle/effects",
+                post(
+                    |State(fixture): State<Arc<Value>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        assert!(authenticated(&headers));
+                        if body != fixture["effects_request"] {
+                            return Err(StatusCode::CONFLICT);
+                        }
+                        Ok(Json(fixture["effects_reconciled"].clone()))
+                    },
+                ),
+            )
+            .route(
+                "/v1/worker/lifecycle/continuation",
+                post(
+                    |State(fixture): State<Arc<Value>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        assert!(authenticated(&headers));
+                        if body != fixture["continuation_request"] {
+                            return Err(StatusCode::CONFLICT);
+                        }
+                        Ok(Json(fixture["continuation_packet"].clone()))
+                    },
+                ),
+            )
+            .route(
+                "/v1/execution/artifacts/retained/{receipt_id}",
+                get(
+                    move |Path(id): Path<Uuid>,
+                          headers: HeaderMap,
+                          Query(range): Query<BTreeMap<String, String>>| {
+                        let bytes = bytes.clone();
+                        async move {
+                            assert!(authenticated(&headers));
+                            assert_eq!(id, receipt_id);
+                            if range["attempt_id"] != reader_id.to_string() {
+                                return Err(StatusCode::FORBIDDEN);
+                            }
+                            let offset = range["offset"].parse::<usize>().unwrap();
+                            let limit = range["limit"].parse::<usize>().unwrap();
+                            assert!(limit <= 256 * 1024);
+                            Ok((
+                                [
+                                    ("content-type", "application/octet-stream".into()),
+                                    ("cache-control", "no-store".into()),
+                                    ("x-aq-artifact-bytes", bytes.len().to_string()),
+                                    ("x-aq-artifact-offset", offset.to_string()),
+                                ],
+                                bytes[offset..offset + limit].to_vec(),
+                            ))
+                        }
+                    },
+                ),
+            )
+            .with_state(fixtures);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = LifecycleClient::new(
+        &base,
+        "fixture-node",
+        Some(("fixture-id", "fixture-access")),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        client.effects(&checkpoint).await.unwrap(),
+        EffectsObservation::Reconciled { .. }
+    ));
+    let continuation_id = attachment.continuation.continuation_id;
+    let offer = &attachment.fresh_offer_digest;
+    assert_eq!(
+        client
+            .attach(continuation_id, &reader, offer)
+            .await
+            .unwrap(),
+        wake
+    );
+    let refused = client
+        .attach(continuation_id, &reader, &Digest::of(b"changed offer"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<LifecycleStatus>().unwrap().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .fetch_retained(&reader, &receipt, receipt.bytes)
+            .await
+            .unwrap(),
+        *expected
+    );
+    let Err(foreign) = client
+        .fetch_retained(&attachment.predecessor, &receipt, receipt.bytes)
+        .await
+    else {
+        panic!("the receipt is scoped to the successor fixture");
+    };
+    assert_eq!(
+        foreign.downcast_ref::<LifecycleStatus>().unwrap().0,
+        StatusCode::FORBIDDEN
+    );
+    receipt.artifact.digest = Digest::of(b"changed bytes");
+    assert!(
+        client
+            .fetch_retained(&reader, &receipt, receipt.bytes)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch")
+    );
+    server.abort();
 }

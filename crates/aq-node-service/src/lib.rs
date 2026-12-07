@@ -7,6 +7,7 @@ pub mod enrollment_file;
 pub mod git;
 pub mod invocation;
 pub mod layout;
+pub mod lifecycle;
 pub mod link;
 pub mod os_service;
 pub mod supervisor;

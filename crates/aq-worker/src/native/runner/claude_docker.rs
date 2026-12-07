@@ -133,6 +133,7 @@ pub struct ClaudeDockerExecutor {
     conversation_outbox: Option<PathBuf>,
     /// The node's enrollment (origin, credential, Access), for the agent channel.
     issuance: aq_agent_channel::NodeLink,
+    lifecycle: Option<aq_node_service::lifecycle::LifecycleClient>,
     /// The node's observation store, set by the service before the preflight.
     pub observations: Option<aq_observation_store::node::Observations>,
     pub transcript_bound: Option<aq_handoff_note::TranscriptBound>,
@@ -171,10 +172,22 @@ impl ClaudeDockerExecutor {
                 worker.cf_client_id.as_deref(),
                 worker.cf_client_secret.as_deref(),
             )?,
+            lifecycle: None,
         })
     }
 }
 impl ClaudeDockerExecutor {
+    pub fn with_lifecycle(mut self, worker: &WorkerConfig) -> Result<Self> {
+        self.lifecycle = Some(aq_node_service::lifecycle::LifecycleClient::new(
+            &worker.server_url,
+            &worker.credential,
+            worker
+                .cf_client_id
+                .as_deref()
+                .zip(worker.cf_client_secret.as_deref()),
+        )?);
+        Ok(self)
+    }
     pub fn with_conversation_outbox(mut self, directory: Option<PathBuf>) -> Self {
         self.conversation_outbox = directory;
         self
@@ -248,11 +261,14 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 .context("Claude executor not preflighted")?;
             let id = grant.history().attempt_id();
             // The offer selects the harness; the launch profile maps the same manifest.
-            let harness = {
+            let (harness, binding) = {
                 let state = pipeline.snapshot().await?;
                 let attempt = state.attempts.get(&id).context("native attempt absent")?;
-                let m = &attempt.reservation.offer.offered.offer.manifest;
-                m.harness.clone()
+                let offered = &attempt.reservation.offer.offered;
+                (
+                    offered.offer.manifest.harness.clone(),
+                    offered.lifecycle_binding.clone(),
+                )
             };
             let (_, mut pins) = launch_pins(
                 harness.harness.as_str(),
@@ -300,6 +316,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         transfer: Some(self.transfer.clone()),
                         local_renewal: true,
                         pre_stop: Some(pre_stop),
+                        lifecycle: self.lifecycle.clone().map(|client| (client, binding)),
                         ..Default::default()
                     },
                 )
