@@ -267,6 +267,36 @@ slot's state and the attempt's sandbox are kept. The held slot is rechecked
 every minute and freed as soon as recovery succeeds; a recheck that fails
 again keeps the hold without another round of retries.
 
+### Diagnose a held slot
+
+Run the diagnostic on the enrolled host as the service owner. Use the local
+enrollment number for `--node` and the server's node UUID for `--node-id`.
+
+```sh
+aq-worker service diagnose-hold --profile "$profile" --node "$node" \
+  --node-id "$node_id" --slot "$slot" --expected-attempt-id "$historical_attempt"
+```
+
+Each invocation reads the selected slot's current state under its recovery
+lock. The JSON includes the observation time, allowlisted hold code, the
+attempt named by the hold, and any validated local journal identity and stop
+receipt digest. Fixed evidence-gap codes keep raw errors, paths, journal
+contents and credentials out of the output.
+
+Compare the local attempt, launch boot, assignment generation and stopped
+receipt digest with the AQ owner's authoritative record for that node and slot.
+Supply `--expected-generation` when the server generation is known. An unnamed
+hold may show the journal's sole candidate with `hold_attempt_missing`. Keep
+holds with missing or mismatching evidence and send the scoped JSON to the AQ
+owner. Retry `current_state_unavailable` or `slot_state_changed` between
+background recovery checks.
+
+Before native recovery, verify the physical stop, retained checkout or sandbox
+custody, and server disposition for that exact generation. Preserve the source,
+journal, result and grant records. Confirm recovery using a later Started
+receipt with a distinct attempt on the same node and slot. Check subsequent
+Started receipts on sibling slots for continued work.
+
 ### Stopped npm workspaces
 
 Stopped-work recovery can omit a disposable top-level `node_modules` symlink
