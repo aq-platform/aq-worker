@@ -354,6 +354,8 @@ fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() 
             ),
     );
     let dir = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let layout = Layout {
         node: Some(1),
         config_dir: dir.path().join("cfg"),
