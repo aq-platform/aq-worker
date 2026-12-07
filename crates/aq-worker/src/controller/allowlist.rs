@@ -190,6 +190,10 @@ mod tests {
         }
     }
 
+    fn refused(allowlist: &[u8], environment: &str) -> bool {
+        advertisements(allowlist, &[select(environment)], false).is_err()
+    }
+
     #[test]
     fn advertises_bare_hex_digest_and_exact_harness_versions() {
         let selected = [select("codex-tools"), select("multi@1")];
@@ -219,10 +223,7 @@ mod tests {
         let ads = advertisements(&allowlist(), &[select("multi@2")], false).unwrap();
         assert_eq!(ads[0].harnesses[0].version, "0.167.0");
         for bad in ["multi", "missing", "codex-tools@2", "multi@"] {
-            assert!(
-                advertisements(&allowlist(), &[select(bad)], false).is_err(),
-                "{bad}"
-            );
+            assert!(refused(&allowlist(), bad), "{bad}");
         }
     }
 
@@ -237,25 +238,19 @@ mod tests {
             let doc = serde_json::json!({"schema_version": 1, "entries": [
                 {"name": "t", "version": "1", "image_digest": digest,
                  "harness_versions": {"codex": "0.166.0"}}]});
-            assert!(
-                advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")], false).is_err(),
-                "{digest}"
-            );
+            assert!(refused(&serde_json::to_vec(&doc).unwrap(), "t"), "{digest}");
         }
         let doc = serde_json::json!({"schema_version": 2, "entries": []});
         assert!(advertisements(&serde_json::to_vec(&doc).unwrap(), &[], false).is_err());
         let doc = serde_json::json!({"schema_version": 1, "entries": [
             {"name": "t", "version": "1", "image_digest": format!("sha256:{CODEX_DIGEST}"),
              "harness_versions": {}}]});
-        assert!(advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")], false).is_err());
+        assert!(refused(&serde_json::to_vec(&doc).unwrap(), "t"));
         for version in ["latest", "^0.166", ">=1", "0.166 .0", ""] {
             let doc = serde_json::json!({"schema_version": 1, "entries": [
                 {"name": "t", "version": "1", "image_digest": format!("sha256:{CODEX_DIGEST}"),
                  "harness_versions": {"codex": version}}]});
-            assert!(
-                advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")], false).is_err(),
-                "{version}"
-            );
+            assert!(refused(&serde_json::to_vec(&doc).unwrap(), "t"), "{doc}");
         }
     }
 
