@@ -45,13 +45,8 @@ fn omit_install_links(
     checkout: &Path,
     entries: Vec<TreeEntry>,
 ) -> Result<(Vec<TreeEntry>, Vec<String>)> {
-    let links: Vec<String> = (entries.iter())
-        .filter(|e| {
-            INSTALL_TREES.contains(&e.path())
-                && matches!(e, TreeEntry::Symlink { .. })
-                && crate::workspace::checked_entry(e).is_err()
-        })
-        .map(|e| e.path().to_owned())
+    let links: Vec<String> = escaping_install_links(&entries)
+        .map(str::to_owned)
         .collect();
     for link in &links {
         disposable(git, checkout, &entries, link)
@@ -62,6 +57,33 @@ fn omit_install_links(
         .into_iter()
         .filter(|e| !links.iter().any(|l| l == e.path()));
     Ok((kept.collect(), links))
+}
+
+/// A root install link can match a directory-only ignore rule even though Git
+/// treats the symlink itself as a file. Use the same proof on ordinary returns
+/// and checkpoints that salvage uses for stopped sandboxes.
+pub(crate) fn prove_install_links(
+    checkout: &Path,
+    entries: &[TreeEntry],
+    omitted: &mut std::collections::BTreeSet<String>,
+) {
+    for link in escaping_install_links(entries) {
+        if !omitted.contains(link) && disposable(Path::new("git"), checkout, entries, link).is_ok()
+        {
+            omitted.insert(link.to_owned());
+        }
+    }
+}
+
+fn escaping_install_links(entries: &[TreeEntry]) -> impl Iterator<Item = &str> {
+    entries
+        .iter()
+        .filter(|entry| {
+            INSTALL_TREES.contains(&entry.path())
+                && matches!(entry, TreeEntry::Symlink { .. })
+                && crate::workspace::checked_entry(entry).is_err()
+        })
+        .map(TreeEntry::path)
 }
 
 /// [`omit_install_links`], then the copy-back's path checks on what is left: the tree a
@@ -383,6 +405,22 @@ mod tests {
         let e = salvage_tree(checkout, entries, None).unwrap_err();
         assert_eq!(refusal_code(&e), Some("copy_back_refused"), "{e:#}");
         refused_path(&e).unwrap().to_owned()
+    }
+
+    #[test]
+    fn ordinary_return_checks_the_directory_only_rule_before_copying_source() {
+        let rules = b"node_modules/\n";
+        let dir = checkout(rules);
+        let changed = sync_tree(dir.path(), &stopped(rules)).unwrap();
+        assert_eq!(changed, ["src/app.js"]);
+        assert!(std::fs::symlink_metadata(dir.path().join("node_modules")).is_err());
+        let dir = checkout(rules);
+        let refused = sync_tree(dir.path(), &stopped(b"!node_modules/\n")).unwrap_err();
+        assert_eq!(refused_path(&refused), Some("node_modules"));
+        assert_eq!(
+            std::fs::read(dir.path().join("src/app.js")).unwrap(),
+            b"base\n"
+        );
     }
 
     /// The dashboard layout: an untracked, ignored `node_modules` link to an absolute target.
