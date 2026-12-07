@@ -307,7 +307,10 @@ that contains the running service's `service.toml`.
 ```sh
 profile=ms1
 config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/agent-q/service/$profile"
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 python3 packaging/service/worker-install-config.py install-hold-receiver "$config_dir"
+systemd-analyze --user verify "$unit_dir/aq-hold-diagnostic-$profile.service" \
+  "$unit_dir/aq-hold-diagnostic-$profile.timer"
 systemctl --user status "aq-hold-diagnostic-$profile.timer"
 journalctl --user -u "aq-hold-diagnostic-$profile.service" -n 20
 ```
