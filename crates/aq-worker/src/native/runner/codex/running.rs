@@ -17,6 +17,10 @@ pub(crate) struct DriveOptions {
     pub(crate) clock: Option<QualifiedClock>,
     pub(crate) local_renewal: bool,
     pub(crate) pre_stop: Option<PreStop>,
+    pub(crate) lifecycle: Option<(
+        aq_node_service::lifecycle::LifecycleClient,
+        aq_lifecycle_protocol::Binding,
+    )>,
 }
 pub(crate) struct RunningHost {
     pipeline: Arc<InputPipeline>,
@@ -53,7 +57,9 @@ impl RunningHost {
             result_enabled: options.transfer.is_some(),
             local_renewal: options.local_renewal,
         };
-        let operation = self.observe(relay, &mut shutdown, &mut state).await;
+        let operation = self
+            .observe(relay, &mut shutdown, &mut state, options.lifecycle)
+            .await;
         let (mut cause, operation) = match operation {
             Ok(cause) => (cause, Ok(())),
             Err(error) => (ResultStopCause::Failure, Err(error)),
@@ -88,6 +94,10 @@ impl RunningHost {
         relay_client: RelayHttp,
         shutdown: &mut watch::Receiver<bool>,
         state: &mut Observation,
+        lifecycle: Option<(
+            aq_node_service::lifecycle::LifecycleClient,
+            aq_lifecycle_protocol::Binding,
+        )>,
     ) -> Result<ResultStopCause> {
         let Self {
             pipeline,
@@ -117,7 +127,10 @@ impl RunningHost {
         state.control = control.clone();
         let controller = control.map(ControlPublisher::start);
         let _publisher = OutputPublisher::start(relay);
-        self.monitor(controller, shutdown, state).await
+        tokio::select! {
+            outcome = self.monitor(controller, shutdown, state) => outcome,
+            never = crate::hibernation::http::observe_suspension(lifecycle) => match never {},
+        }
     }
     async fn monitor(
         &self,

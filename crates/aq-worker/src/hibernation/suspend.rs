@@ -48,6 +48,7 @@ pub const SUSPENSION_BOUNDARIES: &[&str] = &[
     "receipt_recorded:checkpoint",
     "effects_recorded",
     "compute_released",
+    "parking_report_journaled",
     "parking_reported",
 ];
 
@@ -129,6 +130,8 @@ struct State {
     uploads: Vec<Upload>,
     effects: Option<EffectsObservation>,
     compute_released: bool,
+    #[serde(default)]
+    pending_parking: Option<ParkingReport>,
     parking: Option<(ParkingReport, Receipt)>,
     disk: Option<(ParkingReport, Receipt)>,
 }

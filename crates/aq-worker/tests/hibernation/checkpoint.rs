@@ -150,6 +150,7 @@ fn assert_missing_agent_summary() {
     assert!(ports.pending.is_empty(), "no invented pending ids");
     assert!(retention.all_bytes().is_empty());
     assert_eq!(aq.sent.len(), 1);
+    assert_eq!((ports.closes, ports.stops, ports.computes), (0, 0, 0));
 }
 
 #[test]
