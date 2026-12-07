@@ -78,8 +78,10 @@ Parents are either the exact configured `os_image`, a previously admitted
 `name@version`, or `codex-universal`/the exact configured `universal_image`.
 The optional universal image must also be digest-pinned. Its finalize
 bootstrap installs OS prerequisites using apt, creates runner/agent when
-absent, and copies the pinned sandbox OS's `/opt/git` before copying the
-runtime bundle. It requires an apt-compatible Linux amd64 image and compatible
+absent, and copies the pinned sandbox OS's `/opt/git` and its patched
+`/usr/local/bin/tmux` (not the distribution's tmux, so every pane has one VS16 width
+model) before copying the runtime bundle. The configured `os_image` must therefore
+be a sandbox OS image that has that tmux; an older one fails the `COPY`. It requires an apt-compatible Linux amd64 image and compatible
 runtime libraries; unsupported bases fail their build. Existing users are
 retained. This optional bootstrap is not a qualification of every upstream
 universal image.
