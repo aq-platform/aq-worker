@@ -4,6 +4,7 @@
 
 pub mod host;
 pub mod proc;
+pub mod slot_availability;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,8 @@ pub struct MachineReport {
     /// Present while the node cannot admit a sandbox and rechecks automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_admission: Option<AdmissionDeferral>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_availability: Option<slot_availability::SlotAvailability>,
 }
 
 /// Why the node defers sandbox admission, since when (worker clock), and for a disk
@@ -285,6 +288,7 @@ impl Sampler {
             disk_total_bytes: disk.map(|d| d.0),
             disk_free_bytes: disk.map(|d| d.1),
             sandbox_admission: None,
+            slot_availability: None,
         };
         if let Some(file) = &self.config.host_load_file {
             report.apply_host_load(read_host_load(file, now_ms));
