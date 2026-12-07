@@ -21,6 +21,11 @@ from urllib.parse import urlsplit
 HOST_BUNDLE_SHA256 = "@AQ_HOST_BUNDLE_SHA256@"
 
 NETWORK_TOOLS_SHA256 = "bc4e3950d651996e0aa9579577b96b3d76e1b51431a4fe109a3ebba21d60720b"
+DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
+RECEIVER_VERSION = "2"
+HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
+MAX_NODE_SLOTS = 1024
+MAX_U64 = (1 << 64) - 1
 
 
 def atomic_text(path, contents):
@@ -293,7 +298,7 @@ def enrollment_headers(enrollment):
     return headers
 
 
-def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=12):
+def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=12, *, announce_receiver=False):
     marker = json.loads((config / "hosted-install.json").read_text())
     origin = marker["origin"]
     if not re.fullmatch(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?", origin):
@@ -302,6 +307,10 @@ def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=1
     if enrollment["server_url"] != origin:
         raise ValueError("The worker endpoint changed. Reinstall from Add or update machine.")
     headers = enrollment_headers(enrollment)
+    if announce_receiver:
+        # Keep the v1 poll body compatible with servers that don't know this feature.
+        headers["X-AQ-Receiver-Version"] = RECEIVER_VERSION
+        headers["X-AQ-Receiver-Features"] = HELD_SLOT_DIAGNOSIS
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + endpoint, data=data, headers=headers)
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
@@ -355,8 +364,8 @@ def login_request(config, body, slot=1):
     return worker_request(config, body, slot)
 
 
-def diagnostic_request(config, body, slot=1):
-    return worker_request(config, body, slot, "/v1/worker/diagnostics")
+def diagnostic_request(config, body, slot=1, *, advertise=True):
+    return worker_request(config, body, slot, DIAGNOSTICS_ENDPOINT, announce_receiver=advertise and body == {})
 
 
 def fetch_installer(origin, digest):
@@ -1113,19 +1122,189 @@ def run_diagnostic(config, job, slot=1):
     return report
 
 
+HOLD_CODES = {
+    "sandbox_absent", "copy_back_refused", "credential_in_workspace", "journal_inconsistent",
+    "journal_unreadable", "prepare_disposition_unknown", "recovery_retry", "local_recovery",
+    "launch_closure_pending", "no_sandbox_executor", "prepare_history_conflict",
+    "prepare_reconciliation_scope_refused", "recovery_exhausted", "result_scope_absent",
+    "sandbox_ambiguous", "sandbox_staging_unproven", "terminal_detach_failed",
+    "terminal_retention_journaled", "terminal_retention_pending",
+}
+HOLD_EVIDENCE_GAPS = {
+    "hold_absent", "slot_state_unavailable", "hold_unreadable", "current_state_missing",
+    "current_state_unavailable", "slot_state_changed", "journal_attempt_missing",
+    "stopped_receipt_invalid", "allowlisted_hold_code_missing", "hold_attempt_invalid",
+    "hold_attempt_missing", "hold_journal_attempt_mismatch", "expected_attempt_mismatch",
+    "expected_generation_mismatch", "physical_stop_missing", "stopped_receipt_missing",
+    "result_scope_missing", "consistent_recovery_history_missing", "sandbox_executor_missing",
+    "unique_sandbox_identity_missing", "sandbox_staging_proof_missing", "journal_format",
+    "journal_checksum", "journal_node_mismatch", "journal_inconsistent", "journal_missing",
+    "journal_unreadable",
+}
+HOLD_SCOPE_FIELDS = ("node_id", "boot_id", "slot", "expected_attempt_id", "expected_generation")
+HOLD_DIAGNOSIS_FIELDS = (
+    "schema_version", "node_id", "slot", "observed_at_ms", "expected_attempt_id",
+    "expected_generation", "hold_code", "hold_attempt_id", "journal_attempt",
+    "missing_evidence", "recovery_owner",
+)
+HOLD_JOURNAL_FIELDS = (
+    "boot_id", "journal_revision", "attempt_id", "generation", "task_id",
+    "physical_stop_recorded", "stopped_receipt_digest", "result_scope_recorded",
+    "result_receipt_recorded",
+)
+
+
+def diagnostic_uuid(value):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value) is not None
+        and value != "00000000-0000-0000-0000-000000000000"
+    )
+
+
+def diagnostic_uint(value, minimum=1, maximum=MAX_U64):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def held_slot_scope(job):
+    if set(job) != {"kind", "operation_id", *HOLD_SCOPE_FIELDS}:
+        return None
+    if (
+        all(diagnostic_uuid(job[key]) for key in ("operation_id", "node_id", "boot_id", "expected_attempt_id"))
+        and diagnostic_uint(job["slot"], maximum=MAX_NODE_SLOTS)
+        and diagnostic_uint(job["expected_generation"])
+    ):
+        return {key: job[key] for key in HOLD_SCOPE_FIELDS}
+    return None
+
+
+def diagnostic_node_id(config, node):
+    try:
+        enrollment = read_toml(config / f"slots/{node}/worker.toml")
+        value = enrollment["node_id"]
+        return str(uuid.UUID(value)) if isinstance(value, str) else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def held_slot_report(status, diagnosis=None):
+    details = {"status": status}
+    if diagnosis is not None:
+        details["diagnosis"] = diagnosis
+    return {"ok": status == "observed", "phase": "held_slot_diagnosis", "details": details}
+
+
+def project_hold_journal(value):
+    evidence = {key: value[key] for key in HOLD_JOURNAL_FIELDS}
+    digest = evidence["stopped_receipt_digest"]
+    if (
+        all(diagnostic_uuid(evidence[key]) for key in ("boot_id", "attempt_id", "task_id"))
+        and diagnostic_uint(evidence["journal_revision"], minimum=0)
+        and diagnostic_uint(evidence["generation"])
+        and all(type(evidence[key]) is bool for key in (
+            "physical_stop_recorded", "result_scope_recorded", "result_receipt_recorded",
+        ))
+        and (digest is None or isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
+    ):
+        return evidence
+    raise ValueError("Invalid held-slot journal evidence.")
+
+
+def report_hold_evidence(output, scope):
+    value = json.loads(output)
+    if type(value["schema_version"]) is not int or value["schema_version"] != 1:
+        return held_slot_report("unsupported")
+    diagnosis = {key: value[key] for key in HOLD_DIAGNOSIS_FIELDS}
+    hold_attempt = diagnosis["hold_attempt_id"]
+    code, gap = diagnosis["hold_code"], diagnosis["missing_evidence"]
+    if (
+        not diagnostic_uint(diagnosis["observed_at_ms"])
+        or not diagnostic_uint(diagnosis["slot"], maximum=MAX_NODE_SLOTS)
+        or not diagnostic_uint(diagnosis["expected_generation"])
+        or any(diagnosis[key] != scope[key] for key in HOLD_SCOPE_FIELDS if key != "boot_id")
+        or (code is not None and code not in HOLD_CODES)
+        or (gap is not None and gap not in HOLD_EVIDENCE_GAPS)
+        or (hold_attempt is not None and not diagnostic_uuid(hold_attempt))
+        or diagnosis["recovery_owner"] not in ("aq_owner", "enrolled_worker_owner")
+    ):
+        return held_slot_report("unavailable")
+
+    journal = diagnosis["journal_attempt"]
+    if journal is not None:
+        journal = project_hold_journal(journal)
+        if journal["boot_id"] != scope["boot_id"]:
+            return held_slot_report("stale_boot")
+    attempt = scope["expected_attempt_id"]
+    if hold_attempt not in (None, attempt) or (journal is not None and journal["attempt_id"] != attempt):
+        return held_slot_report("stale_attempt")
+    if journal is None:
+        # With no journal, only a marker naming this attempt can be returned.
+        return held_slot_report("unavailable", diagnosis if hold_attempt == attempt else None)
+    if journal["generation"] != scope["expected_generation"]:
+        return held_slot_report("wrong_generation")
+    diagnosis["journal_attempt"] = journal
+    return held_slot_report("observed", diagnosis)
+
+
+def diagnose_held_slot(config, scope, node):
+    """Run the service-owner probe against the installed profile."""
+    try:
+        profile = checked_profile(read_toml(config / "service.toml")["profile"])
+        if config.parts[-3:] != ("agent-q", "service", profile) or not config.is_absolute():
+            return held_slot_report("unavailable")
+        worker = Path.home() / ".local/share/agent-q/runtime/aq-worker"
+        result = subprocess.run(
+            [str(worker), "service", "diagnose-hold", "--profile", profile, "--node", str(node),
+             "--node-id", scope["node_id"], "--slot", str(scope["slot"]),
+             "--expected-attempt-id", scope["expected_attempt_id"],
+             "--expected-generation", str(scope["expected_generation"])],
+            env={**os.environ, "XDG_CONFIG_HOME": str(config.parents[2])},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        )
+        if result.returncode != 0:
+            first_line = result.stderr.partition(b"\n")[0]
+            if result.returncode == 2 and first_line in (
+                b"error: unrecognized subcommand 'diagnose-hold'",
+                b"error: unrecognized subcommand 'service'",
+            ):
+                return held_slot_report("unsupported")
+            return held_slot_report("unavailable")
+        if len(result.stdout) <= 4096:
+            return report_hold_evidence(result.stdout, scope)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
+        # Configuration, CLI errors and malformed output can contain local paths.
+        pass
+    return held_slot_report("unavailable")
+
+
 def sync_diagnostics_slot(package, config, slot):
     job = diagnostic_request(config, {}, slot)
     operation = job.get("operation_id")
     if not operation:
         return
+    if not isinstance(operation, str):
+        raise ValueError("Invalid diagnostic operation ID.")
     operation = str(uuid.UUID(operation))
     receipt = config / f"diagnostic-receipt-{slot}.json"
     prior = json.loads(receipt.read_text()) if receipt.exists() else {}
-    if prior.get("operation_id") == operation:
+    duplicate = prior.get("operation_id") == operation
+    held_slot = job.get("kind") == HELD_SLOT_DIAGNOSIS
+    scope = held_slot_scope(job) if held_slot else None
+    # Recheck the enrollment before replaying a receipt in case this local node
+    # number has since been enrolled under another identity.
+    node_id = diagnostic_node_id(config, slot) if scope is not None else None
+    if (held_slot and scope is None) or (duplicate and prior.get("held_slot_scope") != scope):
+        report = held_slot_report("invalid_scope")
+    elif scope is not None and node_id != scope["node_id"]:
+        report = held_slot_report("stale_node" if node_id else "unavailable")
+    elif duplicate:
         report = prior["report"]
     else:
-        report = run_diagnostic(config, job, slot)
-        atomic_text(receipt, json.dumps({"operation_id": operation, "report": report}))
+        report = diagnose_held_slot(config, scope, slot) if held_slot else run_diagnostic(config, job, slot)
+        record = {"operation_id": operation, "report": report}
+        if held_slot:
+            record["held_slot_scope"] = scope
+        atomic_text(receipt, json.dumps(record))
     diagnostic_request(config, {"operation_id": operation, "report": report}, slot)
 
 
@@ -1394,8 +1573,8 @@ def sync_slot(package, config, slot):
 
 def report_upgrade_failure(config, message):
     try:
-        job = diagnostic_request(config, {})
-        if job.get("operation_id"):
+        job = diagnostic_request(config, {}, advertise=False)
+        if job.get("operation_id") and job.get("kind") != HELD_SLOT_DIAGNOSIS:
             diagnostic_request(config, {"operation_id": job["operation_id"], "report": {"ok": False, "phase": "controls_upgrade", "error": message}})
     except (ValueError, OSError, KeyError):
         pass
