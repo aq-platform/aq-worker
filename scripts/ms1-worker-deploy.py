@@ -4,6 +4,7 @@
   ms1-worker-deploy.py [--config FILE] apply [--image REF] [--retry-failed]
   ms1-worker-deploy.py [--config FILE] status
   ms1-worker-deploy.py [--config FILE] release MACHINE
+  ms1-worker-deploy.py [--config FILE] reconcile
 
 `apply` is safe to run from a timer. It follows `image` (the `:main` tag worker-image.yml
 moves). For a revision it has not published yet it copies the worker out of the image, checks
@@ -23,6 +24,13 @@ the revision in a capability inventory received after the request. Admission is 
 (`aq worker start`). A machine that never gets idle within drain_timeout_secs is restored and
 tried again on the next run. A failed update is rolled back with the previous installer; if
 that fails too, the machine stays drained and is held until `release MACHINE`.
+
+Each drain this tool makes is a rollout window, saved in state.json before the drain request:
+machine, owner (this tool, revision, drain operation), deadline and confirmed generation. If
+the server or this process is gone when the window must close, every later `apply` (and
+`reconcile`) first lifts the expired window's drain, once, with the journaled start operation.
+It does so only while the machine is still draining at the window's generation, no deployer
+hold is set and no receiver update is in flight; otherwise it records and logs why.
 
 The install manifest the server reads (the dashboard's install command) moves to the new
 installer once a machine runs it, or at once when no hosted machine exists. Machines without a
@@ -54,6 +62,8 @@ WORKER_PATH = "/usr/local/bin/aq-worker"
 BUSY_SESSIONS = ("pending", "preparing", "running", "stopping")
 DEFERRED = 75
 ADMISSION_ATTEMPTS = 3
+WINDOW_HISTORY = 20
+FINISHED = ("completed", "superseded")
 
 
 class Failure(Exception):
@@ -107,6 +117,14 @@ class Config:
 
 def log(message):
     print(f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} {message}", flush=True)
+
+
+def capacity(machine):
+    """What each node of a machine was running when a rollout window closed."""
+    return {n["node"]["id"]: {"health": n.get("health"), "allocation": n.get("allocation"),
+                              "occupied": (n.get("slots") or {}).get("occupied"),
+                              "agents": [a.get("id") for a in n.get("agents") or []]}
+            for n in machine.get("nodes", [])}
 
 
 def bundles_to_prune(published, keep, manifest):
@@ -219,6 +237,10 @@ class Host:
     def clock(self):
         return time.monotonic()
 
+    def wall(self):
+        """Survives a process restart, unlike clock(): rollout window deadlines use it."""
+        return time.time()
+
 
 def eventually(host, timeout, check, what):
     deadline = host.clock() + timeout
@@ -248,7 +270,7 @@ class Deployer:
 
     # ------------------------------------------------------------ publish
 
-    def publish(self, state, revision, image_id):
+    def publish(self, state, revision, info):
         for entry in state["published"]:
             if entry["revision"] == revision:
                 return entry
@@ -256,13 +278,15 @@ class Deployer:
         base = self.cfg.gateway / "install" / f"{previous['bundle_sha256']}.tar.gz"
         with tempfile.TemporaryDirectory(dir=self.cfg.state_dir) as work:
             worker = Path(work) / "aq-worker"
-            version = self.host.extract_worker(image_id, worker)
+            version = self.host.extract_worker(info["Id"], worker)
             if not version.endswith("+" + revision):
                 raise Failure(f"the image's worker reports {version!r}, not revision {revision}")
             published = self.host.restage(revision, base, worker, Path(work) / "install-manifest.json")
         if published.get("worker_revision") != revision:
             raise Failure(f"the published bundle names worker revision {published.get('worker_revision')}")
         entry = {**published, "revision": revision, "previous": previous}
+        entry["qualified_image"] = {"id": info["Id"], "digests": info.get("RepoDigests") or [],
+                                    "worker_version": version}
         state["published"].append(entry)
         self.save(state)
         log(f"published installer {entry['installer_sha256'][:12]} for {revision[:12]} (base bundle {previous['bundle_sha256'][:12]})")
@@ -437,16 +461,17 @@ class Deployer:
         mid = machine["id"]
         rollouts = state.setdefault("deployments", {})
         rollout = rollouts.get(mid)
-        if rollout is None or rollout.get("status") == "completed":
+        if rollout is None or rollout.get("status") in FINISHED:
             rollout = {"revision": entry["revision"], "entry": entry, "node": node,
                        "before": next(n["worker_version"] for n in machine["nodes"] if n["node"]["id"] == node),
                        "initial_control": dict(machine["control"]), "status": "updating", "updates": []}
             rollouts[mid] = rollout
             self.save(state)
         if rollout.get("phase") == "restoring":
-            self.restore_admission(state, mid)
-            rollout["status"] = "completed"
-            self.save(state)
+            try:
+                self.restore_admission(state, mid)
+            except Failure as cleanup:
+                raise Deferred(f"{mid}: window_release_pending ({cleanup})") from None
             return
         entry, node = rollout["entry"], rollout["node"]
         before = rollout["before"]
@@ -454,14 +479,18 @@ class Deployer:
         drained = control["desired"] == "running"
         if control["desired"] not in ("running", "draining"):
             raise Deferred(f"{mid}: operator admission {control['desired']}; left alone")
+        wait = self.cfg.drain_timeout_secs
         if drained:
+            window = self.request_window(state, mid, rollout)
             control = self.admission(state, mid, rollout, "drain", control)
+            self.confirm_window(state, rollout, control)
             state["drained"] = sorted({*state.get("drained", []), mid})
             self.save(state)
+            wait = max(0, window["deadline"] - self.host.wall())
         held = False
         try:
             try:
-                eventually(self.host, self.cfg.drain_timeout_secs, lambda: self.idle(mid, control), f"{mid} idle")
+                eventually(self.host, wait, lambda: self.idle(mid, control), f"{mid} idle")
             except Failure:
                 raise Deferred(f"{mid}: still running work after {self.cfg.drain_timeout_secs}s; trying again next run") from None
             diagnostics = self.host.diagnostics()
@@ -485,14 +514,19 @@ class Deployer:
                     raise Failure(f"{mid}: {state['held'][mid]}; left drained") from None
                 raise Failure(f"{mid}: update failed and was rolled back: {error}") from None
         finally:
-            if drained and not held and (sys.exc_info()[0] is None
-                                        or isinstance(sys.exc_info()[1], (Failure, Deferred))):
+            failing = sys.exc_info()[1]
+            if drained and not held and (failing is None or isinstance(failing, (Failure, Deferred))):
                 rollout["phase"] = "restoring"
                 rollout["status"] = "restoring"
                 self.save(state)
-                self.restore_admission(state, mid)
-                rollout["status"] = "completed"
-                self.save(state)
+                try:
+                    self.restore_admission(state, mid)
+                except Failure as cleanup:
+                    # The window is persisted: the next run reconciles it. An unreachable API
+                    # during cleanup is not a failure of the revision.
+                    log(f"{mid}: window_release_pending ({cleanup}); the next run reconciles the window")
+                    if failing is None:
+                        raise Deferred(f"{mid}: window_release_pending ({cleanup})") from None
         rollout["status"] = "completed"
         rollout["final_machine"] = self.machine(mid)[0]
         rollout["final_control"] = rollout["final_machine"]["control"]
@@ -507,27 +541,180 @@ class Deployer:
         control = {"desired": "draining", "generation": str(int(initial["generation"]) + 1)}
         self.admission(state, mid, rollout, "start", control)
         state["drained"] = [m for m in state.get("drained", []) if m != mid]
+        rollout["status"] = "completed"
+        window = rollout.get("window")
+        if window is not None and window.get("status") in ("requested", "open"):
+            window["status"] = "released"
+            window["reason"] = None
+            window["released"] = {"at": self.stamp(), "control": rollout["final_control"],
+                                  "capacity": capacity(rollout["final_machine"])}
+            self.note(window, "released", "start confirmed at the window's generation")
         self.save(state)
+
+    # ------------------------------------------------------------ rollout windows
+
+    def stamp(self):
+        return datetime.fromtimestamp(self.host.wall(), timezone.utc).isoformat()
+
+    def note(self, window, result, reason):
+        window["history"] = [*window.get("history", []), {"at": self.stamp(), "result": result, "reason": reason}][-WINDOW_HISTORY:]
+
+    def request_window(self, state, mid, rollout):
+        """Saved before the drain request, so cleanup never depends on this process surviving."""
+        window = rollout.get("window")
+        if window is None:
+            now = self.host.wall()
+            window = rollout["window"] = {
+                "machine": mid, "status": "requested",
+                "owner": {"controller": "ms1-worker-deploy", "revision": rollout["revision"], "drain_operation_id": None},
+                "generation": str(int(rollout["initial_control"]["generation"]) + 1),
+                "opened_at": self.stamp(), "deadline": now + self.cfg.drain_timeout_secs, "reason": None, "history": []}
+            self.save(state)
+        return window
+
+    def confirm_window(self, state, rollout, control, restart=True):
+        """The window opens when its drain is confirmed; a recovered receipt keeps the old deadline."""
+        window = rollout["window"]
+        if window["status"] != "requested":
+            return
+        window["status"] = "open"
+        window["generation"] = str(control["generation"])
+        window["owner"]["drain_operation_id"] = rollout["drain"][-1]["operation_id"]
+        if restart:
+            window["opened_at"] = self.stamp()
+            window["deadline"] = self.host.wall() + self.cfg.drain_timeout_secs
+        self.note(window, "open", f"drain confirmed at generation {window['generation']}")
+        self.save(state)
+
+    def reconcile_windows(self, state):
+        """Close every rollout window whose deadline passed or whose cleanup was interrupted.
+
+        Returns the reasons that keep a window's drain in place (empty when none).
+        """
+        pending = []
+        for mid, rollout in sorted(state.get("deployments", {}).items()):
+            window = rollout.get("window")
+            if window is None or window.get("status") not in ("requested", "open"):
+                continue
+            if rollout.get("phase") != "restoring" and self.host.wall() < window["deadline"]:
+                continue
+            reason = self.reconcile_window(state, mid, rollout, window)
+            if reason is not None:
+                window["reason"] = reason
+                self.note(window, "kept", reason)
+                self.save(state)
+                log(f"{mid}: rollout window kept draining: {reason}")
+                pending.append(f"{mid}: {reason}")
+        return pending
+
+    def reconcile_window(self, state, mid, rollout, window):
+        """None once the window is closed; otherwise the precise reason it stays."""
+        if mid in state["held"]:
+            return f"deployer_hold ({state['held'][mid]}); run `release {mid}` after review"
+        in_flight = [op for op in rollout.get("updates", []) if op in state["requests"].values()]
+        if in_flight:
+            return f"receiver_update_in_flight ({in_flight[-1]})"
+        if window["status"] == "requested":
+            attempt = (rollout.get("drain") or [None])[-1]
+            if attempt is None:
+                return "drain_unconfirmed (no drain operation journaled)"
+            try:
+                receipt = self.host.operation(attempt["operation_id"])
+            except (Failure, subprocess.SubprocessError, ValueError) as error:
+                return f"evidence_unavailable (drain receipt {attempt['operation_id']}: {error})"
+            status = receipt.get("status") if isinstance(receipt, dict) else None
+            if status != "confirmed":
+                return f"drain_unconfirmed ({status or 'unknown'} {attempt['operation_id']})"
+            self.confirm_window(state, rollout, {"generation": window["generation"]}, restart=False)
+        try:
+            current, _ = self.machine(mid)
+        except Failure as error:
+            return f"evidence_unavailable ({error})"
+        owned = {"desired": "draining", "generation": window["generation"]}
+        if not rollout.get("start") and not self.same_control(current["control"], owned):
+            return self.supersede(state, mid, rollout, window, current)
+        try:
+            self.restore_admission(state, mid)
+        except Failure as error:
+            return f"evidence_unavailable ({error})"
+        except Deferred as error:
+            if "admission_generation_changed" in str(error):
+                return self.supersede(state, mid, rollout, window, rollout["final_machine"])
+            return str(error).removeprefix(f"{mid}: ")
+        log(f"{mid}: rollout window released at generation {rollout['final_control']['generation']}")
+        return None
+
+    def supersede(self, state, mid, rollout, window, current):
+        control = current["control"]
+        reason = (f"operator_generation_changed (window drained at generation {window['generation']}; "
+                  f"now {control.get('desired')} at generation {control.get('generation')}); operator control preserved")
+        window["status"] = "superseded"
+        window["reason"] = reason
+        self.note(window, "superseded", reason)
+        rollout["status"] = "superseded"
+        rollout["final_machine"], rollout["final_control"] = current, control
+        self.save(state)
+        log(f"{mid}: rollout window not released: {reason}")
+        return None
 
     # -------------------------------------------------------------- apply
 
+    def resolve(self, state, ref):
+        immutable = re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", ref) is not None
+        try:
+            self.host.pull(ref)
+        except (Failure, subprocess.SubprocessError) as error:
+            reason = "use --image repository@sha256:<digest> for a previously qualified publication"
+            if immutable:
+                for entry in reversed(state["published"]):
+                    evidence = entry.get("qualified_image") or {}
+                    if ref not in (evidence.get("digests") or []):
+                        continue
+                    try:
+                        info = self.host.image(ref)
+                        revision = (info.get("Config", {}).get("Labels") or {}).get(REVISION)
+                        if (not evidence.get("id") or info.get("Id") != evidence["id"]
+                                or ref not in (info.get("RepoDigests") or [])
+                                or revision != entry["revision"] or entry.get("worker_revision") != revision
+                                or not re.fullmatch(r"[0-9a-f]{40}", revision or "")
+                                or not (evidence.get("worker_version") or "").endswith("+" + revision)):
+                            raise Failure("local image identity or qualified revision does not match")
+                        with tempfile.TemporaryDirectory(dir=self.cfg.state_dir) as work:
+                            version = self.host.extract_worker(info["Id"], Path(work) / "aq-worker")
+                        if version != evidence["worker_version"]:
+                            raise Failure("local worker does not match the qualified binary version")
+                        log(f"registry unavailable; resuming qualified {ref} ({revision})")
+                        return info
+                    except (Failure, subprocess.SubprocessError) as local:
+                        reason = f"{local}; restore the qualified local image or registry access and retry {ref}"
+                        break
+                else:
+                    reason = f"no qualified publication for {ref}; restore registry access and retry"
+            raise Deferred(f"registry resolution failed ({error}); {reason}") from None
+        info = self.host.image(ref)
+        if immutable and ref not in (info.get("RepoDigests") or []):
+            raise Failure(f"{ref}: resolved image does not carry the requested digest")
+        return info
+
     def apply(self, ref=None, retry_failed=False):
         state = self.load()
+        windows = self.reconcile_windows(state)  # before anything that can fail or skip the run
         ref = ref or self.cfg.image
-        self.host.pull(ref)
-        info = self.host.image(ref)
+        info = self.resolve(state, ref)
         revision = (info["Config"]["Labels"] or {}).get(REVISION, "")
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise Failure(f"{ref} has no source revision label")
         if revision in state["failed"] and not retry_failed:
             log(f"skipping {revision[:12]}: it failed here before ({state['failed'][revision]})")
+            if windows:
+                raise Deferred(f"rollout windows kept: {'; '.join(windows)}")
             return
-        entry = self.publish(state, revision, info["Id"])
+        entry = self.publish(state, revision, info)
         hosted = self.hosted_machines()
         deferred = []
         for machine, node in hosted:
             rollout = state.get("deployments", {}).get(machine["id"], {})
-            resuming = rollout and rollout.get("status") != "completed"
+            resuming = rollout and rollout.get("status") not in FINISHED
             if self.runs(machine, "+" + revision) and not resuming:
                 continue
             if machine["control"]["desired"] not in ("running", "draining"):
@@ -562,8 +749,14 @@ class Deployer:
                 self.host.write_manifest(manifest)
                 log(f"install manifest now names {revision[:12]}")
         self.prune(state)
-        if deferred:
-            raise Deferred(f"deferred: {', '.join(deferred)}")
+        if deferred or windows:
+            raise Deferred("; ".join(([f"deferred: {', '.join(deferred)}"] if deferred else [])
+                                     + ([f"rollout windows kept: {'; '.join(windows)}"] if windows else [])))
+
+    def reconcile(self):
+        windows = self.reconcile_windows(self.load())
+        if windows:
+            raise Deferred(f"rollout windows kept: {'; '.join(windows)}")
 
     def status(self):
         state = self.load()
@@ -586,6 +779,7 @@ def main(argv=None):
     sub.add_parser("status")
     release = sub.add_parser("release")
     release.add_argument("machine")
+    sub.add_parser("reconcile")
     args = parser.parse_args(argv)
     os.umask(0o077)  # bundle contents stay private to this user, like the operator's hand builds
     try:
@@ -606,6 +800,8 @@ def main(argv=None):
                 deployer.apply(args.image, args.retry_failed)
             elif args.command == "status":
                 print(json.dumps(deployer.status(), indent=2))
+            elif args.command == "reconcile":
+                deployer.reconcile()
             else:
                 deployer.release(args.machine)
         except Deferred as error:

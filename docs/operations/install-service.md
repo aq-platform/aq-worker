@@ -291,11 +291,53 @@ holds with missing or mismatching evidence and send the scoped JSON to the AQ
 owner. Retry `current_state_unavailable` or `slot_state_changed` between
 background recovery checks.
 
+The hosted receiver can collect the same evidence over its authenticated
+`POST /v1/worker/diagnostics` poll. Version 2 retains the empty poll body and
+advertises `X-AQ-Receiver-Version: 2` and
+`X-AQ-Receiver-Features: held_slot_diagnosis_v1`. The server can deliver a
+`held_slot_diagnosis_v1` job to an enrolled node that advertises the feature.
+The job supplies `operation_id`, `node_id`, the historical attempt's `boot_id`,
+one runtime `slot`, `expected_attempt_id` and `expected_generation`. The
+receiver selects the profile and local node number from its installation.
+
+The acknowledgement uses the existing `operation_id` and `report` envelope.
+The report has phase `held_slot_diagnosis` and a `details.status` of
+`observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,
+`unavailable`, `unsupported` or `invalid_scope`. `ok` is true for
+`observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
+when the journal identity matches. An unavailable journal can carry a gap
+when the hold marker names the requested attempt. Repeating a pending
+operation with the same scope returns its saved report.
+
 Before native recovery, verify the physical stop, retained checkout or sandbox
 custody, and server disposition for that exact generation. Preserve the source,
 journal, result and grant records. Confirm recovery using a later Started
 receipt with a distinct attempt on the same node and slot. Check subsequent
 Started receipts on sibling slots for continued work.
+
+### Stopped output uploads
+
+A stopped journal can have a frozen output checkpoint and upload with a missing
+source receipt. `service diagnose-hold` includes its output commit, transfer ID
+and any journaled receipt ID. Normal service recovery checks the original
+transfer with the AQ server and replays its saved upload when necessary. A
+matching central Git receipt is required before the service detaches the
+generation. The custody directory keeps the original result outbox and checkout.
+
+An enrolled host owner can request the same recovery for an absent sandbox with
+`service recover-checkout --terminal-retention --detach`, using the original
+attempt ID and `--expected-head` set to the frozen output commit. For
+`terminal_retention_pending`, share the slot diagnosis and recorded cause with
+the AQ owner. Have the server owner check the transfer under the original node,
+boot, attempt, generation and repository binding. If status or replay is
+refused, keep the generation held until the server can confirm the exact output.
+A terminal custody receipt for the admitted input covers only that input.
+
+After detachment, use `service status` to locate the custody checkout. Verify
+the output commit with `git cat-file -e <commit>^{commit}` and compare the log's
+output receipt with the server's retained transfer. Record a distinct later
+Started receipt for each recovered slot. Central source custody and result
+report recording are separate operations.
 
 ### Stopped npm workspaces
 
@@ -558,6 +600,29 @@ Point supervisor commands and any existing deployment timer at that installed
 path, using the existing `~/.config/agent-q/ms1-worker-deploy.toml` configuration.
 Rerun setup when updating the checkout so supervisors inherit rollout fixes.
 
+Each newly published installer records `qualified_image` in `state.json`: the
+Docker image ID, repository digests, and verified worker version. If a later
+registry pull fails, resume that publication with an explicit immutable reference:
+
+```sh
+~/.local/bin/ms1-worker-deploy.py apply --image 'repository@sha256:<digest>'
+```
+
+Use the repository digest from that publication's `qualified_image.digests`.
+The local image must still have that digest, image ID and source revision label,
+and its extracted worker must report the recorded version. A matching publication
+reuses its installer and the existing machine rollout receipts. Tags always pull
+from the registry, including on repeat apply; a failed tag pull cannot authorize
+using a cached image. Missing qualification (including older publication records)
+or a missing or mismatching local image returns deferred status 75 with a reason;
+restore registry access and retry the requested reference. No local evidence is
+inferred from an old manifest alone.
+
+After rollout, obtain an owner-host `status` receipt and check its published
+revision and immutable image evidence, per-machine completed deployments, update
+operation IDs, final admission generation and observed worker versions. Local
+fake-host tests do not replace this production verification.
+
 Rollout checks every node for active agents, manual sessions and authoritative
 allocations before draining, then reads them again after the generation-fenced
 machine drain. A claim acquired between those reads prevents installation until
@@ -583,6 +648,23 @@ rollout's confirmed drain generation. A later operator action, an initially drai
 host, or a revoked host does not authorize reopening. Legacy `drained` entries
 without an operation and generation fence do not prove ownership and require
 operator review if admission needs reopening.
+
+Each drain the tool makes is a rollout window. Before the drain request, `state.json`
+records the window under `deployments.<machine>.window`: the machine, the owner
+(controller, pinned revision and drain operation), the wall-clock deadline
+(`drain_timeout_secs` after the drain is confirmed) and the confirmed generation.
+The idle wait is bounded by that deadline, including after a restart. If the server
+or the process is unavailable when the window closes, a later `apply`, or
+`ms1-worker-deploy.py reconcile`, handles the expired window first, before pulling
+the image or skipping a failed revision. It lifts the drain with the journaled start
+operation exactly once, and only while the machine is still draining at the window's
+generation. Running attempts are left alone, and the release receipt records the
+control and per-node capacity it observed. A window is kept, with its reason in
+`window.reason`, `window.history` and exit status 75, for `deployer_hold`,
+`receiver_update_in_flight`, `drain_unconfirmed` and `evidence_unavailable`, or for a
+pending or busy start receipt. A newer operator action (`operator_generation_changed`)
+closes the window without sending anything. An API outage during cleanup does not
+mark the revision failed.
 
 The linked Server prerequisite is task
 `eb1267c2-267c-4188-a158-cc747d368e01` (a draft contract handoff under worker

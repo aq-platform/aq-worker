@@ -13,6 +13,7 @@ spec.loader.exec_module(wd)
 
 OLD, NEW = "a" * 40, "b" * 40
 OLD_INSTALLER, NEW_INSTALLER = "1" * 64, "2" * 64
+PINNED = "ghcr.io/electricjack/aq-worker@sha256:" + "d" * 64
 
 
 class FakeHost:
@@ -48,7 +49,7 @@ class FakeHost:
         self.calls.append(("pull", ref))
 
     def image(self, ref):
-        return {"Id": "sha256:img", "Config": {"Labels": {wd.REVISION: NEW}}}
+        return {"Id": "sha256:img", "RepoDigests": [PINNED], "Config": {"Labels": {wd.REVISION: NEW}}}
 
     def extract_worker(self, image_id, dest):
         self.calls.append(("extract",))
@@ -118,6 +119,9 @@ class FakeHost:
     def clock(self):
         return self.now
 
+    def wall(self):
+        return 1_796_638_820 + self.now  # 2026-12-07T10:20:20Z plus fake time
+
 
 @pytest.fixture
 def cfg(tmp_path):
@@ -167,6 +171,138 @@ def test_rerun_is_a_no_op(cfg):
     host.calls.clear()
     d.apply()
     assert [c[0] for c in host.calls] == ["pull"]
+
+
+def registry_unavailable(host, failure=wd.Failure):
+    def fail(ref):
+        host.calls.append(("pull", ref))
+        raise failure("Docker credential helper timed out")
+    host.pull = fail
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_deferred_publication_resumes_locally_by_digest_exactly_once(cfg, partial):
+    d, host = deployer(cfg)
+    host.busy_until["laptop"] = 10 ** 6
+    if not partial:
+        host.busy_until["desktop"] = 10 ** 6
+    with pytest.raises(wd.Deferred, match="laptop"):
+        d.apply()  # Publish from the moving tag, qualify its immutable identity.
+    assert versions(host, "laptop") == {"0.5.1+" + OLD}
+    assert bool([c for c in host.calls if c[0] == "update"]) == partial
+    qualified = d.load()["published"][0]["qualified_image"]
+    assert qualified == {"id": "sha256:img", "digests": [PINNED],
+                         "worker_version": "aq-worker 0.5.1+" + NEW}
+    registry_unavailable(host)
+    host.busy_until.clear()
+    wd.Deployer(cfg, host).apply(PINNED)
+    wd.Deployer(cfg, host).apply(PINNED)
+    assert sorted(c for c in host.calls if c[0] == "update") == [
+        ("update", "n1", NEW_INSTALLER), ("update", "n2", NEW_INSTALLER)]
+    assert len([c for c in host.calls if c[0] == "restage"]) == 1
+    for mid in ("laptop", "desktop"):
+        assert versions(host, mid) == {"0.5.1+" + NEW}
+        receipt = d.load()["deployments"][mid]
+        assert receipt["status"] == "completed"
+        assert len(receipt["updates"]) == 1
+        assert receipt["final_control"] == {"desired": "running", "generation": "7"}
+
+
+@pytest.mark.parametrize("invalid", ["id", "digest", "label", "worker", "missing",
+                                   "evidence", "version", "null_digests", "null_version", "empty_id",
+                                   "publication", "other_digest", "tag", "new_tag"])
+def test_registry_failure_never_uses_unqualified_or_changed_identity(cfg, invalid):
+    d, host = deployer(cfg)
+    host.busy_until = {"laptop": 10 ** 6, "desktop": 10 ** 6}
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    state = d.load()
+    info = host.image(PINNED)
+    ref = PINNED
+    if invalid == "id":
+        info["Id"] = "sha256:other"
+    elif invalid == "digest":
+        info["RepoDigests"] = []
+    elif invalid == "label":
+        info["Config"]["Labels"][wd.REVISION] = OLD
+    elif invalid == "worker":
+        host.extract_worker = lambda *_: "aq-worker 0.5.1+" + OLD
+    elif invalid == "evidence":
+        state["published"][0].pop("qualified_image")
+    elif invalid == "version":
+        state["published"][0]["qualified_image"].pop("worker_version")
+    elif invalid == "null_digests":
+        state["published"][0]["qualified_image"]["digests"] = None
+    elif invalid == "null_version":
+        state["published"][0]["qualified_image"]["worker_version"] = None
+    elif invalid == "empty_id":
+        state["published"][0]["qualified_image"]["id"] = ""
+    elif invalid == "publication":
+        state["published"][0]["worker_revision"] = OLD
+    elif invalid == "other_digest":
+        ref = PINNED[:-64] + "e" * 64
+    elif invalid == "tag":
+        ref = cfg.image
+    elif invalid == "new_tag":
+        ref = cfg.image.replace(":main", ":other")
+    d.save(state)
+    def inspect(_):
+        if invalid == "missing":
+            raise wd.Failure("No such image")
+        return info
+    host.image = inspect
+    registry_unavailable(host)
+    host.busy_until.clear()
+    with pytest.raises(wd.Deferred, match="registry resolution failed"):
+        d.apply(ref)
+    assert not any(c[0] in ("drain", "update", "start") for c in host.calls)
+    assert not d.load()["failed"]
+
+
+def test_missing_local_image_recovers_through_registry(cfg):
+    d, host = deployer(cfg)
+    image, pull = host.image, host.pull
+    local = {}
+    def inspect(ref):
+        if ref not in local:
+            raise wd.Failure("No such image")
+        return local[ref]
+    def fetch(ref):
+        pull(ref)
+        local[ref] = image(ref)
+    host.image, host.pull = inspect, fetch
+    with pytest.raises(wd.Failure, match="No such image"):
+        host.image(PINNED)
+    d.apply(PINNED)
+    assert host.calls[0] == ("pull", PINNED)
+    assert versions(host, "laptop") == {"0.5.1+" + NEW}
+
+
+def test_registry_resolution_rejects_wrong_requested_digest(cfg):
+    d, host = deployer(cfg)
+    with pytest.raises(wd.Failure, match="requested digest"):
+        d.apply(PINNED[:-64] + "e" * 64)
+    assert not any(c[0] in ("restage", "drain", "update") for c in host.calls)
+
+
+def test_installed_entry_point_resumes_qualified_digest(cfg, tmp_path, monkeypatch):
+    source = Path(__file__).parents[1]
+    installed = tmp_path / "bin" / "ms1-worker-deploy.py"
+    subprocess.run(["sh", str(source / "install-ms1-worker-deploy.sh"), str(installed.parent)], check=True)
+    installed_spec = importlib.util.spec_from_file_location("installed_digest_deployer", installed)
+    module = importlib.util.module_from_spec(installed_spec)
+    installed_spec.loader.exec_module(module)
+    host = FakeHost(cfg)
+    monkeypatch.setattr(module, "Host", lambda config: host)
+    args = ["--config", str(cfg.state_dir.parent / "cfg.toml"), "apply"]
+    host.busy_until["laptop"] = 10 ** 6
+    assert module.main(args) == 75
+    registry_unavailable(host, module.Failure)
+    assert module.main(args) == 75  # A cached moving tag cannot bypass resolution.
+    host.busy_until.clear()
+    assert module.main(args + ["--image", PINNED]) == 0
+    assert module.main(args + ["--image", PINNED]) == 0
+    assert len([c for c in host.calls if c[:2] == ("update", "n1")]) == 1
 
 
 def test_waits_for_running_agents_before_updating(cfg):
@@ -722,3 +858,183 @@ def test_confirmed_original_with_later_generation_does_not_authorize_start(cfg):
     assert ("start", "laptop") not in host.calls
     assert not any(c[:2] == ("update", "n1") for c in host.calls)
     assert d.load()["deployments"]["laptop"]["final_machine"]["control"]["generation"] == "7"
+
+
+ATTEMPTS = [{"id": f"attempt-{n}"} for n in range(4)]
+
+
+def expire_window_during_outage(cfg):
+    """Dec 7: the laptop gains four claims after its drain; the window expires while /api/v1/swarm
+    answers 503, so cleanup cannot read the machine and the process exits leaving it draining."""
+    d, host = deployer(cfg)
+    host.receivers = {"n1": 0}
+    host.machines["operator"]["control"] = {"desired": "draining", "generation": "3"}  # unrelated operator drain
+    admission, swarm = host.admission, host.swarm
+    host.outage, host.outage_reads, host.window_before_outage = None, 0, None
+
+    def claim(verb, mid, generation, op):
+        admission(verb, mid, generation, op)
+        if verb == "drain" and mid == "laptop":
+            host.busy_until["laptop"] = 10 ** 6
+            host.machines["laptop"]["nodes"][0]["agents"] = [dict(a) for a in ATTEMPTS]
+
+    def unavailable():
+        laptop = host.machines["laptop"]["control"]
+        if host.outage is None and host.now >= cfg.drain_timeout_secs and laptop["desired"] == "draining":
+            host.outage = True
+            host.window_before_outage = json.loads((cfg.state_dir / "state.json").read_text())["deployments"]["laptop"]["window"]
+        if host.outage:
+            host.outage_reads += 3  # Host.http's three bounded reads per call
+            raise wd.Failure("/api/v1/swarm: HTTP 503 temporarily unavailable")
+        reply = swarm()
+        if host.now < host.busy_until.get("laptop", -1):
+            reply["machines"][0]["nodes"][0]["allocation"]["compute_claims"] = len(ATTEMPTS)
+        return reply
+
+    host.admission, host.swarm = claim, unavailable
+    with pytest.raises(wd.Failure, match="HTTP 503"):
+        d.apply()
+    assert host.machines["laptop"]["control"] == {"desired": "draining", "generation": "6"}
+    assert host.outage_reads >= 6
+    state = d.load()
+    assert not state["failed"]  # an outage during cleanup is not a failed revision
+    window = state["deployments"]["laptop"]["window"]
+    assert window == {**host.window_before_outage, "history": window["history"]}  # saved before cleanup
+    drain = state["deployments"]["laptop"]["drain"][0]["operation_id"]
+    assert window["machine"] == "laptop" and window["status"] == "open" and window["generation"] == "6"
+    assert window["owner"] == {"controller": "ms1-worker-deploy", "revision": NEW, "drain_operation_id": drain}
+    assert window["deadline"] == host.wall() - host.now + cfg.drain_timeout_secs
+    return d, host
+
+
+def starts(host, mid="laptop"):
+    return [r for r in host.admission_requests if r[:2] == ("start", mid)]
+
+
+def test_window_expired_during_outage_is_released_once_after_restart(cfg):
+    d, host = expire_window_during_outage(cfg)
+    # Restart while the API is still down: the reason is recorded and nothing is sent.
+    with pytest.raises(wd.Failure, match="HTTP 503"):
+        wd.Deployer(cfg, host).apply()
+    window = d.load()["deployments"]["laptop"]["window"]
+    assert window["status"] == "open" and window["reason"].startswith("evidence_unavailable")
+    assert not starts(host)
+    # The API recovers; the next supervised run lifts exactly the rollout's drain.
+    host.outage = False
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):  # still four claims: no update
+        wd.Deployer(cfg, host).apply()
+    assert len(starts(host)) == 1 and starts(host)[0][2] == "6"
+    assert host.machines["laptop"]["control"] == {"desired": "running", "generation": "7"}
+    assert host.machines["laptop"]["nodes"][0]["agents"] == ATTEMPTS  # attempts keep their IDs
+    assert not any(c[:2] == ("update", "n1") for c in host.calls)
+    assert host.machines["operator"]["control"] == {"desired": "draining", "generation": "3"}
+    rollout = d.load()["deployments"]["laptop"]
+    window = rollout["window"]
+    assert rollout["status"] == "completed" and window["status"] == "released" and window["reason"] is None
+    assert [h["result"] for h in window["history"]] == ["open", "kept", "released"]
+    assert window["released"]["control"] == {"desired": "running", "generation": "7"}
+    observed = window["released"]["capacity"]["n1"]
+    assert observed["agents"] == [a["id"] for a in ATTEMPTS] and observed["allocation"]["compute_claims"] == 4
+    # Duplicate reconciliation never sends a second start.
+    for _ in range(2):
+        with pytest.raises(wd.Deferred, match="deferred: laptop"):
+            wd.Deployer(cfg, host).apply()
+        wd.Deployer(cfg, host).reconcile()
+    assert len(starts(host)) == 1
+
+
+@pytest.mark.parametrize("desired", ["running", "draining"])
+def test_window_with_newer_operator_generation_is_not_released(cfg, desired):
+    d, host = expire_window_during_outage(cfg)
+    host.outage = False
+    host.machines["laptop"]["control"] = {"desired": desired, "generation": "7"}  # operator acted at 10:46
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):
+        wd.Deployer(cfg, host).apply()
+    wd.Deployer(cfg, host).reconcile()
+    assert not starts(host)
+    assert host.machines["laptop"]["control"] == {"desired": desired, "generation": "7"}
+    assert host.machines["laptop"]["nodes"][0]["agents"] == ATTEMPTS
+    rollout = d.load()["deployments"]["laptop"]
+    assert rollout["status"] == rollout["window"]["status"] == "superseded"
+    assert rollout["window"]["reason"].startswith(
+        f"operator_generation_changed (window drained at generation 6; now {desired} at generation 7)")
+
+
+def test_window_under_deployer_hold_is_kept_until_release(cfg):
+    d, host = deployer(cfg)
+    host.receivers = {"n1": 0}
+    host.broken.update({NEW_INSTALLER, OLD_INSTALLER})
+    with pytest.raises(wd.Failure, match="left drained"):
+        d.apply()
+    host.now += cfg.drain_timeout_secs + 1
+    with pytest.raises(wd.Deferred, match="laptop: deployer_hold"):
+        wd.Deployer(cfg, host).apply()
+    with pytest.raises(wd.Deferred, match="deployer_hold"):
+        wd.Deployer(cfg, host).reconcile()
+    assert not starts(host)
+    assert host.machines["laptop"]["control"] == {"desired": "draining", "generation": "6"}
+    d.release("laptop")
+    wd.Deployer(cfg, host).apply()  # the revision stays failed; only the window is closed
+    assert len(starts(host)) == 1
+    assert host.machines["laptop"]["control"] == {"desired": "running", "generation": "7"}
+    assert d.load()["deployments"]["laptop"]["window"]["status"] == "released"
+
+
+def test_lost_start_reply_during_reconciliation_is_inspected_not_repeated(cfg, monkeypatch):
+    d, host = expire_window_during_outage(cfg)
+    host.outage = False
+    admission, operation = host.admission, host.operation
+    lost = []
+
+    def lost_reply(verb, mid, generation, op):
+        admission(verb, mid, generation, op)
+        if verb == "start":
+            lost.append(op)
+            raise wd.Failure("operation_unconfirmed")
+
+    host.admission = lost_reply
+    host.operation = lambda op: {"status": "pending"} if op in lost else operation(op)
+    monkeypatch.setattr(wd, "Host", lambda config: host)
+    config = ["--config", str(cfg.state_dir.parent / "cfg.toml")]
+    assert wd.main([*config, "reconcile"]) == wd.DEFERRED
+    assert d.load()["deployments"]["laptop"]["window"]["reason"].startswith("admission_pending")
+    host.operation = operation
+    assert wd.main([*config, "reconcile"]) == 0
+    assert wd.main([*config, "reconcile"]) == 0
+    assert len(starts(host)) == 1 and starts(host)[0][3] == lost[0]
+    assert d.load()["deployments"]["laptop"]["window"]["status"] == "released"
+
+
+def test_window_saved_before_an_unconfirmed_drain_is_recovered(cfg):
+    """The process exits between the drain request and its receipt; claims arrive meanwhile."""
+    d, host = deployer(cfg)
+    host.receivers = {"n1": 0}
+    admission, operation = host.admission, host.operation
+    unconfirmed = []
+
+    def lost_drain(verb, mid, generation, op):
+        admission(verb, mid, generation, op)
+        if verb == "drain":
+            unconfirmed.append(op)
+            host.busy_until["laptop"] = 10 ** 6
+            host.machines["laptop"]["nodes"][0]["agents"] = [dict(a) for a in ATTEMPTS]
+            raise wd.Failure("operation_unconfirmed")
+
+    host.admission = lost_drain
+    host.operation = lambda op: {"status": "pending"} if op in unconfirmed else operation(op)
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):
+        d.apply()
+    window = d.load()["deployments"]["laptop"]["window"]
+    assert window["status"] == "requested" and window["generation"] == "6"
+    host.now += cfg.drain_timeout_secs
+    with pytest.raises(wd.Deferred, match="drain_unconfirmed"):
+        wd.Deployer(cfg, host).reconcile()
+    host.operation = operation
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):
+        wd.Deployer(cfg, host).apply()
+    assert len([r for r in host.admission_requests if r[:2] == ("drain", "laptop")]) == 1
+    assert len(starts(host)) == 1
+    assert host.machines["laptop"]["control"] == {"desired": "running", "generation": "7"}
+    assert host.machines["laptop"]["nodes"][0]["agents"] == ATTEMPTS
+    window = d.load()["deployments"]["laptop"]["window"]
+    assert window["status"] == "released" and window["owner"]["drain_operation_id"] == unconfirmed[0]

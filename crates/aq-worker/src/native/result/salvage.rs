@@ -4,6 +4,7 @@
 //! source directories against the pins the journal recorded at launch.
 use super::*;
 use crate::{source::GitClient, transfer_client::TransferClient};
+use aq_worker_protocol::CentralRetentionReceipt;
 use std::{future::Future, pin::Pin};
 
 type Job<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -102,6 +103,20 @@ impl StoppedOwner for Salvage {
         self.git.clone()
     }
 }
+impl Salvage {
+    fn new(journal: Journal, id: Uuid, roots: SalvageRoots, git: GitClient) -> Result<Self> {
+        ensure!(
+            git.root() == journal.state().result_history(id)?.scope.managed_root,
+            "salvage aq-git root differs from the launch"
+        );
+        Ok(Self {
+            journal: Arc::new(Mutex::new(journal)),
+            id,
+            roots: roots.0,
+            git,
+        })
+    }
+}
 /// Records the salvage (`claim` is None to keep a retained claim), then runs the live stop's source and report steps:
 /// checkpoint, export, bounded transfer and the exact report. Repeated calls
 /// resume from the journal.
@@ -114,30 +129,69 @@ pub async fn finish_salvage(
     transfer: &TransferClient,
     client: &NativeClient,
 ) -> Result<aq_admission::result_record::Receipt> {
-    let h = journal.salvage_result(id, claim)?;
-    ensure!(
-        git.root() == h.scope.managed_root,
-        "salvage aq-git root differs from the launch"
-    );
-    let owner = Salvage {
-        journal: Arc::new(Mutex::new(journal)),
-        id,
-        roots: roots.0,
-        git,
-    };
-    if super::source::push(&owner).await? {
-        let receipt = super::report::record_report(&owner, client).await?;
-        super::source::cleanup(&owner).await;
-        return Ok(receipt);
+    journal.salvage_result(id, claim)?;
+    let owner = Salvage::new(journal, id, roots, git)?;
+    if !super::source::push(&owner).await? {
+        super::source::capture(&owner).await?;
+        complete_upload(&owner, transfer).await?;
     }
-    super::source::capture(&owner).await?;
-    let bound = super::source::transfer_bound(&super::source::snapshot(&owner).await?)?;
-    for _ in 0..bound {
-        if super::source::transfer_step(&owner, transfer).await? {
-            let receipt = super::report::record_report(&owner, client).await?;
-            super::source::cleanup(&owner).await;
-            return Ok(receipt);
+    let receipt = super::report::record_report(&owner, client).await?;
+    super::source::cleanup(&owner).await;
+    Ok(receipt)
+}
+
+async fn complete_upload(owner: &Salvage, transfer: &TransferClient) -> Result<()> {
+    for _ in 0..super::source::transfer_bound(&snapshot(owner).await?)? {
+        if super::source::transfer_step(owner, transfer).await? {
+            return Ok(());
         }
     }
     anyhow::bail!("salvage source transfer step bound exhausted")
+}
+
+/// Reconcile the original stopped upload through the node-authenticated transfer API.
+pub async fn resume_frozen_output(
+    mut journal: Journal,
+    id: Uuid,
+    roots: SalvageRoots,
+    git: GitClient,
+    transfer: &TransferClient,
+) -> Result<CentralRetentionReceipt> {
+    roots.0.verify()?;
+    let h = journal.state().result_history(id)?;
+    ensure!(
+        h.claim.is_some() && h.stop.is_some() && h.source.pushed.is_none(),
+        "frozen output needs its original result claim, stop and bundle source"
+    );
+    let transfer_id = h.scope.operations.transfer;
+    if h.source.receipt.is_none() && h.salvaged.is_none() {
+        journal.salvage_result(id, None)?;
+    }
+    let owner = Salvage::new(journal, id, roots, git)?;
+    reconcile_upload(&owner, transfer).await.with_context(|| {
+        format!("original output transfer {transfer_id}: preserve the checkout and reconcile custody with the AQ owner")
+    })
+}
+
+async fn reconcile_upload(
+    owner: &Salvage,
+    transfer: &TransferClient,
+) -> Result<CentralRetentionReceipt> {
+    let h = super::source::prepare_upload(owner).await?;
+    if let Some(receipt) = &h.source.receipt {
+        let confirmed = super::source::inspect_frozen_upload(transfer, &h).await?;
+        owner.verify()?;
+        ensure!(
+            confirmed.is_some_and(|s| s.receipt.as_ref() == Some(receipt)),
+            "AQ server could not confirm the journaled output receipt; inspect central Git custody"
+        );
+        return Ok(receipt.clone());
+    }
+    super::source::verify_upload_replay(transfer, &h).await?;
+    complete_upload(owner, transfer).await?;
+    snapshot(owner)
+        .await?
+        .source
+        .receipt
+        .context("exact output retention receipt missing")
 }
