@@ -3,6 +3,13 @@
   "platform": "linux/amd64",
   "builder": "rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663",
   "runtime": "debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3",
+  "patches": {
+    "tmux-3.4-vs16-padding.patch": {
+      "path": "packaging/tmux/tmux-3.4-vs16-padding.patch",
+      "applies_to": "tmux-3.4.tar.gz",
+      "sha256": "2d87c9026274d8d024114eea34524c9edab7d7e1f640c852d98a38e6cd4dabf4"
+    }
+  },
   "inputs": {
     "aq-git-source.tar.gz": {
       "version": "0.1.0",

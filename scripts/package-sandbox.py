@@ -14,7 +14,9 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = 'packaging/sandbox/'
-OS_INPUTS = ('git.tar.xz',)
+OS_INPUTS = ('git.tar.xz', 'tmux.tar.gz')
+# Committed source patches for OS inputs, read from the selected revision.
+OS_PATCHES = ('tmux-3.4-vs16-padding.patch',)
 RUNTIME_INPUTS = ('aq-git', 'aqv2', 'codex', 'claude', 'opencode', 'gemini.tgz', 'node.tar.xz')
 
 
@@ -74,6 +76,17 @@ def validate_pins(pins, inputs):
         require_format(r'[a-z0-9./:-]+@sha256:[0-9a-f]{64}', pins[field], f'{field} must be digest-pinned')
     require_format(r'\d{8}T\d{6}Z', pins['debian_snapshot'], 'invalid Debian snapshot timestamp')
     validate_inputs(pins['inputs'], inputs)
+    validate_patches(pins.get('patches', {}))
+
+
+def validate_patches(patches):
+    if set(patches) != set(OS_PATCHES):
+        raise ValueError('unsupported source patch set')
+    for name, pin in patches.items():
+        require_format(r'[0-9a-f]{64}', pin['sha256'], f'invalid patch SHA-256: {name}')
+        require_format(r'packaging/[a-z0-9_./-]+\.patch', pin['path'], f'invalid patch path: {name}')
+        if '..' in pin['path'].split('/') or pin['applies_to'] not in OS_INPUTS:
+            raise ValueError(f'invalid patch pin: {name}')
 
 
 def validate_inputs(pins, inputs):
@@ -93,8 +106,10 @@ def write_dockerfiles(os_context, runtime, pins, read):
             definition = definition.replace(token, value)
         (context / 'Dockerfile').write_text(definition)
         (context / 'snapshot.sources').write_text(snapshot_sources(pins['debian_snapshot']))
-        (context / 'SHA256SUMS').write_text(''.join(
-            pins['inputs'][name]['sha256'] + '  ' + name + '\n' for name in names))
+        sums = [(pins['inputs'][name]['sha256'], name) for name in names]
+        if kind == 'os':
+            sums += [(pins['patches'][name]['sha256'], name) for name in OS_PATCHES]
+        (context / 'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for sha, name in sums))
 
 
 def package(revision, inputs, destination, *, pins=None):
@@ -111,8 +126,14 @@ def package(revision, inputs, destination, *, pins=None):
         os_context.mkdir()
         runtime.mkdir()
         for name in sorted(pins['inputs']):
-            context = os_context if name == 'git.tar.xz' else runtime
+            context = os_context if name in OS_INPUTS else runtime
             checked_copy(inputs / name, context / name, pins['inputs'][name]['sha256'])
+        for name, pin in pins['patches'].items():
+            data = read(pin['path'])
+            if hashlib.sha256(data).hexdigest() != pin['sha256']:
+                raise ValueError(f'patch checksum mismatch: {name}')
+            (os_context / name).write_bytes(data)
+            (os_context / name).chmod(0o644)
         write_dockerfiles(os_context, runtime, pins, read)
         (runtime / 'pins.json').write_text(json.dumps(pins, sort_keys=True, indent=2) + '\n')
         (runtime / 'bundle_manifest.py').write_bytes(read(PACKAGE + 'bundle_manifest.py'))

@@ -38,6 +38,7 @@ class SandboxPackaging(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, target)
         shutil.copytree(ROOT / 'packaging/sandbox', repo / 'packaging/sandbox')
+        shutil.copytree(ROOT / 'packaging/tmux', repo / 'packaging/tmux')
         (repo / 'vendor').mkdir()
         (repo / 'vendor/public.txt').write_text('public dependency')
         (repo / 'protocol/aq-admission/src').mkdir(parents=True)
@@ -93,6 +94,32 @@ class SandboxPackaging(unittest.TestCase):
 
     def test_gemini_input_is_pinned_and_checked(self):
         self.assert_pinned_input('gemini.tgz')
+
+    def test_os_context_builds_the_pinned_patched_tmux(self):
+        output = self.root / 'out'
+        self.package(output)
+        patch = 'tmux-3.4-vs16-padding.patch'
+        sums = (output / 'os/SHA256SUMS').read_text().splitlines()
+        self.assertIn(self.pins['inputs']['tmux.tar.gz']['sha256'] + '  tmux.tar.gz', sums)
+        self.assertIn(self.pins['patches'][patch]['sha256'] + '  ' + patch, sums)
+        self.assertEqual((output / 'os/tmux.tar.gz').read_bytes(), b'tmux.tar.gz')
+        self.assertEqual((output / 'os' / patch).read_bytes(),
+                         (ROOT / self.pins['patches'][patch]['path']).read_bytes())
+        self.assertFalse((output / 'runtime/tmux.tar.gz').exists())
+        subprocess.run(['sha256sum', '--check', '--quiet', 'SHA256SUMS'], cwd=output / 'os', check=True)
+        dockerfile = (output / 'os/Dockerfile').read_text()
+        self.assertIn('patch -d /tmux -p1 --forward --fuzz=0 < ' + patch, dockerfile)
+        self.assertIn('COPY --from=tmux-build /opt/tmux/bin/tmux /usr/local/bin/tmux', dockerfile)
+        self.assertNotIn(' tmux bubblewrap', dockerfile)
+
+    def test_changed_tmux_patch_refuses(self):
+        self.pins['patches']['tmux-3.4-vs16-padding.patch']['sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'patch checksum mismatch'):
+            self.package(self.root / 'out')
+        self.assertFalse((self.root / 'out').exists())
+        del self.pins['patches']['tmux-3.4-vs16-padding.patch']
+        with self.assertRaisesRegex(ValueError, 'source patch set'):
+            self.package(self.root / 'unpatched')
 
     def test_symlink_input_refuses(self):
         (self.inputs / 'codex').unlink()
