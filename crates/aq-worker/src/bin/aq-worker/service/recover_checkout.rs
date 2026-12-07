@@ -1,4 +1,5 @@
 //! Owner recovery of a stopped attempt from a pinned, clean node worktree.
+pub(super) mod detach;
 pub(super) mod terminal_retention;
 
 use super::*;
@@ -77,6 +78,10 @@ async fn run(
     };
     let cfg = slot_native_config(&service.native_template, &ctx)?;
     let held = lock_recovery_scope(&cfg)?;
+    ensure!(
+        detach::pending(&cfg.state_dir)?.is_none(),
+        "automatic terminal retention is pending for this slot; see service status"
+    );
     let journal = Journal::open(
         &cfg.state_dir.join("journal"),
         worker.node_id,

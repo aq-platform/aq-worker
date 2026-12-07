@@ -111,6 +111,8 @@ pub struct Central {
     pub drop_push: Arc<AtomicBool>,
     /// Every smart-HTTP request is refused with 403 (a lost grant or claim).
     pub refuse: Arc<AtomicBool>,
+    /// Receive-pack POSTs alone are refused with 403.
+    pub refuse_push: Arc<AtomicBool>,
     /// Holds pack replies while set.
     pub hold: Arc<Mutex<Option<Arc<Hold>>>>,
     /// Per upload-pack request: `depth` (a shallow fetch from nothing),
@@ -152,6 +154,7 @@ impl Central {
         );
         let (seen, drop_push) = (Arc::default(), Arc::new(AtomicBool::new(false)));
         let refuse = Arc::new(AtomicBool::new(false));
+        let refuse_push = Arc::new(AtomicBool::new(false));
         let grants: Arc<Mutex<std::collections::HashMap<Uuid, Grant>>> = Arc::default();
         let served = Arc::clone(&grants);
         let grant = move |UrlPath(attempt): UrlPath<Uuid>, h: HeaderMap| async move {
@@ -170,6 +173,7 @@ impl Central {
             Arc::clone(&seen),
             Arc::clone(&drop_push),
             Arc::clone(&refuse),
+            Arc::clone(&refuse_push),
             (Arc::clone(&hold), Arc::clone(&fetches)),
         )
         .route("/v1/git/grants/{attempt}", axum::routing::get(grant))
@@ -193,6 +197,7 @@ impl Central {
             grants,
             drop_push,
             refuse,
+            refuse_push,
             hold,
             fetches,
             _runtime: runtime,
@@ -257,6 +262,7 @@ fn smart_http(
     seen: Arc<Mutex<Vec<String>>>,
     drop_push: Arc<AtomicBool>,
     refuse: Arc<AtomicBool>,
+    refuse_push: Arc<AtomicBool>,
     (hold, fetches): Holds,
 ) -> Router {
     let handler = move |method: axum::http::Method,
@@ -284,7 +290,9 @@ fn smart_http(
                 format!("seed={seed}")
             }
         ));
-        if refuse.load(Ordering::SeqCst) {
+        if refuse.load(Ordering::SeqCst)
+            || (rest == "git-receive-pack" && refuse_push.load(Ordering::SeqCst))
+        {
             return axum::http::StatusCode::FORBIDDEN.into_response();
         }
         let request = match rest {

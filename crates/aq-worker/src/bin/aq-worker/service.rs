@@ -695,9 +695,10 @@ fn status(profile: &str) -> Result<()> {
         println!("machine {}: {} node(s)", config.machine_key, config.nodes);
         for node in layout.enrolled_nodes() {
             let view = layout.for_node(node);
-            let id = EnrollmentFile::load(&view.slot_enrollment(1))
-                .map(|e| e.node_id.to_string())
-                .unwrap_or_else(|_| "unenrolled".into());
+            let enrolled = EnrollmentFile::load(&view.slot_enrollment(1)).ok();
+            let id = enrolled
+                .as_ref()
+                .map_or_else(|| "unenrolled".into(), |e| e.node_id.to_string());
             println!(
                 "node {node}: {id}{}",
                 if node > config.nodes {
@@ -714,6 +715,9 @@ fn status(profile: &str) -> Result<()> {
                     .map(|why| recovery_action(profile, node, slot, &why))
                 {
                     println!("    {action}");
+                }
+                if let Some(enrolled) = &enrolled {
+                    recover_checkout::detach::print_custody(&view, slot, enrolled.node_id);
                 }
             }
             println!("  {}", usable_line(&view, &slots));
@@ -784,6 +788,9 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
         "credential_in_workspace" | "copy_back_refused" => command(
             "the attempt's original input checkpoint",
             " --original-checkpoint",
+        ),
+        "terminal_retention_pending" | "terminal_detach_failed" => format!(
+            "recovery: automatic terminal retention rechecks attempt {attempt}. Resolve the recorded cause with the AQ owner"
         ),
         aq_node_service::RECOVERY_EXHAUSTED => format!(
             "recovery: retries stopped after {} failures in a row; the attempt's sandbox and the slot's state are kept, and the slot is rechecked every minute and freed once recovery succeeds. Fix the cause in this reason, or escalate it with attempt {attempt} to the AQ owner",
