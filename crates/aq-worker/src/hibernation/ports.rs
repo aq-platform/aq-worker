@@ -4,10 +4,7 @@
 //! repeats a port effect whose journal write was lost to a crash.
 //!
 //! The agent-side effects (`request_checkpoint`, `close_input`,
-//! `reconcile_effects`) go through the `AgentLifecycle` port. Their mediation
-//! is defined in `suspend.rs` (eager-horizon-82); the production adapter over
-//! the agent artifacts and lifecycle effects routes is a follow-up
-//! (docs/implementation/H5.md, "Port-level TODOs").
+//! `reconcile_effects`) go through the `AgentLifecycle` port.
 use anyhow::{Result, bail};
 use aq_lifecycle_protocol::{
     ArtifactRef, Digest, EffectsObservation, RetentionReceipt, StopObservation, StopProof,
@@ -21,24 +18,7 @@ use super::{CheckpointRequest, InputFence, SuspensionPorts, WriterStop};
 use crate::backend::{Confirmation, DestroyAuthorization, PlacementBackend, SandboxIdentity};
 use crate::guardian::{self, GuardianIdentity, GuardianPhase, GuardianState, Operation};
 
-/// Agent-side suspension surface; the contract is `SuspensionPorts`'
-/// (see `suspend.rs`). TODO(platform follow-up): production adapter.
-pub trait AgentLifecycle {
-    /// Ask the agent to retain its checkpoint summary under `request`; the
-    /// receipt it observed, if any. The Suspender verifies it.
-    fn request_checkpoint(
-        &mut self,
-        request: &CheckpointRequest,
-    ) -> Result<Option<RetentionReceipt>>;
-    /// Close the worker-local input gate. Idempotent.
-    fn close_input(&mut self) -> Result<InputFence>;
-    /// Hand pending domain effects, under `fence`, to central reconciliation.
-    fn reconcile_effects(
-        &mut self,
-        fence: &InputFence,
-        pending: &[Uuid],
-    ) -> Result<EffectsObservation>;
-}
+pub use aq_node_service::agent_checkpoint::AgentLifecycle;
 
 /// Stop every owned writer and report stopped-writer evidence.
 pub trait WriterGuardian {
