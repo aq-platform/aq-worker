@@ -1,7 +1,7 @@
 //! Intent before side effect: the journal is authoritative because boat names
 //! carry only node/attempt, not boot/digest/deadline. No secrets are stored here.
 use super::*;
-use crate::journal::OwnerLock;
+use crate::owner_lock::OwnerLock;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

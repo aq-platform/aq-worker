@@ -1,8 +1,8 @@
 //! Single-owner versioned journal. Every acknowledged mutation has crossed file
 //! and directory fsync. Spawn and network actions remain separate transactions.
+use crate::owner_lock::OwnerLock;
 use anyhow::{Context, Result, bail, ensure};
 use aq_worker_protocol::*;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -109,34 +109,6 @@ pub enum WriteFault {
     BeforeWrite,
     AfterFileSync,
     AfterRename,
-}
-
-// flock is associated with the open file description, which raw fork children
-// inherit even with CLOEXEC. Closing the parent's last descriptor therefore
-// does not necessarily release it. An orderly owner release must explicitly
-// unlock; an inherited copy must never unlock the still-live parent's guard.
-pub(crate) struct OwnerLock {
-    file: File,
-    owner_pid: u32,
-}
-impl OwnerLock {
-    pub(crate) fn acquire(file: File) -> Result<Self> {
-        file.try_lock_exclusive()
-            .context("another runtime owns journal")?;
-        Ok(Self {
-            file,
-            owner_pid: std::process::id(),
-        })
-    }
-}
-impl Drop for OwnerLock {
-    fn drop(&mut self) {
-        if self.owner_pid == std::process::id() {
-            // Drop cannot return an error. Closing the descriptor still follows;
-            // crash/abort paths that skip Drop retain kernel last-FD semantics.
-            let _ = FileExt::unlock(&self.file);
-        }
-    }
 }
 
 pub struct Journal {
@@ -289,54 +261,5 @@ impl Journal {
             memory_bytes: cap.memory_bytes.saturating_sub(used.memory_bytes),
             disk_bytes: cap.disk_bytes.saturating_sub(used.disk_bytes),
         })
-    }
-}
-
-#[cfg(test)]
-mod owner_lock_tests {
-    use super::*;
-
-    #[test]
-    fn forked_guard_drop_cannot_unlock_the_original_owner() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let path = temp.path().join("owner.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap();
-        let owner = OwnerLock::acquire(file).unwrap();
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
-        if pid == 0 {
-            // OwnerLock contains only a File and PID. In this forked copy its
-            // Drop invokes getpid and File's close; no unlock or allocation.
-            drop(owner);
-            unsafe { libc::_exit(0) }
-        }
-        let mut status = 0;
-        loop {
-            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if waited == pid {
-                break;
-            }
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EINTR)
-            );
-        }
-        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-        let contender = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        assert!(
-            contender.try_lock_exclusive().is_err(),
-            "child must not release parent's lock"
-        );
-        drop(owner);
-        contender.try_lock_exclusive().unwrap();
     }
 }
