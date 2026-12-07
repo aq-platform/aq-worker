@@ -1,5 +1,6 @@
 //! Owner recovery of a stopped attempt from a pinned, clean node worktree.
 pub(super) mod detach;
+pub(super) mod diagnose;
 pub(super) mod terminal_retention;
 
 use super::*;

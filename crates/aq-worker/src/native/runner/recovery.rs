@@ -41,13 +41,7 @@ use replay::replay;
 
 /// The state-dir lock, so a running node never shares the scope with recovery.
 pub fn lock_recovery_scope(config: &NativeConfig) -> Result<std::fs::File> {
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&config.state_dir)?;
-    fs2::FileExt::try_lock_exclusive(&held).context("native state scope already owned")?;
-    check_root(config, &held)?;
-    Ok(held)
+    aq_node_service::session::lock_state_root(&config.state_dir)
 }
 /// Attempt ids in an existing state dir's journal (empty when no journal exists). Takes the
 /// state-dir lock, so it fails while a running node owns the scope.

@@ -277,8 +277,19 @@ impl ServiceConfig {
         if let Some(migrated) = retire_measurement(path, &text)? {
             text = migrated;
         }
-        let config: Self =
-            Self::parse(&text).with_context(|| format!("parse {}", path.display()))?;
+        Self::parse_validated(path, &text)
+    }
+    /// Read the installed configuration with legacy settings normalized in memory.
+    pub fn inspect(path: &Path) -> Result<Self> {
+        let text = read_private(path)?;
+        let text = without_repositories(&text).unwrap_or(text);
+        let text = without_measurement(&text)
+            .map(|(migrated, _)| migrated)
+            .unwrap_or(text);
+        Self::parse_validated(path, &text)
+    }
+    fn parse_validated(path: &Path, text: &str) -> Result<Self> {
+        let config = Self::parse(text).with_context(|| format!("parse {}", path.display()))?;
         config
             .validate()
             .with_context(|| format!("invalid {}", path.display()))?;
