@@ -24,7 +24,7 @@ use creation::{ChannelIntent, RecordedChannel};
 use history::*;
 pub use pins::ResultInstallationPins;
 use salvage::{Live, ResultJournal, StoppedOwner};
-pub use salvage::{SalvageRoots, finish_salvage, salvage_roots};
+pub use salvage::{SalvageRoots, finish_salvage, resume_frozen_output, salvage_roots};
 use source::snapshot;
 pub(crate) use source::transfer_bound;
 pub use stopped::{DurableStoppedResult, ResultStopCause, StoppedSubmissionPending};

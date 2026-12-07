@@ -342,6 +342,30 @@ journal, result and grant records. Confirm recovery using a later Started
 receipt with a distinct attempt on the same node and slot. Check subsequent
 Started receipts on sibling slots for continued work.
 
+### Stopped output uploads
+
+A stopped journal can have a frozen output checkpoint and upload with a missing
+source receipt. `service diagnose-hold` includes its output commit, transfer ID
+and any journaled receipt ID. Normal service recovery checks the original
+transfer with the AQ server and replays its saved upload when necessary. A
+matching central Git receipt is required before the service detaches the
+generation. The custody directory keeps the original result outbox and checkout.
+
+An enrolled host owner can request the same recovery for an absent sandbox with
+`service recover-checkout --terminal-retention --detach`, using the original
+attempt ID and `--expected-head` set to the frozen output commit. For
+`terminal_retention_pending`, share the slot diagnosis and recorded cause with
+the AQ owner. Have the server owner check the transfer under the original node,
+boot, attempt, generation and repository binding. If status or replay is
+refused, keep the generation held until the server can confirm the exact output.
+A terminal custody receipt for the admitted input covers only that input.
+
+After detachment, use `service status` to locate the custody checkout. Verify
+the output commit with `git cat-file -e <commit>^{commit}` and compare the log's
+output receipt with the server's retained transfer. Record a distinct later
+Started receipt for each recovered slot. Central source custody and result
+report recording are separate operations.
+
 ### Stopped npm workspaces
 
 Stopped-work recovery can omit a disposable top-level `node_modules` symlink
@@ -651,6 +675,23 @@ rollout's confirmed drain generation. A later operator action, an initially drai
 host, or a revoked host does not authorize reopening. Legacy `drained` entries
 without an operation and generation fence do not prove ownership and require
 operator review if admission needs reopening.
+
+Each drain the tool makes is a rollout window. Before the drain request, `state.json`
+records the window under `deployments.<machine>.window`: the machine, the owner
+(controller, pinned revision and drain operation), the wall-clock deadline
+(`drain_timeout_secs` after the drain is confirmed) and the confirmed generation.
+The idle wait is bounded by that deadline, including after a restart. If the server
+or the process is unavailable when the window closes, a later `apply`, or
+`ms1-worker-deploy.py reconcile`, handles the expired window first, before pulling
+the image or skipping a failed revision. It lifts the drain with the journaled start
+operation exactly once, and only while the machine is still draining at the window's
+generation. Running attempts are left alone, and the release receipt records the
+control and per-node capacity it observed. A window is kept, with its reason in
+`window.reason`, `window.history` and exit status 75, for `deployer_hold`,
+`receiver_update_in_flight`, `drain_unconfirmed` and `evidence_unavailable`, or for a
+pending or busy start receipt. A newer operator action (`operator_generation_changed`)
+closes the window without sending anything. An API outage during cleanup does not
+mark the revision failed.
 
 The linked Server prerequisite is task
 `eb1267c2-267c-4188-a158-cc747d368e01` (a draft contract handoff under worker
