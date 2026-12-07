@@ -576,6 +576,29 @@ Point supervisor commands and any existing deployment timer at that installed
 path, using the existing `~/.config/agent-q/ms1-worker-deploy.toml` configuration.
 Rerun setup when updating the checkout so supervisors inherit rollout fixes.
 
+Each newly published installer records `qualified_image` in `state.json`: the
+Docker image ID, repository digests, and verified worker version. If a later
+registry pull fails, resume that publication with an explicit immutable reference:
+
+```sh
+~/.local/bin/ms1-worker-deploy.py apply --image 'repository@sha256:<digest>'
+```
+
+Use the repository digest from that publication's `qualified_image.digests`.
+The local image must still have that digest, image ID and source revision label,
+and its extracted worker must report the recorded version. A matching publication
+reuses its installer and the existing machine rollout receipts. Tags always pull
+from the registry, including on repeat apply; a failed tag pull cannot authorize
+using a cached image. Missing qualification (including older publication records)
+or a missing or mismatching local image returns deferred status 75 with a reason;
+restore registry access and retry the requested reference. No local evidence is
+inferred from an old manifest alone.
+
+After rollout, obtain an owner-host `status` receipt and check its published
+revision and immutable image evidence, per-machine completed deployments, update
+operation IDs, final admission generation and observed worker versions. Local
+fake-host tests do not replace this production verification.
+
 Rollout checks every node for active agents, manual sessions and authoritative
 allocations before draining, then reads them again after the generation-fenced
 machine drain. A claim acquired between those reads prevents installation until
