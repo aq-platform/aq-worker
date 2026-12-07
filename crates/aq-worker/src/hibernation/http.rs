@@ -1,9 +1,12 @@
 //! Blocking compatibility adapter for the journaled hibernation state machines.
-use anyhow::Result;
+use crate::artifact_client::{ArtifactClient, ArtifactRoutes, BeginArtifact, CommitArtifact};
+use anyhow::{Context, Result, ensure};
+use aq_lifecycle_protocol::{ArtifactRef, ArtifactRole, RetentionReceipt};
 use aq_lifecycle_protocol::{Binding, Message, Packet, Receipt};
 pub use aq_node_service::lifecycle::{
     DIRECTIVES_PATH, Directives, LifecycleClient, LifecycleStatus, PACKETS_PATH,
 };
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::LifecycleApi;
@@ -15,8 +18,12 @@ pub struct HttpLifecycleApi {
 }
 impl HttpLifecycleApi {
     pub fn new(base: &str, credential: &str) -> Result<Self> {
+        Self::from_client(LifecycleClient::new(base, credential, None)?)
+    }
+
+    pub(crate) fn from_client(client: LifecycleClient) -> Result<Self> {
         Ok(Self {
-            client: LifecycleClient::new(base, credential, None)?,
+            client,
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
@@ -34,15 +41,13 @@ impl LifecycleApi for HttpLifecycleApi {
 }
 
 pub(crate) async fn observe_suspension(
-    lifecycle: Option<(LifecycleClient, Binding)>,
-) -> std::convert::Infallible {
-    let Some((client, binding)) = lifecycle else {
-        return std::future::pending().await;
-    };
+    client: &LifecycleClient,
+    binding: &Binding,
+    last: Option<&Packet>,
+) -> Packet {
     let attempt_id = binding.attempt_id;
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_directive = None;
     loop {
         tick.tick().await;
         let directive = match client.directives(attempt_id).await {
@@ -53,18 +58,133 @@ pub(crate) async fn observe_suspension(
             }
         };
         let Some(packet) = directive else { continue };
-        if last_directive.as_ref() == Some(&packet) {
+        if last == Some(&packet) {
             continue;
         }
         if let Message::Suspend(intent) = &packet.body.message {
-            if intent.binding == binding {
-                let wait_id = intent.continuation.wait.wait_id;
-                tracing::warn!(%attempt_id, %wait_id,
-                    "suspension held: the installed harness has no mediated checkpoint and closed input fence");
-            } else {
-                tracing::warn!(%attempt_id, "stale suspension directive has a different binding");
+            if &intent.binding == binding {
+                return packet;
             }
+            tracing::debug!(%attempt_id, "stale suspension directive has a different binding");
         }
-        last_directive = Some(packet);
+    }
+}
+
+/// Production transfer port. The suspension journal owns the offset and
+/// begin operation; every data/commit operation is derived from that identity.
+pub struct HttpRetention {
+    api: HttpLifecycleApi,
+    routes: ArtifactClient,
+    reader: Binding,
+    upload: Option<(Uuid, Uuid, u64)>,
+    upload_deadline: Option<tokio::time::Instant>,
+}
+
+impl HttpRetention {
+    pub fn new(api: HttpLifecycleApi, routes: ArtifactClient, reader: Binding) -> Self {
+        Self {
+            api,
+            routes,
+            reader,
+            upload: None,
+            upload_deadline: None,
+        }
+    }
+
+    fn transfer(&self, operation: Uuid) -> Result<(Uuid, u64)> {
+        let (original, transfer, bytes) = self.upload.context("artifact upload not opened")?;
+        ensure!(operation == original, "artifact upload operation changed");
+        Ok((transfer, bytes))
+    }
+
+    fn call<T>(&self, call: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        let deadline = self
+            .upload_deadline
+            .context("artifact upload deadline absent")?;
+        self.api.runtime.block_on(async {
+            tokio::time::timeout_at(deadline, call)
+                .await
+                .context("artifact retention deadline elapsed; retry the journaled upload")?
+        })
+    }
+}
+
+fn upload_step(operation: Uuid, step: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("aq-suspension/{operation}/{step}"));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
+}
+
+impl super::CentralRetention for HttpRetention {
+    fn begin_upload(
+        &mut self,
+        operation: Uuid,
+        artifact: &ArtifactRef,
+        role: &ArtifactRole,
+        binding: &Binding,
+        bytes: u64,
+    ) -> Result<()> {
+        self.upload_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(90));
+        let status = self.call(self.routes.begin(&BeginArtifact {
+            operation_id: operation,
+            attempt_id: binding.attempt_id,
+            artifact: artifact.clone(),
+            role: role.clone(),
+            bytes,
+        }))?;
+        ensure!(
+            !status.transfer_id.is_nil() && status.bytes == bytes && status.offset <= bytes,
+            "retention begin response differs from the planned artifact"
+        );
+        self.upload = Some((operation, status.transfer_id, bytes));
+        Ok(())
+    }
+
+    fn upload_chunk(&mut self, operation: Uuid, offset: u64, chunk: &[u8]) -> Result<u64> {
+        let (transfer, bytes) = self.transfer(operation)?;
+        let step = upload_step(operation, &format!("data/{offset}"));
+        let status = self.call(self.routes.chunk(transfer, step, offset, chunk))?;
+        ensure!(
+            status.transfer_id == transfer && status.bytes == bytes,
+            "retention chunk response changed transfer"
+        );
+        Ok(status.offset)
+    }
+
+    fn commit(
+        &mut self,
+        operation: Uuid,
+        _artifact: &ArtifactRef,
+        _role: ArtifactRole,
+        _binding: &Binding,
+    ) -> Result<RetentionReceipt> {
+        let (transfer, bytes) = self.transfer(operation)?;
+        let status = self.call(self.routes.commit(
+            transfer,
+            &CommitArtifact {
+                operation_id: upload_step(operation, "commit"),
+            },
+        ))?;
+        ensure!(
+            status.transfer_id == transfer
+                && status.bytes == bytes
+                && status.offset == bytes
+                && status.state == "retained",
+            "retention commit response differs from the planned transfer"
+        );
+        status
+            .receipt
+            .context("artifact commit omitted the retention receipt")
+    }
+
+    fn fetch(&self, receipt: &RetentionReceipt) -> Result<Vec<u8>> {
+        self.api.runtime.block_on(self.api.client.fetch_retained(
+            &self.reader,
+            receipt,
+            super::suspend::AGENT_CHECKPOINT_MAX_BYTES,
+        ))
     }
 }

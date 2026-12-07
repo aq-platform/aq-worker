@@ -225,3 +225,6 @@ include!("hibernation/suspension.rs");
 include!("hibernation/checkpoint.rs");
 include!("hibernation/continuation.rs");
 include!("hibernation/http_lifecycle.rs");
+
+#[path = "hibernation/live_harness.rs"]
+mod live_harness;

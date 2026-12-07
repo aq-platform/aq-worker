@@ -785,6 +785,9 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
             "the attempt's original input checkpoint",
             " --original-checkpoint",
         ),
+        "owner_wait_parking" => format!(
+            "recovery: resolve the recorded suspension cause for attempt {attempt} and let the service recheck. Escalate persistent failures to the AQ owner with the attempt and reason."
+        ),
         aq_node_service::RECOVERY_EXHAUSTED => format!(
             "recovery: retries stopped after {} failures in a row; the attempt's sandbox and the slot's state are kept, and the slot is rechecked every minute and freed once recovery succeeds. Fix the cause in this reason, or escalate it with attempt {attempt} to the AQ owner",
             aq_node_service::RECOVERY_RETRY_BOUND

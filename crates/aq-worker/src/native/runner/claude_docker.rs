@@ -133,7 +133,7 @@ pub struct ClaudeDockerExecutor {
     conversation_outbox: Option<PathBuf>,
     /// The node's enrollment (origin, credential, Access), for the agent channel.
     issuance: aq_agent_channel::NodeLink,
-    lifecycle: Option<aq_node_service::lifecycle::LifecycleClient>,
+    lifecycle: Option<super::parking::Transport>,
     /// The node's observation store, set by the service before the preflight.
     pub observations: Option<aq_observation_store::node::Observations>,
     pub transcript_bound: Option<aq_handoff_note::TranscriptBound>,
@@ -178,14 +178,7 @@ impl ClaudeDockerExecutor {
 }
 impl ClaudeDockerExecutor {
     pub fn with_lifecycle(mut self, worker: &WorkerConfig) -> Result<Self> {
-        self.lifecycle = Some(aq_node_service::lifecycle::LifecycleClient::new(
-            &worker.server_url,
-            &worker.credential,
-            worker
-                .cf_client_id
-                .as_deref()
-                .zip(worker.cf_client_secret.as_deref()),
-        )?);
+        self.lifecycle = Some(super::parking::Transport::new(worker)?);
         Ok(self)
     }
     pub fn with_conversation_outbox(mut self, directory: Option<PathBuf>) -> Self {
@@ -286,10 +279,13 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 }
                 lease
             };
+            // Server task 3a7e1c58 owns discovery of the continuation ID for a
+            // fresh native grant. The notice must be available before this
+            // launch boundary so attachment and hydration can precede execution.
             let root = self.result_root.clone().context("result root absent")?;
             pins.permission_digest = pipeline.phase_permission_digest(&grant).await?;
             let channel = pipeline
-                .create_result_channel_in_namespace(&grant, root, pins)
+                .create_result_channel_in_namespace(&grant, root.clone(), pins)
                 .await?;
             let launched = pipeline
                 .launch_phase_claude_docker_result(&grant, profile.clone(), channel)
@@ -316,7 +312,18 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         transfer: Some(self.transfer.clone()),
                         local_renewal: true,
                         pre_stop: Some(pre_stop),
-                        lifecycle: self.lifecycle.clone().map(|client| (client, binding)),
+                        parking: self
+                            .lifecycle
+                            .clone()
+                            .map(|transport| super::parking::Parking {
+                                transport,
+                                state: super::parking::directory(
+                                    root.parent().expect("slot state root"),
+                                    id,
+                                ),
+                                binding,
+                                docker: docker.clone(),
+                            }),
                         ..Default::default()
                     },
                 )

@@ -17,15 +17,16 @@ pub(crate) struct DriveOptions {
     pub(crate) clock: Option<QualifiedClock>,
     pub(crate) local_renewal: bool,
     pub(crate) pre_stop: Option<PreStop>,
-    pub(crate) lifecycle: Option<(
-        aq_node_service::lifecycle::LifecycleClient,
-        aq_lifecycle_protocol::Binding,
-    )>,
+    pub(crate) parking: Option<crate::native::runner::parking::Parking>,
 }
 pub(crate) struct RunningHost {
     pipeline: Arc<InputPipeline>,
     host: LocalPhaseHost,
     deadline_ns: u64,
+}
+enum Observed {
+    Stopping(ResultStopCause),
+    Parking(Result<()>),
 }
 struct Observation {
     control: Option<PhaseControlRelay>,
@@ -58,10 +59,11 @@ impl RunningHost {
             local_renewal: options.local_renewal,
         };
         let operation = self
-            .observe(relay, &mut shutdown, &mut state, options.lifecycle)
+            .observe(relay, &mut shutdown, &mut state, options.parking)
             .await;
         let (mut cause, operation) = match operation {
-            Ok(cause) => (cause, Ok(())),
+            Ok(Observed::Stopping(cause)) => (cause, Ok(())),
+            Ok(Observed::Parking(result)) => return result,
             Err(error) => (ResultStopCause::Failure, Err(error)),
         };
         if options.local_renewal
@@ -94,11 +96,8 @@ impl RunningHost {
         relay_client: RelayHttp,
         shutdown: &mut watch::Receiver<bool>,
         state: &mut Observation,
-        lifecycle: Option<(
-            aq_node_service::lifecycle::LifecycleClient,
-            aq_lifecycle_protocol::Binding,
-        )>,
-    ) -> Result<ResultStopCause> {
+        parking: Option<crate::native::runner::parking::Parking>,
+    ) -> Result<Observed> {
         let Self {
             pipeline,
             host,
@@ -127,14 +126,72 @@ impl RunningHost {
         state.control = control.clone();
         let controller = control.map(ControlPublisher::start);
         let _publisher = OutputPublisher::start(relay);
-        tokio::select! {
-            outcome = self.monitor(controller, shutdown, state) => outcome,
-            never = crate::hibernation::http::observe_suspension(lifecycle) => match never {},
+        let Some((parking, harness)) = parking.zip(host.suspension_checkpoint()?) else {
+            return self
+                .monitor(controller.as_ref(), shutdown, state)
+                .await
+                .map(Observed::Stopping);
+        };
+        let mut last = None;
+        loop {
+            let packet = tokio::select! {
+                outcome = self.monitor(controller.as_ref(), shutdown, state) => {
+                    return outcome.map(Observed::Stopping);
+                }
+                packet = crate::hibernation::http::observe_suspension(&parking.transport.client, &parking.binding, last.as_ref()) => packet,
+            };
+            let id = host.attempt_id();
+            let wait = match &packet.body.message {
+                aq_lifecycle_protocol::Message::Suspend(intent) => intent.continuation.wait.wait_id,
+                _ => unreachable!("observer returned a non-suspension directive"),
+            };
+            let result = tokio::select! {
+                result = parking.live(pipeline.clone(), harness.clone(), packet.clone()) => result,
+                never = self.renew_during_parking() => match never {},
+            };
+            match result {
+                Ok(parked) => {
+                    let outcome = crate::native::runner::parking::verify_parked(&parked);
+                    if outcome.is_ok() {
+                        tracing::info!(
+                            attempt_id = %id, wait_id = %wait,
+                            continuation_id = %parked.report.continuation.continuation_id,
+                            parking_message_id = %parked.receipt.message_id,
+                            "retained owner-wait parking acknowledged"
+                        );
+                    }
+                    return Ok(Observed::Parking(outcome));
+                }
+                Err(error) => {
+                    tracing::warn!(%id, %wait, "owner-wait parking held: {error:#}");
+                    if !matches!(harness.fence(), Ok(None)) {
+                        return Ok(Observed::Parking(Err(
+                            error.context("owner-wait parking held")
+                        )));
+                    }
+                }
+            }
+            last = Some(packet);
+        }
+    }
+
+    async fn renew_during_parking(&self) -> std::convert::Infallible {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            if let Ok(current) = self.host.observe()
+                && current.phase == HostPhase::Running
+                && let Err(error) = self.host.renew_local(
+                    current.permit_sequence.saturating_add(1),
+                    self.deadline_ns / 1_000_000,
+                )
+            {
+                tracing::warn!(attempt_id = %self.host.attempt_id(), "parking permit renewal refused: {error:#}");
+            }
         }
     }
     async fn monitor(
         &self,
-        controller: Option<ControlPublisher>,
+        controller: Option<&ControlPublisher>,
         shutdown: &mut watch::Receiver<bool>,
         state: &Observation,
     ) -> Result<ResultStopCause> {
@@ -144,7 +201,12 @@ impl RunningHost {
             self.host.attempt_id(),
             self.deadline_ns,
         );
-        let mut timers = state.local_renewal.then(Renewals::new);
+        let mut timers = state.local_renewal.then(|| {
+            let sequence = host
+                .observe()
+                .map_or(1, |observation| observation.permit_sequence);
+            Renewals::new(sequence)
+        });
         loop {
             // Node-owned (sandboxed) hosts also observe owner cancellation
             // through the node poll; the session host stops the harness.
@@ -302,9 +364,9 @@ struct Renewals {
     next_poll: Instant,
 }
 impl Renewals {
-    fn new() -> Self {
+    fn new(sequence: u64) -> Self {
         Self {
-            sequence: 1,
+            sequence,
             next_renewal: Instant::now() + Duration::from_secs(30),
             next_poll: Instant::now() + Duration::from_secs(3),
         }

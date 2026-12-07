@@ -107,6 +107,29 @@ pub struct DriverConfig {
 }
 
 impl DriverConfig {
+    fn parking_gate(&self) -> Result<Option<crate::hibernation::InputGate>> {
+        let directory = crate::hibernation::suspend::checkpoint_directory(
+            &self.workspace,
+            self.owner.attempt_id,
+        );
+        self.agent_channel
+            .then_some(directory)
+            .filter(|dir| dir.is_dir())
+            .map(crate::hibernation::InputGate::new)
+            .transpose()
+    }
+
+    async fn wait_for_parking(&self) -> Result<()> {
+        if let Some(gate) = self.parking_gate()?
+            && gate.fence()?.is_some()
+        {
+            // The native parking owner stops the driver before capturing
+            // source. Keep the result outbox and node worktree intact.
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
     pub fn apply_git_author(
         &mut self,
         author: &aq_worker_protocol::git_author::GitAuthor,
@@ -229,7 +252,9 @@ where
         cache: cache.as_ref(),
         workspace_budget,
     };
-    let drove = match drive.run(&prompt, terminal, &mut signals).await {
+    let driven = drive.run(&prompt, terminal, &mut signals).await;
+    config.wait_for_parking().await?;
+    let drove = match driven {
         Ok(v) => v,
         Err(error) => return drive.preserve(error, config_path).await,
     };
@@ -242,6 +267,7 @@ where
     let stopped = backend.stop(&sandbox).await;
     // The node destroys the stopped sandbox once it sees the claim: the host stop may kill
     // this driver right after the claim, and an unclaimed attempt keeps its sandbox for salvage.
+    config.wait_for_parking().await?;
     let code = drove.claim(config_path, &config, note);
     println!(
         "aq-sandbox-harness: sandbox {} stopped={}; changed: {}",

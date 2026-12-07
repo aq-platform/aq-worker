@@ -3,6 +3,13 @@ impl LocalPhaseHost {
     pub fn attempt_id(&self) -> Uuid {
         self.entry.id
     }
+    /// The producer for the existing per-attempt channel, scoped to this launch.
+    pub fn suspension_checkpoint(
+        &self,
+    ) -> Result<Option<Arc<crate::hibernation::HarnessCheckpoint>>> {
+        Ok(lock(&self.entry.physical)?.suspension.clone())
+    }
+
     pub fn observe(&self) -> Result<HostObservation> {
         lock(&self.entry.physical)?
             .handle

@@ -229,6 +229,16 @@ async fn check_completed(config: &NativeConfig, pipeline: &InputPipeline, id: Uu
         host.stopped.is_some(),
         "native executor returned without retained physical stop"
     );
+    let attempt = &state.attempts[&id];
+    let parking = super::parking::directory(&config.state_dir, id);
+    if parking.join("suspension.json").try_exists()?
+        && crate::hibernation::Suspender::verified_receipt(
+            &parking,
+            &attempt.reservation.offer.offered.lifecycle_binding,
+        )?
+    {
+        return Ok(());
+    }
     ensure!(
         config
             .negotiation

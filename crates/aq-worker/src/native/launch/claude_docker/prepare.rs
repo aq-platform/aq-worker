@@ -139,6 +139,28 @@ impl Launch<'_> {
         let mut docker_local = admission.docker_local;
         let m = &self.offer.offered.offer.manifest;
         let (private, transcript) = self.transcript_directory(&mut docker_local, &launch)?;
+        let workspace = self.scope.inputs.workspace().workspace().path.clone();
+        if admission.agent_channel {
+            let logins = if launch.harness.is_claude() {
+                vec![launch.token.clone()]
+            } else {
+                aq_handoff_note::harness::codex_login_tokens(&launch.token)?
+            };
+            let binding = self.offer.offered.lifecycle_binding.clone();
+            let directory =
+                crate::hibernation::suspend::checkpoint_directory(&workspace, binding.attempt_id);
+            let checkpoint =
+                crate::hibernation::HarnessCheckpoint::open(&directory, binding, logins)?;
+            std::fs::File::open(directory.parent().context("checkpoint parent")?)?.sync_all()?;
+            let mut physical = lock(&self.entry.physical)?;
+            let checkpoint = Arc::new(checkpoint);
+            physical
+                .channel
+                .as_ref()
+                .context("attempt agent channel absent")?
+                .set_suspension(checkpoint.clone())?;
+            physical.suspension = Some(checkpoint);
+        }
         let token_file = private.join("token");
         let guard = TokenGuard(Some(token_file.clone()));
         private_write(&token_file, &launch.token)?;
@@ -153,7 +175,6 @@ impl Launch<'_> {
             .as_ref()
             .map(|channel| channel.root().to_owned());
         let template = admission.template;
-        let workspace = self.scope.inputs.workspace().workspace().path.clone();
         let postgres = aq_node_git::workspaces::load(&workspace)?
             .services
             .contains(&aq_node_git::workspaces::Service::Postgres);

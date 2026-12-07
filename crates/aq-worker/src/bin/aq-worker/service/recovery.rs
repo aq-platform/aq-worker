@@ -28,7 +28,6 @@ impl NativeSlotBackend {
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
         let mut outcome = RecoverOutcome::Clean;
         for attempt in attempts {
-            recovery.notify(attempt).await;
             // A failed recovery names its attempt: a bounded-out hold says which one.
             let recovered = recovery.one(attempt).await;
             match recovered.map_err(|e| e.context(aq_node_service::RecoveringAttempt(attempt)))? {
@@ -95,6 +94,15 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
+        match aq_worker::native::runner::resume_owner_wait(&self.worker, &self.cfg, attempt).await {
+            Ok(true) => return Ok(RecoverOutcome::Reported),
+            Ok(false) => {}
+            Err(error) => {
+                let reason = held_attempt("owner_wait_parking", attempt);
+                return Ok(RecoverOutcome::Held(format!("{reason}: {error:#}")));
+            }
+        }
+        self.notify(attempt).await;
         // The worker lists no repositories: the one this attempt's offer named is registered
         // again from the offer, as it was when the attempt began.
         self.register_recorded_source(attempt)

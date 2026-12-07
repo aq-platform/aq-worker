@@ -81,7 +81,7 @@ impl<'a> Suspension<'a> {
         self.retain_proof(&stop, retention)
             .context("retain stopped-writer proof")?;
         let checkpoint_bytes = serde_json::to_vec(&checkpoint)?;
-        self.snapshot(&checkpoint_bytes)?;
+        self.snapshot(ports, &checkpoint_bytes)?;
         self.scrub()?;
         if let Some(hold) = self.state.hold.clone() {
             return self.park(Some(hold), aq);
@@ -194,11 +194,15 @@ impl<'a> Suspension<'a> {
         )?;
         Ok(())
     }
-    fn snapshot(&mut self, checkpoint_bytes: &[u8]) -> Result<()> {
+    fn snapshot(
+        &mut self,
+        ports: &mut impl SuspensionPorts,
+        checkpoint_bytes: &[u8],
+    ) -> Result<()> {
         if self.state.source.is_none() && self.state.hold.is_none() {
             let secrets = ScrubbedSecrets::capture(&self.owner.layout)?;
             self.state.credential_fingerprints = secrets.fingerprints.clone();
-            match SourceArchive::capture(&self.owner.layout.workspace())? {
+            match ports.capture_source(&self.owner.layout)? {
                 Err(Unsupported(why)) => self.state.hold = Some(why.to_owned()),
                 Ok(archive) => {
                     let leak = archive
@@ -210,7 +214,7 @@ impl<'a> Suspension<'a> {
                         self.state.hold = Some(why.to_owned());
                     } else {
                         let bytes = archive.to_bytes()?;
-                        crate::guardian::durable_replace(
+                        crate::lifecycle_journal::durable_replace(
                             &self.owner.dir.join(SOURCE_FILE),
                             &bytes,
                         )?;
@@ -319,6 +323,18 @@ impl<'a> Suspension<'a> {
             Digest::of(bytes) == self.state.uploads[index].artifact.digest,
             "retained bytes differ from the journaled artifact",
         )?;
+        let upload = &self.state.uploads[index];
+        if upload.receipt.is_none() {
+            retention
+                .begin_upload(
+                    upload.operation_id,
+                    &upload.artifact,
+                    &role,
+                    &self.owner.local,
+                    upload.total,
+                )
+                .with_context(|| format!("begin retention for {name}"))?;
+        }
         while self.state.uploads[index].offset < self.state.uploads[index].total {
             let upload = &self.state.uploads[index];
             let start = upload.offset as usize;

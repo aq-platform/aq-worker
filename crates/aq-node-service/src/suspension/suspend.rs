@@ -5,10 +5,9 @@
 //! reuses one message id.
 //!
 //! Agent-side mediation (design review rev-agile-falcon, Gap 4b):
-//! - `request_checkpoint` asks the agent to retain its [`SummaryClaim`] JSON
-//!   through `POST /v1/execution/artifacts/*` with role `checkpoint`; the
-//!   Suspender fetches and verifies those retained bytes before it trusts the
-//!   claim ([`agent_checkpoint_claim`]).
+//! - `request_checkpoint` obtains the harness-authored [`SummaryClaim`] and
+//!   its central retention receipt. The Suspender verifies the retained bytes
+//!   before it accepts the claim ([`agent_checkpoint_claim`]).
 //! - `close_input` is a worker-local [`InputGate`] fence recording the last
 //!   accepted operation id. AQ observes it only through the effects report
 //!   (`POST /v1/worker/lifecycle/effects`), which `reconcile_effects` carries.
@@ -17,17 +16,16 @@
 //!   stop is journaled so every parking report carries its receipt.
 use super::archive::{SourceArchive, Unsupported};
 use super::credentials::{self, CredentialLayout, ScrubbedSecrets};
-use super::journal::{Bound, Journal};
 use super::{Boundaries, CentralRetention, LifecycleApi, artifact_ref, require, send_exact, text};
+use crate::lifecycle_journal::{Bound, Journal};
 use anyhow::{Context, Result, bail};
 use aq_lifecycle_protocol::{
-    ArtifactRef, ArtifactRole, Binding, Checkpoint, CheckpointClaim, ContinuationRef, Digest,
-    EffectsObservation, Message, Packet, ParkingReport, Receipt, RetentionReceipt, StopObservation,
-    StopProof, SummaryClaim, SuspensionDisposition, SuspensionIntent, Text, Validate,
-    canonical_digest,
+    ArtifactRef, ArtifactRole, Binding, Checkpoint, CheckpointClaim, Digest, EffectsObservation,
+    Message, Packet, ParkingReport, Receipt, RetentionReceipt, StopObservation, StopProof,
+    SummaryClaim, SuspensionDisposition, SuspensionIntent, Validate, canonical_digest,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Every durable boundary, in order, at which a crash is recoverable.
@@ -56,95 +54,13 @@ pub const SUSPENSION_BOUNDARIES: &[&str] = &[
 
 const SOURCE_FILE: &str = "source.archive";
 
-/// Upper bound on the agent's retained checkpoint artifact (a [`SummaryClaim`]
-/// JSON body: 16 KiB of summary text plus bounded references and ids).
-pub const AGENT_CHECKPOINT_MAX_BYTES: u64 = 64 * 1024;
+pub use crate::agent_checkpoint::{
+    AGENT_CHECKPOINT_MAX_BYTES, CheckpointRequest, InputFence, InputGate,
+};
 
-/// What the agent is asked to retain for a checkpoint. The artifact id is
-/// deterministic per continuation generation so a repeated request after a
-/// crash names the same artifact.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointRequest {
-    pub binding: Binding,
-    pub continuation: ContinuationRef,
-    pub artifact_id: Text,
-    pub role: ArtifactRole,
-    pub deadline_ms: u64,
-    pub max_summary_bytes: u32,
-}
-impl CheckpointRequest {
-    pub fn for_intent(intent: &SuspensionIntent) -> Result<Self> {
-        let c = &intent.continuation;
-        Ok(Self {
-            binding: intent.binding.clone(),
-            continuation: c.clone(),
-            artifact_id: text(format!(
-                "hibernation-agent-checkpoint-{}-g{}",
-                c.continuation_id, c.generation
-            ))?,
-            role: ArtifactRole::Checkpoint,
-            deadline_ms: intent.deadline_ms,
-            max_summary_bytes: intent.max_summary_bytes,
-        })
-    }
-}
-
-/// The worker-local input fence: the last agent operation accepted before
-/// input closed (`None` if none was accepted). AQ sees it only through the
-/// effects report.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InputFence {
-    pub last_accepted_operation_id: Option<Uuid>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GateState {
-    last_accepted_operation_id: Option<Uuid>,
-    closed: bool,
-}
-
-/// Durable worker-local admission gate for agent operations. `admit` records
-/// each accepted operation id; `close` fences input and returns the fence.
-/// Closing is idempotent, and no operation is admitted after it.
-pub struct InputGate {
-    journal: Journal,
-}
-impl InputGate {
-    pub fn new(dir: impl AsRef<std::path::Path>) -> Result<Self> {
-        Ok(Self {
-            journal: Journal::new(dir.as_ref(), "input-fence")?,
-        })
-    }
-    fn state(&self) -> Result<GateState> {
-        Ok(self.journal.load()?.unwrap_or_default())
-    }
-    /// Admit one agent operation, journaled before the caller acts on it.
-    pub fn admit(&self, operation_id: Uuid) -> Result<()> {
-        let mut state = self.state()?;
-        require(!state.closed, "agent input is closed for suspension")?;
-        state.last_accepted_operation_id = Some(operation_id);
-        self.journal.store(&state)
-    }
-    /// Close input and return the fence. Repeats return the same fence.
-    pub fn close(&self) -> Result<InputFence> {
-        let mut state = self.state()?;
-        if !state.closed {
-            state.closed = true;
-            self.journal.store(&state)?;
-        }
-        Ok(InputFence {
-            last_accepted_operation_id: state.last_accepted_operation_id,
-        })
-    }
-    /// The recorded fence, if input has closed.
-    pub fn fence(&self) -> Result<Option<InputFence>> {
-        let state = self.state()?;
-        Ok(state.closed.then_some(InputFence {
-            last_accepted_operation_id: state.last_accepted_operation_id,
-        }))
-    }
+/// Worker-owned sibling of the durable checkout, shared with the pane driver.
+pub fn checkpoint_directory(workspace: &Path, attempt: Uuid) -> PathBuf {
+    workspace.with_extension(format!("owner-wait-{attempt}"))
 }
 
 /// The guardian's answer to a writer stop.
@@ -182,6 +98,13 @@ pub trait SuspensionPorts {
         fence: &InputFence,
         pending: &[Uuid],
     ) -> Result<EffectsObservation>;
+    /// Capture source from the writer-stopped workspace.
+    fn capture_source(
+        &mut self,
+        layout: &CredentialLayout,
+    ) -> Result<std::result::Result<SourceArchive, Unsupported>> {
+        SourceArchive::capture(&layout.workspace())
+    }
     /// Release compute after stopped-writer proof. Must be idempotent.
     fn release_compute(&mut self, stop: &StopObservation) -> Result<()>;
     /// Release protected disk under an explicit directive. Must be idempotent.
@@ -294,7 +217,50 @@ impl Suspender {
             intent.binding == self.local,
             "stale suspension directive: binding does not match this session, node, boot and assignment generation",
         )?;
+        let _guard = self.journal()?.lock()?;
         progress::Suspension::open(self, intent)?.run(ports, aq, retention)
+    }
+
+    /// Continue the original authenticated directive from durable state.
+    pub fn resume(
+        &mut self,
+        ports: &mut impl SuspensionPorts,
+        aq: &mut impl LifecycleApi,
+        retention: &mut impl CentralRetention,
+    ) -> Result<Suspended> {
+        let journal = self.journal()?;
+        let _guard = journal.lock()?;
+        let state: State = journal.load()?.context("suspension intent absent")?;
+        let intent = state.intent;
+        require(
+            intent.binding == self.local,
+            "retained suspension binding changed",
+        )?;
+        progress::Suspension::open(self, &intent)?.run(ports, aq, retention)
+    }
+
+    pub fn input_closed(dir: &std::path::Path) -> Result<bool> {
+        Ok(Journal::new(dir, "suspension")?
+            .load::<State>()?
+            .is_some_and(|s| s.input_fence.is_some()))
+    }
+
+    pub fn verified_receipt(dir: &std::path::Path, binding: &Binding) -> Result<bool> {
+        let Some(state) = Journal::new(dir, "suspension")?.load::<State>()? else {
+            return Ok(false);
+        };
+        let Some((report, receipt)) = state.parking else {
+            return Ok(false);
+        };
+        require(
+            &report.binding == binding,
+            "parking receipt binding changed",
+        )?;
+        report.validate()?;
+        let retained = report.disposition == SuspensionDisposition::RetainedSuspended;
+        let packet = Packet::seal(state.parking_message_id, Message::Parking(report))?;
+        receipt.validate_against(&packet)?;
+        Ok(retained)
     }
 
     /// Release protected disk. Only an explicit directive after a retained

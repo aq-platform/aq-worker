@@ -15,6 +15,8 @@ pub use codex::{CodexExecutor, CodexSettings, ExecutorConfig};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use codex::{DriveOptions, PreStop, RunningHost};
 mod heartbeat;
+mod parking;
+pub use parking::resume_owner_wait;
 mod prepare;
 #[cfg(test)]
 pub(crate) use prepare::Preparation as TestPreparation;

@@ -294,13 +294,17 @@ name = "aq-node-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aq-agent-channel",
  "aq-handoff-note",
  "aq-lifecycle-protocol",
  "aq-machine-load",
  "aq-protocol",
+ "aq-sandbox-archive",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
+ "fs2",
  "libc",
  "rand 0.8.8",
  "reqwest",
