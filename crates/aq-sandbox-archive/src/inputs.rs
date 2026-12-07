@@ -1,7 +1,7 @@
 //! Non-secret launch inputs sent to the fixed source-only sandbox runner.
 use crate::{build_cache::SlotCache, projects, tar::TreeEntry, task_postgres as postgres};
 use anyhow::{Result, ensure};
-use aq_handoff_note::harness::{CHANNEL_NOTE, DriverHarness, RUNNER_NOTE};
+use aq_handoff_note::harness::{CHANNEL_NOTE, DriverHarness, RUNNER_NOTE, SUSPENSION_NOTE};
 use std::{collections::BTreeMap, path::Path};
 
 pub struct LaunchInputs<'a> {
@@ -57,6 +57,7 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
     }
     if config.agent_channel {
         prompt.extend_from_slice(CHANNEL_NOTE.as_bytes());
+        prompt.extend_from_slice(SUSPENSION_NOTE.as_bytes());
         let commits = aq_node_git::commit_note(config.workspace).unwrap_or_default();
         prompt.extend_from_slice(commits.as_bytes());
     }
