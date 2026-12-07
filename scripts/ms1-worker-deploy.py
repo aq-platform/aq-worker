@@ -22,8 +22,17 @@ and no hand-started session runs on it, sent `receiver_update_v1` with the new i
 checked: the receiver must report the new worker, and every node of the machine must report
 the revision in a capability inventory received after the request. Admission is then restored
 (`aq worker start`). A machine that never gets idle within drain_timeout_secs is restored and
-tried again on the next run. A failed update is rolled back with the previous installer; if
-that fails too, the machine stays drained and is held until `release MACHINE`.
+tried again on the next run. A verified failed update (the receiver's completed job reports a
+failure or another worker, or every node reports another version in a fresh inventory) is rolled
+back with the previous installer; if that rollback is verified to fail too, the machine stays
+drained and is held until `release MACHINE`.
+
+Every receiver request is journaled in state.json before it is sent. When the server cannot be
+read (a reset connection, an HTTP 5xx, an unparsable reply) or the job or inventory is still
+pending, the outcome is unconfirmed: nothing is rolled back, the window keeps its drain, and every
+later `apply` or `reconcile` inspects the same operation again (replaying the same operation ID
+only when the receiver's job feed no longer has it). Each run reads at most UPDATE_READ_ATTEMPTS
+unanswered observations in a row and at most update_timeout_secs per wait before it defers.
 
 Each drain this tool makes is a rollout window, saved in state.json before the drain request:
 machine, owner (this tool, revision, drain operation), deadline and confirmed generation. If
@@ -41,6 +50,7 @@ Exit status: 0 done or nothing to do; 1 failed; 2 configuration error; 75 deferr
 import argparse
 import contextlib
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -63,6 +73,7 @@ WORKER_PATH = "/usr/local/bin/aq-worker"
 BUSY_SESSIONS = ("pending", "preparing", "running", "stopping")
 DEFERRED = 75
 ADMISSION_ATTEMPTS = 3
+UPDATE_READ_ATTEMPTS = 3
 RESERVATION_DEFERRALS = 3
 WINDOW_HISTORY = 20
 FINISHED = ("completed", "superseded")
@@ -81,7 +92,15 @@ class AdmissionChanged(Deferred):
 
 
 class UpdateRejected(Failure):
-    pass
+    """A verified terminal failure of one receiver update; its journal entry is cleared."""
+
+
+class Unavailable(Failure):
+    """The server did not answer, or not readably: evidence of nothing either way."""
+
+
+class Unconfirmed(Deferred):
+    """A journaled receiver operation whose outcome is pending or unreadable; it stays journaled."""
 
 
 @dataclass(frozen=True)
@@ -261,10 +280,12 @@ class Host:
                     if body is not None or attempt == 2 or error.code not in (502, 503, 504):
                         with self.http_budget():
                             detail = error.read(300).decode(errors="replace")
-                        raise Failure(f"{path}: HTTP {error.code} {detail}") from None
+                        kind = Unavailable if error.code >= 500 else Failure
+                        raise kind(f"{path}: HTTP {error.code} {detail}") from None
                 self.sleep(self.time_left(attempt + 1))
-            except (urllib.error.URLError, OSError) as error:
-                raise Failure(f"{path}: {error}") from None
+            except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
+                # A reset connection, a truncated body or an unparsable reply proves nothing.
+                raise Unavailable(f"{path}: {error}") from None
 
     def swarm(self):
         reply = self.http("/api/v1/swarm")
@@ -462,51 +483,121 @@ class Deployer:
         return not any(s.get("node_id") in nodes and s.get("status") in BUSY_SESSIONS for s in sessions)
 
     def receiver_update(self, state, machine_id, node, installer, version_suffix, before_request=None, deadline=None):
+        """Request one receiver update (once per journaled operation) and verify its outcome.
+
+        Returns when the receiver's completed job names this node and installer and reports the
+        expected worker, and every node of the machine reports that version in a capability
+        inventory observed after the request. UpdateRejected is a verified terminal failure and
+        clears the journal entry. Unconfirmed keeps it: the next run inspects the same operation.
+        """
         key = f"{node}/{installer}"
-        operation = state["requests"].get(key) or str(uuid.uuid4())
+        journaled = state["requests"].get(key)
+        operation = journaled or str(uuid.uuid4())
         observations = state.setdefault("update_observations", {})
-        with self.host.until(deadline):
-            requested_at = observations.get(key) or self.machine(machine_id)[1]
-            job_exists = any(j["id"] == operation for j in self.host.diagnostics()["jobs"])
+        try:
+            with self.host.until(deadline):
+                requested_at = observations.get(key) or self.machine(machine_id)[1]
+                job = self.receiver_job(operation)
+        except Failure as error:
+            if journaled:
+                raise Unconfirmed(f"{machine_id}: receiver_update_unconfirmed ({operation}: {error})") from None
+            raise Deferred(f"{machine_id}: receiver evidence unavailable before the update request ({error})") from None
         rollout = state.get("deployments", {}).get(machine_id)
-        if not job_exists:
+        if job is None:
+            # Never sent, or the job feed lost it: send (again) under the same operation ID.
             before_request = before_request or contextlib.nullcontext
             with before_request() as observed_at:
-                requested_at = observed_at or requested_at
+                requested_at = observations.get(key) or observed_at or requested_at
                 state["requests"][key] = operation
                 observations[key] = requested_at
                 if rollout is not None and operation not in rollout["updates"]:
                     rollout["updates"].append(operation)
                 self.save(state)
                 self.host.time_left(self.cfg.update_timeout_secs)
-                self.host.request_update(node, operation, installer)
+                try:
+                    self.host.request_update(node, operation, installer)
+                except Unavailable as error:
+                    # Lost before or after the receiver accepted it: only a later read can tell.
+                    raise Unconfirmed(f"{machine_id}: receiver_update_unconfirmed ({operation}: {error})") from None
+                except Failure as error:
+                    if journaled:
+                        raise Unconfirmed(f"{machine_id}: receiver_update_replay_refused ({operation}: {error})") from None
+                    self.forget_request(state, key)
+                    raise UpdateRejected(f"receiver update on {node} refused: {error}") from None
 
-        def job():
-            found = next((j for j in self.host.diagnostics()["jobs"] if j["id"] == operation), None)
-            if found is None or found["status"] != "completed":
-                return None
-            return found["result"] or {}
-        result = eventually(self.host, self.cfg.update_timeout_secs, job, f"receiver update {operation}")
-        worker = (result.get("details") or {}).get("worker") or {}
+        def completed():
+            found = self.receiver_job(operation)
+            return found if found is not None and found.get("status") == "completed" else None
+        found = self.observe(machine_id, operation, completed, f"receiver job {operation}")
+        result = found.get("result") or {}
+        details = result.get("details") or {}
+        worker = details.get("worker") or {}
+        if found.get("node_id") != node or details.get("installer_sha256") != installer:
+            raise Unconfirmed(f"{machine_id}: receiver_update_identity_mismatch ({operation} reports node "
+                              f"{found.get('node_id')} installer {details.get('installer_sha256')}; expected {node} {installer})")
         if not result.get("ok") or "error" in worker or not str(worker.get("version", "")).endswith(version_suffix):
-            state["requests"].pop(key, None)
-            observations.pop(key, None)
-            self.save(state)
+            self.forget_request(state, key)
             raise UpdateRejected(f"receiver update on {node} reported {json.dumps(result)[:400]}")
 
+        requested = self.timestamp(requested_at)
+        seen = {}
+
         def fresh():
+            seen.clear()
             machine, _ = self.machine(machine_id)
-            requested = self.timestamp(requested_at)
+            seen["nodes"] = machine["nodes"]
             return requested is not None and bool(machine["nodes"]) and all(
                 n.get("health") == "online" and (n.get("worker_version") or "").endswith(version_suffix)
-                and (observed := self.timestamp(n.get("capability_observed_at"))) is not None
-                and observed > requested for n in machine["nodes"])
-        eventually(self.host, self.cfg.update_timeout_secs, fresh, f"fresh inventory from {machine_id}")
+                and self.observed_after(n, requested) for n in machine["nodes"])
+        try:
+            self.observe(machine_id, operation, fresh, f"fresh inventory from {machine_id}")
+        except Unconfirmed:
+            nodes = seen.get("nodes")
+            if (requested is not None and nodes and all(n.get("health") == "online" and self.observed_after(n, requested)
+                                                         for n in nodes)):
+                self.forget_request(state, key)
+                reported = sorted({str(n.get("worker_version")) for n in nodes})
+                raise UpdateRejected(f"every node of {machine_id} reports {reported} in a fresh inventory after {operation}") from None
+            raise
         if rollout is not None and installer == rollout["entry"]["installer_sha256"]:
             rollout["updated"] = True
+        self.forget_request(state, key)
+
+    def receiver_job(self, operation):
+        return next((j for j in self.host.diagnostics()["jobs"] if j.get("id") == operation), None)
+
+    def observed_after(self, node, requested):
+        observed = self.timestamp(node.get("capability_observed_at"))
+        return observed is not None and observed > requested
+
+    def forget_request(self, state, key):
         state["requests"].pop(key, None)
-        observations.pop(key, None)
+        state.setdefault("update_observations", {}).pop(key, None)
         self.save(state)
+
+    def observe(self, machine_id, operation, check, what):
+        """Poll check() for up to update_timeout_secs; an unanswered read is retried at most
+        UPDATE_READ_ATTEMPTS times in a row. Neither limit is evidence of failure."""
+        failures = 0
+
+        def attempt():
+            nonlocal failures
+            try:
+                value = check()
+            except (Failure, subprocess.SubprocessError, KeyError, TypeError, ValueError) as error:
+                failures += 1
+                if failures >= UPDATE_READ_ATTEMPTS:
+                    raise Unconfirmed(f"{machine_id}: receiver_update_unconfirmed ({operation}: {what} "
+                                      f"unreadable {failures} times: {error})") from None
+                return None
+            failures = 0
+            return value
+        try:
+            return eventually(self.host, self.cfg.update_timeout_secs, attempt, what)
+        except Unconfirmed:
+            raise
+        except Failure as error:
+            raise Unconfirmed(f"{machine_id}: receiver_update_pending ({operation}: {error})") from None
 
     @staticmethod
     def same_control(left, right):
@@ -595,7 +686,6 @@ class Deployer:
                 raise Deferred(f"{mid}: window_release_pending ({cleanup})") from None
             return
         entry, node = rollout["entry"], rollout["node"]
-        before = rollout["before"]
         control = rollout["initial_control"]
         drained = control["desired"] == "running"
         if control["desired"] not in ("running", "draining"):
@@ -608,7 +698,6 @@ class Deployer:
             state["drained"] = sorted({*state.get("drained", []), mid})
             self.save(state)
             wait = max(0, window["deadline"] - self.host.wall())
-        held = False
         try:
             try:
                 eventually(self.host, wait, lambda: self.idle(mid, control), f"{mid} idle")
@@ -618,29 +707,24 @@ class Deployer:
                 raise Deferred(f"{mid}: receiver is no longer fresh; trying again next run")
             if drained and not rollout["updates"] and self.host.wall() >= window["deadline"]:
                 raise Deferred(f"{mid}: rollout window expired before installation")
-            try:
-                if not rollout.get("updated"):
-                    self.receiver_update(state, mid, node, entry["installer_sha256"], "+" + entry["revision"])
-                    rollout["updated"] = True
-                    self.save(state)
-                log(f"{mid}: runs {entry['revision'][:12]} with a fresh inventory")
-            except Failure as error:
-                log(f"{mid}: update failed ({error}); rolling back to {before}")
-                try:
-                    self.receiver_update(state, mid, node, entry["previous"]["installer_sha256"], before)
-                except Failure as rollback:
-                    held = True
-                    state["held"][mid] = f"update to {entry['revision']} failed ({error}); rollback failed ({rollback})"
-                    self.save(state)
-                    raise Failure(f"{mid}: {state['held'][mid]}; left drained") from None
-                raise Failure(f"{mid}: update failed and was rolled back: {error}") from None
+            self.install(state, mid, rollout)
+            if rollout.get("update_error"):
+                raise Failure(f"{mid}: update failed and was rolled back: {rollout['update_error']}")
+            log(f"{mid}: runs {entry['revision'][:12]} with a fresh inventory")
         finally:
             failing = sys.exc_info()[1]
-            if drained and not held and (failing is None or isinstance(failing, (Failure, Deferred))):
+            if drained and mid not in state["held"] and (failing is None or isinstance(failing, (Failure, Deferred))):
                 rollout["phase"] = "restoring"
                 rollout["status"] = "restoring"
                 self.save(state)
-                reason = self.reconcile_window(state, mid, rollout, window)
+                if isinstance(failing, Unconfirmed):
+                    # Just observed: keep the drain; the next apply or reconcile settles it.
+                    reason = window["reason"] = f"receiver_update_in_flight ({str(failing).removeprefix(f'{mid}: ')})"
+                    self.note(window, "kept", reason)
+                    self.save(state)
+                    log(f"{mid}: rollout window kept: {reason}")
+                else:
+                    reason = self.reconcile_window(state, mid, rollout, window)
                 if failing is None:
                     if reason is not None:
                         raise Deferred(f"{mid}: window_release_pending ({reason})")
@@ -650,6 +734,44 @@ class Deployer:
             rollout["status"] = "completed"
             rollout["final_machine"] = self.machine(mid)[0]
             rollout["final_control"] = rollout["final_machine"]["control"]
+            self.save(state)
+
+    def install(self, state, mid, rollout, ready=None):
+        """Drive this rollout's receiver operations to a verified outcome.
+
+        The target installer first; only after its verified failure the previous installer.
+        Each step resumes its journaled operation, so a restart never sends a second update or
+        rollback for an outcome that is merely unknown (Unconfirmed propagates).
+        """
+        entry, node = rollout["entry"], rollout["node"]
+        if not rollout.get("updated") and not rollout.get("update_error"):
+            try:
+                self.receiver_update(state, mid, node, entry["installer_sha256"], "+" + entry["revision"], ready)
+            except UpdateRejected as error:
+                rollout["update_error"] = str(error)
+            except Unconfirmed as pending:
+                rollout["pending"] = str(pending)
+                self.save(state)
+                raise
+            else:
+                rollout["updated"] = True
+            rollout.pop("pending", None)
+            self.save(state)
+        if rollout.get("update_error") and not rollout.get("rolled_back"):
+            log(f"{mid}: update failed ({rollout['update_error']}); rolling back to {rollout['before']}")
+            try:
+                self.receiver_update(state, mid, node, entry["previous"]["installer_sha256"], rollout["before"], ready)
+            except UpdateRejected as rollback:
+                state["held"][mid] = (f"update to {entry['revision']} failed ({rollout['update_error']}); "
+                                      f"rollback failed ({rollback})")
+                self.save(state)
+                raise Failure(f"{mid}: {state['held'][mid]}; left drained") from None
+            except Unconfirmed as pending:
+                rollout["pending"] = str(pending)
+                self.save(state)
+                raise
+            rollout["rolled_back"] = True
+            rollout.pop("pending", None)
             self.save(state)
 
     def restore_admission(self, state, mid):
@@ -1023,7 +1145,11 @@ class Deployer:
             return f"deployer_hold ({state['held'][mid]}); run `release {mid}` after review"
         in_flight = [op for op in rollout.get("updates", []) if op in state["requests"].values()]
         if in_flight:
-            return f"receiver_update_in_flight ({in_flight[-1]})"
+            if window["status"] != "open":
+                return f"receiver_update_in_flight ({in_flight[-1]})"
+            reason = self.settle(state, mid, rollout, window, in_flight[-1])
+            if reason is not None or window["status"] == "superseded":
+                return reason
         if window["status"] == "requested":
             attempt = (rollout.get("drain") or [None])[-1]
             if attempt is None:
@@ -1047,6 +1173,47 @@ class Deployer:
         except Deferred as error:
             return str(error).removeprefix(f"{mid}: ")
         log(f"{mid}: rollout window released at generation {rollout['final_control']['generation']}")
+        return None
+
+    def settle(self, state, mid, rollout, window, operation):
+        """Resolve the window's journaled receiver operations before admission may reopen.
+
+        Each operation is inspected again by its ID. A job the receiver feed no longer lists is
+        replayed under the same ID, and a verified failure is rolled back, only while the machine
+        is idle at this window's drain generation. None once resolved, else why the drain stays.
+        """
+        owned = {"desired": "draining", "generation": window["generation"]}
+
+        @contextlib.contextmanager
+        def ready():
+            machine, now = self.machine(mid)
+            if not self.machine_idle(machine, now, owned):
+                raise Deferred(f"{mid}: allocations prevent sending receiver operation")
+            yield now
+
+        try:
+            self.install(state, mid, rollout, ready)
+        except AdmissionChanged:
+            if rollout.get("update_error"):
+                state["failed"][rollout["revision"]] = (f"{mid}: update failed ({rollout['update_error']}); "
+                                                        "rollback not sent under a newer operator generation")[:400]
+            try:
+                current, _ = self.machine(mid)
+            except Failure as error:
+                return f"evidence_unavailable ({error})"
+            return self.supersede(state, mid, rollout, window, current)
+        except Deferred as pending:
+            return f"receiver_update_in_flight ({operation}: {str(pending).removeprefix(f'{mid}: ')})"
+        except Failure as error:
+            if mid in state["held"]:
+                return f"deployer_hold ({state['held'][mid]}); run `release {mid}` after review"
+            return f"evidence_unavailable ({error})"
+        if rollout.get("update_error"):
+            state["failed"][rollout["revision"]] = f"{mid}: update failed and was rolled back: {rollout['update_error']}"[:400]
+            self.save(state)
+            log(f"{mid}: update to {rollout['revision'][:12]} failed and was rolled back")
+        else:
+            log(f"{mid}: runs {rollout['revision'][:12]} with a fresh inventory (recovered {operation})")
         return None
 
     def supersede(self, state, mid, rollout, window, current):
@@ -1157,6 +1324,10 @@ class Deployer:
             except Deferred as error:
                 log(str(error))
                 deferred.append(machine["id"])
+            except Unavailable as error:
+                # No evidence about the revision: the journal and window carry the next run.
+                log(f"{mid}: server evidence unavailable ({error}); trying again next run")
+                deferred.append(mid)
             except Failure as error:
                 state["failed"][revision] = str(error)[:400]
                 self.save(state)

@@ -40,6 +40,14 @@ class FakeHost(wd.Host):
         self.removed = []
         self.operations = {}
         self.admission_requests = []
+        self.ledger = {}              # every receiver job by operation ID; the feed may drop some
+        self.installs = []            # installers a receiver actually ran
+        self.down = set()             # endpoints whose connection the server resets
+        self.unavailable = wd.Unavailable
+
+    def reset(self, endpoint):
+        if endpoint in self.down:
+            raise self.unavailable(f"{endpoint}: <urlopen error [Errno 104] Connection reset by peer>")
 
     @staticmethod
     def machine(mid, nodes):
@@ -62,6 +70,7 @@ class FakeHost(wd.Host):
         return {"installer_sha256": NEW_INSTALLER, "bundle_sha256": "8" * 64, "worker_revision": revision}
 
     def swarm(self):
+        self.reset("/api/v1/swarm")
         self.time += 1
         for mid, machine in self.machines.items():
             busy = self.now < self.busy_until.get(mid, -1)
@@ -75,6 +84,7 @@ class FakeHost(wd.Host):
         return datetime.fromtimestamp(self.time, timezone.utc).isoformat()
 
     def diagnostics(self):
+        self.reset("/api/worker-diagnostics")
         return {"server_time_ms": 10 ** 6, "jobs": self.jobs,
                 "receivers": [{"node_id": n, "seen_at_ms": 10 ** 6 - age * 1000} for n, age in self.receivers.items()]}
 
@@ -83,11 +93,18 @@ class FakeHost(wd.Host):
 
     def request_update(self, node, operation, installer):
         self.calls.append(("update", node, installer))
+        if operation in self.ledger:  # The server answers a replayed operation ID with its job.
+            if not any(j["id"] == operation for j in self.jobs):
+                self.jobs.append(self.ledger[operation])
+            return
         machine = next(m for m in self.machines.values() if any(n["node"]["id"] == node for n in m["nodes"]))
         revision = self.installers[installer]
         ok = installer not in self.broken
-        self.jobs.append({"id": operation, "node_id": node, "status": "completed", "result": {
-            "ok": True, "details": {"worker": {"version": "aq-worker 0.5.1+" + (revision if ok else "x")}}}})
+        self.installs.append((node, operation, installer))
+        self.ledger[operation] = {"id": operation, "node_id": node, "status": "completed", "result": {
+            "ok": True, "details": {"installer_sha256": installer,
+                                    "worker": {"version": "aq-worker 0.5.1+" + (revision if ok else "x")}}}}
+        self.jobs.append(self.ledger[operation])
         if ok:
             self.time += 1
             for n in machine["nodes"]:
@@ -1447,3 +1464,310 @@ def test_window_saved_before_an_unconfirmed_drain_is_recovered(cfg):
     assert host.machines["laptop"]["nodes"][0]["agents"] == ATTEMPTS
     window = d.load()["deployments"]["laptop"]["window"]
     assert window["status"] == "released" and window["owner"]["drain_operation_id"] == unconfirmed[0]
+
+
+# ------------------------------------------------- Dec 7: diagnostics disconnect during an update
+
+DIAGNOSTICS, SWARM = "/api/worker-diagnostics", "/api/v1/swarm"
+
+
+def disconnect(host, loss, sent):
+    """Lose the connection at one point of the laptop's receiver update."""
+    request = host.request_update
+
+    def lost(node, operation, installer):
+        sent.append((node, operation, installer))
+        if loss == "request" and len(sent) == 1:  # reset before the server accepted it
+            host.calls.append(("update", node, installer))
+            raise host.unavailable(f"{DIAGNOSTICS}/{node}: <urlopen error [Errno 104] Connection reset by peer>")
+        request(node, operation, installer)
+        if installer != NEW_INSTALLER or len(sent) > 1:
+            return
+        if loss == "reply":  # accepted, then the reply was lost
+            raise host.unavailable(f"{DIAGNOSTICS}/{node}: RemoteDisconnected('Remote end closed connection')")
+        host.down.add({"polling": DIAGNOSTICS, "inventory": SWARM}[loss])
+    host.request_update = lost
+    return request
+
+
+def laptop_only(cfg):
+    d, host = deployer(cfg)
+    host.receivers = {"n1": 0}
+    return d, host
+
+
+def assert_kept_drained(d, host, reason="receiver_update_in_flight"):
+    state = d.load()
+    rollout = state["deployments"]["laptop"]
+    assert host.machines["laptop"]["control"] == {"desired": "draining", "generation": "6"}
+    assert not starts(host) and not state["failed"] and not state["held"]
+    assert rollout["window"]["status"] == "open" and rollout["window"]["reason"].startswith(reason)
+    return rollout
+
+
+@pytest.mark.parametrize("loss", ["request", "reply", "polling", "inventory"])
+def test_transport_loss_resumes_the_installer_operation_without_rollback(cfg, monkeypatch, loss):
+    d, host = laptop_only(cfg)
+    sent = []
+    disconnect(host, loss, sent)
+    monkeypatch.setattr(wd, "Host", lambda config: host)
+    args = ["--config", str(cfg.state_dir.parent / "cfg.toml")]
+    # The swarm outage also fails the final manifest read; a reset diagnostics feed defers.
+    assert wd.main([*args, "apply"]) == (1 if loss == "inventory" else wd.DEFERRED)
+    rollout = assert_kept_drained(d, host)
+    operation = sent[0][1]
+    assert rollout["updates"] == [operation] and operation in rollout["pending"]
+    assert d.load()["requests"] == {f"n1/{NEW_INSTALLER}": operation}
+    # Restart while the server still resets: the outcome stays unknown, nothing new is sent.
+    host.down.add(DIAGNOSTICS)
+    assert wd.main([*args, "reconcile"]) == wd.DEFERRED
+    assert_kept_drained(d, host)
+    assert len(sent) == 1
+    host.down.clear()
+    assert wd.main([*args, "reconcile"]) == 0
+    assert wd.main([*args, "reconcile"]) == 0
+    assert wd.main([*args, "apply"]) == 0
+    assert {op for _, op, _ in sent} == {operation}  # only ever the journaled operation ID
+    assert host.installs == [("n1", operation, NEW_INSTALLER)]  # installed once, never rolled back
+    assert not any(c == ("update", "n1", OLD_INSTALLER) for c in host.calls)
+    assert [s[2] for s in starts(host)] == ["6"]
+    assert host.machines["laptop"]["control"] == {"desired": "running", "generation": "7"}
+    state = d.load()
+    rollout = state["deployments"]["laptop"]
+    assert rollout["updated"] and "pending" not in rollout and not state["requests"] and not state["failed"]
+    assert rollout["window"]["status"] == "released" and rollout["status"] == "completed"
+    assert versions(host, "laptop") == {"0.5.1+" + NEW}
+
+
+def test_supervisor_entry_point_closes_the_window_and_excludes_overlapping_runs(cfg, tmp_path, monkeypatch, capsys):
+    source = Path(__file__).parents[1]
+    installed = tmp_path / "bin" / "ms1-worker-deploy.py"
+    subprocess.run(["sh", str(source / "install-ms1-worker-deploy.sh"), str(installed.parent)], check=True)
+    installed_spec = importlib.util.spec_from_file_location("installed_recovery_deployer", installed)
+    module = importlib.util.module_from_spec(installed_spec)
+    installed_spec.loader.exec_module(module)
+    host = FakeHost(cfg)
+    host.receivers, host.unavailable = {"n1": 0}, module.Unavailable
+    monkeypatch.setattr(module, "Host", lambda config: host)
+    args = ["--config", str(cfg.state_dir.parent / "cfg.toml")]
+    sent, overlapping = [], []
+    disconnect(host, "polling", sent)
+    diagnostics = host.diagnostics
+
+    def polled_during_outage():
+        if DIAGNOSTICS in host.down and not overlapping:
+            overlapping.extend([module.main([*args, "apply"]), module.main([*args, "reconcile"])])
+        return diagnostics()
+
+    host.diagnostics = polled_during_outage
+    assert module.main([*args, "apply"]) == module.DEFERRED
+    assert overlapping == [module.DEFERRED, module.DEFERRED]
+    assert capsys.readouterr().out.count("holds the lock") == 2
+    assert len(sent) == 1 and len(host.installs) == 1
+    window = json.loads((cfg.state_dir / "state.json").read_text())["deployments"]["laptop"]["window"]
+    assert window["reason"].startswith(f"receiver_update_in_flight (receiver_update_unconfirmed ({sent[0][1]}")
+    host.now += cfg.drain_timeout_secs  # the window expires while the outcome is unknown
+    host.down.clear()
+    assert module.main([*args, "reconcile"]) == 0
+    assert module.main([*args, "apply"]) == 0
+    assert len(sent) == 1 and len(host.installs) == 1 and [s[2] for s in starts(host)] == ["6"]
+    rollout = json.loads((cfg.state_dir / "state.json").read_text())["deployments"]["laptop"]
+    assert rollout["window"]["status"] == "released"
+    assert rollout["final_control"] == {"desired": "running", "generation": "7"}
+
+
+@pytest.mark.parametrize("evidence", ["node", "installer", "stale_inventory"])
+def test_recovery_requires_exact_node_installer_and_fresh_inventory(cfg, evidence):
+    d, host = laptop_only(cfg)
+    sent = []
+    disconnect(host, "polling", sent)
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    job = host.ledger[sent[0][1]]
+    node = host.machines["laptop"]["nodes"][0]
+    fresh_at = node["capability_observed_at"]
+    if evidence == "node":
+        job["node_id"] = "n2"
+    elif evidence == "installer":
+        job["result"]["details"]["installer_sha256"] = "3" * 64
+    else:
+        node["capability_observed_at"] = "1970-01-01T00:00:00+00:00"  # before the request
+    host.down.clear()
+    with pytest.raises(wd.Deferred, match="receiver_update_in_flight"):
+        wd.Deployer(cfg, host).reconcile()
+    reason = assert_kept_drained(d, host)["window"]["reason"]
+    assert ("receiver_update_pending" if evidence == "stale_inventory" else "identity_mismatch") in reason
+    assert host.installs == [("n1", sent[0][1], NEW_INSTALLER)] and len(sent) == 1
+    job["node_id"] = "n1"
+    job["result"]["details"]["installer_sha256"] = NEW_INSTALLER
+    node["capability_observed_at"] = fresh_at
+    wd.Deployer(cfg, host).reconcile()
+    assert [s[2] for s in starts(host)] == ["6"] and len(host.installs) == 1
+
+
+def test_job_dropped_from_the_feed_is_replayed_under_its_operation_id(cfg):
+    d, host = laptop_only(cfg)
+    sent = []
+    disconnect(host, "polling", sent)
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    host.down.clear()
+    host.jobs.clear()  # the server restarted; the feed no longer lists the completed job
+    wd.Deployer(cfg, host).reconcile()
+    assert [op for _, op, _ in sent] == [sent[0][1]] * 2
+    assert len(host.installs) == 1 and [s[2] for s in starts(host)] == ["6"]
+
+
+def test_expired_window_with_running_job_stays_drained_until_verified(cfg):
+    d, host = laptop_only(cfg)
+    request = host.request_update
+    running = []
+
+    def accepted(node, operation, installer):
+        running.append((node, operation, installer))
+        host.calls.append(("update", node, installer))
+        host.jobs.append({"id": operation, "node_id": node, "status": "running", "result": None})
+
+    host.request_update = accepted
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):
+        d.apply()
+    assert "receiver_update_pending" in assert_kept_drained(d, host)["window"]["reason"]
+    host.now += cfg.drain_timeout_secs
+    for _ in range(2):
+        with pytest.raises(wd.Deferred, match="receiver_update_in_flight.*receiver_update_pending"):
+            wd.Deployer(cfg, host).reconcile()
+    assert_kept_drained(d, host)
+    host.jobs.clear()
+    request(*running[0])  # the receiver finishes the original job
+    wd.Deployer(cfg, host).reconcile()
+    assert len(running) == 1 and len(host.installs) == 1 and [s[2] for s in starts(host)] == ["6"]
+    assert d.load()["deployments"]["laptop"]["window"]["status"] == "released"
+
+
+def test_unanswered_reads_are_bounded_per_run(cfg):
+    d, host = laptop_only(cfg)
+    sent = []
+    disconnect(host, "polling", sent)
+    reads = []
+    diagnostics = host.diagnostics
+
+    def counted():
+        reads.append(DIAGNOSTICS in host.down)
+        return diagnostics()
+
+    host.diagnostics = counted
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    assert reads.count(True) == wd.UPDATE_READ_ATTEMPTS
+    reads.clear()
+    with pytest.raises(wd.Deferred, match="receiver_update_in_flight.*receiver_update_unconfirmed"):
+        wd.Deployer(cfg, host).reconcile()  # the first read of a journaled operation fails: defer
+    assert reads == [True] and len(sent) == 1
+
+
+def test_failure_proven_after_disconnect_is_rolled_back_once(cfg):
+    d, host = laptop_only(cfg)
+    host.broken.add(NEW_INSTALLER)
+    sent = []
+    disconnect(host, "polling", sent)
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    assert_kept_drained(d, host)
+    assert [i[2] for i in host.installs] == [NEW_INSTALLER]  # unknown outcome: no rollback yet
+    host.down.clear()
+    wd.Deployer(cfg, host).reconcile()
+    assert [i[2] for i in host.installs] == [NEW_INSTALLER, OLD_INSTALLER]
+    assert versions(host, "laptop") == {"0.5.1+" + OLD}
+    assert [s[2] for s in starts(host)] == ["6"]
+    state = d.load()
+    assert "rolled back" in state["failed"][NEW] and state["deployments"]["laptop"]["rolled_back"]
+    host.calls.clear()
+    wd.Deployer(cfg, host).apply()  # the failed revision is not retried
+    assert [c[0] for c in host.calls] == ["pull"]
+
+
+def test_unknown_rollback_outcome_is_inspected_after_restart(cfg):
+    d, host = laptop_only(cfg)
+    host.broken.add(NEW_INSTALLER)
+    request = host.request_update
+
+    def rollback_reply_lost(node, operation, installer):
+        request(node, operation, installer)
+        if installer == OLD_INSTALLER and len(host.installs) == 2:
+            raise wd.Unavailable(f"{DIAGNOSTICS}/{node}: <urlopen error timed out>")
+
+    host.request_update = rollback_reply_lost
+    with pytest.raises(wd.Deferred, match="laptop"):
+        d.apply()
+    rollout = assert_kept_drained(d, host)
+    assert rollout["update_error"] and not rollout.get("rolled_back")
+    restarted = wd.Deployer(cfg, host)
+    restarted.reconcile()
+    assert [i[2] for i in host.installs] == [NEW_INSTALLER, OLD_INSTALLER]
+    assert len([c for c in host.calls if c[0] == "update"]) == 2
+    assert [s[2] for s in starts(host)] == ["6"] and "laptop" not in d.load()["held"]
+    assert "rolled back" in d.load()["failed"][NEW]
+
+
+@pytest.mark.parametrize("control", ["operator_drain", "later_generation", "proven_failure_after_operator",
+                                     "initial_drain", "quarantine"])
+def test_unknown_outcome_preserves_operator_initial_drain_and_quarantine(cfg, control):
+    d, host = laptop_only(cfg)
+    if control == "initial_drain":
+        host.machines["laptop"]["control"] = {"desired": "draining", "generation": "5"}
+    if control == "proven_failure_after_operator":
+        host.broken.add(NEW_INSTALLER)
+    if control == "quarantine":
+        host.broken.update({NEW_INSTALLER, OLD_INSTALLER})
+    sent = []
+    disconnect(host, "polling", sent)
+    with pytest.raises(wd.Deferred, match="laptop"):
+        d.apply()
+    host.down.clear()
+    operator = {"operator_drain": {"desired": "draining", "generation": "7"},
+                "later_generation": {"desired": "running", "generation": "7"},
+                "proven_failure_after_operator": {"desired": "running", "generation": "7"}}.get(control)
+    if operator is not None:
+        host.machines["laptop"]["control"] = dict(operator)
+        wd.Deployer(cfg, host).reconcile()
+        rollout = d.load()["deployments"]["laptop"]
+        assert rollout["window"]["status"] == "superseded" and not starts(host)
+        assert host.machines["laptop"]["control"] == operator
+        assert [i[2] for i in host.installs] == [NEW_INSTALLER]  # no rollback under the operator's generation
+        assert bool(d.load()["failed"]) == (control == "proven_failure_after_operator")
+    elif control == "initial_drain":
+        wd.Deployer(cfg, host).apply()
+        assert not host.admission_requests and len(host.installs) == 1
+        assert host.machines["laptop"]["control"] == {"desired": "draining", "generation": "5"}
+        assert d.load()["deployments"]["laptop"]["status"] == "completed"
+    else:
+        with pytest.raises(wd.Deferred, match="deployer_hold"):
+            wd.Deployer(cfg, host).reconcile()
+        with pytest.raises(wd.Deferred, match="deployer_hold"):
+            wd.Deployer(cfg, host).reconcile()
+        assert [i[2] for i in host.installs] == [NEW_INSTALLER, OLD_INSTALLER] and not starts(host)
+        assert host.machines["laptop"]["control"] == {"desired": "draining", "generation": "6"}
+        d.release("laptop")
+        wd.Deployer(cfg, host).reconcile()
+        assert [s[2] for s in starts(host)] == ["6"] and len(host.installs) == 2
+    assert len([s for s in sent if s[2] == NEW_INSTALLER]) == 1
+
+
+@pytest.mark.parametrize("failure", [ConnectionResetError(104, "Connection reset by peer"),
+                                     wd.http.client.RemoteDisconnected("closed"),
+                                     wd.http.client.IncompleteRead(b"{"), "500", "truncated_json"])
+def test_transport_loss_is_unavailable_not_a_verdict(cfg, monkeypatch, failure):
+    host = wd.Host(cfg)
+
+    def urlopen(request, timeout):
+        if failure == "500":
+            raise wd.urllib.error.HTTPError(request.full_url, 500, "error", {}, io.BytesIO(b"thread overflowed its stack"))
+        if failure == "truncated_json":
+            return io.BytesIO(b'{"jobs": [')
+        raise failure
+
+    monkeypatch.setattr(wd.urllib.request, "urlopen", urlopen)
+    with pytest.raises(wd.Unavailable):
+        host.diagnostics()
+    with pytest.raises(wd.Unavailable):
+        host.request_update("n1", "op", NEW_INSTALLER)
