@@ -42,6 +42,24 @@ impl NativeSlotBackend {
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
         let mut outcome = RecoverOutcome::Clean;
         for attempt in attempts {
+            match aq_worker::native::runner::recover_parking(
+                &recovery.worker,
+                &recovery.cfg,
+                attempt,
+            )
+            .await
+            {
+                Ok(true) => return Ok(RecoverOutcome::Parked),
+                Ok(false) => {}
+                Err(error) if error.is::<aq_worker::native::runner::ParkingHeld>() => {
+                    return Ok(RecoverOutcome::Held(error.to_string()));
+                }
+                Err(error) => {
+                    return Ok(RecoverOutcome::Held(format!(
+                        "suspension_held: attempt {attempt}: {error:#}"
+                    )));
+                }
+            }
             recovery.notify(attempt).await;
             // A failed recovery names its attempt: a bounded-out hold says which one.
             let recovered = recovery.one(attempt).await;

@@ -20,6 +20,7 @@ use aq_lifecycle_protocol::{
 };
 use uuid::Uuid;
 
+pub use aq_node_service::agent_checkpoint::HarnessCheckpoint;
 pub use continuation::{ContinuationBootstrap, OperationsGate, SessionLauncher, Woken};
 pub use credentials::{CredentialLayout, ScrubbedSecrets};
 pub use http::{Directives, HttpLifecycleApi, LifecycleStatus};
@@ -27,6 +28,8 @@ pub use launcher::{
     FreshSessionLauncher, IssuedCredentials, SessionHostStart, SuccessorCredentials,
 };
 pub use ports::{AgentLifecycle, LocalGuardian, NodePorts, WriterGuardian};
+pub type HarnessLifecycle =
+    aq_node_service::agent_checkpoint::HarnessLifecycle<crate::artifact_client::ArtifactClient>;
 pub use suspend::{
     CheckpointRequest, InputFence, InputGate, Suspended, Suspender, SuspensionPorts, WriterStop,
     agent_checkpoint_claim,
@@ -42,6 +45,17 @@ pub trait LifecycleApi {
 /// on any node. Uploads are keyed by a journaled operation id so a resumed
 /// chunk at the same offset is idempotent.
 pub trait CentralRetention {
+    /// Associate a journaled upload with its central route before sending chunks.
+    fn begin_upload(
+        &mut self,
+        _operation_id: Uuid,
+        _artifact: &ArtifactRef,
+        _role: &ArtifactRole,
+        _binding: &Binding,
+        _total: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Store `chunk` at `offset` of the upload; returns the committed length.
     fn upload_chunk(&mut self, operation_id: Uuid, offset: u64, chunk: &[u8]) -> Result<u64>;
     /// Seal the upload as `artifact` and return the central receipt.

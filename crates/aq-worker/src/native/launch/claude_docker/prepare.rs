@@ -139,6 +139,31 @@ impl Launch<'_> {
         let mut docker_local = admission.docker_local;
         let m = &self.offer.offered.offer.manifest;
         let (private, transcript) = self.transcript_directory(&mut docker_local, &launch)?;
+        let suspension_dir = admission.agent_channel.then(|| {
+            self.profile.suspension_root.as_ref().map_or_else(
+                || private.join("suspension"),
+                |root| root.join(self.entry.id.to_string()),
+            )
+        });
+        if let Some(directory) = &suspension_dir {
+            let logins = if launch.harness.is_claude() {
+                vec![launch.token.clone()]
+            } else {
+                aq_handoff_note::harness::codex_login_tokens(&launch.token)?
+            };
+            let checkpoint = Arc::new(crate::hibernation::HarnessCheckpoint::open(
+                directory,
+                self.offer.offered.lifecycle_binding.clone(),
+                logins,
+            )?);
+            let mut physical = lock(&self.entry.physical)?;
+            physical
+                .channel
+                .as_ref()
+                .context("attempt agent channel absent")?
+                .set_suspension(checkpoint.clone())?;
+            physical.suspension = Some(checkpoint);
+        }
         let token_file = private.join("token");
         let guard = TokenGuard(Some(token_file.clone()));
         private_write(&token_file, &launch.token)?;
@@ -182,6 +207,7 @@ impl Launch<'_> {
             result_dir,
             max_workspace_bytes: self.profile.config.max_workspace_bytes,
             agent_channel: admission.agent_channel,
+            suspension_dir,
             postgres,
             conversation_outbox: self.profile.conversation_outbox.clone(),
             transcript_bound: self.profile.transcript_bound,

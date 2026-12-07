@@ -86,6 +86,9 @@ pub struct DriverConfig {
     /// Mount the node's channel for this attempt; launch fails without it.
     #[serde(default)]
     pub agent_channel: bool,
+    /// Worker-owned input gate shared with the installed checkpoint producer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension_dir: Option<PathBuf>,
     /// This task's admitted PostgreSQL service, frozen by the launch owner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub postgres: bool,
@@ -107,6 +110,27 @@ pub struct DriverConfig {
 }
 
 impl DriverConfig {
+    fn suspension_gate(&self) -> Result<Option<crate::hibernation::InputGate>> {
+        if let Some(gate) = &self.suspension_dir {
+            ensure!(
+                self.agent_channel && gate.is_dir(),
+                "installed suspension input gate absent"
+            );
+            return Ok(Some(crate::hibernation::InputGate::new(gate)?));
+        }
+        let gate = self.token_file.parent().map(|p| p.join("suspension"));
+        gate.filter(|p| self.agent_channel && p.is_dir())
+            .map(crate::hibernation::InputGate::new)
+            .transpose()
+    }
+
+    fn parking_input_closed(&self) -> Result<bool> {
+        match self.suspension_gate()? {
+            Some(gate) => Ok(gate.fence()?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     pub fn apply_git_author(
         &mut self,
         author: &aq_worker_protocol::git_author::GitAuthor,
@@ -229,7 +253,13 @@ where
         cache: cache.as_ref(),
         workspace_budget,
     };
-    let drove = match drive.run(&prompt, terminal, &mut signals).await {
+    let driven = drive.run(&prompt, terminal, &mut signals).await;
+    // A sealed checkpoint transfers terminal ownership to parking. The ordinary
+    // handoff/error path would otherwise try to publish a terminal result.
+    if config.parking_input_closed()? {
+        return Ok(0);
+    }
+    let drove = match driven {
         Ok(v) => v,
         Err(error) => return drive.preserve(error, config_path).await,
     };

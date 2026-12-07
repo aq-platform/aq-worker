@@ -101,6 +101,7 @@ impl Entry {
                 return Ok(());
             }
             drop(physical.channel.take()); // removes the socket directory
+            drop(physical.suspension.take());
             drop(physical.observation.take());
             physical.transport.take()
         };

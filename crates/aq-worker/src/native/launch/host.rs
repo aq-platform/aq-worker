@@ -3,6 +3,12 @@ impl LocalPhaseHost {
     pub fn attempt_id(&self) -> Uuid {
         self.entry.id
     }
+    /// The producer for the existing per-attempt channel, scoped to this launch.
+    pub fn suspension_checkpoint(
+        &self,
+    ) -> Result<Option<Arc<crate::hibernation::HarnessCheckpoint>>> {
+        Ok(lock(&self.entry.physical)?.suspension.clone())
+    }
     pub fn observe(&self) -> Result<HostObservation> {
         lock(&self.entry.physical)?
             .handle
@@ -81,4 +87,36 @@ impl LocalStoppedHistory {
     pub fn attempt_id(&self) -> Uuid {
         self.entry.id
     }
+}
+
+/// Stop the exact native writer tree from the retained launch history.
+pub(crate) fn stop_parking_host(history: &NativeHostHistory) -> Result<HostObservation> {
+    let launch = &history.intent;
+    let root = RootGuard::open(
+        &launch.host_root,
+        Some((launch.root_device, launch.root_inode)),
+    )?;
+    root.verify()?;
+    let expected = history
+        .host_intent
+        .as_ref()
+        .context("native host intent absent")?;
+    let guardian = history
+        .guardian
+        .as_ref()
+        .context("native guardian identity absent")?;
+    let mut host = SessionHost::recover(&launch.host_root, expected)?;
+    ensure!(
+        &host.observe()?.guardian == guardian,
+        "native guardian identity changed"
+    );
+    host.stop()?;
+    host.wait_stopped(std::time::Duration::from_secs(10))?;
+    let proof = host.stopped_proof()?;
+    ensure!(
+        proof.guardian() == guardian,
+        "native guardian stop identity changed"
+    );
+    host.cleanup_private_inputs(&proof)?;
+    Ok(proof.observation().clone())
 }

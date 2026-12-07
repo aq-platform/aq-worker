@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::runner::parking::{LiveParking, ParkingHeld};
 use crate::native::{
     launch::{LocalPhaseHost, PhaseControlRelay},
     result::{DurableStoppedResult, ResultStopCause},
@@ -17,7 +18,14 @@ pub(crate) struct DriveOptions {
     pub(crate) clock: Option<QualifiedClock>,
     pub(crate) local_renewal: bool,
     pub(crate) pre_stop: Option<PreStop>,
+    pub(crate) lifecycle: Option<LiveParking>,
 }
+#[derive(Debug)]
+pub(crate) enum DriveDisposition {
+    Completed,
+    Parked,
+}
+
 pub(crate) struct RunningHost {
     pipeline: Arc<InputPipeline>,
     host: LocalPhaseHost,
@@ -46,16 +54,20 @@ impl RunningHost {
         relay: RelayHttp,
         mut shutdown: watch::Receiver<bool>,
         options: DriveOptions,
-    ) -> Result<()> {
+    ) -> Result<DriveDisposition> {
         let mut state = Observation {
             control: None,
             clock: options.clock,
             result_enabled: options.transfer.is_some(),
             local_renewal: options.local_renewal,
         };
-        let operation = self.observe(relay, &mut shutdown, &mut state).await;
+        let operation = self
+            .observe(relay, &mut shutdown, &mut state, options.lifecycle)
+            .await;
         let (mut cause, operation) = match operation {
-            Ok(cause) => (cause, Ok(())),
+            Ok(Some(cause)) => (cause, Ok(())),
+            Ok(None) => return Ok(DriveDisposition::Parked),
+            Err(error) if error.is::<ParkingHeld>() => return Err(error),
             Err(error) => (ResultStopCause::Failure, Err(error)),
         };
         if options.local_renewal
@@ -81,14 +93,15 @@ impl RunningHost {
             intake?;
             stopped?;
         }
-        operation
+        operation.map(|()| DriveDisposition::Completed)
     }
     async fn observe(
         &self,
         relay_client: RelayHttp,
         shutdown: &mut watch::Receiver<bool>,
         state: &mut Observation,
-    ) -> Result<ResultStopCause> {
+        lifecycle: Option<LiveParking>,
+    ) -> Result<Option<ResultStopCause>> {
         let Self {
             pipeline,
             host,
@@ -117,13 +130,61 @@ impl RunningHost {
         state.control = control.clone();
         let controller = control.map(ControlPublisher::start);
         let _publisher = OutputPublisher::start(relay);
-        self.monitor(controller, shutdown, state).await
+        let mut renewals = state.local_renewal.then(Renewals::new);
+        let Some(parking) = lifecycle else {
+            return self
+                .monitor(controller, shutdown, state, &mut renewals)
+                .await
+                .map(Some);
+        };
+        let dispatch = parking.dispatch();
+        let packet = tokio::select! {
+            biased;
+            directive = dispatch.observe() => directive,
+            outcome = self.monitor(controller, shutdown, state, &mut renewals) => return outcome.map(Some),
+        };
+        // Once admitted, parking owns stop and publication. The normal result path
+        // must not end the predecessor while the parking receipt is outstanding.
+        let prepare = async {
+            let packet = packet?;
+            let snapshot = pipeline.snapshot().await?;
+            let endpoint = host.suspension_checkpoint()?;
+            Ok::<_, anyhow::Error>((packet, snapshot, endpoint))
+        }
+        .await
+        .map_err(|error| ParkingHeld::new(id, error))?;
+        let (packet, snapshot, endpoint) = prepare;
+        let attempt = snapshot
+            .attempts
+            .get(&id)
+            .context("native parking attempt absent")
+            .map_err(|error| ParkingHeld::new(id, error))?;
+        let renew_while_waiting = async {
+            if let Some(renewals) = &mut renewals {
+                loop {
+                    tokio::time::sleep_until(renewals.next_renewal.into()).await;
+                    if !host
+                        .observe()
+                        .is_ok_and(|observation| observation.phase == HostPhase::Running)
+                    {
+                        break;
+                    }
+                    renewals.renew(host, deadline_ns);
+                }
+            }
+            std::future::pending::<std::convert::Infallible>().await
+        };
+        tokio::select! {
+            result = parking.park(packet, attempt, endpoint) => result.map(|()| None),
+            never = renew_while_waiting => match never {},
+        }
     }
     async fn monitor(
         &self,
         controller: Option<ControlPublisher>,
         shutdown: &mut watch::Receiver<bool>,
         state: &Observation,
+        timers: &mut Option<Renewals>,
     ) -> Result<ResultStopCause> {
         let (pipeline, host, id, deadline_ns) = (
             &self.pipeline,
@@ -131,16 +192,15 @@ impl RunningHost {
             self.host.attempt_id(),
             self.deadline_ns,
         );
-        let mut timers = state.local_renewal.then(Renewals::new);
         loop {
             // Node-owned (sandboxed) hosts also observe owner cancellation
             // through the node poll; the session host stops the harness.
-            if let Some(timers) = &mut timers
+            if let Some(timers) = timers
                 && timers.cancelled(pipeline, id).await
             {
                 return Ok(ResultStopCause::Cancelled);
             }
-            if let Some(timers) = &mut timers {
+            if let Some(timers) = timers {
                 timers.renew(host, deadline_ns);
             }
             if controller

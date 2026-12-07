@@ -135,6 +135,7 @@ struct Physical {
     transport: Option<crate::native::adapter::responses_transport::ScopedResponsesTransport>,
     /// Spec 0006 agent channel; closed with the host, removed after Stopped.
     channel: Option<aq_agent_channel::AgentChannel>,
+    suspension: Option<Arc<crate::hibernation::HarnessCheckpoint>>,
     /// The attempt's transcript source in the node's observation store; dropping it
     /// drains and releases the source.
     observation: Option<aq_observation_store::node::SourceHandle>,
@@ -201,6 +202,7 @@ pub enum NativeStopOutcome {
 }
 mod host;
 pub use aq_handoff_note::driver_exit_success;
+pub(crate) use host::stop_parking_host;
 pub use host::{claude_driver_dir, wipe_claude_driver_secrets};
 mod entry;
 impl InputPipeline {

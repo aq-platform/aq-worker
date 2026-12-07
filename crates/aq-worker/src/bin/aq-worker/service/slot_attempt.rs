@@ -68,11 +68,13 @@ impl NativeSlotBackend {
         let (_merge, pause) = self.merge_pause(ctx.node_id, pause);
         let worker = WorkerConfig::load(&ctx.enrollment)?;
         let cfg = self.native_config(&ctx)?;
-        let mut executor = ClaudeDockerExecutor::configured(&worker)?.with_conversation_outbox(
-            self.conversation_root
-                .as_ref()
-                .map(|root| root.join(ctx.node_id.to_string())),
-        );
+        let mut executor = ClaudeDockerExecutor::configured(&worker)?
+            .with_conversation_outbox(
+                self.conversation_root
+                    .as_ref()
+                    .map(|root| root.join(ctx.node_id.to_string())),
+            )
+            .with_lifecycle(&worker)?;
         executor.observations = self.observations.get(&ctx.node_id).cloned();
         executor.transcript_bound = self.transcript_bound;
         let result = if let Some(session) = session {
@@ -104,12 +106,18 @@ impl NativeSlotBackend {
                 return Ok(AttemptOutcome::AttemptStopped);
             }
         }
-        result.map(slot_outcome)
+        match result {
+            Err(error) if error.is::<aq_worker::native::runner::ParkingHeld>() => {
+                Ok(AttemptOutcome::Held(error.to_string()))
+            }
+            other => other.map(slot_outcome),
+        }
     }
 }
 fn slot_outcome(disposition: RunDisposition) -> AttemptOutcome {
     match disposition {
         RunDisposition::AttemptStopped => AttemptOutcome::AttemptStopped,
+        RunDisposition::AttemptParked => AttemptOutcome::AttemptParked,
         RunDisposition::PollingPaused => AttemptOutcome::Paused,
         RunDisposition::ShutdownBeforeAdmission | RunDisposition::NoOffer => {
             AttemptOutcome::ShutdownBeforeAdmission

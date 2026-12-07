@@ -16,6 +16,9 @@ pub struct Attempt {
     pub peer: ConformancePeer,
     pub directives: Directives,
     pub posts: usize,
+    pub polls: usize,
+    pub parking: Vec<Packet>,
+    pub stale_parking_receipt: bool,
 }
 pub type Shared = Arc<Mutex<BTreeMap<String, Attempt>>>;
 
@@ -25,6 +28,9 @@ struct AttemptQuery {
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
+    if headers.get("x-aq-request")?.to_str().ok()? != "1" {
+        return None;
+    }
     let value = headers.get("authorization")?.to_str().ok()?;
     Some(value.strip_prefix("Bearer ")?.to_owned())
 }
@@ -34,13 +40,14 @@ async fn directives(
     headers: HeaderMap,
     Query(q): Query<AttemptQuery>,
 ) -> Result<Json<Directives>, StatusCode> {
-    let all = shared.lock().unwrap();
+    let mut all = shared.lock().unwrap();
     let attempt = bearer(&headers)
-        .and_then(|t| all.get(&t))
+        .and_then(|t| all.get_mut(&t))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     if attempt.binding.attempt_id != q.attempt_id {
         return Err(StatusCode::FORBIDDEN);
     }
+    attempt.polls += 1;
     Ok(Json(attempt.directives.clone()))
 }
 
@@ -55,8 +62,17 @@ async fn packets(
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let packet = decode(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     attempt.posts += 1;
+    let parking = matches!(&packet.body.message, Message::Parking(_));
+    if parking {
+        attempt.parking.push(packet.clone());
+    }
     match attempt.peer.receive(&packet) {
-        Ok(receipt) => Ok(Json(receipt)),
+        Ok(mut receipt) => {
+            if parking && attempt.stale_parking_receipt {
+                receipt.message_id = Uuid::from_u128(0xdead);
+            }
+            Ok(Json(receipt))
+        }
         Err(ContractError::Conflict) => Err(StatusCode::CONFLICT),
         Err(ContractError::Stale) => Err(StatusCode::FORBIDDEN),
         Err(_) => Err(StatusCode::BAD_REQUEST),
@@ -74,13 +90,17 @@ pub fn serve(shared: Shared) -> String {
             .build()
             .unwrap();
         rt.block_on(async move {
-            let app = Router::new()
-                .route("/v1/worker/lifecycle/directives", get(directives))
-                .route("/v1/worker/lifecycle/packets", post(packets))
-                .with_state(shared);
+            let app = router(shared);
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             axum::serve(listener, app).await.unwrap();
         });
     });
     base
+}
+
+pub fn router(shared: Shared) -> Router {
+    Router::new()
+        .route("/v1/worker/lifecycle/directives", get(directives))
+        .route("/v1/worker/lifecycle/packets", post(packets))
+        .with_state(shared)
 }

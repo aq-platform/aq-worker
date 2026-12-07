@@ -102,6 +102,17 @@ do the task. Your worktree is retained as is: keep build outputs out of it (for 
 pub const CHANNEL_NOTE: &str = "The aq CLI (/opt/aq/bin/aq, where installed) reaches AQ from this \
 sandbox through AQ_CHANNEL; no credential is needed or accepted. `aq commands` lists what you may run.\n";
 
+/// Instructions for the Claude and Codex harnesses that share the agent channel.
+pub const SUSPENSION_NOTE: &str = "\nWhile waiting for an AQ owner question, keep the original question open. \
+Between checks for the answer, run `/opt/aq/bin/aq-worker harness-checkpoint --wait-id <AQ wait UUID>` \
+with your own summary JSON on stdin. The summary has `text` (progress, next action, and original question or approval identity), \
+`context_references` (retained artifact references), and `pending_operation_ids` (unresolved AQ \
+effect operation UUIDs). Use empty arrays only when there are no corresponding references or effects. \
+Omit secrets. If there is no matching request, continue waiting on the same question. A refused \
+submission can mean input raced the checkpoint, so account for new input before trying again. \
+An accepted submission keeps the command running until the worker parks the attempt. Do not answer, cancel, recreate, \
+or resolve the owner's question.\n";
+
 /// The print-mode arguments the unattended Claude recipe starts with.
 const CLAUDE_PRINT: [&str; 6] = [
     "-p",

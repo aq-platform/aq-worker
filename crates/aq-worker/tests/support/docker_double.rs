@@ -386,7 +386,13 @@ fn route(state: &mut State, request: &DockerRequest) -> DockerResponse {
             }
             ok_json(200, json!({}))
         }
-        (Post, ["containers", name, "stop"]) => state.stop_container(name),
+        (Post, ["containers", name, "stop"]) => {
+            let canonical = state
+                .containers
+                .iter()
+                .find_map(|(key, container)| (container.id == *name).then(|| key.clone()));
+            state.stop_container(canonical.as_deref().unwrap_or(name))
+        }
         (Delete, ["containers", name]) => state.delete_container(name),
         (Get, ["volumes"]) => state.list_volumes(&query),
         (Post, ["volumes", "create"]) => state.create_volume(&request.body),

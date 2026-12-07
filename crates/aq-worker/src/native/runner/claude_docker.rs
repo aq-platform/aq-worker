@@ -1,6 +1,7 @@
 //! MS1 executor: Claude Code 2.1.318 in a docker-local sandbox, driven from the
 //! node through the existing native pipeline (grant, Started/Stopped, result
 //! channel, source capture and report are unchanged).
+use super::parking::{LiveParking, ParkingClient, directory as parking_directory};
 use super::*;
 mod sandbox;
 use crate::native::{
@@ -133,6 +134,8 @@ pub struct ClaudeDockerExecutor {
     conversation_outbox: Option<PathBuf>,
     /// The node's enrollment (origin, credential, Access), for the agent channel.
     issuance: aq_agent_channel::NodeLink,
+    lifecycle: Option<ParkingClient>,
+    state_dir: Option<PathBuf>,
     /// The node's observation store, set by the service before the preflight.
     pub observations: Option<aq_observation_store::node::Observations>,
     pub transcript_bound: Option<aq_handoff_note::TranscriptBound>,
@@ -171,10 +174,16 @@ impl ClaudeDockerExecutor {
                 worker.cf_client_id.as_deref(),
                 worker.cf_client_secret.as_deref(),
             )?,
+            lifecycle: None,
+            state_dir: None,
         })
     }
 }
 impl ClaudeDockerExecutor {
+    pub fn with_lifecycle(mut self, worker: &WorkerConfig) -> Result<Self> {
+        self.lifecycle = Some(ParkingClient::from_config(worker)?);
+        Ok(self)
+    }
     pub fn with_conversation_outbox(mut self, directory: Option<PathBuf>) -> Self {
         self.conversation_outbox = directory;
         self
@@ -226,6 +235,10 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 runtime_bundle: codex.runtime_bundle.clone(),
             })?;
         }
+        if self.lifecycle.is_some() {
+            profile.suspension_root = Some(config.state_dir.join("parking"));
+            self.state_dir = Some(config.state_dir.clone());
+        }
         profile.observations = self.observations.clone();
         profile.transcript_bound = self.transcript_bound;
         self.profile = Some(Arc::new(profile));
@@ -248,11 +261,14 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 .context("Claude executor not preflighted")?;
             let id = grant.history().attempt_id();
             // The offer selects the harness; the launch profile maps the same manifest.
-            let harness = {
+            let (harness, binding) = {
                 let state = pipeline.snapshot().await?;
                 let attempt = state.attempts.get(&id).context("native attempt absent")?;
-                let m = &attempt.reservation.offer.offered.offer.manifest;
-                m.harness.clone()
+                let offered = &attempt.reservation.offer.offered;
+                (
+                    offered.offer.manifest.harness.clone(),
+                    offered.lifecycle_binding.clone(),
+                )
             };
             let (_, mut pins) = launch_pins(
                 harness.harness.as_str(),
@@ -292,6 +308,16 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 driver_dir.clone(),
                 self.issuance.clone(),
             );
+            let lifecycle =
+                self.lifecycle
+                    .clone()
+                    .zip(self.state_dir.as_ref())
+                    .map(|(client, state)| LiveParking {
+                        client,
+                        binding,
+                        directory: parking_directory(state, id),
+                        docker: docker.clone(),
+                    });
             let driven = super::codex::RunningHost::new(pipeline, host, grant.deadline_ns())
                 .drive(
                     self.relay.clone(),
@@ -300,10 +326,16 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         transfer: Some(self.transfer.clone()),
                         local_renewal: true,
                         pre_stop: Some(pre_stop),
+                        lifecycle,
                         ..Default::default()
                     },
                 )
                 .await;
+            let driven = match driven {
+                Ok(super::codex::DriveDisposition::Parked) => return Ok(()),
+                Err(error) if error.is::<super::ParkingHeld>() => return Err(error),
+                other => other.map(drop),
+            };
             if let Some(dir) = &driver_dir {
                 crate::native::launch::wipe_claude_driver_secrets(dir);
             }

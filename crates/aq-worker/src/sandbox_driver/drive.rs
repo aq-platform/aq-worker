@@ -49,9 +49,21 @@ impl<T: DockerTransport> Drive<'_, T> {
         let (stream, pane) = terminal(self.config.docker_local.socket.clone(), attach)
             .await
             .context("sandbox terminal attach")?;
-        let relay = pane::Relay::start(stream, pane, login.redact.clone());
+        let gate = self.config.suspension_gate()?;
+        let relay = match gate {
+            Some(gate) => {
+                pane::Relay::start_with_admission(stream, pane, login.redact.clone(), move || {
+                    gate.admit_input(uuid::Uuid::new_v4())
+                })
+            }
+            None => pane::Relay::start(stream, pane, login.redact.clone()),
+        };
         let ended = self.wait_for_end(signals).await?;
         let pane_leak = relay.finish().await;
+        ensure!(
+            !self.config.parking_input_closed()?,
+            "source copy-back owned by suspension"
+        );
         self.copy_back(ended, &secrets, pane_leak).await
     }
     pub(super) async fn preserve(

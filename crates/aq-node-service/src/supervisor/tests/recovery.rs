@@ -763,3 +763,66 @@ fn an_exhausted_hold_names_its_attempt_and_bounds_its_cause() {
     );
     assert!(!why.chars().any(char::is_control) && why.len() <= prefix.len() + 240);
 }
+
+#[tokio::test(start_paused = true)]
+async fn suspension_holds_the_slot_until_parking_recovery_acknowledges() {
+    let rig = rig(1);
+    let backend = Arc::new(FakeBackend::default());
+    let reason = "suspension_held: authoritative parking receipt absent";
+    script(
+        &backend,
+        1,
+        vec![
+            Step::Outcome(AttemptOutcome::Held(reason.into())),
+            Step::Hang,
+        ],
+    );
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Ok(RecoverOutcome::Held(reason.into()))].into());
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(reason));
+    assert_eq!(*backend.calls.lock().unwrap(), ["run:1", "recover:1"]);
+    assert_eq!(count(rig.layout.archive_dir(1)), 0);
+    assert!(backend.releases.lock().unwrap().is_empty());
+
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Ok(RecoverOutcome::Parked)].into());
+    write_private(
+        &rig.layout.recovery_recorded(1),
+        b"parking receipt recorded",
+    )
+    .unwrap();
+    sleep(CONTROL_INTERVAL + Duration::from_secs(1)).await;
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        ["run:1", "recover:1", "recover:1", "run:1"]
+    );
+    assert_eq!(count(rig.layout.archive_dir(1)), 1);
+    assert!(backend.releases.lock().unwrap().is_empty());
+    assert!(rig.layout.held_reason(1).is_none());
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn suspension_archives_a_parked_attempt_without_claimed_sandbox_cleanup() {
+    let rig = rig(1);
+    let backend = Arc::new(FakeBackend::default());
+    script(
+        &backend,
+        1,
+        vec![Step::Outcome(AttemptOutcome::AttemptParked), Step::Hang],
+    );
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(*backend.calls.lock().unwrap(), ["run:1", "run:1"]);
+    assert_eq!(count(rig.layout.archive_dir(1)), 1);
+    assert!(backend.releases.lock().unwrap().is_empty());
+    stop(handle, tx).await;
+}

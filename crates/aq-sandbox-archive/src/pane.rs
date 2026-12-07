@@ -174,12 +174,52 @@ impl Relay {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
+        Self::start_inner(stream, pane, secrets, None::<fn() -> Result<()>>)
+    }
+
+    /// Hold the returned admission guard until the terminal write completes.
+    pub fn start_with_admission<S, G>(
+        stream: S,
+        pane: Pane,
+        secrets: Vec<Zeroizing<Vec<u8>>>,
+        admit: impl Fn() -> Result<G> + Send + Sync + 'static,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+        G: Send + 'static,
+    {
+        Self::start_inner(stream, pane, secrets, Some(admit))
+    }
+
+    fn start_inner<S, G>(
+        stream: S,
+        pane: Pane,
+        secrets: Vec<Zeroizing<Vec<u8>>>,
+        admit: Option<impl Fn() -> Result<G> + Send + Sync + 'static>,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+        G: Send + 'static,
+    {
         let raw = pane.tty.then(Raw::enter).flatten();
         let (from, mut to) = tokio::io::split(stream);
         let mut typed = pane_input(pane.input);
+        let admit = admit.map(Arc::new);
         let input = tokio::spawn(async move {
             while let Some(bytes) = typed.recv().await {
-                if to.write_all(&bytes).await.is_err() {
+                let written = if let Some(admit) = &admit {
+                    let admit = admit.clone();
+                    let Ok(Ok(_admitted)) = tokio::task::spawn_blocking(move || admit()).await
+                    else {
+                        break;
+                    };
+                    tokio::time::timeout(Duration::from_secs(2), to.write_all(&bytes))
+                        .await
+                        .is_ok_and(|result| result.is_ok())
+                } else {
+                    to.write_all(&bytes).await.is_ok()
+                };
+                if !written {
                     break;
                 }
             }
@@ -321,5 +361,35 @@ mod tests {
         assert_eq!(shown.len(), text.len());
         assert!(shown.starts_with("a ********************** b aqa_***"));
         assert!(!shown.contains("QQQ"));
+    }
+
+    #[tokio::test]
+    async fn relay_rejects_terminal_bytes_after_input_closes() {
+        let (ours, mut sandbox) = tokio::io::duplex(1024);
+        let (input, mut keys) = std::io::pipe().unwrap();
+        let pane = Pane {
+            input: Box::new(input),
+            output: Box::new(std::io::sink()),
+            tty: false,
+        };
+        let closed = Arc::new(AtomicBool::new(false));
+        let gate = closed.clone();
+        let mut relay = Relay::start_with_admission(ours, pane, vec![], move || {
+            ensure!(!gate.load(Ordering::SeqCst), "test fence closed");
+            Ok(())
+        });
+        keys.write_all(b"before\r").unwrap();
+        let mut typed = [0u8; 7];
+        sandbox.read_exact(&mut typed).await.unwrap();
+        assert_eq!(&typed, b"before\r");
+        closed.store(true, Ordering::SeqCst);
+        keys.write_all(b"after\r").unwrap();
+        drop(keys);
+        (&mut relay.input).await.unwrap();
+        sandbox.shutdown().await.unwrap();
+        relay.finish().await;
+        let mut remaining = vec![];
+        sandbox.read_to_end(&mut remaining).await.unwrap();
+        assert!(remaining.is_empty());
     }
 }

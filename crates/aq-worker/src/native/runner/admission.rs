@@ -211,6 +211,11 @@ impl Admission {
         // Never select/cancel this future on shutdown: the executor owns physical stop
         // and durable evidence. Its guardian enforces the original execution caps.
         executor.execute(pipeline.clone(), grant, shutdown).await?;
+        if super::parking::parking_recorded(&config.state_dir, &original.offered.lifecycle_binding)
+            .map_err(|error| super::ParkingHeld::new(id, error))?
+        {
+            return Ok(RunDisposition::AttemptParked);
+        }
         check_completed(&config, &pipeline, id).await?;
         if let Some(h) = &heartbeat {
             h.check()?;

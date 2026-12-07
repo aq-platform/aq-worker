@@ -15,6 +15,8 @@ pub use codex::{CodexExecutor, CodexSettings, ExecutorConfig};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use codex::{DriveOptions, PreStop, RunningHost};
 mod heartbeat;
+mod parking;
+pub use parking::{ParkingHeld, recover_parking};
 mod prepare;
 #[cfg(test)]
 pub(crate) use prepare::Preparation as TestPreparation;
@@ -87,6 +89,7 @@ pub enum RunDisposition {
     ShutdownBeforeAdmission,
     NoOffer,
     AttemptStopped,
+    AttemptParked,
     PollingPaused,
 }
 pub use aq_node_service::polling::{IDLE_POLL_INTERVAL, PollLoop, poll_until_offer};

@@ -10,7 +10,7 @@ use reqwest::{
     Url,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::Zeroizing;
 
@@ -116,6 +116,9 @@ pub(crate) struct Taken {
 /// while a caller is still writing its request is picked up by that request.
 pub(crate) trait Credentials: Send + Sync {
     fn take(&self) -> Option<Taken>;
+    fn suspension(&self) -> Option<Suspension<'_>> {
+        None
+    }
     /// The version held now; a change after [`Credentials::take`] means a
     /// rotation raced the send.
     fn version(&self) -> Option<u64> {
@@ -127,6 +130,14 @@ pub(crate) trait Credentials: Send + Sync {
     fn checkpoint(&self, _record: Option<String>) -> Option<crate::CheckpointFuture> {
         None
     }
+}
+
+pub(crate) struct Suspension<'a> {
+    pub endpoint: Arc<dyn crate::SuspensionEndpoint>,
+    pub exchanges: &'a tokio::sync::RwLock<()>,
+    pub closed: &'a tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "environment-try")]
+    pub checkpointing: &'a tokio::sync::Mutex<()>,
 }
 
 /// Fixed headers (the B6b loopback's Access service token).
@@ -294,6 +305,57 @@ impl Forwarder<'_> {
         seen: &mut Seen,
     ) -> Result<Forwarded, Failure> {
         let request = self.read_request(socket, seen).await?;
+        let suspension = self.credentials.suspension();
+        if self.rules.agent_paths && request.url.path() == crate::CHECKPOINT_PATH {
+            let port =
+                suspension.ok_or(Failure::Refused("this launch has no checkpoint endpoint"))?;
+            check(request.url.query().is_none(), Failure::Framing)?;
+            // Drain exchanges already admitted before accepting a checkpoint.
+            let _quiet = port.exchanges.write().await;
+            check(
+                !*port.closed.borrow(),
+                Failure::Refused("agent channel closed"),
+            )?;
+            // A timed-out workspace snapshot can still own its blocking job.
+            #[cfg(feature = "environment-try")]
+            let _snapshot = port
+                .checkpointing
+                .try_lock()
+                .map_err(|_| Failure::Refused("a workspace snapshot is still running"))?;
+            return crate::suspension::exchange(port.endpoint, request.method, request.body).await;
+        }
+        let _admitted = if let Some(port) = &suspension {
+            let live = port.exchanges.read().await;
+            check(
+                !*port.closed.borrow(),
+                Failure::Refused("agent channel closed"),
+            )?;
+            let endpoint = port.endpoint.clone();
+            tokio::task::spawn_blocking(move || endpoint.admit(uuid::Uuid::new_v4()))
+                .await
+                .map_err(|_| Failure::Upstream)?
+                .map_err(|_| Failure::Refused("agent input closed or unavailable"))?;
+            Some(live)
+        } else {
+            None
+        };
+        self.dispatch(request).await
+    }
+
+    async fn dispatch(&self, request: Request) -> Result<Forwarded, Failure> {
+        // Both local snapshot effects run after ordinary input admission.
+        #[cfg(feature = "environment-try")]
+        let request = if self.rules.agent_paths
+            && request.method == reqwest::Method::POST
+            && request.url.path() == crate::TRY_PATH
+        {
+            Request {
+                body: crate::checkpoint::attest(&request.body, self.credentials).await?,
+                ..request
+            }
+        } else {
+            request
+        };
         // The channel answers a recorded commit itself: aq-server never sees it.
         #[cfg(feature = "environment-try")]
         if self.rules.agent_paths
@@ -333,14 +395,6 @@ impl Forwarder<'_> {
             .await
             .map_err(|_| Failure::Framing)?;
         let url = self.upstream.request_url(target, self.rules.agent_paths)?;
-        #[cfg(feature = "environment-try")]
-        let body = match self.rules.agent_paths
-            && method == reqwest::Method::POST
-            && url.path() == crate::TRY_PATH
-        {
-            true => crate::checkpoint::attest(&body, self.credentials).await?,
-            false => body,
-        };
         Ok(Request {
             method,
             url,

@@ -1,5 +1,6 @@
 #[cfg(feature = "test-support")]
 mod fixture_responses_cli;
+mod harness_checkpoint;
 mod host_terminal;
 mod manual;
 mod manual_stream;
@@ -110,6 +111,11 @@ enum Cmd {
     SandboxHarness {
         #[arg(long)]
         driver_config: PathBuf,
+    },
+    /// Supply a harness-authored JSON checkpoint on stdin for a pending owner wait.
+    HarnessCheckpoint {
+        #[arg(long)]
+        wait_id: uuid::Uuid,
     },
     /// Validate native configuration and installed executor without admission.
     CheckNative {
@@ -490,6 +496,7 @@ async fn run(cli: Cli, sandbox_agent: Option<aq_session_host::users::AgentIdenti
         Cmd::SandboxRun(args) => native_commands::sandbox(args, sandbox_agent),
         Cmd::Ms1Definitions => native_commands::definitions(),
         Cmd::SandboxHarness { driver_config } => native_commands::harness(driver_config).await,
+        Cmd::HarnessCheckpoint { wait_id } => harness_checkpoint::run(wait_id).await,
         Cmd::CheckNative { native_config } => native_commands::check(path, native_config),
         Cmd::ReleaseNativeSandbox {
             native_config,
