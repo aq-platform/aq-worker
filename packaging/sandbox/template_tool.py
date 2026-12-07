@@ -53,13 +53,17 @@ def dockerfile(recipe, base, config, stage=None):
     lines = ['FROM ' + base + (' AS ' + stage if stage else ''), 'ENV NODE_DISABLE_COMPILE_CACHE=1', 'USER root']
     if base == config.get('universal_image'):
         lines += ['RUN apt-get update && apt-get install -y --no-install-recommends '
-                  'ca-certificates tmux bubblewrap bash perl libcurl4 libexpat1 libssl3 zlib1g '
+                  'ca-certificates bubblewrap bash perl libcurl4 libexpat1 libssl3 zlib1g libtinfo6 '
                   'libstdc++6 libgcc-s1 libatomic1 ncurses-term passwd && rm -rf /var/lib/apt/lists/*',
                   'RUN (getent group runner || groupadd --gid 10001 runner) && '
                   '(getent passwd runner || useradd --uid 10001 --gid runner --create-home --shell /bin/bash runner) && '
                   '(getent group agent || groupadd --gid 10002 agent) && '
                   '(getent passwd agent || useradd --uid 10002 --gid agent --create-home --shell /bin/bash agent)',
                   'COPY --from=' + config['os_image'] + ' /opt/git /opt/git',
+                  # The sandbox OS's patched tmux, not the distribution's: one VS16 width
+                  # model for every pane (docs/operations/terminal-stream.md).
+                  'COPY --from=' + config['os_image'] + ' /usr/local/bin/tmux /usr/local/bin/tmux',
+                  'RUN ["/usr/local/bin/tmux", "-V"]',
                   'ENV PATH="/opt/aq/bin:/opt/git/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM=xterm-256color']
     lines += ['RUN ' + json.dumps(step) for step in recipe['install_steps']]
     for number, item in enumerate(recipe.get('prefetch', [])):

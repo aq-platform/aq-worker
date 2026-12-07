@@ -4,7 +4,7 @@ This is the supported packaging entrypoint for the current worker's native
 interactive runner. It builds worker, session host and the result-capable agent
 client from one committed aq-worker tree and the locked Cargo dependency closure.
 It installs aq-git 0.1.0 at `f3660a89`, Git 2.56.0, the actual Codex 0.166.0 musl
-ELF and its tool-execution companions, tmux 3.4, Git HTTPS helpers, CA certificates, ncurses terminfo, bash,
+ELF and its tool-execution companions, tmux 3.4 with the pinned VS16 padding patch, Git HTTPS helpers, CA certificates, ncurses terminfo, bash,
 bubblewrap, Python, procps, ripgrep and tini. Only `linux/amd64` is supported.
 
 The exact public input hashes and base image digests are in [pins.json](pins.json).
@@ -22,6 +22,14 @@ the names pinned in `pins.json`, including the nested Codex paths):
   aq-server's Git candidate. Its archive hash must match pins.json.
 - `git-2.56.0.tar.xz` and `tmux-3.4.tar.gz`: upstream source releases; URLs and
   SHA256 hashes are in pins.json.
+
+tmux is built with one committed source patch,
+[`packaging/tmux/tmux-3.4-vs16-padding.patch`](../tmux/tmux-3.4-vs16-padding.patch)
+(the one-line `screen_write_combine` fix of tmux 3.5a). Its path and SHA256 are under
+`patches` in pins.json. The packager reads it from the selected revision, not from the
+inputs directory, and refuses a different digest. `tmux -V` still reports `tmux 3.4`,
+which the session host requires. The reason is the VS16 width model in
+[docs/operations/terminal-stream.md](../../docs/operations/terminal-stream.md#emoji-with-vs16-ufe0f).
 - `codex`: the extracted x86_64 Linux musl executable from Codex 0.166.0, not an
   npm wrapper or a system shim. Its ELF hash and size must match pins.json.
 - `codex-code-mode-host`, `codex-path/rg`, and `codex-resources/bwrap`: from the
@@ -87,7 +95,9 @@ Git helpers), exact versions, native worker CLI subcommands and result submit/st
 surfaces. The session host has no version CLI: its version comes from its committed
 Cargo manifest, while the smoke checks its actual loader/entrypoint refusal. A
 fresh credential-free Codex home is used. The smoke also starts and stops a private
-tmux server, catching the missing `libevent_core-2.1.so.7` regression.
+tmux server, catching the missing `libevent_core-2.1.so.7` regression, and requires
+the patched VS16 width: `⚠️X` (U+26A0 U+FE0F X) leaves the cursor in column 3 and
+`capture-pane` shows no blank between `⚠️` and `X`.
 Before recording or accepting an installation, it refuses any missing, modified,
 non-executable or wrong-architecture Codex companion and checks their loader and
 CLI entrypoints. `codex --version` and `--help` alone cannot detect a missing

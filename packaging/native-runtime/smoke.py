@@ -9,6 +9,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import time
 
 IMAGE = Path('/opt/aq-runtime')
 METADATA = Path('/usr/share/agent-q')
@@ -69,6 +70,28 @@ def check_dependencies(path, env):
     if elf_interpreter(path):
         output = command(['/usr/bin/ldd', str(path)], env)
         require('not found' not in output, f'{path}: missing shared library')
+
+
+VS16_ROW = '\u26a0\ufe0fX'  # WARNING SIGN, VARIATION SELECTOR-16, X
+
+
+def check_vs16_width(tmux, socket, env):
+    """Require the pinned VS16 padding patch: U+26A0 U+FE0F is two columns with X right after it.
+
+    Unpatched tmux 3.4 also reports cursor_x 3 but keeps a stray blank (`capture-pane`
+    shows a space before X), and tmux 3.3a gives the sequence one column (cursor_x 2).
+    """
+    command([str(tmux), '-u', '-S', socket, '-f', '/dev/null', 'new-session', '-d', '-s', 'vs16',
+             '-x', '20', '-y', '2', "printf '\\342\\232\\240\\357\\270\\217X'; exec /bin/sleep 30"], env)
+    cursor = ''
+    for _ in range(50):
+        cursor = command([str(tmux), '-S', socket, 'display-message', '-p', '-t', 'vs16', '#{cursor_x}'], env)
+        if cursor != '0':
+            break
+        time.sleep(0.1)
+    row = command([str(tmux), '-u', '-S', socket, 'capture-pane', '-p', '-t', 'vs16'], env).split('\n')[0]
+    require(cursor == '3' and row == VS16_ROW,
+            f'{tmux}: VS16 width model not patched (cursor_x {cursor}, row {row!r})')
 
 
 def check_codex_layout(pins):
@@ -143,6 +166,7 @@ def smoke():
         try:
             command([str(IMAGE / 'tmux'), '-S', socket, '-f', '/dev/null',
                      'new-session', '-d', '-s', 'smoke', '/bin/sleep', '30'], env)
+            check_vs16_width(IMAGE / 'tmux', socket, env)
         finally:
             subprocess.run([str(IMAGE / 'tmux'), '-S', socket, 'kill-server'], env=env,
                            capture_output=True, timeout=5)
