@@ -185,10 +185,12 @@ impl DockerLocalConfig {
             self.check_channel_root(root)?;
         }
         if let Some((host, target)) = &self.transcript {
-            use aq_handoff_note::harness::DriverHarness::{Claude, Codex};
+            use aq_handoff_note::harness::DriverHarness::{Claude, Codex, OpenCode};
             let clear = |path: &str| !under(path, target) && !under(target, path);
             if self.check_channel_root(host).is_err()
-                || ![Claude, Codex].iter().any(|h| h.transcript_dir() == target)
+                || ![Claude, Codex, OpenCode]
+                    .iter()
+                    .any(|h| h.transcript_dir() == target)
                 || !self.mount_aliases.values().all(|a| clear(&a.target))
                 || !clear(&self.material_path)
             {

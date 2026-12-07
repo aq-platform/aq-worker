@@ -21,7 +21,8 @@ pub struct LaunchInputs<'a> {
 /// The non-secret runner inputs under `/aq/in`.
 pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry>> {
     let mut args = config.arguments.to_vec();
-    if config.postgres && !config.harness.is_claude() {
+    // Codex's shell gets the service environment as arguments; the others export it.
+    if config.postgres && config.harness == DriverHarness::Codex {
         aq_codex_mapper::apply_tool_environment(
             &mut args,
             &mut BTreeMap::new(),
