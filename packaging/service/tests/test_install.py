@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import uuid
 
 import pytest
 
@@ -42,6 +44,212 @@ from install_service_scenarios import (
     test_network_tools_install_is_private_pinned_and_restarts_only_aq_daemon,
     test_host_companion_extracts_only_regular_allowlisted_files,
 )
+
+
+@pytest.fixture
+def held_slot_receiver(tmp_path, monkeypatch):
+    builder_spec = importlib.util.spec_from_file_location(
+        "install_builder", SCRIPT.with_name("prepare-worker-install.py"),
+    )
+    builder = importlib.util.module_from_spec(builder_spec)
+    builder_spec.loader.exec_module(builder)
+    helper = login_helper()
+    config = tmp_path / "config/agent-q/service/laptop"
+    package = tmp_path / "package"
+    package.mkdir()
+    config.mkdir(parents=True)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    # The installed config, rather than the receiver process's defaults, selects
+    # the profile the service-owner command will inspect.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "other-config"))
+    target = config / "login-sync.py"
+    helper.install_receiver(builder.render_bootstrap("a" * 64), target)
+    receiver = helper.installed_receiver(target)
+    monkeypatch.setattr(receiver, "ensure_host_terminal", lambda _config: None)
+
+    origin = "https://laptop.example"
+    (config / "hosted-install.json").write_text(json.dumps({"origin": origin}))
+    state = tmp_path / "state"
+    (config / "service.toml").write_text(f'profile = "laptop"\nnodes = 2\nstate_root = "{state}"\n')
+    node, boot, attempt, task, operation = (str(uuid.uuid4()) for _ in range(5))
+    for number, node_id in ((1, str(uuid.uuid4())), (2, node)):
+        enrollment = config / f"slots/{number}/worker.toml"
+        enrollment.parent.mkdir(parents=True)
+        enrollment.write_text(f'server_url = "{origin}"\nnode_id = "{node_id}"\ncredential = "node-{number}"\n')
+        enrollment.chmod(0o600)
+
+    journal = {
+        "boot_id": boot, "journal_revision": 17, "attempt_id": attempt, "generation": 3,
+        "task_id": task, "physical_stop_recorded": True, "stopped_receipt_digest": "b" * 64,
+        "result_scope_recorded": True, "result_receipt_recorded": False,
+    }
+    diagnosis = {
+        "schema_version": 1, "node_id": node, "slot": 4, "observed_at_ms": 531,
+        "expected_attempt_id": attempt, "expected_generation": 3, "hold_code": "sandbox_absent",
+        "hold_attempt_id": attempt, "journal_attempt": journal,
+        "missing_evidence": None, "recovery_owner": "enrolled_worker_owner",
+    }
+    job = {
+        "operation_id": operation, "kind": "held_slot_diagnosis_v1", "node_id": node,
+        "boot_id": boot, "slot": 4, "expected_attempt_id": attempt, "expected_generation": 3,
+    }
+    worker = home / ".local/share/agent-q/runtime/aq-worker"
+    worker.parent.mkdir(parents=True)
+    worker.write_text(f"#!{sys.executable}\n" + """
+import json, os, pathlib, sys
+root = pathlib.Path(__file__).parent
+with (root / "calls").open("a") as calls:
+    calls.write(json.dumps([os.environ["XDG_CONFIG_HOME"], sys.argv[1:]]) + "\\n")
+assert sys.stdin.read() == ""
+if (root / "unsupported").exists():
+    print("error: unrecognized subcommand 'diagnose-hold'", file=sys.stderr)
+    sys.exit(2)
+print((root / "answer.json").read_text())
+""".lstrip())
+    worker.chmod(0o700)
+    for slot in (4, 5):
+        slot_state = state / f"nodes/2/slots/{slot}"
+        for name in ("held", "current/journal/journal.json", "current/git/fixture", "current/claim"):
+            item = slot_state / name
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.write_text(f"{slot} {name}")
+    def state_snapshot():
+        return {p.relative_to(state): (p.read_bytes(), p.stat().st_mode)
+                for p in state.rglob("*") if p.is_file()}
+    before = state_snapshot()
+
+    server = {"job": job, "reports": [], "polls": [], "lose_ack": False}
+    class Opener:
+        def open(self, request, timeout):
+            endpoint = request.full_url.removeprefix(origin)
+            assert request.get_method() == "POST"
+            headers = {key.lower(): value for key, value in request.header_items()}
+            assert headers["authorization"] in {"Bearer node-1", "Bearer node-2"}
+            body = json.loads(request.data)
+            if endpoint == "/v1/worker/logins":
+                assert body == {}
+                reply = {"generation": None, "logins": []}
+            elif endpoint == "/v1/worker/diagnostics" and body == {}:
+                server["polls"].append(headers)
+                reply = server["job"] if headers["authorization"] == "Bearer node-2" else {}
+            else:
+                assert endpoint == "/v1/worker/diagnostics" and headers["authorization"] == "Bearer node-2"
+                assert set(body) == {"operation_id", "report"}
+                server["reports"].append(body)
+                if server["lose_ack"]:
+                    server["lose_ack"] = False
+                    raise OSError("simulated lost acknowledgement")
+                reply = {}
+            return io.BytesIO(json.dumps(reply).encode())
+
+    def opener(*handlers):
+        assert len(handlers) == 1 and isinstance(handlers[0], receiver.NoRedirect)
+        return Opener()
+    monkeypatch.setattr(receiver.urllib.request, "build_opener", opener)
+
+    def poll(answer):
+        (worker.parent / "answer.json").write_text(json.dumps(answer))
+        receiver.sync_logins(package, config)
+        assert state_snapshot() == before
+        return server["reports"][-1]
+
+    def calls():
+        path = worker.parent / "calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    return receiver, server, job, diagnosis, worker, poll, calls
+
+
+def test_packaged_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path):
+    _, server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    answer = {**diagnosis, "local_path": str(worker)}
+    answer["journal_attempt"] = {**diagnosis["journal_attempt"], "checkout": str(worker)}
+    server["lose_ack"] = True
+    with pytest.raises(ValueError, match="Worker controls"):
+        poll(answer)
+    report = poll({"invalid": "a duplicate must reuse the recorded observation"})
+    assert server["reports"] == [report, report]
+    assert report == {
+        "operation_id": job["operation_id"],
+        "report": {"ok": True, "phase": "held_slot_diagnosis",
+                   "details": {"status": "observed", "diagnosis": diagnosis}},
+    }
+    assert calls() == [[str(tmp_path / "config"), [
+        "service", "diagnose-hold", "--profile", "laptop", "--node", "2",
+        "--node-id", job["node_id"], "--slot", "4", "--expected-attempt-id",
+        job["expected_attempt_id"], "--expected-generation", "3",
+    ]]]
+    assert len(server["polls"]) == 4
+    assert all(headers["x-aq-receiver-version"] == "2" and
+               headers["x-aq-receiver-features"] == "held_slot_diagnosis_v1"
+               for headers in server["polls"])
+    server["job"] = {**job, "slot": 5}
+    assert poll(answer)["report"]["details"] == {"status": "invalid_scope"}
+    server["job"] = job
+    enrollment = tmp_path / "config/agent-q/service/laptop/slots/2/worker.toml"
+    enrollment.write_text(enrollment.read_text().replace(job["node_id"], str(uuid.uuid4())))
+    assert poll(answer)["report"]["details"] == {"status": "stale_node"}
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize(("case", "status", "invocations"), [
+    ("node", "stale_node", 0),
+    ("boot", "stale_boot", 1),
+    ("attempt", "stale_attempt", 1),
+    ("generation", "wrong_generation", 1),
+    ("journal_missing", "unavailable", 1),
+    ("older_worker", "unsupported", 1),
+    ("extra_command", "invalid_scope", 0),
+    ("bad_slot", "invalid_scope", 0),
+    ("bad_output", "unavailable", 1),
+])
+def test_packaged_held_slot_diagnosis_reports_only_scoped_evidence(
+    held_slot_receiver, case, status, invocations,
+):
+    _, server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    if case == "node":
+        job["node_id"] = str(uuid.uuid4())
+    elif case == "boot":
+        job["boot_id"] = str(uuid.uuid4())
+    elif case == "attempt":
+        job["expected_attempt_id"] = diagnosis["expected_attempt_id"] = str(uuid.uuid4())
+        diagnosis["missing_evidence"] = "expected_attempt_mismatch"
+    elif case == "generation":
+        job["expected_generation"] = diagnosis["expected_generation"] = 4
+        diagnosis["missing_evidence"] = "expected_generation_mismatch"
+    elif case == "journal_missing":
+        diagnosis.update(journal_attempt=None, missing_evidence="journal_missing", recovery_owner="aq_owner")
+    elif case == "older_worker":
+        (worker.parent / "unsupported").touch()
+    elif case == "extra_command":
+        job["command"] = "fixture-command"
+    elif case == "bad_slot":
+        job["slot"] = True
+    elif case == "bad_output":
+        diagnosis["journal_attempt"]["stopped_receipt_digest"] = str(worker)
+    expected = {"status": status}
+    if case == "journal_missing":
+        expected["diagnosis"] = diagnosis
+    assert poll(diagnosis) == {
+        "operation_id": job["operation_id"],
+        "report": {"ok": False, "phase": "held_slot_diagnosis", "details": expected},
+    }
+    assert len(calls()) == invocations
+    assert len(server["reports"]) == 1
+
+
+def test_packaged_receiver_preserves_v1_diagnostic_poll(held_slot_receiver, monkeypatch):
+    receiver, server, job, diagnosis, _, poll, calls = held_slot_receiver
+    # A v1 server still receives the original empty poll and original acknowledgement.
+    server["job"] = {"kind": "sandbox_startup_v1", "operation_id": job["operation_id"]}
+    monkeypatch.setattr(receiver, "sandbox_diagnostics", lambda _config: {"ok": True, "phase": "complete"})
+    monkeypatch.setattr(receiver, "worker_service_report", lambda _config: {"umask": None})
+    assert poll(diagnosis) == {
+        "operation_id": job["operation_id"],
+        "report": {"ok": True, "phase": "complete", "details": {"worker": {"umask": None}}},
+    }
+    assert calls() == []
 
 
 def with_socket(host):
