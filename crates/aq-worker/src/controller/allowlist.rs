@@ -7,6 +7,7 @@
 //! entries: [{name, version, image_digest: "sha256:<hex>", harness_versions,
 //! ...}]}`; extra provenance fields are ignored. Environment refs resolve as
 //! `name@version` exactly, or as a bare `name` that must be unique.
+use crate::native::adapter::opencode::OPENCODE_CLI_VERSION;
 use anyhow::{Context, Result, bail, ensure};
 use aq_admission_sandbox::sandbox::{HarnessVersion, Money, TemplateAdvertisement};
 use aq_session_protocol::Digest;
@@ -25,6 +26,9 @@ pub struct TemplateAllowlistConfig {
     /// C3b allowlist file; relative paths resolve from the config file's directory.
     pub path: PathBuf,
     pub advertise: Vec<AdvertisedEnvironment>,
+    /// The node runs OpenCode: only then is an allowlisted (pinned) `opencode` advertised.
+    #[serde(default)]
+    pub opencode: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -79,6 +83,7 @@ fn resolve<'a>(entries: &'a [AllowlistEntry], reference: &str) -> Result<&'a All
 pub fn advertisements(
     allowlist: &[u8],
     advertise: &[AdvertisedEnvironment],
+    opencode: bool,
 ) -> Result<Vec<TemplateAdvertisement>> {
     let file: AllowlistFile =
         serde_json::from_slice(allowlist).context("invalid template allowlist")?;
@@ -90,29 +95,28 @@ pub fn advertisements(
         .iter()
         .map(|selection| {
             let entry = resolve(&file.entries, &selection.environment)?;
+            let mut harnesses = entry.harness_versions.clone();
+            harnesses.retain(|harness, _| opencode || harness != "opencode");
             ensure!(
-                !entry.harness_versions.is_empty(),
+                !harnesses.is_empty(),
                 "allowlisted environment {:?} lists no harness versions",
                 selection.environment
             );
-            for version in entry.harness_versions.values() {
+            for (harness, version) in &harnesses {
                 ensure!(
-                    !version.is_empty()
+                    (harness != "opencode" || version == OPENCODE_CLI_VERSION)
+                        && !version.is_empty()
                         && version != "latest"
                         && !version.contains(['*', '^', '~', '>', '<', '='])
                         && !version.chars().any(char::is_whitespace),
-                    "allowlisted harness version {version:?} is not exact"
+                    "allowlisted {harness} version {version:?} is not exact or not pinned"
                 );
             }
             Ok(TemplateAdvertisement {
                 digest: environment_digest(&entry.image_digest)?,
-                harnesses: entry
-                    .harness_versions
-                    .iter()
-                    .map(|(harness, version)| HarnessVersion {
-                        harness: harness.clone(),
-                        version: version.clone(),
-                    })
+                harnesses: harnesses
+                    .into_iter()
+                    .map(|(harness, version)| HarnessVersion { harness, version })
                     .collect(),
                 estimated_cold_start_ms: selection.estimated_cold_start_ms,
                 estimated_cold_start_cost: selection.estimated_cold_start_cost.clone(),
@@ -143,7 +147,7 @@ pub(super) fn load(
         bytes.len() as u64 <= MAX_ALLOWLIST_BYTES,
         "template allowlist too large"
     );
-    advertisements(&bytes, &config.advertise)
+    advertisements(&bytes, &config.advertise, config.opencode)
 }
 
 #[cfg(test)]
@@ -188,8 +192,8 @@ mod tests {
 
     #[test]
     fn advertises_bare_hex_digest_and_exact_harness_versions() {
-        let ads =
-            advertisements(&allowlist(), &[select("codex-tools"), select("multi@1")]).unwrap();
+        let selected = [select("codex-tools"), select("multi@1")];
+        let ads = advertisements(&allowlist(), &selected, false).unwrap();
         assert_eq!(ads[0].digest.as_str(), CODEX_DIGEST);
         assert!(!ads[0].digest.as_str().starts_with("sha256:"));
         let versions = |a: &TemplateAdvertisement| {
@@ -212,11 +216,11 @@ mod tests {
 
     #[test]
     fn exact_name_at_version_and_unique_bare_name_only() {
-        let ads = advertisements(&allowlist(), &[select("multi@2")]).unwrap();
+        let ads = advertisements(&allowlist(), &[select("multi@2")], false).unwrap();
         assert_eq!(ads[0].harnesses[0].version, "0.167.0");
         for bad in ["multi", "missing", "codex-tools@2", "multi@"] {
             assert!(
-                advertisements(&allowlist(), &[select(bad)]).is_err(),
+                advertisements(&allowlist(), &[select(bad)], false).is_err(),
                 "{bad}"
             );
         }
@@ -234,22 +238,22 @@ mod tests {
                 {"name": "t", "version": "1", "image_digest": digest,
                  "harness_versions": {"codex": "0.166.0"}}]});
             assert!(
-                advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")]).is_err(),
+                advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")], false).is_err(),
                 "{digest}"
             );
         }
         let doc = serde_json::json!({"schema_version": 2, "entries": []});
-        assert!(advertisements(&serde_json::to_vec(&doc).unwrap(), &[]).is_err());
+        assert!(advertisements(&serde_json::to_vec(&doc).unwrap(), &[], false).is_err());
         let doc = serde_json::json!({"schema_version": 1, "entries": [
             {"name": "t", "version": "1", "image_digest": format!("sha256:{CODEX_DIGEST}"),
              "harness_versions": {}}]});
-        assert!(advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")]).is_err());
+        assert!(advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")], false).is_err());
         for version in ["latest", "^0.166", ">=1", "0.166 .0", ""] {
             let doc = serde_json::json!({"schema_version": 1, "entries": [
                 {"name": "t", "version": "1", "image_digest": format!("sha256:{CODEX_DIGEST}"),
                  "harness_versions": {"codex": version}}]});
             assert!(
-                advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")]).is_err(),
+                advertisements(&serde_json::to_vec(&doc).unwrap(), &[select("t")], false).is_err(),
                 "{version}"
             );
         }

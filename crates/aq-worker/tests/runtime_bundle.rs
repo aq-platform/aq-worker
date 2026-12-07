@@ -258,3 +258,87 @@ fn runtime_bundle_lists_pinned_harness_versions() {
     assert_eq!(manifest["proxies"]["gemini"], "in-process:aq-worker");
     assert_eq!(manifest["proxies"]["aq_loopback"], "in-process:aq-worker");
 }
+
+mod opencode_advertisement {
+    use aq_worker::controller::allowlist::{
+        AdvertisedEnvironment, TemplateAllowlistConfig, advertisements,
+    };
+    use aq_worker::native::adapter::opencode::OPENCODE_CLI_VERSION;
+    use serde_json::json;
+
+    fn select(environment: &str) -> AdvertisedEnvironment {
+        serde_json::from_value(json!({"environment": environment,
+            "estimated_cold_start_ms": 1500,
+            "estimated_cold_start_cost": {"currency": "USD", "micros": 20}}))
+        .unwrap()
+    }
+
+    fn allowlist(opencode_version: &str) -> Vec<u8> {
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        serde_json::to_vec(&json!({"schema_version": 1, "entries": [
+            {"name": "docker-local", "version": "1", "image_digest": digest("1"),
+             "harness_versions": {"codex": "0.166.0", "claude": "2.1.318",
+                                  "opencode": opencode_version}},
+            {"name": "opencode-only", "version": "1", "image_digest": digest("2"),
+             "harness_versions": {"opencode": opencode_version}},
+            {"name": "codex-claude", "version": "1", "image_digest": digest("3"),
+             "harness_versions": {"codex": "0.166.0", "claude": "2.1.318"}}]}))
+        .unwrap()
+    }
+
+    fn advertised(allowlist: &[u8], environment: &str, opencode: bool) -> Vec<(String, String)> {
+        advertisements(allowlist, &[select(environment)], opencode).unwrap()[0]
+            .harnesses
+            .iter()
+            .map(|h| (h.harness.clone(), h.version.clone()))
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(h, v)| (h.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn opencode_is_advertised_only_when_the_node_configures_it() {
+        assert_eq!(OPENCODE_CLI_VERSION, "1.18.35");
+        let list = allowlist(OPENCODE_CLI_VERSION);
+        let without = pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")]);
+        assert_eq!(advertised(&list, "docker-local", false), without);
+        assert_eq!(
+            advertised(&list, "docker-local", true),
+            pairs(&[
+                ("claude", "2.1.318"),
+                ("codex", "0.166.0"),
+                ("opencode", "1.18.35")
+            ])
+        );
+        // Codex and Claude advertisement is the same with or without OpenCode.
+        for opencode in [false, true] {
+            assert_eq!(advertised(&list, "codex-claude", opencode), without);
+        }
+        // An environment offering only OpenCode is refused on a node without it.
+        assert!(advertisements(&list, &[select("opencode-only")], false).is_err());
+        assert_eq!(
+            advertised(&list, "opencode-only", true),
+            pairs(&[("opencode", "1.18.35")])
+        );
+        // The node opts in with `"opencode": true`; absent means not configured.
+        let config = |doc| serde_json::from_value::<TemplateAllowlistConfig>(doc).unwrap();
+        assert!(!config(json!({"path": "a.json", "advertise": []})).opencode);
+        assert!(config(json!({"path": "a.json", "advertise": [], "opencode": true})).opencode);
+    }
+
+    #[test]
+    fn configured_opencode_must_be_the_pinned_version() {
+        let list = allowlist("1.18.34");
+        let error = advertisements(&list, &[select("docker-local")], true).unwrap_err();
+        assert!(error.to_string().contains("opencode"), "{error:#}");
+        // Unconfigured, the mismatched pin is never advertised and the rest still is.
+        assert_eq!(
+            advertised(&list, "docker-local", false),
+            pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")])
+        );
+    }
+}
