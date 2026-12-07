@@ -31,8 +31,10 @@ const IGNORE_FILE_BOUND: u64 = 1 << 20;
 ///
 /// A top-level `node_modules` symlink is dropped when all of these hold:
 /// - the source checkout (`checkout`, the node's clean checkout of the attempt's base, which
-///   the sandbox never writes) has nothing at that path, and neither its Git HEAD nor its
-///   index tracks it or a descendant: dropping it neither deletes nor replaces a tracked path;
+///   the sandbox never writes) has nothing at that path, or only the same link (its own
+///   untracked copy, which the copy-back then removes, never following it), and neither its
+///   Git HEAD nor its index tracks it or a descendant: dropping it neither deletes nor
+///   replaces a tracked path;
 /// - nothing in the archive sits below it;
 /// - the root `.gitignore` in HEAD, the checkout and the returned tree ignore that name. A
 ///   directory-only rule (`node_modules/`) counts as the project's intent, although Git would
@@ -49,7 +51,7 @@ fn omit_install_links(
         .map(str::to_owned)
         .collect();
     for link in &links {
-        disposable(git, checkout, &entries, link)
+        disposable(git, checkout, &entries, link, Held::SameLink)
             .with_context(|| RefusedPath::new(link))
             .context(CopyBackRefused)?;
     }
@@ -68,8 +70,9 @@ pub(crate) fn prove_install_links(
     omitted: &mut std::collections::BTreeSet<String>,
 ) {
     for link in escaping_install_links(entries) {
-        if !omitted.contains(link) && disposable(Path::new("git"), checkout, entries, link).is_ok()
-        {
+        // An ordinary return keeps the checkout's own omitted paths, so it needs them absent.
+        let git = Path::new("git");
+        if !omitted.contains(link) && disposable(git, checkout, entries, link, Held::None).is_ok() {
             omitted.insert(link.to_owned());
         }
     }
@@ -105,13 +108,33 @@ pub fn salvage_tree(
     Ok(entries)
 }
 
-fn disposable(git: &Path, checkout: &Path, entries: &[TreeEntry], link: &str) -> Result<()> {
-    ensure!(
-        entries.iter().filter(|entry| entry.path() == link).count() == 1,
-        "conflicting entries for {link}"
-    );
+/// What the source checkout may already hold at a dropped install link's path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Nothing: an ordinary return leaves the checkout's own omitted paths as they are.
+    None,
+    /// The returned link itself (same target). A salvage drops the entry from the tree it
+    /// writes back, so the copy-back removes this untracked copy (a link is never followed)
+    /// and the result commit holds no link. Git evidence below still decides tracking.
+    SameLink,
+}
+
+fn disposable(
+    git: &Path,
+    checkout: &Path,
+    entries: &[TreeEntry],
+    link: &str,
+    held: Held,
+) -> Result<()> {
+    let mut named = entries.iter().filter(|entry| entry.path() == link);
+    let (Some(TreeEntry::Symlink { target, .. }), None) = (named.next(), named.next()) else {
+        bail!("conflicting entries for {link}");
+    };
+    let same_link =
+        || std::fs::read_link(checkout.join(link)).is_ok_and(|t| t == Path::new(target));
     match std::fs::symlink_metadata(checkout.join(link)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(m) if held == Held::SameLink && m.file_type().is_symlink() && same_link() => {}
         Ok(_) => bail!("the source checkout holds {link}: it may be tracked"),
         Err(e) => return Err(e).context("read the source checkout"),
     }
@@ -536,6 +559,50 @@ mod tests {
             assert_eq!(refused(dir.path(), stopped(ignore)), "node_modules");
             assert_eq!(std::fs::symlink_metadata(&path).unwrap().is_file(), tracked);
         }
+    }
+
+    /// AQ a3e62332: the node checkout already holds the same untracked `node_modules` link
+    /// the stopped tree returns. Git (HEAD, index) proves it untracked, so a salvage drops the
+    /// link and its copy-back removes the checkout's copy (never following it). A different
+    /// link, a tracked one, or an ordinary return (which keeps the checkout's own omitted
+    /// paths, and would commit them) is still refused before any write.
+    #[test]
+    fn a_salvage_replaces_the_checkouts_own_untracked_install_link() {
+        let rules = b"node_modules/\n";
+        let dir = checkout(rules);
+        let held = dir.path().join("node_modules");
+        std::os::unix::fs::symlink(TARGET, &held).unwrap();
+        let kept = salvage_tree(dir.path(), stopped(rules), None).unwrap();
+        assert_eq!(kept, stopped(rules)[..3]);
+        let changed = sync_tree(dir.path(), &kept).unwrap();
+        assert_eq!(changed, ["node_modules", "src/app.js"]);
+        assert!(std::fs::symlink_metadata(&held).is_err());
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(status.stdout).unwrap(), " M src/app.js\n");
+
+        let dir = checkout(rules);
+        std::os::unix::fs::symlink("/elsewhere", dir.path().join("node_modules")).unwrap();
+        assert_eq!(refused(dir.path(), stopped(rules)), "node_modules");
+        let refused_return = sync_tree(dir.path(), &stopped(rules)).unwrap_err();
+        assert_eq!(refused_path(&refused_return), Some("node_modules"));
+
+        let dir = checkout(rules);
+        std::os::unix::fs::symlink(TARGET, dir.path().join("node_modules")).unwrap();
+        let ordinary = sync_tree(dir.path(), &stopped(rules)).unwrap_err();
+        assert_eq!(refused_path(&ordinary), Some("node_modules"));
+        test_git(dir.path(), &["add", "-f", "--", "node_modules"]);
+        assert_eq!(refused(dir.path(), stopped(rules)), "node_modules");
+        test_git(dir.path(), &["commit", "-q", "-m", "tracked link"]);
+        assert_eq!(refused(dir.path(), stopped(rules)), "node_modules");
+        assert_eq!(
+            std::fs::read(dir.path().join("src/app.js")).unwrap(),
+            b"base\n"
+        );
     }
 
     #[test]

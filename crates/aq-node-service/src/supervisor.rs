@@ -42,6 +42,40 @@ pub enum AttemptOutcome {
 /// Written into a slot's `current` when its attempt ended on a refusal the server answered.
 const SERVER_REFUSED: &str = "server-refused";
 const PREPARE_UNKNOWN: &str = "prepare_disposition_unknown";
+/// Failed recoveries in a row after which a slot stops retrying (AQ a3e62332). Recovery
+/// errors used to be retried with back-off for as long as the service ran, so an error a
+/// retry cannot change (a refused push or report, a partial copy-back) kept the slot in
+/// `recovery_retry` for good with no reason recorded. At the back-off defaults (30 s, doubling
+/// to 300 s) the bound is reached after about 12 minutes.
+pub const RECOVERY_RETRY_BOUND: u32 = 6;
+/// The hold code of a slot whose recovery failed [`RECOVERY_RETRY_BOUND`] times in a row:
+/// `recovery_exhausted: attempt <id>: <bounded cause>`. Like every hold it keeps the slot's
+/// state and the attempt's sandbox (nothing is archived or released) and is rechecked on the
+/// held slot's passes, which free the slot once recovery succeeds.
+pub const RECOVERY_EXHAUSTED: &str = "recovery_exhausted";
+/// The attempt a failed recovery concerns, attached by the backend as error context so the
+/// bounded hold names it as every other hold does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveringAttempt(pub Uuid);
+impl std::fmt::Display for RecoveringAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recovery of attempt {}", self.0)
+    }
+}
+/// The hold reason after `failures` failed recoveries ending in `e`: one printable line.
+fn exhausted_reason(e: &anyhow::Error, failures: u32) -> String {
+    const CAUSE_BOUND: usize = 240;
+    let attempt = (e.downcast_ref::<RecoveringAttempt>()).map(|a| format!("attempt {}: ", a.0));
+    let cause: String = format!("{e:#}")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(CAUSE_BOUND)
+        .collect();
+    format!(
+        "{RECOVERY_EXHAUSTED}: {}{failures} recoveries failed, the last: {cause}",
+        attempt.unwrap_or_default()
+    )
+}
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoverOutcome {
     Clean,

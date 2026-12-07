@@ -679,3 +679,87 @@ async fn restart_holds_unsafe_slots_and_keeps_serving_the_others() {
     assert_eq!(reporting, HashSet::from([3, 4]), "only usable slots report");
     stop(handle, tx).await;
 }
+
+/// AQ a3e62332: recovery errors are retried with back-off only `RECOVERY_RETRY_BOUND` times.
+/// Then the slot is held with a specific, recorded reason instead of `recovery_retry` for good;
+/// its state and the attempt's sandbox are kept (nothing archived, nothing released). A held
+/// recheck that fails again keeps the hold without a new round of retries; one that recovers
+/// frees the slot.
+#[tokio::test(start_paused = true)]
+async fn bounded_recovery_retries_hold_the_slot_with_a_specific_reason() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend::default());
+    let failures = RECOVERY_RETRY_BOUND as usize + 1;
+    let outcomes: VecDeque<_> = (0..failures).map(|_| Err(())).collect();
+    backend.recovery.lock().unwrap().insert(1, outcomes);
+    script(&backend, 1, vec![Step::Hang]);
+    let recoveries = || {
+        let calls = backend.calls.lock().unwrap();
+        calls.iter().filter(|c| *c == "recover:1").count()
+    };
+    // Each read reports a later time: a report is never repeated for the same instant.
+    let reads = std::sync::atomic::AtomicU64::new(0);
+    let code = || {
+        let later = 1000 * reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut history = rig.history.lock().unwrap();
+        let now = aq_machine_load::now_ms() + later;
+        let report = history.snapshot(Uuid::nil(), Uuid::nil(), 1, now);
+        report.map(|r| {
+            r.unavailable
+                .iter()
+                .map(|u| u.code.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    // 0 s, then back-offs of 30, 60, 120, 240 s: still retrying, not held.
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(code(), Some(vec!["recovery_retry".to_owned()]));
+    sleep(Duration::from_secs(450)).await;
+    assert_eq!((recoveries(), rig.layout.held_reason(1)), (5, None));
+    // The sixth failure (after 300 s more) is the bound.
+    sleep(Duration::from_secs(300)).await;
+    assert_eq!(recoveries(), RECOVERY_RETRY_BOUND as usize);
+    let held = rig.layout.held_reason(1).unwrap();
+    assert!(
+        held.starts_with("recovery_exhausted: 6 recoveries failed, the last: server unreachable"),
+        "{held}"
+    );
+    assert_eq!(code(), Some(vec!["local_recovery".to_owned()]));
+    let kept = rig.layout.current(1).join("journal").exists();
+    assert!(kept && backend.releases.lock().unwrap().is_empty());
+    // The held recheck (one minute) fails again: held at once, no new retry round.
+    sleep(Duration::from_secs(65)).await;
+    assert_eq!(recoveries(), failures);
+    assert!(
+        rig.layout
+            .held_reason(1)
+            .unwrap()
+            .starts_with("recovery_exhausted: 7 ")
+    );
+    assert_eq!(code(), Some(vec!["local_recovery".to_owned()]));
+    assert!(!backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+    // The next recheck recovers: the slot is free and takes work.
+    sleep(Duration::from_secs(65)).await;
+    assert_eq!(rig.layout.held_reason(1), None);
+    assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+    stop(handle, tx).await;
+}
+
+/// The bounded hold names its attempt (`<code>: attempt <id>`, which `service status` and
+/// `recover-checkout` read) and keeps its cause to one bounded, printable line.
+#[test]
+fn an_exhausted_hold_names_its_attempt_and_bounds_its_cause() {
+    let attempt = Uuid::from_u128(7);
+    let e =
+        anyhow::anyhow!("push refused\n{}", "x".repeat(1000)).context(RecoveringAttempt(attempt));
+    let why = super::super::exhausted_reason(&e, 6);
+    let prefix = format!("recovery_exhausted: attempt {attempt}: 6 recoveries failed, the last: ");
+    assert!(why.starts_with(&prefix), "{why}");
+    assert!(
+        why.contains(&format!("recovery of attempt {attempt}: push refused x")),
+        "{why}"
+    );
+    assert!(!why.chars().any(char::is_control) && why.len() <= prefix.len() + 240);
+}
