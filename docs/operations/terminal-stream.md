@@ -36,19 +36,41 @@ The pane is the only size authority. A viewer is never sized on its own.
    session host does for agent panes. Otherwise the client's status row would hide one
    pane row and the viewer would show a different area than the pane.
 
-The `ready` frame is unchanged: `{"kind":"ready","connection_id":…,"columns":…,"rows":…}`,
-with the pane's confirmed size. A viewer must size its terminal to the `ready`
-dimensions, not to its container. It should reset its screen when a `ready` arrives,
-because a full redraw at that size follows. Reporting the viewer's exact size in `ready` and a
-watch-start snapshot are separate work (task 34ab4836), which waits for the server
-schema of aq-server task e0a93124.
+Without `"protocol":1` on `attach`, the `ready` frame is unchanged:
+`{"kind":"ready","connection_id":…,"columns":…,"rows":…}`, with the pane's confirmed size.
+A viewer must size its terminal to the `ready` dimensions, not to its container. It
+should reset its screen when a `ready` arrives, because a full redraw at that size follows.
+
+## Protocol 1 (task 34ab4836)
+
+The server contract is aq-server `protocol/terminal-stream/v1/README.md`, protocol
+version 1 (`aq_manual_sessions::terminal_stream::VERSION`), aq-server main
+`0b9076c18149b2fcd3feba6c498452355c5bc957` (task e0a93124). The relay uses it only when the
+`attach` carries `"protocol":1`; otherwise it keeps the behaviour above. Both pane kinds
+behave the same.
+
+- `ready` adds `"version":1`. Its `columns`/`rows` are the exact size of the viewer's PTY,
+  which is the pane's confirmed size (rule 1).
+- Every second the relay compares the pane's size with the viewer's. When they differ (for
+  example after a `resize-window` through the command channel), it attaches a fresh viewer
+  at the new size and sends a new `ready`, followed by tmux's full redraw.
+- At watch start (each `attach`), the `ready` is followed by one `snapshot`, before any
+  binary output: `{"kind":"snapshot","version":1,"connection_id":…,"columns":…,"rows":…,
+  "cursor":{"column":…,"row":…},"alternate_screen":…,"truncated":…,"content":…}`.
+  `columns`/`rows` equal the `ready`; the cursor is zero-based (`#{cursor_x}`,
+  `#{cursor_y}`, kept inside the size); `alternate_screen` is `#{alternate_on}`; `content`
+  is base64 of `capture-pane -p -e`, redacted like live output. Over 65536 decoded bytes,
+  leading rows are dropped and `truncated` is true. State and capture come from one tmux
+  command list. `repaint` and `resize` get no snapshot.
 
 Hand-started sessions can also be resized through the server's command channel
-(`manual.rs`, `resize-window`). That path does not reach an attached viewer. The viewer
-shows the new size at its next `attach`, `repaint` or `resize`.
+(`manual.rs`, `resize-window`). A protocol-1 viewer follows that within a second (see
+above). Any other viewer shows the new size at its next `attach`, `repaint` or `resize`.
 
-Tests: `manual_stream::tests::agent_pane_and_viewer_resize_together_only_for_the_writable_controller`
-and `manual_stream::tests::supervisor_pane_and_viewer_resize_together` run a real tmux.
+Tests: `manual_stream::tests::agent_pane_and_viewer_resize_together_only_for_the_writable_controller`,
+`manual_stream::tests::supervisor_pane_and_viewer_resize_together` and, for protocol 1,
+`manual_stream::tests::{agent,supervisor}_pane_v1_watch_start_snapshot_and_ready_follows_size`
+run a real tmux.
 After each step they check that the one attached client's size equals the pane's size
 and the `ready` dimensions.
 
