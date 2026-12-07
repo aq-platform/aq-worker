@@ -74,8 +74,12 @@ pub(crate) fn prove_install_links(
     for link in escaping_links(entries, INSTALL_TREES) {
         // An ordinary return keeps the checkout's own omitted paths, so it needs them absent.
         let git = Path::new("git");
-        if !omitted.contains(link) && disposable(git, checkout, entries, link, Held::None).is_ok() {
+        // Git only sees the checkout. The returned tree must still agree that this
+        // root link is disposable, even when the generic ignore check accepted it.
+        if disposable(git, checkout, entries, link, Held::None).is_ok() {
             omitted.insert(link.to_owned());
+        } else {
+            omitted.remove(link);
         }
     }
 }
