@@ -60,6 +60,12 @@ impl<'a> Suspension<'a> {
 
         self.collect_checkpoint(ports, retention)?;
         let checkpoint = self.record_checkpoint(aq)?;
+        if let CheckpointClaim::Missing { reason } = &checkpoint.claim {
+            bail!(
+                "cannot park without the harness checkpoint: {}",
+                reason.as_str()
+            );
+        }
         let fence = self.close_input(ports)?;
         let stop = self.stop_writers(ports)?;
         if let StopObservation::Unknown { reason } = &stop {
@@ -246,13 +252,22 @@ impl<'a> Suspension<'a> {
         fence: &InputFence,
         ports: &mut impl SuspensionPorts,
     ) -> Result<()> {
-        if self.state.effects.is_none() {
+        if !matches!(
+            self.state.effects,
+            Some(EffectsObservation::Reconciled { .. })
+        ) {
             let effects = ports.reconcile_effects(fence, pending_operations(Some(checkpoint)))?;
             effects.validate()?;
             self.state.effects = Some(effects);
             self.save("effects_recorded")?;
         }
-        Ok(())
+        require(
+            matches!(
+                self.state.effects,
+                Some(EffectsObservation::Reconciled { .. })
+            ),
+            "suspension held: pending operations require authoritative reconciliation",
+        )
     }
     fn release_compute(
         &mut self,

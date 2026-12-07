@@ -1,4 +1,5 @@
 use super::*;
+use recover_checkout::detach;
 
 struct Recovery<'a> {
     backend: &'a NativeSlotBackend,
@@ -10,9 +11,26 @@ struct Recovery<'a> {
 
 impl NativeSlotBackend {
     pub(super) async fn recover_attempts(&self, ctx: SlotContext) -> Result<RecoverOutcome> {
+        let pending = detach::pending(&ctx.state_dir)?;
+        // A confirmation without a detach intent retains the original hold.
+        if pending.is_none()
+            && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
+        {
+            return Ok(RecoverOutcome::Held(why));
+        }
         let worker = WorkerConfig::load(&ctx.enrollment)?;
         let cfg = self.native_config(&ctx)?;
-        let link = ServerLink::from_enrollment(&EnrollmentFile::load(&ctx.enrollment)?)?;
+        let enrollment = EnrollmentFile::load(&ctx.enrollment)?;
+        ensure!(
+            enrollment.node_id == ctx.node_id
+                && enrollment.node_id == worker.node_id
+                && enrollment.server_url == worker.server_url,
+            "enrollment scope changed during recovery"
+        );
+        let link = ServerLink::from_enrollment(&enrollment)?;
+        if let Some(binding) = pending {
+            return Ok(Box::pin(detach::confirm(&cfg, &worker, &link, binding.attempt_id)).await);
+        }
         let recovery = Recovery {
             backend: self,
             ctx,
@@ -24,7 +42,9 @@ impl NativeSlotBackend {
         let mut outcome = RecoverOutcome::Clean;
         for attempt in attempts {
             recovery.notify(attempt).await;
-            match recovery.one(attempt).await? {
+            // A failed recovery names its attempt: a bounded-out hold says which one.
+            let recovered = recovery.one(attempt).await;
+            match recovered.map_err(|e| e.context(aq_node_service::RecoveringAttempt(attempt)))? {
                 held @ RecoverOutcome::Held(_) => return Ok(held),
                 RecoverOutcome::Clean => {}
                 RecoverOutcome::Reported if outcome != RecoverOutcome::Clean => {}
@@ -33,6 +53,18 @@ impl NativeSlotBackend {
         }
         Ok(outcome)
     }
+}
+
+pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> {
+    let Some(attempt) = recover_checkout::terminal_retention::journaled_attempt(current)? else {
+        return Ok(None);
+    };
+    // Layout places the hold beside current. Preserve its reason and operator command.
+    let why = std::fs::read_to_string(current.with_file_name("held"))
+        .ok()
+        .filter(|why| !why.trim().is_empty())
+        .unwrap_or_else(|| held_attempt("terminal_retention_journaled", attempt));
+    Ok(Some(why))
 }
 impl Recovery<'_> {
     async fn notify(&self, attempt: Uuid) {
@@ -83,6 +115,23 @@ impl Recovery<'_> {
             .with_context(|| format!("register the repository of attempt {attempt}"))?;
         // R4: boxed (as are the recovery futures inside): about 78 KiB inline.
         let salvaged = Box::pin(salvage_interrupted(&self.worker, &self.cfg, attempt)).await;
+        if let Some(refusal) = salvaged
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<aq_node_git::PublicationRefused>())
+        {
+            ensure!(
+                refusal.attempt == attempt,
+                "publication refusal names a different attempt"
+            );
+            return Ok(Box::pin(detach::confirm(
+                &self.cfg,
+                &self.worker,
+                &self.link,
+                attempt,
+            ))
+            .await);
+        }
         if let Some((proof, why)) = unproven(&salvaged) {
             return self.unproven_attempt(attempt, proof, why).await;
         }

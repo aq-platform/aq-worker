@@ -20,6 +20,7 @@ use aq_lifecycle_protocol::{
 };
 use uuid::Uuid;
 
+pub use aq_node_service::agent_checkpoint::HarnessCheckpoint;
 pub use continuation::{ContinuationBootstrap, OperationsGate, SessionLauncher, Woken};
 pub use credentials::{CredentialLayout, ScrubbedSecrets};
 pub use http::{Directives, HttpLifecycleApi, LifecycleStatus};
@@ -27,6 +28,8 @@ pub use launcher::{
     FreshSessionLauncher, IssuedCredentials, SessionHostStart, SuccessorCredentials,
 };
 pub use ports::{AgentLifecycle, LocalGuardian, NodePorts, WriterGuardian};
+pub type HarnessLifecycle =
+    aq_node_service::agent_checkpoint::HarnessLifecycle<crate::artifact_client::ArtifactClient>;
 pub use suspend::{
     CheckpointRequest, InputFence, InputGate, Suspended, Suspender, SuspensionPorts, WriterStop,
     agent_checkpoint_claim,

@@ -165,13 +165,17 @@ class Host:
     def http(self, path, body=None):
         request = urllib.request.Request(self.cfg.origin + path, data=None if body is None else json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json", "X-AQ-Request": "1"})
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return json.loads(response.read(), strict=False)
-        except urllib.error.HTTPError as error:
-            raise Failure(f"{path}: HTTP {error.code} {error.read()[:300].decode(errors='replace')}") from None
-        except (urllib.error.URLError, OSError) as error:
-            raise Failure(f"{path}: {error}") from None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    return json.loads(response.read(), strict=False)
+            except urllib.error.HTTPError as error:
+                with error:
+                    if body is not None or attempt == 2 or error.code not in (502, 503, 504):
+                        raise Failure(f"{path}: HTTP {error.code} {error.read()[:300].decode(errors='replace')}") from None
+                self.sleep(attempt + 1)
+            except (urllib.error.URLError, OSError) as error:
+                raise Failure(f"{path}: {error}") from None
 
     def swarm(self):
         reply = self.http("/api/v1/swarm")
@@ -270,7 +274,7 @@ class Deployer:
         """(machine, receiver node) for every machine with a live receiver; the rest are listed."""
         diagnostics = self.host.diagnostics()
         fresh = {r["node_id"] for r in diagnostics["receivers"]
-                 if diagnostics["server_time_ms"] - r["seen_at_ms"] <= self.cfg.receiver_fresh_secs * 1000}
+                 if 0 <= diagnostics["server_time_ms"] - r["seen_at_ms"] <= self.cfg.receiver_fresh_secs * 1000}
         hosted = []
         for machine in self.host.swarm()["machines"]:
             nodes = [n["node"]["id"] for n in machine["nodes"]]
@@ -292,10 +296,38 @@ class Deployer:
     def runs(machine, version_suffix):
         return all((n.get("worker_version") or "").endswith(version_suffix) for n in machine["nodes"])
 
-    def idle(self, machine_id):
-        machine, _ = self.machine(machine_id)
+    def unallocated(self, node, server_time):
+        """Allocation is server authority; occupied is a union, never subtract holds.
+
+        Older servers retain the conservative occupied check. A present but
+        incomplete or stale allocation object is not evidence of idleness.
+        """
+        if "allocation" not in node:
+            occupied = (node.get("slots") or {}).get("occupied")
+            return type(occupied) is int and occupied == 0
+        allocation = node["allocation"]
+        if not isinstance(allocation, dict) or type(allocation.get("schema_version")) is not int or allocation["schema_version"] != 1:
+            return False
+        if any(type(allocation.get(k)) is not int or allocation[k] != 0
+               for k in ("compute_claims", "manual_sessions")):
+            return False
+        try:
+            observed = datetime.fromisoformat(allocation["observed_at"].replace("Z", "+00:00"))
+            now = datetime.fromisoformat(server_time.replace("Z", "+00:00"))
+            if observed.utcoffset() is None or now.utcoffset() is None:
+                return False
+            return 0 <= (now - observed).total_seconds() <= self.cfg.receiver_fresh_secs
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
+
+    def idle(self, machine_id, control=None):
+        machine, server_time = self.machine(machine_id)
+        if control is not None and any(str(machine["control"].get(k)) != str(control[k])
+                                       for k in ("desired", "generation")):
+            raise Failure(f"{machine_id}: admission changed during drain")
         nodes = {n["node"]["id"] for n in machine["nodes"]}
-        if any(n.get("agents") or n.get("slots", {}).get("occupied") for n in machine["nodes"]):
+        if not nodes or any(n.get("health") != "online" or n.get("agents")
+                            or not self.unallocated(n, server_time) for n in machine["nodes"]):
             return False
         return not any(s.get("node_id") in nodes and s.get("status") in BUSY_SESSIONS for s in self.host.sessions())
 
@@ -336,10 +368,17 @@ class Deployer:
             log(f"{mid}: drained")
         held = False
         try:
+            control = dict(machine["control"])
+            if drained:
+                control.update(desired="draining", generation=str(int(control["generation"]) + 1))
             try:
-                eventually(self.host, self.cfg.drain_timeout_secs, lambda: self.idle(mid), f"{mid} idle")
+                eventually(self.host, self.cfg.drain_timeout_secs, lambda: self.idle(mid, control), f"{mid} idle")
             except Failure:
                 raise Deferred(f"{mid}: still running work after {self.cfg.drain_timeout_secs}s; trying again next run") from None
+            diagnostics = self.host.diagnostics()
+            if not any(r["node_id"] == node and 0 <= diagnostics["server_time_ms"] - r["seen_at_ms"]
+                       <= self.cfg.receiver_fresh_secs * 1000 for r in diagnostics["receivers"]):
+                raise Deferred(f"{mid}: receiver is no longer fresh; trying again next run")
             try:
                 self.receiver_update(state, mid, node, entry["installer_sha256"], "+" + entry["revision"])
                 log(f"{mid}: runs {entry['revision'][:12]} with a fresh inventory")
@@ -400,6 +439,10 @@ class Deployer:
                 continue
             if machine["id"] in state["held"]:
                 log(f"{machine['id']}: held ({state['held'][machine['id']]}); run `release {machine['id']}`")
+                continue
+            if not self.idle(machine["id"]):
+                log(f"{machine['id']}: allocated work or no fresh idle evidence; trying again next run")
+                deferred.append(machine["id"])
                 continue
             try:
                 self.update_machine(state, machine, node, entry)

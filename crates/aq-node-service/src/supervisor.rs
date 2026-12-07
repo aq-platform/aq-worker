@@ -42,6 +42,40 @@ pub enum AttemptOutcome {
 /// Written into a slot's `current` when its attempt ended on a refusal the server answered.
 const SERVER_REFUSED: &str = "server-refused";
 const PREPARE_UNKNOWN: &str = "prepare_disposition_unknown";
+/// Failed recoveries in a row after which a slot stops retrying (AQ a3e62332). Recovery
+/// errors used to be retried with back-off for as long as the service ran, so an error a
+/// retry cannot change (a refused push or report, a partial copy-back) kept the slot in
+/// `recovery_retry` for good with no reason recorded. At the back-off defaults (30 s, doubling
+/// to 300 s) the bound is reached after about 12 minutes.
+pub const RECOVERY_RETRY_BOUND: u32 = 6;
+/// The hold code of a slot whose recovery failed [`RECOVERY_RETRY_BOUND`] times in a row:
+/// `recovery_exhausted: attempt <id>: <bounded cause>`. Like every hold it keeps the slot's
+/// state and the attempt's sandbox (nothing is archived or released) and is rechecked on the
+/// held slot's passes, which free the slot once recovery succeeds.
+pub const RECOVERY_EXHAUSTED: &str = "recovery_exhausted";
+/// The attempt a failed recovery concerns, attached by the backend as error context so the
+/// bounded hold names it as every other hold does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveringAttempt(pub Uuid);
+impl std::fmt::Display for RecoveringAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recovery of attempt {}", self.0)
+    }
+}
+/// The hold reason after `failures` failed recoveries ending in `e`: one printable line.
+fn exhausted_reason(e: &anyhow::Error, failures: u32) -> String {
+    const CAUSE_BOUND: usize = 240;
+    let attempt = (e.downcast_ref::<RecoveringAttempt>()).map(|a| format!("attempt {}: ", a.0));
+    let cause: String = format!("{e:#}")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(CAUSE_BOUND)
+        .collect();
+    format!(
+        "{RECOVERY_EXHAUSTED}: {}{failures} recoveries failed, the last: {cause}",
+        attempt.unwrap_or_default()
+    )
+}
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoverOutcome {
     Clean,
@@ -50,6 +84,12 @@ pub enum RecoverOutcome {
     /// Its host was lost: the server failed it and retries the task (D2 ruling C). Its unsaved
     /// work was not salvaged; its sandbox is kept for `release-sandbox`. The slot is free.
     Lost,
+    /// Server-confirmed custody, ready to move the whole stopped generation.
+    TerminalRetained {
+        attempt: Uuid,
+        generation: u64,
+        managed: Option<crate::ManagedCheckout>,
+    },
     Held(String),
 }
 #[async_trait::async_trait]
@@ -557,13 +597,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
     /// by the caller with backoff.
     async fn settle(&self, slot: u32, node_id: Uuid) -> Result<bool> {
         let layout = &self.sup.layout;
+        layout.resume_terminal_detach(slot)?;
         let current = layout.current(slot);
         let ctx = self.ctx(slot, node_id, current.clone());
         let has_journal = current.join("journal").exists();
         if has_journal && !self.settle_journal(&ctx).await? {
             return Ok(false);
         }
-        if has_journal || current.exists() {
+        if current.exists() {
             self.archive(&ctx);
         }
         let _ = layout.prune_empty(slot);
@@ -592,9 +633,38 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             other => other,
         };
-        if let RecoverOutcome::Held(why) = recovered {
-            self.mark_held(slot, &why);
-            return Ok(false);
+        match recovered {
+            RecoverOutcome::Held(why) => {
+                self.mark_held(slot, &why);
+                return Ok(false);
+            }
+            RecoverOutcome::TerminalRetained {
+                attempt,
+                generation,
+                managed,
+            } => {
+                let layout = layout.clone();
+                let detached = tokio::task::spawn_blocking(move || {
+                    layout.detach_terminal(slot, attempt, generation, managed)
+                })
+                .await
+                .context("wait for terminal detach")
+                .and_then(|result| result);
+                match detached {
+                    Ok(custody) => {
+                        tracing::info!(slot, %attempt, generation, path = %custody.display(), "stopped attempt detached");
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        self.mark_held(
+                            slot,
+                            &format!("terminal_detach_failed: attempt {attempt}: {e:#}"),
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => {}
         }
         // Which claims preserved their sandbox is read from the journal (durable), so this
         // holds after a reboot emptied the runtime dir and its driver markers.
@@ -622,7 +692,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         self.sup.layout.slot_runtime_for_recovery(ctx.slot)?;
         let git = self.sup.git.start(&ctx.state_dir, &ctx.git_socket).await?;
         let out = self.sup.backend.recover(ctx.clone()).await;
-        let _ = git.stop().await;
+        let stopped = git.stop().await;
+        if let Ok(RecoverOutcome::TerminalRetained { attempt, .. }) = &out
+            && let Err(e) = stopped
+        {
+            return Ok(RecoverOutcome::Held(format!(
+                "terminal_detach_failed: attempt {attempt}: stop the slot's aq-git: {e:#}"
+            )));
+        }
         out
     }
     async fn attempt(&self, slot: u32, node_id: Uuid, hold: Duration) -> Result<AttemptOutcome> {

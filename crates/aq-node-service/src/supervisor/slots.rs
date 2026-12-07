@@ -16,6 +16,8 @@ struct SlotRun {
     // A held attempt reports during its delay. If it cannot stay up, wait here.
     resume: tokio::time::Instant,
     holds: bool,
+    /// Failed recoveries in a row, bounded by [`RECOVERY_RETRY_BOUND`].
+    recovery_failures: u32,
 }
 
 impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
@@ -54,6 +56,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             failures: Failures::new(&self.sup.config.retry),
             resume,
             holds: true,
+            recovery_failures: 0,
         };
         run.run(&self).await
     }
@@ -104,31 +107,27 @@ impl SlotRun {
         let slot = self.slot;
         match shared.settle(slot, self.node_id).await {
             Ok(true) => {
+                self.recovery_failures = 0;
                 shared.observe_slot(slot, None);
                 SlotAction::Attempt
             }
             Ok(false) => {
-                // Recheck the journal after an operator records a handoff, when the sandbox
-                // runtime reconnects and on a timer. Recover still decides whether this slot can be archived and take new work.
-                let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
-                let backend = &*shared.sup.backend;
-                let mut watch = HeldWatch::new(backend.runtime_available(&ctx).await);
-                if !await_recheck(
-                    &shared.sup.layout.recovery_recorded(slot),
-                    &mut watch,
-                    (backend, &ctx),
-                    &mut self.stopping,
-                )
-                .await
-                {
-                    return SlotAction::Stop;
-                }
-                SlotAction::Retry
+                self.recovery_failures = 0;
+                self.await_held(shared).await
             }
             Err(e) => {
+                self.recovery_failures = self.recovery_failures.saturating_add(1);
+                if self.recovery_failures >= RECOVERY_RETRY_BOUND {
+                    // Bounded: a specific, recorded reason instead of `recovery_retry` for
+                    // good. Like any hold it keeps the slot's state and the attempt's
+                    // sandbox (settle archived and released nothing), and is rechecked.
+                    shared.mark_held(slot, &exhausted_reason(&e, self.recovery_failures));
+                    return self.await_held(shared).await;
+                }
                 shared.observe_slot(slot, Some("recovery_retry"));
                 tracing::warn!(
                     slot,
+                    failures = self.recovery_failures,
                     "recovery failed, retrying in {}s: {e:#}",
                     self.failures.fault.as_secs()
                 );
@@ -144,6 +143,32 @@ impl SlotRun {
                 SlotAction::Retry
             }
         }
+    }
+
+    /// A held slot waits for its recheck: an operator's recorded handoff, the sandbox runtime
+    /// reconnecting, or the timer. Recovery then decides again whether it can take work.
+    async fn await_held<B: SlotBackend, C: ControlSource>(
+        &mut self,
+        shared: &Shared<B, C>,
+    ) -> SlotAction {
+        let ctx = shared.ctx(
+            self.slot,
+            self.node_id,
+            shared.sup.layout.current(self.slot),
+        );
+        let backend = &*shared.sup.backend;
+        let mut watch = HeldWatch::new(backend.runtime_available(&ctx).await);
+        if !await_recheck(
+            &shared.sup.layout.recovery_recorded(self.slot),
+            &mut watch,
+            (backend, &ctx),
+            &mut self.stopping,
+        )
+        .await
+        {
+            return SlotAction::Stop;
+        }
+        SlotAction::Retry
     }
 
     async fn await_capacity<B: SlotBackend, C: ControlSource>(

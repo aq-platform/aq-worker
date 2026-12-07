@@ -259,12 +259,51 @@ A slot whose recovery is held (for example its sandbox is gone) stays held
 until the owner releases it; the other slots and the service keep running,
 even when every slot is held.
 
+Recovery errors that are not a hold (`recovery_retry`) are retried at most
+six times in a row (about 12 minutes at the default back-off). After that
+the slot is held as `recovery_exhausted: attempt ATTEMPT: ...` with the last
+error, shown in `service status` (the server sees `local_recovery`). The
+slot's state and the attempt's sandbox are kept. The held slot is rechecked
+every minute and freed as soon as recovery succeeds; a recheck that fails
+again keeps the hold without another round of retries.
+
+### Diagnose a held slot
+
+Run the diagnostic on the enrolled host as the service owner. Use the local
+enrollment number for `--node` and the server's node UUID for `--node-id`.
+
+```sh
+aq-worker service diagnose-hold --profile "$profile" --node "$node" \
+  --node-id "$node_id" --slot "$slot" --expected-attempt-id "$historical_attempt"
+```
+
+Each invocation reads the selected slot's current state under its recovery
+lock. The JSON includes the observation time, allowlisted hold code, the
+attempt named by the hold, and any validated local journal identity and stop
+receipt digest. Fixed evidence-gap codes keep raw errors, paths, journal
+contents and credentials out of the output.
+
+Compare the local attempt, launch boot, assignment generation and stopped
+receipt digest with the AQ owner's authoritative record for that node and slot.
+Supply `--expected-generation` when the server generation is known. An unnamed
+hold may show the journal's sole candidate with `hold_attempt_missing`. Keep
+holds with missing or mismatching evidence and send the scoped JSON to the AQ
+owner. Retry `current_state_unavailable` or `slot_state_changed` between
+background recovery checks.
+
+Before native recovery, verify the physical stop, retained checkout or sandbox
+custody, and server disposition for that exact generation. Preserve the source,
+journal, result and grant records. Confirm recovery using a later Started
+receipt with a distinct attempt on the same node and slot. Check subsequent
+Started receipts on sibling slots for continued work.
+
 ### Stopped npm workspaces
 
 Stopped-work recovery can omit a disposable top-level `node_modules` symlink
 from copy-back. It never follows the target or changes the stopped original.
-The node checkout must have no entry at that path, neither Git HEAD nor the
-index may track it or its descendants, and the root `.gitignore` in HEAD,
+The node checkout must have no entry at that path, or only the same link
+(same target, untracked), which the copy-back then removes without following
+it. Neither Git HEAD nor the index may track it or its descendants, and the root `.gitignore` in HEAD,
 the node checkout and the returned tree must ignore it. A directory-only
 `node_modules/` rule counts as install intent even though Git would not ignore
 a symlink with that name.
@@ -503,6 +542,46 @@ separate single-use code. For each new bundle, use its new installer checksum
 in the dashboard build. Verify `/healthz` from the target WSL terminal before
 enrolling the first machine.
 
+
+### Standard supervisor deployment tool
+
+On the deployment host, install the tool from the reviewed worker checkout:
+
+```sh
+sh scripts/install-ms1-worker-deploy.sh
+~/.local/bin/ms1-worker-deploy.py --help
+```
+
+The setup replaces `~/.local/bin/ms1-worker-deploy.py` with this checkout's
+implementation (an optional first argument selects another bin directory).
+Point supervisor commands and any existing deployment timer at that installed
+path, using the existing `~/.config/agent-q/ms1-worker-deploy.toml` configuration.
+Rerun setup when updating the checkout so supervisors inherit rollout fixes.
+
+Rollout checks every node for active agents, manual sessions and authoritative
+allocations before draining, then reads them again after the generation-fenced
+machine drain. A claim acquired between those reads prevents installation until
+it ends. A busy sibling node prevents updating that whole machine. The selected
+receiver must still be fresh after the drain, and successful installation still
+requires the expected worker revision and a fresh capability inventory from all
+nodes. No journal, sandbox or quarantine cleanup is part of this tool.
+
+The linked Server prerequisite is task
+`eb1267c2-267c-4188-a158-cc747d368e01` (a draft contract handoff under worker
+task `733b6eff-de82-4c53-899d-b0c53e02d288`; server implementation and deployment
+remain separately owned). The requested `/api/v1/swarm` contract adds
+`nodes[].allocation` with `schema_version: 1`, nonnegative integer
+`compute_claims` and `manual_sessions`, and UTC RFC3339 `observed_at`.
+The server must count live compute claims even when no agent is visible, and
+manual allocations in pending, preparing, running or stopping states, from the
+same authoritative read as the machine control. Unknown or incomplete authority
+must return null or omit the field. The consumer requires both counts to be zero
+and the observation to be no older than `receiver_fresh_secs` relative to the
+swarm's `server_time`; future, stale or malformed evidence prevents updating.
+Until that Server change ships, an absent field retains the conservative
+`slots.occupied == 0` check. Recovery holds are never subtracted from occupied:
+a live claim can overlap a hold. A zero authoritative allocation allows recovery
+fixes to install while stopped custody stays intact.
 
 ### Push saved logins to a connected worker
 

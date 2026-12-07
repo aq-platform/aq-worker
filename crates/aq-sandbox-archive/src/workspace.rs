@@ -174,7 +174,8 @@ pub fn check_tree_in(root: &Path, entries: &[TreeEntry]) -> Result<()> {
 }
 /// The paths a copy-back into `root` writes, and the refused ones it leaves out.
 fn planned(root: &Path, entries: &[TreeEntry]) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
-    let omitted = crate::ignored_paths::omissible(root, entries);
+    let mut omitted = crate::ignored_paths::omissible(root, entries);
+    crate::dependency_links::prove_install_links(root, entries, &mut omitted);
     let wanted = checked_paths(entries, &omitted).context(CopyBackRefused)?;
     Ok((wanted, omitted))
 }

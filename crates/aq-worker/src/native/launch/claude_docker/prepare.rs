@@ -139,6 +139,23 @@ impl Launch<'_> {
         let mut docker_local = admission.docker_local;
         let m = &self.offer.offered.offer.manifest;
         let (private, transcript) = self.transcript_directory(&mut docker_local, &launch)?;
+        if admission.agent_channel {
+            let logins = if launch.harness.is_claude() {
+                vec![launch.token.clone()]
+            } else {
+                aq_handoff_note::harness::codex_login_tokens(&launch.token)?
+            };
+            let checkpoint = crate::hibernation::HarnessCheckpoint::open(
+                &private.join("suspension"),
+                self.offer.offered.lifecycle_binding.clone(),
+                logins,
+            )?;
+            lock(&self.entry.physical)?
+                .channel
+                .as_ref()
+                .context("attempt agent channel absent")?
+                .set_suspension(Arc::new(checkpoint))?;
+        }
         let token_file = private.join("token");
         let guard = TokenGuard(Some(token_file.clone()));
         private_write(&token_file, &launch.token)?;

@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod terminal;
+pub use terminal::ManagedCheckout;
+
 const ADMISSION_WAIT_FILE: &str = "admission-wait";
 
 /// Publishes a slot's temporary readiness failure for service status and the machine report
@@ -136,10 +139,13 @@ fn private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))
 }
 fn wipe_materials(current: &Path) -> Result<()> {
-    let Ok(materials) = std::fs::read_dir(current.join("materials")) else {
-        return Ok(());
+    let materials = match std::fs::read_dir(current.join("materials")) {
+        Ok(materials) => materials,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("list slot materials for wiping"),
     };
-    for entry in materials.flatten() {
+    for entry in materials {
+        let entry = entry?;
         match std::fs::remove_file(entry.path().join("material.bin")) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -306,6 +312,10 @@ impl Layout {
     pub fn archive_dir(&self, slot: u32) -> PathBuf {
         self.slot_state(slot).join("archive")
     }
+    pub fn terminal_custody(&self, slot: u32, attempt: uuid::Uuid, generation: u64) -> PathBuf {
+        self.slot_state(slot)
+            .join(format!("terminal-{attempt}-{generation}"))
+    }
     /// Present only while the slot's recovery is held for the owner: the reason, which
     /// `service status` reports for the slot.
     pub fn slot_held(&self, slot: u32) -> PathBuf {
@@ -341,7 +351,11 @@ impl Layout {
     /// 0700 (refuses if current exists). What an earlier attempt left in the runtime
     /// directory is removed: its `current` was archived.
     pub fn fresh_current(&self, slot: u32) -> Result<PathBuf> {
-        private_dir(&self.slot_state(slot))?;
+        let state = self.slot_state(slot);
+        private_dir(&state)?;
+        // If a previous process stopped just after detaching current, make
+        // that rename durable before this generation can poll.
+        std::fs::File::open(state)?.sync_all()?;
         let current = self.current(slot);
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -608,6 +622,49 @@ mod tests {
         let empty = l.archive_current(2, true).unwrap().unwrap();
         assert!(empty.join("EMPTY").exists());
         assert_eq!(l.archive_current(2, true).unwrap(), None);
+    }
+    #[test]
+    fn terminal_detach_preserves_the_generation_but_wipes_grant_material() {
+        const CUT_ROOT: &str = "AQ_TEST_TERMINAL_DETACH_ROOT";
+        const EXIT_AFTER_DETACH: i32 = 75;
+        let attempt = uuid::Uuid::from_u128(1);
+        if let Some(root) = std::env::var_os(CUT_ROOT) {
+            layout(Path::new(&root))
+                .detach_terminal(1, attempt, 1, None)
+                .unwrap();
+            // No new current was created before the process stopped.
+            std::process::exit(EXIT_AFTER_DETACH);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(dir.path());
+        let current = layout.fresh_current(1).unwrap();
+        let material = "materials/m1/material.bin";
+        write_private(&current.join(material), b"test material").unwrap();
+        write_private(&current.join("journal/stopped"), b"original journal").unwrap();
+        let target = layout.terminal_custody(1, attempt, 1);
+        std::fs::create_dir(&target).unwrap();
+        assert!(layout.detach_terminal(1, attempt, 1, None).is_err());
+        assert!(current.join(material).exists());
+        std::fs::remove_dir(&target).unwrap();
+        let test_name = format!(
+            "{}::terminal_detach_preserves_the_generation_but_wipes_grant_material",
+            module_path!().split_once("::").unwrap().1
+        );
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test_name])
+            .env(CUT_ROOT, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(EXIT_AFTER_DETACH), "{child:?}");
+        assert!(!current.exists());
+        assert!(!target.join(material).exists());
+        assert_eq!(
+            std::fs::read(target.join("journal/stopped")).unwrap(),
+            b"original journal"
+        );
+        assert_eq!(layout.fresh_current(1).unwrap(), current);
+        assert_eq!(layout.prune_empty(1).unwrap(), 0);
+        assert!(target.join("journal/stopped").exists());
     }
     #[test]
     fn archive_stops_before_rename_when_material_wipe_fails() {
