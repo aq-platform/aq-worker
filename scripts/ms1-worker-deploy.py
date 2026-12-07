@@ -44,6 +44,7 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,7 @@ WORKER_PATH = "/usr/local/bin/aq-worker"
 BUSY_SESSIONS = ("pending", "preparing", "running", "stopping")
 DEFERRED = 75
 ADMISSION_ATTEMPTS = 3
+RESERVATION_DEFERRALS = 3
 WINDOW_HISTORY = 20
 FINISHED = ("completed", "superseded")
 
@@ -71,6 +73,14 @@ class Failure(Exception):
 
 
 class Deferred(Exception):
+    pass
+
+
+class AdmissionChanged(Deferred):
+    pass
+
+
+class UpdateRejected(Failure):
     pass
 
 
@@ -93,10 +103,16 @@ class Config:
     poll_secs: int
     bundles_keep: int
     command_timeout_secs: int
+    reservation_machines: tuple[str, ...] = ()
+    reservation_cooldown_secs: int = 1800
 
     @staticmethod
     def load(path):
         raw = tomllib.loads(Path(path).read_text())
+        machines = raw.get("reservation_machines", [])
+        if (not isinstance(machines, list) or any(not isinstance(mid, str) or not mid for mid in machines)
+                or (machines and len(set(machines)) < 2)):
+            raise ValueError("reservation_machines must name at least two equivalent hosted machines")
         cfg = Config(
             origin=raw["origin"], aq=raw.get("aq", "aq"), image=raw["image"],
             gateway=Path(raw["gateway"]), gateway_url=raw.get("gateway_url", "http://127.0.0.1:28443"),
@@ -109,9 +125,14 @@ class Config:
             poll_secs=raw.get("poll_secs", 10),
             bundles_keep=raw.get("bundles_keep", 5),
             command_timeout_secs=raw.get("command_timeout_secs", 600),
+            reservation_machines=tuple(machines),
+            reservation_cooldown_secs=raw.get("reservation_cooldown_secs", 1800),
         )
         if cfg.bundles_keep < 2:
             raise ValueError("bundles_keep must be at least 2: the previous installer is the rollback")
+        if machines and any(type(seconds) is not int or seconds <= 0 for seconds in
+                            (cfg.drain_timeout_secs, cfg.poll_secs, cfg.reservation_cooldown_secs)):
+            raise ValueError("drain timeout, polling interval and reservation cooldown must be positive")
         return cfg
 
 
@@ -144,8 +165,46 @@ class Host:
     def __init__(self, cfg):
         self.cfg = cfg
 
+    deadline = None
+
+    @contextlib.contextmanager
+    def until(self, deadline):
+        previous, self.deadline = self.deadline, deadline
+        try:
+            yield
+        finally:
+            self.deadline = previous
+
+    def time_left(self, maximum):
+        if self.deadline is None:
+            return maximum
+        remaining = self.deadline - self.wall()
+        if remaining <= 0:
+            raise Deferred("reservation_expired")
+        return min(maximum, remaining)
+
+    @contextlib.contextmanager
+    def http_budget(self):
+        if self.deadline is None:
+            yield
+            return
+
+        def expire(_signum, _frame):
+            raise Deferred("reservation_expired")
+
+        # The socket timeout bounds inactivity. Bound the whole read as well.
+        remaining = self.time_left(self.cfg.drain_timeout_secs)
+        previous = signal.signal(signal.SIGALRM, expire)
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
     def run(self, argv, **kw):
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=self.cfg.command_timeout_secs, **kw)
+        done = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=self.time_left(self.cfg.command_timeout_secs), **kw)
         if done.returncode:
             raise Failure(f"{' '.join(map(str, argv[:3]))} exited {done.returncode}: {done.stderr.strip()[-400:]}")
         return done.stdout
@@ -155,6 +214,13 @@ class Host:
 
     def image(self, ref):
         return json.loads(self.run(["docker", "image", "inspect", ref]))[0]
+
+    def release_digest(self, ref):
+        info = self.run(["docker", "buildx", "imagetools", "inspect", ref])
+        found = re.search(r"^Digest:\s+(sha256:[0-9a-f]{64})\s*$", info, re.MULTILINE)
+        if found is None:
+            raise Failure(f"{ref}: registry did not report a manifest digest")
+        return found[1]
 
     def extract_worker(self, image_id, dest):
         container = self.run(["docker", "create", image_id]).strip()
@@ -186,13 +252,17 @@ class Host:
                                          headers={"Content-Type": "application/json", "X-AQ-Request": "1"})
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    return json.loads(response.read(), strict=False)
+                with self.http_budget(), urllib.request.urlopen(request, timeout=self.time_left(30)) as response:
+                    reply = json.loads(response.read(), strict=False)
+                    self.time_left(30)
+                    return reply
             except urllib.error.HTTPError as error:
                 with error:
                     if body is not None or attempt == 2 or error.code not in (502, 503, 504):
-                        raise Failure(f"{path}: HTTP {error.code} {error.read()[:300].decode(errors='replace')}") from None
-                self.sleep(attempt + 1)
+                        with self.http_budget():
+                            detail = error.read(300).decode(errors="replace")
+                        raise Failure(f"{path}: HTTP {error.code} {detail}") from None
+                self.sleep(self.time_left(attempt + 1))
             except (urllib.error.URLError, OSError) as error:
                 raise Failure(f"{path}: {error}") from None
 
@@ -302,9 +372,7 @@ class Deployer:
 
     def hosted_machines(self):
         """(machine, receiver node) for every machine with a live receiver; the rest are listed."""
-        diagnostics = self.host.diagnostics()
-        fresh = {r["node_id"] for r in diagnostics["receivers"]
-                 if 0 <= diagnostics["server_time_ms"] - r["seen_at_ms"] <= self.cfg.receiver_fresh_secs * 1000}
+        fresh = self.fresh_receivers(self.host.diagnostics())
         hosted = []
         for machine in self.host.swarm()["machines"]:
             nodes = [n["node"]["id"] for n in machine["nodes"]]
@@ -314,6 +382,10 @@ class Deployer:
             elif machine.get("state") == "online":
                 log(f"{machine['id']}: no hosted receiver; left to its operator")
         return hosted
+
+    def fresh_receivers(self, diagnostics):
+        return {r["node_id"] for r in diagnostics["receivers"]
+                if 0 <= diagnostics["server_time_ms"] - r["seen_at_ms"] <= self.cfg.receiver_fresh_secs * 1000}
 
     def machine(self, machine_id):
         swarm = self.host.swarm()
@@ -326,55 +398,79 @@ class Deployer:
     def runs(machine, version_suffix):
         return all((n.get("worker_version") or "").endswith(version_suffix) for n in machine["nodes"])
 
-    def unallocated(self, node, server_time):
+    @staticmethod
+    def timestamp(value):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.utcoffset() is not None:
+                return parsed
+        except (TypeError, ValueError, AttributeError):
+            pass
+        return None
+
+    def fresh(self, observed_at, server_time):
+        observed, now = self.timestamp(observed_at), self.timestamp(server_time)
+        if observed is None or now is None:
+            return False
+        return 0 <= (now - observed).total_seconds() <= self.cfg.receiver_fresh_secs
+
+    def allocations(self, node, server_time):
+        allocation = node.get("allocation")
+        if (isinstance(allocation, dict) and type(allocation.get("schema_version")) is int
+                and allocation["schema_version"] == 1 and self.fresh(allocation.get("observed_at"), server_time)
+                and all(type(allocation.get(k)) is int and allocation[k] >= 0
+                        for k in ("compute_claims", "manual_sessions"))):
+            return allocation["compute_claims"] + allocation["manual_sessions"]
+        return None
+
+    def unallocated(self, node, server_time, authoritative=False):
         """Allocation is server authority; occupied is a union, never subtract holds.
 
         Older servers retain the conservative occupied check. A present but
         incomplete or stale allocation object is not evidence of idleness.
         """
-        if "allocation" not in node:
+        if not authoritative and "allocation" not in node:
             occupied = (node.get("slots") or {}).get("occupied")
             return type(occupied) is int and occupied == 0
-        allocation = node["allocation"]
-        if not isinstance(allocation, dict) or type(allocation.get("schema_version")) is not int or allocation["schema_version"] != 1:
-            return False
-        if any(type(allocation.get(k)) is not int or allocation[k] != 0
-               for k in ("compute_claims", "manual_sessions")):
-            return False
-        try:
-            observed = datetime.fromisoformat(allocation["observed_at"].replace("Z", "+00:00"))
-            now = datetime.fromisoformat(server_time.replace("Z", "+00:00"))
-            if observed.utcoffset() is None or now.utcoffset() is None:
-                return False
-            return 0 <= (now - observed).total_seconds() <= self.cfg.receiver_fresh_secs
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return False
+        return self.allocations(node, server_time) == 0
 
     def idle(self, machine_id, control=None):
         machine, server_time = self.machine(machine_id)
-        if control is not None and any(str(machine["control"].get(k)) != str(control[k])
-                                       for k in ("desired", "generation")):
-            raise Failure(f"{machine_id}: admission changed during drain")
+        return self.machine_idle(machine, server_time, control)
+
+    def machine_idle(self, machine, server_time, control=None, authoritative=False, observed_after=None, sessions=None):
+        if control is not None and not self.same_control(machine.get("control"), control):
+            raise AdmissionChanged(f"{machine['id']}: admission_generation_changed; operator control preserved")
         nodes = {n["node"]["id"] for n in machine["nodes"]}
         if not nodes or any(n.get("health") != "online" or n.get("agents")
-                            or not self.unallocated(n, server_time) for n in machine["nodes"]):
+                            or not self.unallocated(n, server_time, authoritative) for n in machine["nodes"]):
             return False
-        return not any(s.get("node_id") in nodes and s.get("status") in BUSY_SESSIONS for s in self.host.sessions())
+        if observed_after is not None and any(self.timestamp(n["allocation"]["observed_at"]) < observed_after
+                                              for n in machine["nodes"]):
+            return False
+        if sessions is None:
+            sessions = self.host.sessions()
+        return not any(s.get("node_id") in nodes and s.get("status") in BUSY_SESSIONS for s in sessions)
 
-    def receiver_update(self, state, machine_id, node, installer, version_suffix):
+    def receiver_update(self, state, machine_id, node, installer, version_suffix, before_request=None, deadline=None):
         key = f"{node}/{installer}"
-        operation = state["requests"].setdefault(key, str(uuid.uuid4()))
-        self.save(state)
+        operation = state["requests"].get(key) or str(uuid.uuid4())
         observations = state.setdefault("update_observations", {})
-        if key not in observations:
-            observations[key] = self.machine(machine_id)[1]
-        requested_at = observations[key]
+        with self.host.until(deadline):
+            requested_at = observations.get(key) or self.machine(machine_id)[1]
+            job_exists = any(j["id"] == operation for j in self.host.diagnostics()["jobs"])
         rollout = state.get("deployments", {}).get(machine_id)
-        if rollout is not None and operation not in rollout["updates"]:
-            rollout["updates"].append(operation)
-        self.save(state)
-        if not any(j["id"] == operation for j in self.host.diagnostics()["jobs"]):
-            self.host.request_update(node, operation, installer)
+        if not job_exists:
+            before_request = before_request or contextlib.nullcontext
+            with before_request() as observed_at:
+                requested_at = observed_at or requested_at
+                state["requests"][key] = operation
+                observations[key] = requested_at
+                if rollout is not None and operation not in rollout["updates"]:
+                    rollout["updates"].append(operation)
+                self.save(state)
+                self.host.time_left(self.cfg.update_timeout_secs)
+                self.host.request_update(node, operation, installer)
 
         def job():
             found = next((j for j in self.host.diagnostics()["jobs"] if j["id"] == operation), None)
@@ -387,12 +483,15 @@ class Deployer:
             state["requests"].pop(key, None)
             observations.pop(key, None)
             self.save(state)
-            raise Failure(f"receiver update on {node} reported {json.dumps(result)[:400]}")
+            raise UpdateRejected(f"receiver update on {node} reported {json.dumps(result)[:400]}")
 
         def fresh():
             machine, _ = self.machine(machine_id)
-            return all(n.get("health") == "online" and (n.get("worker_version") or "").endswith(version_suffix)
-                       and (n.get("capability_observed_at") or "") > requested_at for n in machine["nodes"])
+            requested = self.timestamp(requested_at)
+            return requested is not None and bool(machine["nodes"]) and all(
+                n.get("health") == "online" and (n.get("worker_version") or "").endswith(version_suffix)
+                and (observed := self.timestamp(n.get("capability_observed_at"))) is not None
+                and observed > requested for n in machine["nodes"])
         eventually(self.host, self.cfg.update_timeout_secs, fresh, f"fresh inventory from {machine_id}")
         if rollout is not None and installer == rollout["entry"]["installer_sha256"]:
             rollout["updated"] = True
@@ -402,9 +501,9 @@ class Deployer:
 
     @staticmethod
     def same_control(left, right):
-        return all(str(left.get(k)) == str(right.get(k)) for k in ("desired", "generation"))
+        return left is not None and all(str(left.get(k)) == str(right.get(k)) for k in ("desired", "generation"))
 
-    def admission(self, state, mid, rollout, verb, control):
+    def admission(self, state, mid, rollout, verb, control, before_send=None):
         """Only a journaled rejected/busy permits a new identity at the same fence."""
         attempts = rollout.setdefault(verb, [])
         limit = len(attempts) + ADMISSION_ATTEMPTS
@@ -417,11 +516,13 @@ class Deployer:
                 rollout["final_control"] = current["control"]
                 self.save(state)
                 if not self.same_control(current["control"], control):
-                    raise Deferred(f"{mid}: admission_generation_changed; operator control preserved")
+                    raise AdmissionChanged(f"{mid}: admission_generation_changed; operator control preserved")
                 if len(attempts) >= limit:
                     rollout["status"] = "admission_busy_exhausted"
                     self.save(state)
                     raise Deferred(f"{mid}: admission_busy_exhausted ({verb})")
+                if before_send is not None:
+                    before_send()
                 attempt = {"operation_id": str(uuid.uuid4()), "expected_control": control, "status": "pending"}
                 attempts.append(attempt)
                 self.save(state)  # an interrupted request is inspected, never blindly replaced
@@ -441,15 +542,16 @@ class Deployer:
             if status == "rejected" and (receipt.get("error") or {}).get("code") == "busy":
                 attempt["status"] = "busy"
                 self.save(state)
-                self.host.sleep(self.cfg.poll_secs)
+                self.host.sleep(self.host.time_left(self.cfg.poll_secs))
                 continue
             if status == "confirmed":
-                current, _ = self.machine(mid)
+                current, observed_at = self.machine(mid)
                 rollout["final_control"] = current["control"]
                 rollout["final_machine"] = current
+                rollout["final_observed_at"] = observed_at
                 if not self.same_control(current["control"], target):
                     self.save(state)
-                    raise Deferred(f"{mid}: admission_generation_changed; operator control preserved")
+                    raise AdmissionChanged(f"{mid}: admission_generation_changed; operator control preserved")
                 attempt["status"] = "confirmed"
                 self.save(state)
                 return target
@@ -460,17 +562,21 @@ class Deployer:
                 if not self.same_control(current["control"], control):
                     rollout["final_machine"], rollout["final_control"] = current, current["control"]
                     self.save(state)
-                    raise Deferred(f"{mid}: admission_generation_changed; operator control preserved")
+                    raise AdmissionChanged(f"{mid}: admission_generation_changed; operator control preserved")
             raise Deferred(f"{mid}: admission_{status or 'pending'} ({attempt['operation_id']})")
+
+    @staticmethod
+    def new_rollout(machine, node, entry):
+        return {"revision": entry["revision"], "entry": entry, "node": node,
+                "before": next(n["worker_version"] for n in machine["nodes"] if n["node"]["id"] == node),
+                "initial_control": dict(machine["control"]), "status": "updating", "updates": []}
 
     def update_machine(self, state, machine, node, entry):
         mid = machine["id"]
         rollouts = state.setdefault("deployments", {})
         rollout = rollouts.get(mid)
         if rollout is None or rollout.get("status") in FINISHED:
-            rollout = {"revision": entry["revision"], "entry": entry, "node": node,
-                       "before": next(n["worker_version"] for n in machine["nodes"] if n["node"]["id"] == node),
-                       "initial_control": dict(machine["control"]), "status": "updating", "updates": []}
+            rollout = self.new_rollout(machine, node, entry)
             rollouts[mid] = rollout
             self.save(state)
         if rollout.get("phase") == "restoring":
@@ -499,9 +605,7 @@ class Deployer:
                 eventually(self.host, wait, lambda: self.idle(mid, control), f"{mid} idle")
             except Failure:
                 raise Deferred(f"{mid}: still running work after {self.cfg.drain_timeout_secs}s; trying again next run") from None
-            diagnostics = self.host.diagnostics()
-            if not any(r["node_id"] == node and 0 <= diagnostics["server_time_ms"] - r["seen_at_ms"]
-                       <= self.cfg.receiver_fresh_secs * 1000 for r in diagnostics["receivers"]):
+            if node not in self.fresh_receivers(self.host.diagnostics()):
                 raise Deferred(f"{mid}: receiver is no longer fresh; trying again next run")
             if drained and not rollout["updates"] and self.host.wall() >= window["deadline"]:
                 raise Deferred(f"{mid}: rollout window expired before installation")
@@ -569,6 +673,283 @@ class Deployer:
             self.note(window, "released", "start confirmed at the window's generation")
         self.save(state)
 
+    # ---------------------------------------------------------- busy reservations
+
+    def active_reservation(self, state):
+        return next(((mid, rollout) for mid, rollout in state.get("deployments", {}).items()
+                     if rollout.get("window", {}).get("kind") == "reservation"
+                     and rollout["status"] not in FINISHED), None)
+
+    def reservation_candidate(self, state, entry, ref, deferred):
+        if (len(self.cfg.reservation_machines) < 2 or not deferred
+                or self.host.wall() < state.get("reservation_cooldown_until", 0)
+                or any(r["status"] not in FINISHED for r in state.get("deployments", {}).values())
+                or state.get("drained")):
+            return None
+        qualified = entry.get("qualified_image") or {}
+        suffix = "+" + entry["revision"]
+        if (not qualified.get("id") or entry.get("worker_revision") != entry["revision"]
+                or not (qualified.get("worker_version") or "").endswith(suffix)):
+            return None
+        previous_counts = state.get("reservation_deferrals", {})
+        counts = {}
+        swarm = self.host.swarm()
+        diagnostics = self.host.diagnostics()
+        receivers = self.fresh_receivers(diagnostics)
+        blocking = {j["node_id"] for j in diagnostics["jobs"] if j["status"] in ("queued", "running")}
+        ready = []
+        server_time = swarm["server_time"]
+        spare_machines = {m["id"] for m in swarm["machines"] if m["id"] not in state["held"]
+                          and self.spare_capacity(m, server_time, idle=True)}
+        for machine in swarm["machines"]:
+            mid = machine["id"]
+            control = machine.get("control") or {}
+            if mid not in deferred or mid in state["held"] or self.runs(machine, suffix) or not control.get("generation"):
+                continue
+            nodes = {n["node"]["id"] for n in machine["nodes"]}
+            if nodes & blocking or not (nodes & receivers) or not self.busy_candidate(machine, server_time, control["generation"]):
+                continue
+            previous = previous_counts.get(mid, {})
+            streak = {"revision": entry["revision"], "generation": control["generation"]}
+            count = previous["count"] if all(previous.get(k) == v for k, v in streak.items()) else 0
+            counts[mid] = {**streak, "count": min(count + 1, RESERVATION_DEFERRALS)}
+            spares = spare_machines - {mid}
+            if counts[mid]["count"] == RESERVATION_DEFERRALS and spares:
+                ready.append((machine, min(nodes & receivers), min(spares)))
+        state["reservation_deferrals"] = counts
+        self.save(state)
+        if not ready:
+            return None
+        machine, receiver, spare = min(ready, key=lambda choice: choice[0]["id"])
+        digest = self.target_digest(ref)
+        if digest not in {d.rpartition("@")[2] for d in qualified.get("digests") or []}:
+            raise Deferred(f"{machine['id']}: release target no longer matches the qualified installer")
+        return machine, receiver, spare, digest
+
+    def busy_candidate(self, machine, server_time, generation):
+        nodes = machine["nodes"]
+        allocations = [self.allocations(n, server_time) for n in nodes]
+        return (machine["id"] in self.cfg.reservation_machines
+                and self.same_control(machine.get("control"), {"desired": "running", "generation": generation})
+                and all(n.get("health") == "online" for n in nodes) and None not in allocations and any(allocations))
+
+    def spare_capacity(self, machine, server_time, idle):
+        if (machine["id"] not in self.cfg.reservation_machines or machine.get("state") != "online"
+                or (machine.get("control") or {}).get("desired") != "running"):
+            return False
+        for node in machine["nodes"]:
+            slots = node.get("slots") or {}
+            capacity = slots.get("idle" if idle else "total")
+            if (node.get("health") == "online" and not node.get("holding")
+                    and type(capacity) is int and capacity > 0
+                    and (slots.get("availability") or {}).get("state") == "fresh"
+                    and self.fresh(node.get("capability_observed_at"), server_time)
+                    and self.allocations(node, server_time) is not None):
+                return True
+        return False
+
+    def target_digest(self, ref):
+        if re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", ref):
+            return ref.rpartition("@")[2]
+        return self.host.release_digest(ref)
+
+    def open_reservation(self, state, candidate, entry, ref):
+        machine, node, spare, digest = candidate
+        mid = machine["id"]
+        opened_at = self.host.wall()
+        rollout = self.new_rollout(machine, node, entry)
+        rollout["window"] = {
+            "kind": "reservation", "machine": mid, "status": "requested", "spare": spare,
+            "ref": ref, "digest": digest, "deadline": opened_at + self.cfg.drain_timeout_secs,
+            "opened_at": datetime.fromtimestamp(opened_at, timezone.utc).isoformat(),
+            "generation": str(int(machine["control"]["generation"]) + 1),
+            "owner": {"controller": "ms1-worker-deploy", "revision": entry["revision"], "drain_operation_id": None},
+        }
+        state.setdefault("deployments", {})[mid] = rollout
+        state["reservation_deferrals"].pop(mid, None)
+        self.save(state)
+        return mid, rollout
+
+    def reservation_snapshot(self, mid, rollout, ref, acquiring=False):
+        window = rollout["window"]
+        self.host.time_left(self.cfg.drain_timeout_secs)
+        if ref != window["ref"] or self.target_digest(ref) != window["digest"]:
+            raise Deferred(f"{mid}: reservation release superseded")
+        diagnostics = self.host.diagnostics()
+        if rollout["node"] not in self.fresh_receivers(diagnostics):
+            raise Deferred(f"{mid}: reservation receiver no longer fresh")
+        swarm = self.host.swarm()
+        machines = {m["id"]: m for m in swarm["machines"]}
+        server_time = swarm["server_time"]
+        self.host.time_left(self.cfg.drain_timeout_secs)
+        mid_machine, spare = machines.get(mid), machines.get(window["spare"])
+        if mid_machine is None or spare is None or not self.spare_capacity(spare, server_time, idle=acquiring):
+            raise Deferred(f"{mid}: reservation spare capacity unavailable")
+        nodes = {n["node"]["id"] for n in mid_machine["nodes"]}
+        if rollout["node"] not in nodes or any(j["node_id"] in nodes and j["status"] in ("queued", "running")
+                                              for j in diagnostics["jobs"]):
+            raise Deferred(f"{mid}: reservation receiver has conflicting work")
+        return mid_machine, server_time
+
+    def reserved_install(self, state, mid, rollout, ref, job):
+        window = rollout["window"]
+        initial = rollout["initial_control"]
+        owned = {"desired": "draining", "generation": window["generation"]}
+
+        def acquire():
+            machine, now = self.reservation_snapshot(mid, rollout, ref, acquiring=True)
+            if not self.busy_candidate(machine, now, initial["generation"]):
+                raise Deferred(f"{mid}: reservation preflight changed")
+
+        @contextlib.contextmanager
+        def ready():
+            with self.host.until(window["deadline"]):
+                confirmed_at = self.timestamp(window.get("confirmed_at"))
+                if confirmed_at is None:
+                    raise Deferred(f"{mid}: reservation drain observation unavailable")
+                while True:
+                    sessions = self.host.sessions()
+                    machine, now = self.reservation_snapshot(mid, rollout, ref)
+                    if self.machine_idle(machine, now, owned, authoritative=True, observed_after=confirmed_at,
+                                         sessions=sessions):
+                        self.host.time_left(self.cfg.drain_timeout_secs)
+                        yield now
+                        return
+                    self.host.sleep(self.host.time_left(self.cfg.poll_secs))
+
+        if window["status"] == "requested":
+            with self.host.until(window["deadline"]):
+                self.admission(state, mid, rollout, "drain", initial, before_send=acquire)
+            window["status"] = "open"
+            window["owner"]["drain_operation_id"] = rollout["drain"][-1]["operation_id"]
+            window["confirmed_at"] = rollout["final_observed_at"]
+            state["drained"] = sorted({*state.get("drained", []), mid})
+            self.save(state)
+            log(f"{mid}: reserved worker update window at generation {window['generation']}; {window['spare']} stays online")
+        entry, node = rollout["entry"], rollout["node"]
+        if not rollout.get("updated"):
+            self.receiver_update(state, mid, node, entry["installer_sha256"], "+" + rollout["revision"],
+                                 ready, deadline=None if job else window["deadline"])
+        log(f"{mid}: runs {rollout['revision'][:12]} with a fresh inventory")
+
+    def close_reservation(self, state, mid, rollout, reason):
+        window = rollout["window"]
+        if rollout.get("phase") != "restoring":
+            rollout["phase"] = "restoring"
+            window["reason"] = reason
+            self.save(state)
+        if mid in state["held"]:
+            raise Deferred(f"{mid}: reservation cleanup waiting for deployer hold release")
+        attempt = (rollout.get("drain") or [None])[-1]
+        current, _ = self.machine(mid)
+        control = current.get("control")
+        owned = {"desired": "draining", "generation": window["generation"]}
+        released = False
+        receipt = (attempt or {}).get("receipt") or {}
+        if attempt is not None and receipt.get("status") not in ("confirmed", "rejected"):
+            if self.same_control(control, owned) or self.same_control(control, rollout["initial_control"]):
+                observed = self.host.operation(attempt["operation_id"])
+                if not isinstance(observed, dict) or observed.get("status") not in ("confirmed", "rejected"):
+                    raise Deferred(f"{mid}: reservation drain receipt unresolved ({attempt['operation_id']})")
+                receipt = attempt["receipt"] = observed
+                self.save(state)
+        if receipt.get("status") == "confirmed":
+            window["owner"]["drain_operation_id"] = attempt["operation_id"]
+            expected_start = {"desired": "running", "generation": str(int(owned["generation"]) + 1)}
+            if self.same_control(control, owned) or (rollout.get("start") and self.same_control(control, expected_start)):
+                try:
+                    self.admission(state, mid, rollout, "start", owned)
+                    current, control = rollout["final_machine"], rollout["final_control"]
+                    released = True
+                except AdmissionChanged:
+                    current, control = rollout["final_machine"], rollout["final_control"]
+        for key, operation in list(state["requests"].items()):
+            if operation in rollout["updates"]:
+                state["requests"].pop(key)
+                state.get("update_observations", {}).pop(key, None)
+        state["drained"] = [m for m in state.get("drained", []) if m != mid]
+        rollout["final_machine"], rollout["final_control"] = current, control
+        rollout["status"] = "completed"
+        window["status"] = "released" if released else "closed"
+        window["closed_at"] = datetime.fromtimestamp(self.host.wall(), timezone.utc).isoformat()
+        if not rollout.get("updated"):
+            state["reservation_cooldown_until"] = self.host.wall() + self.cfg.reservation_cooldown_secs
+            state["reservation_deferrals"] = {}
+        self.save(state)
+        generation = (control or {}).get("generation")
+        log(f"{mid}: reservation {window['status']} at generation {generation} ({window['reason']})")
+
+    @staticmethod
+    def reservation_requests(state, rollout):
+        return set(rollout["updates"]) & set(state["requests"].values())
+
+    def reservation_job(self, state, rollout):
+        # This feed retains the latest job per node, including any active job.
+        pending = self.reservation_requests(state, rollout)
+        if pending:
+            return next((j for j in self.host.diagnostics()["jobs"] if j["id"] in pending), None)
+        return None
+
+    def reserved_rollback(self, state, mid, rollout):
+        error = rollout["update_error"]
+        entry, node = rollout["entry"], rollout["node"]
+        owned = {"desired": "draining", "generation": rollout["window"]["generation"]}
+
+        @contextlib.contextmanager
+        def ready():
+            sessions = self.host.sessions()
+            machine, now = self.machine(mid)
+            if not self.machine_idle(machine, now, owned, authoritative=True, sessions=sessions):
+                raise Deferred(f"{mid}: allocations prevent rollback")
+            yield now
+
+        try:
+            self.receiver_update(state, mid, node, entry["previous"]["installer_sha256"], rollout["before"], ready)
+        except AdmissionChanged as changed:
+            return str(changed)
+        except UpdateRejected as rollback:
+            state["held"][mid] = f"reservation update failed ({error}); rollback unverified ({rollback})"
+            self.save(state)
+            raise Failure(f"{mid}: {state['held'][mid]}") from None
+        return f"reservation update failed and was rolled back: {error}"
+
+    def supervise_reservation(self, state, mid, rollout, ref, cleanup_only=False):
+        window = rollout["window"]
+        try:
+            restoring = rollout.get("phase") == "restoring"
+            expired = self.host.wall() >= window["deadline"]
+            if cleanup_only and not restoring and not expired:
+                return
+            job = self.reservation_job(state, rollout)
+            if (expired or restoring) and job is None and self.reservation_requests(state, rollout):
+                raise Deferred(f"{mid}: reservation receiver receipt unavailable; update outcome pending")
+            if job is not None and (cleanup_only or restoring) and job["status"] in ("queued", "running"):
+                raise Deferred(f"{mid}: reservation update still in flight ({job['id']})")
+            reason = "worker verified" if rollout.get("updated") else "reservation_expired"
+            if mid in state["held"]:
+                raise Deferred(f"{mid}: reservation cleanup waiting for deployer hold release")
+            if not restoring and not rollout.get("update_error") and (job is not None or not expired):
+                try:
+                    self.reserved_install(state, mid, rollout, ref, job)
+                    reason = "worker verified"
+                except UpdateRejected as error:
+                    rollout["update_error"] = str(error)
+                    self.save(state)
+                except (Deferred, Failure, subprocess.SubprocessError) as error:
+                    reason = "reservation_expired" if self.host.wall() >= window["deadline"] else str(error)
+                    if self.reservation_requests(state, rollout):
+                        raise Deferred(f"{mid}: reservation update outcome pending ({reason})") from None
+            if not restoring and rollout.get("update_error"):
+                reason = self.reserved_rollback(state, mid, rollout)
+                state["failed"][rollout["revision"]] = reason
+            self.close_reservation(state, mid, rollout, reason)
+        except (Failure, subprocess.SubprocessError, ValueError) as error:
+            if mid in state["held"]:
+                raise
+            raise Deferred(f"{mid}: reservation cleanup pending ({error})") from None
+        if rollout.get("update_error"):
+            raise Failure(f"{mid}: {rollout['window']['reason']}")
+
     # ------------------------------------------------------------ rollout windows
 
     def stamp(self):
@@ -609,7 +990,7 @@ class Deployer:
         pending = []
         for mid, rollout in sorted(state.get("deployments", {}).items()):
             window = rollout.get("window")
-            if window is None or window.get("status") not in ("requested", "open"):
+            if window is None or window.get("kind") == "reservation" or window.get("status") not in ("requested", "open"):
                 continue
             if rollout.get("phase") != "restoring" and self.host.wall() < window["deadline"]:
                 continue
@@ -652,9 +1033,9 @@ class Deployer:
             self.restore_admission(state, mid)
         except Failure as error:
             return f"evidence_unavailable ({error})"
+        except AdmissionChanged:
+            return self.supersede(state, mid, rollout, window, rollout["final_machine"])
         except Deferred as error:
-            if "admission_generation_changed" in str(error):
-                return self.supersede(state, mid, rollout, window, rollout["final_machine"])
             return str(error).removeprefix(f"{mid}: ")
         log(f"{mid}: rollout window released at generation {rollout['final_control']['generation']}")
         return None
@@ -716,6 +1097,13 @@ class Deployer:
         state = self.load()
         windows = self.reconcile_windows(state)  # before anything that can fail or skip the run
         ref = ref or self.cfg.image
+        active = self.active_reservation(state)
+        if active is not None:
+            mid, rollout = active
+            self.supervise_reservation(state, mid, rollout, ref)
+            if rollout.get("updated"):
+                self.publish_manifest(rollout["entry"])
+            raise Deferred(f"{mid}: reservation reconciled ({rollout['window']['reason']})")
         info = self.resolve(state, ref)
         revision = (info["Config"]["Labels"] or {}).get(REVISION, "")
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -728,15 +1116,17 @@ class Deployer:
         entry = self.publish(state, revision, info)
         hosted = self.hosted_machines()
         deferred = []
+        busy = []
         for machine, node in hosted:
-            rollout = state.get("deployments", {}).get(machine["id"], {})
+            mid = machine["id"]
+            rollout = state.get("deployments", {}).get(mid, {})
             if (rollout.get("phase") == "restoring"
                     and (rollout.get("window") or {}).get("status") in ("requested", "open")):
                 continue  # reconciliation already tried this window before image resolution
             resuming = rollout and rollout.get("status") not in FINISHED
             if self.runs(machine, "+" + revision) and not resuming:
                 continue
-            if machine["control"]["desired"] not in ("running", "draining"):
+            if (machine.get("control") or {}).get("desired") not in ("running", "draining"):
                 continue
             ours = set(state["requests"].values())
             blocking = [j["id"] for j in self.host.diagnostics()["jobs"]
@@ -745,12 +1135,13 @@ class Deployer:
                 log(f"{machine['id']}: worker check {blocking[0]} is still queued on {node}; trying again next run")
                 deferred.append(machine["id"])
                 continue
-            if machine["id"] in state["held"]:
-                log(f"{machine['id']}: held ({state['held'][machine['id']]}); run `release {machine['id']}`")
+            if mid in state["held"]:
+                log(f"{mid}: held ({state['held'][mid]}); run `release {mid}`")
                 continue
-            if not self.idle(machine["id"]):
-                log(f"{machine['id']}: allocated work or no fresh idle evidence; trying again next run")
-                deferred.append(machine["id"])
+            if not self.idle(mid):
+                log(f"{mid}: allocated work or no fresh idle evidence; trying again next run")
+                deferred.append(mid)
+                busy.append(mid)
                 continue
             try:
                 self.update_machine(state, machine, node, entry)
@@ -761,21 +1152,38 @@ class Deployer:
                 state["failed"][revision] = str(error)[:400]
                 self.save(state)
                 raise
+        candidate = self.reservation_candidate(state, entry, ref, busy)
+        if candidate is not None:
+            mid, rollout = self.open_reservation(state, candidate, entry, ref)
+            self.supervise_reservation(state, mid, rollout, ref)
+            if rollout.get("updated"):
+                deferred.remove(mid)
+        elif not busy and state.get("reservation_deferrals"):
+            state["reservation_deferrals"] = {}
+            self.save(state)
         # The dashboard's install command names an installer only once a machine runs it.
         if not hosted or any(self.runs(self.machine(m["id"])[0], "+" + revision) for m, _ in hosted):
-            manifest = {k: entry[k] for k in ("installer_sha256", "bundle_sha256", "worker_revision")}
-            if self.host.read_manifest() != manifest:
-                self.host.write_manifest(manifest)
-                log(f"install manifest now names {revision[:12]}")
+            self.publish_manifest(entry)
         self.prune(state)
         if deferred or windows:
             raise Deferred("; ".join(([f"deferred: {', '.join(deferred)}"] if deferred else [])
                                      + ([f"rollout windows kept: {'; '.join(windows)}"] if windows else [])))
 
     def reconcile(self):
-        windows = self.reconcile_windows(self.load())
+        state = self.load()
+        windows = self.reconcile_windows(state)
+        active = self.active_reservation(state)
+        if active is not None:
+            mid, rollout = active
+            self.supervise_reservation(state, mid, rollout, rollout["window"]["ref"], cleanup_only=True)
         if windows:
             raise Deferred(f"rollout windows kept: {'; '.join(windows)}")
+
+    def publish_manifest(self, entry):
+        manifest = {k: entry[k] for k in ("installer_sha256", "bundle_sha256", "worker_revision")}
+        if self.host.read_manifest() != manifest:
+            self.host.write_manifest(manifest)
+            log(f"install manifest now names {entry['revision'][:12]}")
 
     def status(self):
         state = self.load()
@@ -784,7 +1192,11 @@ class Deployer:
 
     def release(self, machine_id):
         state = self.load()
-        state["held"].pop(machine_id, None)
+        if state["held"].pop(machine_id, None) is not None:
+            active = self.active_reservation(state)
+            if active is not None and active[0] == machine_id:
+                active[1]["phase"] = "restoring"
+                active[1]["window"]["reason"] = "deployer hold released by operator"
         self.save(state)
 
 
@@ -808,6 +1220,7 @@ def main(argv=None):
         print(f"ms1-worker-deploy: configuration error: {error}", file=sys.stderr)
         return 2
     deployer = Deployer(cfg, Host(cfg))
+    # Every supervisor for this fleet uses this same lock and rollout journal.
     with open(cfg.state_dir / "lock", "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
