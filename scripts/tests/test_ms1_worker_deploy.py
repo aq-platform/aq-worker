@@ -424,3 +424,31 @@ def test_one_busy_node_blocks_its_whole_machine(cfg):
     assert versions(host, "laptop") == {"0.5.1+" + NEW}
     assert ("drain", "desktop") not in host.calls
     assert not any(c[:2] == ("update", "n2") for c in host.calls)
+
+@pytest.mark.parametrize("body,code,calls", [(None, 503, 3), (None, 403, 1), ({"update": True}, 503, 1)])
+def test_transient_inventory_reads_have_bounded_retries(cfg, monkeypatch, body, code, calls):
+    import io
+    host = wd.Host(cfg)
+    seen = []
+    def unavailable(request, timeout):
+        seen.append(request.get_method())
+        raise wd.urllib.error.HTTPError(request.full_url, code, "unavailable", {}, io.BytesIO(b"temporary"))
+    monkeypatch.setattr(wd.urllib.request, "urlopen", unavailable)
+    monkeypatch.setattr(host, "sleep", lambda seconds: None)
+    with pytest.raises(wd.Failure, match=f"HTTP {code}"):
+        host.http("/api/v1/swarm", body)
+    assert len(seen) == calls
+
+
+def test_inventory_recovers_after_one_503(cfg, monkeypatch):
+    import io
+    host = wd.Host(cfg)
+    responses = iter([None, io.BytesIO(b'{"data":{"machines":[]},"server_time":"now"}')])
+    def request(req, timeout):
+        response = next(responses)
+        if response is None:
+            raise wd.urllib.error.HTTPError(req.full_url, 503, "unavailable", {}, io.BytesIO())
+        return response
+    monkeypatch.setattr(wd.urllib.request, "urlopen", request)
+    monkeypatch.setattr(host, "sleep", lambda seconds: None)
+    assert host.swarm() == {"machines": [], "server_time": "now"}
