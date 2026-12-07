@@ -28,7 +28,7 @@ pub struct Checkout {
     /// Use the original clean checkout and keep the credential-quarantined sandbox stopped.
     #[arg(long)]
     original_checkpoint: bool,
-    /// Confirm existing retention using node custody when the old publication grant is unusable.
+    /// Reconcile stopped source custody with the enrolled node credential.
     #[arg(long)]
     terminal_retention: bool,
     /// Let the service detach a confirmed generation after verifying its sandbox is absent.
@@ -97,6 +97,26 @@ async fn run(args: &Checkout) -> Result<()> {
         "terminal retention is already journaled for this attempt; retry with --terminal-retention"
     );
     let history = a.result.as_ref().context("result scope absent")?;
+    let frozen_output = history.source.export.is_some();
+    if frozen_output {
+        ensure!(
+            args.detach,
+            "recover a frozen output with --terminal-retention --detach"
+        );
+        ensure!(
+            !terminal_retention::started(&cfg.state_dir, attempt)?,
+            "terminal input custody was already journaled; reconcile the original operation with the AQ owner"
+        );
+        detach::verify_no_quarantine(&cfg.state_dir, attempt, history.claim.as_ref())?;
+        ensure!(
+            history
+                .source
+                .checkpoint
+                .as_ref()
+                .is_some_and(|c| c.source.hex == head),
+            "expected head differs from the original frozen output checkpoint"
+        );
+    }
     ensure!(
         !args.detach || journal.state().attempts.len() == 1,
         "slot journal contains other attempts"
@@ -162,17 +182,24 @@ async fn run(args: &Checkout) -> Result<()> {
             Ok(entry.state)
         })
         .collect::<Result<Vec<_>>>()?;
-    validate_recovery_source(
-        original_checkpoint,
-        reason,
-        a.source
-            .as_ref()
-            .and_then(|s| s.manifest.as_ref())
-            .map(|m| m.checkpoint.hex.as_str()),
-        head,
-        &sandbox_states,
-    )?;
-    let identity = terminal_retention
+    if frozen_output {
+        ensure!(
+            sandbox_states.is_empty(),
+            "attempt sandbox still exists; keep the hold"
+        );
+    } else {
+        validate_recovery_source(
+            original_checkpoint,
+            reason,
+            a.source
+                .as_ref()
+                .and_then(|s| s.manifest.as_ref())
+                .map(|m| m.checkpoint.hex.as_str()),
+            head,
+            &sandbox_states,
+        )?;
+    }
+    let identity = (terminal_retention && !frozen_output)
         .then(|| terminal_retention::Identity::from_attempt(a, worker.node_id, head))
         .transpose()?;
     layout.slot_runtime_for_recovery(slot)?;
@@ -187,6 +214,22 @@ async fn run(args: &Checkout) -> Result<()> {
         Ok::<_, anyhow::Error>(git)
     }
     .await;
+    if frozen_output {
+        let binding = offer.binding.clone();
+        let stopped = helper.stop().await;
+        let git = verified?;
+        stopped?;
+        let transfer = TransferClient::from_config(&worker, 1)?;
+        let receipt = result::resume_frozen_output(journal, attempt, roots, git, &transfer)
+            .await
+            .context("reconcile original output custody with the AQ server")?;
+        detach::request_owner(&cfg.state_dir, &held, &binding)?;
+        println!(
+            "Confirmed output custody for attempt {attempt}, checkpoint {head}, receipt {}. The slot service will verify and detach the stopped generation.",
+            receipt.receipt_id
+        );
+        return Ok(());
+    }
     if let Some(identity) = identity {
         let prepared = (|| {
             verified?;
@@ -329,6 +372,25 @@ fn validate_recovery_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_output_quarantine_keeps_the_historical_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current");
+        std::fs::create_dir(&current).unwrap();
+        let attempt = Uuid::new_v4();
+        for code in ["credential_in_workspace", "copy_back_refused"] {
+            let marker = current.with_file_name("held");
+            let why = held_attempt(code, attempt);
+            write_private(&marker, why.as_bytes()).unwrap();
+            for _ in 0..2 {
+                let error = detach::verify_no_quarantine(&current, attempt, None).unwrap_err();
+                assert_eq!(error.downcast_ref::<RecoveryHold>().unwrap().0, code);
+                assert_eq!(std::fs::read_to_string(&marker).unwrap(), why);
+                assert!(detach::pending(&current).unwrap().is_none());
+            }
+        }
+    }
 
     #[test]
     fn quarantined_recovery_requires_original_source_and_a_single_stopped_sandbox() {

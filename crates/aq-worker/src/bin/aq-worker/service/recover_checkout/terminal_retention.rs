@@ -266,8 +266,14 @@ impl Identity {
             .and_then(|s| s.manifest.as_ref())
             .context("admitted export absent from the journal; escalate to the AQ owner")?;
         ensure!(
-            m.checkpoint.hex == head,
-            "verified checkout differs from the admitted export; keep both copies and escalate to the AQ owner"
+            m.checkpoint.hex == head
+                && a.result.as_ref().is_none_or(|h| {
+                    h.source
+                        .checkpoint
+                        .as_ref()
+                        .is_none_or(|c| c.source == m.checkpoint)
+                }),
+            "stopped output differs from the admitted export; recover the original output transfer or escalate to the AQ owner"
         );
         ensure!(
             stop.binding == offered.binding && stop.grant_id == h.intent.grant_id,
