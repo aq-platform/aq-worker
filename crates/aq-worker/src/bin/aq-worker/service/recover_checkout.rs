@@ -28,7 +28,7 @@ pub struct Checkout {
     /// Use the original clean checkout and keep the credential-quarantined sandbox stopped.
     #[arg(long)]
     original_checkpoint: bool,
-    /// Confirm existing retention using node custody when the old publication grant is unusable.
+    /// Reconcile stopped source custody with the enrolled node credential.
     #[arg(long)]
     terminal_retention: bool,
     /// Let the service detach a confirmed generation after verifying its sandbox is absent.
@@ -97,7 +97,7 @@ async fn run(args: &Checkout) -> Result<()> {
         "terminal retention is already journaled for this attempt; retry with --terminal-retention"
     );
     let history = a.result.as_ref().context("result scope absent")?;
-    let frozen_output = history.source.transfer.is_some();
+    let frozen_output = history.source.export.is_some();
     if frozen_output {
         ensure!(
             args.detach,

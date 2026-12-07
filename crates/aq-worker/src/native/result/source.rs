@@ -144,15 +144,31 @@ pub(super) async fn capture<O: StoppedOwner>(o: &O) -> Result<()> {
     git_effect(o, "checkpoint").await?;
     git_effect(o, "export").await
 }
-pub(super) async fn verify_frozen_export(o: &impl StoppedOwner) -> Result<()> {
-    let history = snapshot(o).await?;
+pub(super) async fn verify_upload_replay(client: &TransferClient, h: &ResultHistory) -> Result<()> {
+    let upload = h.source.upload.as_ref().context("frozen upload missing")?;
+    let manifest = h
+        .source
+        .transfer
+        .as_ref()
+        .context("frozen transfer missing")?;
+    // Complete transfers can finalize from the server's staged bytes.
+    if upload.is_complete(manifest) {
+        return Ok(());
+    }
+    inspect_frozen_upload(client, h).await?;
+    let history = h.clone();
     tokio::task::spawn_blocking(move || {
         let export = history
             .source
             .export
             .as_ref()
             .context("frozen output export missing")?;
-        let saved = history.source.operations["export"].result.as_ref().unwrap();
+        let saved = history
+            .source
+            .operations
+            .get("export")
+            .and_then(|op| op.result.as_ref())
+            .context("frozen export operation result missing")?;
         let actual = verify_export(&history.scope.managed_root, saved, &history)?;
         ensure!(
             actual.manifest_digest == export.manifest_digest
@@ -211,9 +227,7 @@ pub(super) async fn inspect_frozen_upload(
         return Ok(None);
     };
     ensure!(
-        upload.begun
-            && upload.pending.is_none()
-            && local == (manifest.manifest_bytes, manifest.bundle_bytes),
+        upload.is_complete(manifest),
         "AQ server receipt conflicts with local upload progress; reconcile the transfer with the AQ owner"
     );
     let export = history
@@ -415,27 +429,10 @@ fn freeze_operation(
     Ok(())
 }
 pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClient) -> Result<bool> {
-    upload_step(o, client, None).await
-}
-
-pub(super) async fn upload_step<O: StoppedOwner>(
-    o: &O,
-    client: &TransferClient,
-    confirmed: Option<TransferStatus>,
-) -> Result<bool> {
     let id = o.attempt_id();
-    let mut history = snapshot(o).await?;
+    let mut history = prepare_upload(o).await?;
     if history.source.receipt.is_some() {
         return Ok(true);
-    }
-    if history.source.transfer.is_none() {
-        let old = history.clone();
-        history = o
-            .journal(move |journal| {
-                let digest = old.digest()?;
-                journal.update_result(id, &digest, |h, _| start_upload(h))
-            })
-            .await?;
     }
     let manifest = history.source.transfer.as_ref().unwrap().clone();
     let upload = history.source.upload.as_ref().unwrap();
@@ -454,10 +451,7 @@ pub(super) async fn upload_step<O: StoppedOwner>(
         })
         .await?;
     o.verify()?;
-    let status = match confirmed {
-        Some(status) => status,
-        None => action.execute(client).await?,
-    };
+    let status = action.execute(client).await?;
     o.verify()?;
     let next = steps::acknowledge_upload(
         history.source.upload.as_ref().unwrap(),
@@ -479,6 +473,19 @@ pub(super) async fn upload_step<O: StoppedOwner>(
     })
     .await
 }
+
+pub(super) async fn prepare_upload(o: &impl StoppedOwner) -> Result<ResultHistory> {
+    let history = snapshot(o).await?;
+    if history.source.transfer.is_some() {
+        return Ok(history);
+    }
+    let id = o.attempt_id();
+    let digest = history.digest()?;
+    // Commit the transport ID and original attempt binding before the first request.
+    o.journal(move |journal| journal.update_result(id, &digest, |h, _| start_upload(h)))
+        .await
+}
+
 fn start_upload(h: &mut ResultHistory) -> Result<()> {
     let e = h.source.export.as_ref().context("result export absent")?;
     let b = &h.scope.binding.launch;

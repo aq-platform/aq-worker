@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::result::wire;
 use std::os::unix::fs::PermissionsExt;
 fn export() -> (tempfile::TempDir, ResultHistory, serde_json::Value, Vec<u8>) {
     let root = tempfile::tempdir().unwrap();
@@ -110,6 +111,8 @@ struct Peer {
     disk: PathBuf,
     manifest: TransferManifest,
     identity: NodeIdentity,
+    begin_operation: Uuid,
+    finalize_operation: Uuid,
     receipt: CentralRetentionReceipt,
     unknown: bool,
 }
@@ -131,21 +134,60 @@ impl Peer {
         State(peer): State<Arc<Self>>,
         headers: HeaderMap,
         Json(request): Json<TransferStatusRequest>,
-    ) -> Json<TransferStatus> {
+    ) -> Response {
         assert_eq!(headers["authorization"], "Bearer local-fixture");
         assert_eq!(request.identity, peer.identity);
         assert_eq!(request.transfer_id, peer.manifest.transfer_id);
-        Json(peer.load())
+        if !peer.disk.join("status").exists() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Json(peer.load()).into_response()
+    }
+
+    async fn begin(
+        State(peer): State<Arc<Self>>,
+        headers: HeaderMap,
+        Json(request): Json<serde_json::Value>,
+    ) -> Response {
+        assert_eq!(headers["authorization"], "Bearer local-fixture");
+        assert_eq!(request["identity"], serde_json::json!(peer.identity));
+        assert_eq!(
+            request["operation_id"],
+            serde_json::json!(peer.begin_operation)
+        );
+        assert_eq!(request["manifest"], serde_json::json!(peer.manifest));
+        if peer.disk.join("status").exists() {
+            return Json(peer.load()).into_response();
+        }
+        peer.save(&TransferStatus {
+            transfer_id: peer.manifest.transfer_id,
+            manifest_offset: 0,
+            bundle_offset: 0,
+            receipt: None,
+        });
+        StatusCode::BAD_GATEWAY.into_response()
     }
 
     async fn chunk(
         State(peer): State<Arc<Self>>,
+        axum::extract::Path((transfer, file)): axum::extract::Path<(Uuid, String)>,
         Query(fields): Query<HashMap<String, String>>,
+        headers: HeaderMap,
         bytes: Bytes,
     ) -> Response {
+        assert_eq!(headers["authorization"], "Bearer local-fixture");
+        assert_eq!(transfer, peer.manifest.transfer_id);
         let mut status = peer.load();
         let pending = peer.disk.join("first-chunk");
         let digest = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(
+            file,
+            if digest == peer.manifest.manifest_digest {
+                "manifest"
+            } else {
+                "bundle"
+            }
+        );
         assert_eq!(fields["digest"], digest);
         assert_eq!(fields["offset"], "0");
         if status.manifest_offset < peer.manifest.manifest_bytes {
@@ -171,14 +213,22 @@ impl Peer {
 
     async fn finalize(
         State(peer): State<Arc<Self>>,
+        headers: HeaderMap,
         Json(request): Json<TransferStatusRequest>,
     ) -> Response {
+        if headers["authorization"] != "Bearer local-fixture" {
+            return (StatusCode::FORBIDDEN, "source transfer attempt mismatch").into_response();
+        }
         let mut status = peer.load();
         assert_eq!(request.identity, peer.identity);
         assert_eq!(request.transfer_id, peer.manifest.transfer_id);
         assert_eq!(status.manifest_offset, peer.manifest.manifest_bytes);
         assert_eq!(status.bundle_offset, peer.manifest.bundle_bytes);
+        assert_eq!(request.operation_id, peer.finalize_operation);
         if peer.unknown {
+            return Json(status).into_response();
+        }
+        if status.receipt.is_some() {
             return Json(status).into_response();
         }
         let operation = peer.disk.join("finalize");
@@ -189,8 +239,9 @@ impl Peer {
         StatusCode::BAD_GATEWAY.into_response()
     }
 
-    async fn serve(&self) -> (TransferClient, tokio::task::JoinHandle<()>) {
+    async fn serve(&self, credential: &str) -> (TransferClient, tokio::task::JoinHandle<()>) {
         let app = Router::new()
+            .route("/v1/execution/sources/begin", post(Self::begin))
             .route("/v1/execution/sources/status", post(Self::status))
             .route("/v1/execution/sources/finalize", post(Self::finalize))
             .route("/v1/execution/sources/{transfer}/{file}", put(Self::chunk))
@@ -198,6 +249,8 @@ impl Peer {
                 disk: self.disk.clone(),
                 manifest: self.manifest.clone(),
                 identity: self.identity.clone(),
+                begin_operation: self.begin_operation,
+                finalize_operation: self.finalize_operation,
                 receipt: self.receipt.clone(),
                 unknown: self.unknown,
             }));
@@ -206,7 +259,7 @@ impl Peer {
             &WorkerConfig {
                 node_id: self.identity.node_id,
                 server_url: format!("http://{}", listener.local_addr().unwrap()),
-                credential: "local-fixture".into(),
+                credential: credential.into(),
                 cf_client_id: None,
                 cf_client_secret: None,
             },
@@ -220,18 +273,19 @@ impl Peer {
     }
 }
 
-#[tokio::test]
-async fn frozen_output_replays_lost_chunk_and_finalization_across_peer_restart() {
+fn frozen_history() -> (tempfile::TempDir, ResultHistory, Vec<u8>) {
     let (root, mut h, raw, bytes) = export();
     h.scope.managed_root = root.path().to_owned();
     let export = verify_export(root.path(), &raw, &h).unwrap();
-    h.source.export = Some(export.clone());
+    freeze_operation(&mut h, "export", None, None).unwrap();
+    h.source.operations.get_mut("export").unwrap().result = Some(raw);
+    h.source.export = Some(export);
     start_upload(&mut h).unwrap();
-    let manifest = h.source.transfer.clone().unwrap();
-    let upload = h.source.upload.as_mut().unwrap();
-    upload.begun = true;
-    let node = upload.identity.node_id;
-    let disk = tempfile::tempdir().unwrap();
+    (root, h, bytes)
+}
+
+fn peer(h: &ResultHistory, disk: PathBuf) -> Peer {
+    let manifest = h.source.transfer.as_ref().unwrap();
     let receipt = CentralRetentionReceipt {
         receipt_id: Uuid::new_v4(),
         transfer_id: manifest.transfer_id,
@@ -239,23 +293,43 @@ async fn frozen_output_replays_lost_chunk_and_finalization_across_peer_restart()
         binding_generation: manifest.source.binding_generation,
         source: manifest.checkpoint.clone(),
         retention_handle: manifest.artifact_id,
-        manifest_digest: export.manifest.canonical_digest().unwrap(),
+        manifest_digest: h
+            .source
+            .export
+            .as_ref()
+            .unwrap()
+            .manifest
+            .canonical_digest()
+            .unwrap(),
     };
     assert_ne!(receipt.source, manifest.source.base);
-    let mut peer = Peer {
-        disk: disk.path().to_owned(),
+    Peer {
+        disk,
         manifest: manifest.clone(),
-        identity: upload.identity.clone(),
+        identity: h.source.upload.as_ref().unwrap().identity.clone(),
+        begin_operation: h.scope.operations.upload_begin,
+        finalize_operation: h.scope.operations.upload_finalize,
         receipt,
         unknown: false,
-    };
+    }
+}
+
+#[tokio::test]
+async fn frozen_output_replays_lost_chunk_and_finalization_across_peer_restart() {
+    let (root, mut h, bytes) = frozen_history();
+    let manifest = h.source.transfer.clone().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let mut peer = peer(&h, disk.path().to_owned());
+    let upload = h.source.upload.as_mut().unwrap();
+    upload.begun = true;
+    let node = upload.identity.node_id;
     peer.save(&TransferStatus {
         transfer_id: manifest.transfer_id,
         manifest_offset: 0,
         bundle_offset: 0,
         receipt: None,
     });
-    let (client, server) = peer.serve().await;
+    let (client, server) = peer.serve("local-fixture").await;
     let proposed = steps::propose_upload(upload, &manifest, Some(root.path()), node).unwrap();
     assert!(upload.pending.is_none());
     *upload = serde_json::from_slice(&serde_json::to_vec(&proposed.state).unwrap()).unwrap();
@@ -266,7 +340,7 @@ async fn frozen_output_replays_lost_chunk_and_finalization_across_peer_restart()
 
     // Restart from the same staged state. Inspecting durable progress alone
     // leaves the pending request in place until its exact acknowledgment.
-    let (client, server) = peer.serve().await;
+    let (client, server) = peer.serve("local-fixture").await;
     assert!(inspect_frozen_upload(&client, &h).await.unwrap().is_none());
     assert!(h.source.upload.as_ref().unwrap().pending.is_some());
     let staged = peer.load();
@@ -307,7 +381,7 @@ async fn frozen_output_replays_lost_chunk_and_finalization_across_peer_restart()
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 
-    let (client, server) = peer.serve().await;
+    let (client, server) = peer.serve("local-fixture").await;
     let result = inspect_frozen_upload(&client, &h).await.unwrap().unwrap();
     let UploadAcknowledgment::RetentionClaim(confirmed) =
         steps::acknowledge_upload(upload, &manifest, (&plan.action, result), node).unwrap()
@@ -339,7 +413,7 @@ async fn frozen_output_replays_lost_chunk_and_finalization_across_peer_restart()
     conflicting.transfer_id = manifest.transfer_id;
     peer.save(&conflicting);
     peer.unknown = true;
-    let (client, server) = peer.serve().await;
+    let (client, server) = peer.serve("local-fixture").await;
     assert!(inspect_frozen_upload(&client, &h).await.unwrap().is_none());
     assert!(
         format!("{:#}", plan.action.execute(&client).await.unwrap_err())
@@ -350,11 +424,177 @@ async fn frozen_output_replays_lost_chunk_and_finalization_across_peer_restart()
         std::fs::read(
             root.path()
                 .join("artifacts")
-                .join(export.artifact.to_string())
+                .join(manifest.artifact_id.to_string())
                 .join("manifest.json")
         )
         .unwrap(),
         bytes
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn missing_server_transfer_begins_exact_output_under_original_stopped_binding() {
+    let (root, mut h, _) = frozen_history();
+    let disk = tempfile::tempdir().unwrap();
+    let manifest = h.source.transfer.clone().unwrap();
+    let launch = &h.scope.binding.launch;
+    let aq_session_protocol::SessionIdentity::Remote { session_id, .. } = launch.session else {
+        panic!("original remote binding")
+    };
+    assert_eq!(manifest.transfer_id, h.scope.operations.transfer);
+    assert_eq!(manifest.role, SourceRole::Checkpoint);
+    assert_eq!(manifest.attempt.attempt_id, launch.attempt_id);
+    assert_eq!(manifest.attempt.session_id, session_id);
+    assert_eq!(manifest.attempt.generation, launch.assignment_generation);
+    assert_eq!(
+        manifest.resolved_spec_digest,
+        launch.execution_spec_digest.as_str()
+    );
+    assert_eq!(manifest.source, h.scope.source);
+    assert_eq!(
+        manifest.checkpoint,
+        h.source.checkpoint.as_ref().unwrap().source
+    );
+    assert_ne!(manifest.checkpoint, manifest.source.base);
+
+    let original = wire::Submission::new(
+        h.scope.binding.clone(),
+        wire::SubmissionInput {
+            schema_version: 1,
+            conclusion: wire::Conclusion::new("Original stopped result").unwrap(),
+        },
+    )
+    .unwrap();
+    let bytes = wire::encode(&original).unwrap();
+    h.claim = Some(ClaimRecord {
+        bytes: bytes.clone(),
+        bytes_digest: Digest::of(&bytes),
+        submission_digest: original.digest().unwrap(),
+        recorded_revision: 4,
+    });
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("output"), b"stopped output").unwrap();
+
+    let peer = peer(&h, disk.path().to_owned());
+    let (client, server) = peer.serve("local-fixture").await;
+    verify_upload_replay(&client, &h).await.unwrap();
+    let upload = h.source.upload.as_ref().unwrap();
+    let node = upload.identity.node_id;
+    let plan = steps::propose_upload(upload, &manifest, Some(root.path()), node).unwrap();
+    let journal = root.path().join("retained-history");
+    aq_node_service::write_private(&journal, &serde_json::to_vec(&h).unwrap()).unwrap();
+    assert!(plan.action.execute(&client).await.is_err());
+    assert_eq!(peer.load().transfer_id, manifest.transfer_id);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let mut h: ResultHistory = serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
+    let (client, server) = peer.serve("local-fixture").await;
+    verify_upload_replay(&client, &h).await.unwrap();
+    for expected_loss in [false, true, false, false] {
+        let plan = steps::propose_upload(
+            h.source.upload.as_ref().unwrap(),
+            &manifest,
+            Some(root.path()),
+            node,
+        )
+        .unwrap();
+        h.source.upload = Some(plan.state.clone());
+        match plan.action.execute(&client).await {
+            Err(error) if expected_loss => {
+                assert_eq!(
+                    error.downcast_ref::<TransferHttpError>().unwrap().status,
+                    StatusCode::BAD_GATEWAY
+                );
+            }
+            response => {
+                assert!(!expected_loss);
+                let UploadAcknowledgment::Progress(next) = steps::acknowledge_upload(
+                    &plan.state,
+                    &manifest,
+                    (&plan.action, response.unwrap()),
+                    node,
+                )
+                .unwrap() else {
+                    panic!("upload progress only")
+                };
+                h.source.upload = Some(next);
+            }
+        }
+    }
+    let upload = h.source.upload.as_ref().unwrap();
+    assert!(upload.is_complete(&manifest));
+    let plan = steps::propose_upload(upload, &manifest, None, node).unwrap();
+    assert!(plan.action.execute(&client).await.is_err());
+    let status = inspect_frozen_upload(&client, &h).await.unwrap().unwrap();
+    assert_eq!(status.receipt.unwrap(), peer.receipt);
+    assert_eq!(h.source.transfer.unwrap(), manifest);
+    assert_eq!(h.claim.unwrap().bytes, bytes);
+    assert_eq!(
+        std::fs::read(workspace.join("output")).unwrap(),
+        b"stopped output"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn import_pending_finalizes_original_transfer_without_resending_output() {
+    let (root, mut h, _) = frozen_history();
+    let disk = tempfile::tempdir().unwrap();
+    let peer = peer(&h, disk.path().to_owned());
+    let manifest = &peer.manifest;
+    let upload = h.source.upload.as_mut().unwrap();
+    upload.begun = true;
+    upload.manifest_offset = manifest.manifest_bytes;
+    upload.bundle_offset = manifest.bundle_bytes;
+    peer.save(&TransferStatus {
+        transfer_id: manifest.transfer_id,
+        manifest_offset: manifest.manifest_bytes,
+        bundle_offset: manifest.bundle_bytes,
+        receipt: None,
+    });
+    // Central finalize can finish from the fully staged bytes even if the local
+    // export files are unavailable. The stopped checkout itself stays pinned.
+    std::fs::remove_dir_all(root.path().join("artifacts")).unwrap();
+    let upload = h.source.upload.as_ref().unwrap();
+    let node = upload.identity.node_id;
+    let plan = steps::propose_upload(upload, manifest, Some(root.path()), node).unwrap();
+    assert!(matches!(plan.action, UploadAction::Finalize(_)));
+
+    let (client, server) = peer.serve("replacement-attempt-fixture").await;
+    let error = plan.action.execute(&client).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TransferHttpError>().unwrap().status,
+        StatusCode::FORBIDDEN
+    );
+    assert!(peer.load().receipt.is_none());
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let (client, server) = peer.serve("local-fixture").await;
+    verify_upload_replay(&client, &h).await.unwrap();
+    assert!(plan.action.execute(&client).await.is_err());
+    assert_eq!(peer.load().receipt.as_ref(), Some(&peer.receipt));
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let (client, server) = peer.serve("local-fixture").await;
+    let status = plan.action.execute(&client).await.unwrap();
+    let UploadAcknowledgment::RetentionClaim(receipt) =
+        steps::acknowledge_upload(upload, manifest, (&plan.action, status), node).unwrap()
+    else {
+        panic!("exact output receipt")
+    };
+    steps::validate_retention_claim(
+        &receipt,
+        manifest,
+        &h.source.export.as_ref().unwrap().manifest,
+        (&h.scope.source, &manifest.checkpoint),
+    )
+    .unwrap();
+    assert_eq!(receipt, peer.receipt);
+    assert!(!disk.path().join("first-chunk").exists());
     server.abort();
 }

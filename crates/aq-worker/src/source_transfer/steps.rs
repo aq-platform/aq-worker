@@ -154,10 +154,7 @@ fn finalize_claim(
         request.identity == upload.identity
             && request.operation_id == upload.finalize_operation
             && request.transfer_id == manifest.transfer_id
-            && upload.begun
-            && upload.pending.is_none()
-            && (upload.manifest_offset, upload.bundle_offset)
-                == (manifest.manifest_bytes, manifest.bundle_bytes)
+            && upload.is_complete(manifest)
             && (status.manifest_offset, status.bundle_offset)
                 == (manifest.manifest_bytes, manifest.bundle_bytes),
         "unexpected finalize receipt"

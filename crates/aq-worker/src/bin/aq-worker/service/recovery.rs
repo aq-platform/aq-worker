@@ -100,7 +100,7 @@ impl Recovery<'_> {
             let frozen_output = recorded
                 .result
                 .as_ref()
-                .is_some_and(|h| h.report.is_none() && h.source.transfer.is_some());
+                .is_some_and(|h| h.report.is_none() && h.source.export.is_some());
             (binding, frozen_output)
         };
         let Some(binding) = binding else {

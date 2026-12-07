@@ -115,7 +115,7 @@ async fn prepare(
     let binding = &offered.binding;
     let owner_detach = matches!(intent(&cfg.state_dir)?, Some(Intent::Owner { owner_confirmed }) if &owner_confirmed == binding);
     let history = a.result.as_ref().context("stopped result scope absent")?;
-    let frozen_output = history.source.transfer.is_some();
+    let frozen_output = history.source.export.is_some();
     ensure!(
         &history.scope.binding.launch == binding
             && (owner_detach || (history.claim.is_some() && history.stop.is_some()))

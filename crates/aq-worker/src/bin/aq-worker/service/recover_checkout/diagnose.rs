@@ -160,15 +160,15 @@ impl DiagnoseHold {
             result_scope_recorded: found.result.is_some(),
             result_receipt_recorded: found.result.as_ref().is_some_and(|h| h.receipt.is_some()),
             output_transfer: found.result.as_ref().and_then(|h| {
-                let transfer = h.source.transfer.as_ref()?;
-                let upload = h.source.upload.as_ref()?;
+                let export = h.source.export.as_ref()?;
+                let upload = h.source.upload.as_ref();
                 Some(OutputEvidence {
-                    transfer_id: transfer.transfer_id,
-                    checkpoint: transfer.checkpoint.hex.clone(),
-                    repository_id: transfer.source.repository_id,
-                    binding_generation: transfer.source.binding_generation,
-                    manifest_offset: upload.manifest_offset,
-                    bundle_offset: upload.bundle_offset,
+                    transfer_id: h.scope.operations.transfer,
+                    checkpoint: export.manifest.source.hex.clone(),
+                    repository_id: h.scope.source.repository_id,
+                    binding_generation: h.scope.source.binding_generation,
+                    manifest_offset: upload.map_or(0, |u| u.manifest_offset),
+                    bundle_offset: upload.map_or(0, |u| u.bundle_offset),
                     receipt_id: h.source.receipt.as_ref().map(|r| r.receipt_id),
                 })
             }),
