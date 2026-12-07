@@ -13,6 +13,7 @@ spec.loader.exec_module(wd)
 
 OLD, NEW = "a" * 40, "b" * 40
 OLD_INSTALLER, NEW_INSTALLER = "1" * 64, "2" * 64
+PINNED = "ghcr.io/electricjack/aq-worker@sha256:" + "d" * 64
 
 
 class FakeHost:
@@ -48,7 +49,7 @@ class FakeHost:
         self.calls.append(("pull", ref))
 
     def image(self, ref):
-        return {"Id": "sha256:img", "Config": {"Labels": {wd.REVISION: NEW}}}
+        return {"Id": "sha256:img", "RepoDigests": [PINNED], "Config": {"Labels": {wd.REVISION: NEW}}}
 
     def extract_worker(self, image_id, dest):
         self.calls.append(("extract",))
@@ -167,6 +168,138 @@ def test_rerun_is_a_no_op(cfg):
     host.calls.clear()
     d.apply()
     assert [c[0] for c in host.calls] == ["pull"]
+
+
+def registry_unavailable(host, failure=wd.Failure):
+    def fail(ref):
+        host.calls.append(("pull", ref))
+        raise failure("Docker credential helper timed out")
+    host.pull = fail
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_deferred_publication_resumes_locally_by_digest_exactly_once(cfg, partial):
+    d, host = deployer(cfg)
+    host.busy_until["laptop"] = 10 ** 6
+    if not partial:
+        host.busy_until["desktop"] = 10 ** 6
+    with pytest.raises(wd.Deferred, match="laptop"):
+        d.apply()  # Publish from the moving tag, qualify its immutable identity.
+    assert versions(host, "laptop") == {"0.5.1+" + OLD}
+    assert bool([c for c in host.calls if c[0] == "update"]) == partial
+    qualified = d.load()["published"][0]["qualified_image"]
+    assert qualified == {"id": "sha256:img", "digests": [PINNED],
+                         "worker_version": "aq-worker 0.5.1+" + NEW}
+    registry_unavailable(host)
+    host.busy_until.clear()
+    wd.Deployer(cfg, host).apply(PINNED)
+    wd.Deployer(cfg, host).apply(PINNED)
+    assert sorted(c for c in host.calls if c[0] == "update") == [
+        ("update", "n1", NEW_INSTALLER), ("update", "n2", NEW_INSTALLER)]
+    assert len([c for c in host.calls if c[0] == "restage"]) == 1
+    for mid in ("laptop", "desktop"):
+        assert versions(host, mid) == {"0.5.1+" + NEW}
+        receipt = d.load()["deployments"][mid]
+        assert receipt["status"] == "completed"
+        assert len(receipt["updates"]) == 1
+        assert receipt["final_control"] == {"desired": "running", "generation": "7"}
+
+
+@pytest.mark.parametrize("invalid", ["id", "digest", "label", "worker", "missing",
+                                   "evidence", "version", "null_digests", "null_version", "empty_id",
+                                   "publication", "other_digest", "tag", "new_tag"])
+def test_registry_failure_never_uses_unqualified_or_changed_identity(cfg, invalid):
+    d, host = deployer(cfg)
+    host.busy_until = {"laptop": 10 ** 6, "desktop": 10 ** 6}
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    state = d.load()
+    info = host.image(PINNED)
+    ref = PINNED
+    if invalid == "id":
+        info["Id"] = "sha256:other"
+    elif invalid == "digest":
+        info["RepoDigests"] = []
+    elif invalid == "label":
+        info["Config"]["Labels"][wd.REVISION] = OLD
+    elif invalid == "worker":
+        host.extract_worker = lambda *_: "aq-worker 0.5.1+" + OLD
+    elif invalid == "evidence":
+        state["published"][0].pop("qualified_image")
+    elif invalid == "version":
+        state["published"][0]["qualified_image"].pop("worker_version")
+    elif invalid == "null_digests":
+        state["published"][0]["qualified_image"]["digests"] = None
+    elif invalid == "null_version":
+        state["published"][0]["qualified_image"]["worker_version"] = None
+    elif invalid == "empty_id":
+        state["published"][0]["qualified_image"]["id"] = ""
+    elif invalid == "publication":
+        state["published"][0]["worker_revision"] = OLD
+    elif invalid == "other_digest":
+        ref = PINNED[:-64] + "e" * 64
+    elif invalid == "tag":
+        ref = cfg.image
+    elif invalid == "new_tag":
+        ref = cfg.image.replace(":main", ":other")
+    d.save(state)
+    def inspect(_):
+        if invalid == "missing":
+            raise wd.Failure("No such image")
+        return info
+    host.image = inspect
+    registry_unavailable(host)
+    host.busy_until.clear()
+    with pytest.raises(wd.Deferred, match="registry resolution failed"):
+        d.apply(ref)
+    assert not any(c[0] in ("drain", "update", "start") for c in host.calls)
+    assert not d.load()["failed"]
+
+
+def test_missing_local_image_recovers_through_registry(cfg):
+    d, host = deployer(cfg)
+    image, pull = host.image, host.pull
+    local = {}
+    def inspect(ref):
+        if ref not in local:
+            raise wd.Failure("No such image")
+        return local[ref]
+    def fetch(ref):
+        pull(ref)
+        local[ref] = image(ref)
+    host.image, host.pull = inspect, fetch
+    with pytest.raises(wd.Failure, match="No such image"):
+        host.image(PINNED)
+    d.apply(PINNED)
+    assert host.calls[0] == ("pull", PINNED)
+    assert versions(host, "laptop") == {"0.5.1+" + NEW}
+
+
+def test_registry_resolution_rejects_wrong_requested_digest(cfg):
+    d, host = deployer(cfg)
+    with pytest.raises(wd.Failure, match="requested digest"):
+        d.apply(PINNED[:-64] + "e" * 64)
+    assert not any(c[0] in ("restage", "drain", "update") for c in host.calls)
+
+
+def test_installed_entry_point_resumes_qualified_digest(cfg, tmp_path, monkeypatch):
+    source = Path(__file__).parents[1]
+    installed = tmp_path / "bin" / "ms1-worker-deploy.py"
+    subprocess.run(["sh", str(source / "install-ms1-worker-deploy.sh"), str(installed.parent)], check=True)
+    installed_spec = importlib.util.spec_from_file_location("installed_digest_deployer", installed)
+    module = importlib.util.module_from_spec(installed_spec)
+    installed_spec.loader.exec_module(module)
+    host = FakeHost(cfg)
+    monkeypatch.setattr(module, "Host", lambda config: host)
+    args = ["--config", str(cfg.state_dir.parent / "cfg.toml"), "apply"]
+    host.busy_until["laptop"] = 10 ** 6
+    assert module.main(args) == 75
+    registry_unavailable(host, module.Failure)
+    assert module.main(args) == 75  # A cached moving tag cannot bypass resolution.
+    host.busy_until.clear()
+    assert module.main(args + ["--image", PINNED]) == 0
+    assert module.main(args + ["--image", PINNED]) == 0
+    assert len([c for c in host.calls if c[:2] == ("update", "n1")]) == 1
 
 
 def test_waits_for_running_agents_before_updating(cfg):
