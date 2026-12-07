@@ -741,6 +741,31 @@ reconciliation with exit status 75. A newer operator generation closes the
 window as `operator_generation_changed` and preserves the operator's control.
 An API outage during cleanup leaves the revision eligible for a future rollout.
 
+Each receiver update and rollback is saved in `requests` before it is sent.
+A reset connection, an HTTP 5xx or an unreadable reply proves neither success nor
+failure. If the server reads fail three times in a row, or the job or a fresh
+inventory is still missing after `update_timeout_secs`, the run defers with
+`receiver_update_unconfirmed` or `receiver_update_pending`. The window keeps its
+drain, and `deployments.<machine>.pending` records the reason. Nothing is rolled back.
+Later `apply` and `reconcile` runs check the same operation ID again. If the
+job feed no longer lists it, they resend it under that same ID while the
+machine is idle at the window's generation. Success needs all of these:
+
+- a completed job for the selected node
+- the job's `details.installer_sha256` equal to the installer sent
+- the expected worker version
+- a capability inventory from every node, observed after the request, that
+  reports this version
+
+An already successful installation then reopens admission at the window's
+generation with one start, without a second update or a rollback. Only a receiver
+that reports a failure or another worker counts as a verified failure, and so does
+a fresh inventory in which every node reports another version. A verified failure
+is rolled back once, and a verified rollback failure holds the machine. Under a
+newer operator generation, the window is superseded and no rollback is sent.
+A mismatched node or installer reports `receiver_update_identity_mismatch` and
+waits for review.
+
 In the simulated outage test, laptop's generation 6 window expired at
 10:22:00 UTC. The cleanup and the first restarted run both recorded
 `evidence_unavailable` for HTTP 503. After recovery at 10:22:15 UTC, the receipt
