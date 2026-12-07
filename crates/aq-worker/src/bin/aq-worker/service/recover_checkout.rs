@@ -1,4 +1,9 @@
-//! Owner recovery of a stopped attempt from a pinned, clean node worktree.
+//! Owner recovery of a stopped attempt from its pinned, clean checkout.
+pub(super) mod detach;
+pub(super) mod diagnose;
+mod source;
+pub(super) mod terminal_retention;
+
 use super::*;
 use aq_admission::transport::ProcessOutcome;
 use aq_agent_result_local::{Conclusion, Submission, SubmissionInput};
@@ -23,37 +28,37 @@ pub struct Checkout {
     /// Use the original clean checkout and keep the credential-quarantined sandbox stopped.
     #[arg(long)]
     original_checkpoint: bool,
+    /// Confirm existing retention using node custody when the old publication grant is unusable.
+    #[arg(long)]
+    terminal_retention: bool,
+    /// Let the service detach a confirmed generation after verifying its sandbox is absent.
+    #[arg(
+        long,
+        requires = "terminal_retention",
+        conflicts_with = "original_checkpoint"
+    )]
+    detach: bool,
 }
 impl Checkout {
     pub(super) async fn run(&self) -> Result<()> {
-        run(
-            &self.profile,
-            self.node,
-            self.slot,
-            self.attempt_id,
-            &self.expected_head,
-            self.original_checkpoint,
-        )
-        .await
+        run(self).await
     }
 }
 
-async fn run(
-    profile: &str,
-    node: u32,
-    slot: u32,
-    attempt: Uuid,
-    head: &str,
-    original_checkpoint: bool,
-) -> Result<()> {
+async fn run(args: &Checkout) -> Result<()> {
+    let (node, slot, attempt) = (args.node, args.slot, args.attempt_id);
+    let head = args.expected_head.as_str();
+    let (original_checkpoint, terminal_retention) =
+        (args.original_checkpoint, args.terminal_retention);
     ensure!(
-        head.len() == 40
-            && head
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        !args.detach || (terminal_retention && !original_checkpoint),
+        "detachment requires terminal retention and an absent sandbox"
+    );
+    ensure!(
+        terminal_retention::valid_checkpoint(head),
         "expected a full lowercase Git commit"
     );
-    let (machine, service) = loaded(profile)?;
+    let (machine, service) = loaded(&args.profile)?;
     ensure!(
         machine.enrolled_nodes().contains(&node)
             && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&slot),
@@ -73,6 +78,10 @@ async fn run(
     };
     let cfg = slot_native_config(&service.native_template, &ctx)?;
     let held = lock_recovery_scope(&cfg)?;
+    ensure!(
+        detach::pending(&cfg.state_dir)?.is_none(),
+        "terminal detachment is pending for this slot; see service status"
+    );
     let journal = Journal::open(
         &cfg.state_dir.join("journal"),
         worker.node_id,
@@ -83,7 +92,15 @@ async fn run(
         .attempts
         .get(&attempt)
         .context("attempt absent from this slot")?;
+    ensure!(
+        terminal_retention || !terminal_retention::started(&cfg.state_dir, attempt)?,
+        "terminal retention is already journaled for this attempt; retry with --terminal-retention"
+    );
     let history = a.result.as_ref().context("result scope absent")?;
+    ensure!(
+        !args.detach || journal.state().attempts.len() == 1,
+        "slot journal contains other attempts"
+    );
     let hold = layout.held_reason(slot);
     let reason = hold.as_deref().map(hold_code);
     // A hold that names its attempt is recovered only for that attempt.
@@ -93,6 +110,146 @@ async fn run(
             .is_none_or(|named| named == attempt),
         "the slot is held for another attempt"
     );
+    let claim = if terminal_retention {
+        ensure!(
+            history.receipt.is_none(),
+            "attempt already has a recorded result"
+        );
+        None
+    } else {
+        let claim = handoff_claim(history, head, original_checkpoint, reason)?;
+        if let Some(receipt) = &history.receipt {
+            write_private(&layout.recovery_recorded(slot), attempt.as_bytes())?;
+            println!(
+                "Failed handoff already recorded for attempt {attempt}, report {}",
+                receipt.report_id
+            );
+            return Ok(());
+        }
+        history.claim.is_none().then_some(claim)
+    };
+    ensure!(
+        a.native_host
+            .as_ref()
+            .and_then(|h| h.stopped.as_ref())
+            .is_some(),
+        "physical stop proof missing"
+    );
+    let roots = result::salvage_roots(history)?;
+    let checkout = source::Source::recorded(&cfg.git_root, a, &history.scope)?;
+    ensure!(
+        terminal_retention || matches!(checkout, source::Source::Linked),
+        "bundle-backed checkout recovery requires --terminal-retention"
+    );
+    let offer = &a.reservation.offer.offered.offer;
+    let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &cfg.executor else {
+        bail!("docker-local executor required")
+    };
+    let mut backend = DockerLocalBackend::connect_unix(settings.host.docker_local.clone()).await?;
+    let sandboxes = backend
+        .list_owned(worker.node_id)
+        .await?
+        .into_iter()
+        .filter(|entry| entry.sandbox.owner.attempt_id == attempt);
+    let sandbox_states = sandboxes
+        .map(|entry| {
+            ensure!(
+                !terminal_retention
+                    || matches!(offer.binding.session, aq_admission::SessionIdentity::Remote { boot_id, .. }
+                        if entry.sandbox.owner.boot_id == boot_id),
+                "sandbox boot differs from the original launch; keep the hold and escalate to the AQ owner"
+            );
+            Ok(entry.state)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    validate_recovery_source(
+        original_checkpoint,
+        reason,
+        a.source
+            .as_ref()
+            .and_then(|s| s.manifest.as_ref())
+            .map(|m| m.checkpoint.hex.as_str()),
+        head,
+        &sandbox_states,
+    )?;
+    let identity = terminal_retention
+        .then(|| terminal_retention::Identity::from_attempt(a, worker.node_id, head))
+        .transpose()?;
+    layout.slot_runtime_for_recovery(slot)?;
+    let helper =
+        aq_node_service::AqGit::start(&service.aq_git, &cfg.state_dir, &cfg.git_socket).await?;
+    let verified = async {
+        let git = cfg.git_client(&worker)?;
+        checkout
+            .verify(&git, history, offer.manifest.bindings.task_id, head)
+            .await?;
+        aq_node_service::session::check_state_root(&cfg.state_dir, &held)?;
+        Ok::<_, anyhow::Error>(git)
+    }
+    .await;
+    if let Some(identity) = identity {
+        let prepared = (|| {
+            verified?;
+            let enrollment = EnrollmentFile::load(&ctx.enrollment)?;
+            ensure!(
+                enrollment.node_id == worker.node_id && enrollment.server_url == worker.server_url,
+                "enrollment scope changed during terminal retention recovery"
+            );
+            let link = ServerLink::from_enrollment(&enrollment)?;
+            let operation = terminal_retention::Operation::open(&cfg.state_dir, &held, identity)?;
+            Ok::<_, anyhow::Error>((operation, link))
+        })();
+        // Keep the recovery lock and the durable fence. Stop the helper before
+        // any network I/O so a crash during confirmation cannot strand its socket.
+        let stopped = helper.stop().await;
+        let (operation, link) = prepared?;
+        stopped?;
+        let receipt_id = operation
+            .acknowledge(&link)
+            .await
+            .context("terminal retention recovery held")?;
+        if args.detach {
+            detach::request_owner(&cfg.state_dir, &held, &offer.binding)?;
+            println!(
+                "Confirmed terminal retention for attempt {attempt}, operation {receipt_id}. The slot service will verify and detach the stopped generation."
+            );
+            return Ok(());
+        }
+        println!(
+            "Confirmed terminal retention for attempt {attempt}, operation {receipt_id}. The checkout, sandbox custody and slot hold remain in place."
+        );
+        return Ok(());
+    }
+    let outcome = async {
+        let git = verified?;
+        if original_checkpoint {
+            let marker = preserved_sandbox_record(&cfg.state_dir, attempt);
+            let proof = serde_json::json!({"attempt_id":attempt,"checkpoint":head,"reason":reason});
+            aq_node_service::write_private(&marker, &serde_json::to_vec(&proof)?)?;
+        }
+        let transfer = TransferClient::from_config(&worker, 1)?;
+        let client = NativeClient::from_config(&worker)?;
+        result::finish_salvage(journal, attempt, claim, roots, git, &transfer, &client)
+            .await
+            .map(|receipt| receipt.report_id)
+    }
+    .await;
+    let stopped = helper.stop().await;
+    let report_id = outcome?;
+    stopped?;
+    write_private(&layout.recovery_recorded(slot), attempt.as_bytes())?;
+    println!(
+        "Recorded failed handoff from retained commit {head} for attempt {attempt}, report {report_id}"
+    );
+    Ok(())
+}
+
+fn handoff_claim(
+    history: &result::history::ResultHistory,
+    head: &str,
+    original_checkpoint: bool,
+    reason: Option<&str>,
+) -> Result<Submission> {
     let quarantine = match reason {
         Some("copy_back_refused") => "after its copy-back paths were refused",
         _ => "after a credential check",
@@ -123,14 +280,6 @@ async fn run(
                     .is_some_and(|s| matches!(s.outcome, ProcessOutcome::Failed)),
             "attempt already has a different result"
         );
-        if let Some(receipt) = &history.receipt {
-            aq_node_service::write_private(&layout.recovery_recorded(slot), attempt.as_bytes())?;
-            println!(
-                "Failed handoff already recorded for attempt {attempt}, report {}",
-                receipt.report_id
-            );
-            return Ok(());
-        }
     } else {
         ensure!(
             history.stop.is_none()
@@ -139,78 +288,7 @@ async fn run(
             "attempt already has a result in progress"
         );
     }
-    ensure!(
-        a.native_host
-            .as_ref()
-            .and_then(|h| h.stopped.as_ref())
-            .is_some(),
-        "physical stop proof missing"
-    );
-    let roots = result::salvage_roots(history)?;
-    let path = history.scope.workspace.path.clone();
-    let source = a.source.as_ref().context("source scope absent")?;
-    ensure!(
-        source.worktree.as_ref() == Some(&path) && history.scope.managed_root == cfg.git_root,
-        "workspace differs from the recorded source"
-    );
-    let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &cfg.executor else {
-        bail!("docker-local executor required")
-    };
-    let mut backend = DockerLocalBackend::connect_unix(settings.host.docker_local.clone()).await?;
-    let sandbox_states: Vec<_> = backend
-        .list_owned(worker.node_id)
-        .await?
-        .into_iter()
-        .filter(|entry| entry.sandbox.owner.attempt_id == attempt)
-        .map(|entry| entry.state)
-        .collect();
-    validate_recovery_source(
-        original_checkpoint,
-        reason,
-        source.manifest.as_ref().map(|m| m.checkpoint.hex.as_str()),
-        head,
-        &sandbox_states,
-    )?;
-    layout.slot_runtime_for_recovery(slot)?;
-    let helper =
-        aq_node_service::AqGit::start(&service.aq_git, &cfg.state_dir, &cfg.git_socket).await?;
-    let resume = history.claim.is_some();
-    let outcome = async {
-        let git = cfg.git_client(&worker)?;
-        git.node
-            .as_ref()
-            .context("node Git required")?
-            .verify_checkout(attempt, path.clone(), head.to_owned())
-            .await?;
-        aq_node_service::session::check_state_root(&cfg.state_dir, &held)?;
-        if original_checkpoint {
-            let marker = preserved_sandbox_record(&cfg.state_dir, attempt);
-            let proof = serde_json::json!({"attempt_id":attempt,"checkpoint":head,"reason":reason});
-            aq_node_service::write_private(&marker, &serde_json::to_vec(&proof)?)?;
-        }
-        let transfer = TransferClient::from_config(&worker, 1)?;
-        let client = NativeClient::from_config(&worker)?;
-        result::finish_salvage(
-            journal,
-            attempt,
-            (!resume).then_some(claim),
-            roots,
-            git,
-            &transfer,
-            &client,
-        )
-        .await
-    }
-    .await;
-    let stopped = helper.stop().await;
-    let receipt = outcome?;
-    stopped?;
-    aq_node_service::write_private(&layout.recovery_recorded(slot), attempt.as_bytes())?;
-    println!(
-        "Recorded failed handoff from retained commit {head} for attempt {attempt}, report {}",
-        receipt.report_id
-    );
-    Ok(())
+    Ok(claim)
 }
 
 fn validate_recovery_source(

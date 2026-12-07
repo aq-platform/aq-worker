@@ -130,6 +130,10 @@ impl Tmux {
         ensure!(confirmed == (columns, rows), "pane dimensions not applied");
         Ok(confirmed)
     }
+    /// The pane's visible screen, for a viewer's watch-start snapshot.
+    pub async fn screen(&self, target: &str) -> Result<Screen> {
+        Screen::parse(&self.run(&Screen::args(target), None).await?)
+    }
     /// A disposable viewer: tmux redraws the pane on a fresh PTY of `size`, which the
     /// caller takes from [`Self::pane_size`]. `ignore-size` keeps this client from ever
     /// resizing the pane, so the pane and the viewer change size only together. The
@@ -192,6 +196,57 @@ impl Tmux {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+/// A pane's visible screen at one instant: tmux runs the state query and the capture as
+/// one command list, so no pane output lands between them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Screen {
+    /// Zero-based `(column, row)`.
+    pub cursor: (u16, u16),
+    /// tmux `#{alternate_on}`.
+    pub alternate_screen: bool,
+    /// `capture-pane -p -e`: the visible rows with their colours and attributes.
+    pub content: Vec<u8>,
+}
+impl Screen {
+    /// The tmux arguments whose output [`Self::parse`] reads.
+    pub fn args(target: &str) -> [&str; 11] {
+        [
+            "display-message",
+            "-p",
+            "-t",
+            target,
+            "#{cursor_x} #{cursor_y} #{alternate_on}",
+            ";",
+            "capture-pane",
+            "-p",
+            "-e",
+            "-t",
+            target,
+        ]
+    }
+    pub fn parse(output: &[u8]) -> Result<Self> {
+        let split = output
+            .iter()
+            .position(|&b| b == b'\n')
+            .context("pane screen state missing")?;
+        let state = std::str::from_utf8(&output[..split])?;
+        let mut fields = state.split(' ');
+        let mut number =
+            || -> Result<u16> { Ok(fields.next().context("pane screen state field")?.parse()?) };
+        let cursor = (number()?, number()?);
+        let alternate_screen = match number()? {
+            0 => false,
+            1 => true,
+            _ => anyhow::bail!("pane alternate screen state"),
+        };
+        Ok(Self {
+            cursor,
+            alternate_screen,
+            content: output[split + 1..].to_vec(),
+        })
     }
 }
 

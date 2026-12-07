@@ -67,7 +67,9 @@ fn channel_is_required_named_in_env_and_its_credential_guarded() {
     let env = "PATH=/opt/aq/bin:/usr/bin:/bin\nAQ_CHANNEL=unix:/aq/channel/aq.sock\n";
     assert_eq!(text("env"), env);
 
-    assert!(text("prompt").ends_with(CHANNEL_NOTE));
+    let prompt = text("prompt");
+    let channel_notes = [CHANNEL_NOTE, aq_handoff_note::harness::SUSPENSION_NOTE].concat();
+    assert!(prompt.ends_with(&channel_notes));
     let credential = format!("aqa_{}", "Q".repeat(43));
     let file = |data: &str| TreeEntry::File {
         path: "f".into(),

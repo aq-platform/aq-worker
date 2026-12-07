@@ -525,46 +525,17 @@ impl Journal {
         result.persist(result.state.clone())?;
         Ok(result)
     }
-    /// Restart is inspection/stop-and-preserve only. Stored boot IDs and local
-    /// clock values are history, never renewable authority in this invocation.
+    /// Open historical state for stop-and-preserve recovery.
     pub fn open(root: &Path, node_id: Uuid, limits: Limits) -> Result<Self> {
-        limits.validate()?;
-        let storage = Storage::open(root, false)?;
-        let names = storage.members()?;
-        ensure!(
-            names.iter().any(|n| n == "journal.json"),
-            "native journal missing; capacity unknown"
-        );
-        let raw = storage.read(c"journal.json", MAX_BYTES)?;
-        // R1: none of these can change on retry, so recovery holds the slot with the reason.
-        let format = |e: serde_json::Error| RecoveryHold("journal_unreadable: format", e.into());
-        let header: serde_json::Value = serde_json::from_slice(&raw).map_err(format)?;
-        let known = header["state"]["format"].as_u64() == Some(FORMAT as u64);
-        let why = "unsupported native journal format; preserve original evidence";
-        hold_unless(known, "journal_unreadable: format", why)?;
-        // R4: decoding the ~35 KiB attempts takes 1.7 MiB of stack in a dev build (0.45 optimized).
-        let snapshot = off_stack(|| {
-            let snapshot: Snapshot = serde_json::from_slice(&raw).map_err(format)?;
-            let sealed = snapshot.digest == canonical_digest(&snapshot.state)?;
-            let why = "native journal checksum";
-            hold_unless(sealed, "journal_unreadable: checksum", why)?;
-            let valid = snapshot.state.validate(&limits);
-            valid.map_err(|e| RecoveryHold("journal_inconsistent", e))?;
-            Ok(snapshot)
-        })?;
-        let ours = snapshot.state.identity.node_id == node_id;
-        let why = "native journal belongs to another node";
-        hold_unless(ours, "journal_unreadable: node", why)?;
-        if names.iter().any(|n| n == "journal.pending") {
+        let (storage, state, pending) = Self::load(root, node_id, &limits)?;
+        if pending {
             // An unacknowledged pre-rename temp cannot precede a physical effect.
-            // Validate the file safety, then keep the last published state. A
-            // post-rename interruption already has the newer published state.
             storage.read(c"journal.pending", MAX_BYTES)?;
             storage.remove_pending()?;
         }
         Ok(Self {
             storage,
-            state: snapshot.state,
+            state,
             limits,
             invocation: Uuid::new_v4(),
             kernel_boot_id: kernel_boot_id()?,
@@ -574,6 +545,40 @@ impl Journal {
             #[cfg(any(test, feature = "test-support"))]
             pause: None,
         })
+    }
+    /// Validate the published snapshot without changing the journal or its pending file.
+    pub fn inspect(root: &Path, node_id: Uuid, limits: Limits) -> Result<State> {
+        let (_, state, _) = Self::load(root, node_id, &limits)?;
+        Ok(state)
+    }
+    fn load(root: &Path, node_id: Uuid, limits: &Limits) -> Result<(Storage, State, bool)> {
+        limits.validate()?;
+        let storage = Storage::open(root, false)?;
+        let names = storage.members()?;
+        ensure!(
+            names.iter().any(|n| n == "journal.json"),
+            "native journal missing; capacity unknown"
+        );
+        let raw = storage.read(c"journal.json", MAX_BYTES)?;
+        let format = |e: serde_json::Error| RecoveryHold("journal_unreadable: format", e.into());
+        let header: serde_json::Value = serde_json::from_slice(&raw).map_err(format)?;
+        let known = header["state"]["format"].as_u64() == Some(FORMAT as u64);
+        let why = "unsupported native journal format; preserve original evidence";
+        hold_unless(known, "journal_unreadable: format", why)?;
+        // R4: decoding the ~35 KiB attempts takes 1.7 MiB of stack in a dev build (0.45 optimized).
+        let state = off_stack(|| {
+            let snapshot: Snapshot = serde_json::from_slice(&raw).map_err(format)?;
+            let sealed = snapshot.digest == canonical_digest(&snapshot.state)?;
+            let why = "native journal checksum";
+            hold_unless(sealed, "journal_unreadable: checksum", why)?;
+            let valid = snapshot.state.validate(limits);
+            valid.map_err(|e| RecoveryHold("journal_inconsistent", e))?;
+            Ok(snapshot.state)
+        })?;
+        let ours = state.identity.node_id == node_id;
+        let why = "native journal belongs to another node";
+        hold_unless(ours, "journal_unreadable: node", why)?;
+        Ok((storage, state, names.iter().any(|n| n == "journal.pending")))
     }
     fn attempt(&self, id: Uuid) -> Result<&Attempt> {
         self.state

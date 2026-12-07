@@ -516,6 +516,21 @@ fn a_held_slot_names_its_attempt_recovery_and_the_usable_slots() {
         unknown.contains("escalate to the AQ owner") && unknown.contains("journal_inconsistent"),
         "{unknown}"
     );
+    // AQ a3e62332: a bounded-out recovery names its attempt; no local command records it.
+    let exhausted = format!(
+        "recovery_exhausted: attempt {attempt}: 6 recoveries failed, the last: recovery of attempt {attempt}: push refused"
+    );
+    assert_eq!(
+        (hold_code(&exhausted), hold_attempt(&exhausted)),
+        ("recovery_exhausted", Some(attempt))
+    );
+    let action = recovery_action("local", 1, 4, &exhausted);
+    assert!(
+        action.contains("sandbox and the slot's state are kept")
+            && action.contains(&attempt.to_string())
+            && !action.contains("recover-checkout"),
+        "{action}"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout {

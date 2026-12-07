@@ -75,8 +75,8 @@ impl SlotHistory {
     }
 }
 
-// Journal messages may contain paths and operator details. Only named categories cross the wire.
-fn public_code(reason: &str) -> &'static str {
+/// Project a private recovery message onto the worker-machine wire allowlist.
+pub fn public_code(reason: &str) -> &'static str {
     match reason.split(':').next() {
         Some("sandbox_absent") => "sandbox_absent",
         Some("copy_back_refused") => "copy_back_refused",
