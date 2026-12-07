@@ -607,6 +607,50 @@ receiver must still be fresh after the drain, and successful installation still
 requires the expected worker revision and a fresh capability inventory from all
 nodes. No journal, sandbox or quarantine cleanup is part of this tool.
 
+For hosted machines that can take the same workloads, enable automatic update
+reservations in the supervisor's TOML configuration. Use machine IDs from
+`/api/v1/swarm`.
+
+```toml
+reservation_machines = ["desktop-machine-id", "laptop-machine-id"]
+reservation_cooldown_secs = 1800
+```
+
+Use one deployment supervisor per fleet, or have all controllers for the fleet
+point to the same `state_dir` on a filesystem that shares `flock` across those
+hosts. Use the same fleet configuration and gateway on each controller. The
+supervisor holds the fleet lock through reservation, installation and cleanup.
+After a process exit, its persisted ownership record keeps the next controller
+from opening another window until it reconciles the first one. The rollout journal
+marks these windows with `kind = "reservation"` for the reservation supervisor.
+For moving image tags, the deployment host uses `docker buildx imagetools inspect`
+to check the registry manifest during the window.
+
+After three busy deferrals for the same qualified image revision and machine
+generation, `apply` can reserve that machine even while it has live allocations.
+Another configured machine must report fresh eligible capacity with at least one
+idle slot. It remains open to dispatch while the selected machine drains. The
+supervisor can send the installer once every target node reports zero compute
+claims and manual allocations observed at or after the confirmed drain, and its
+agent and manual-session checks are clear. The receiver's reported version and
+fresh inventory are required before normal completion.
+
+The `drain_timeout_secs` deadline starts before the drain request and includes
+registry, receipt and inventory reads. The supervisor closes the window when the
+image tag moves, evidence becomes unavailable, or the deadline passes before
+installation starts. A submitted receiver job is reconciled before reopening
+admission. A later timer invocation of `apply` recovers interrupted cleanup before
+pulling an image. `ms1-worker-deploy.py reconcile` can also handle expired windows
+and interrupted cleanup directly. The supervisor uses the persisted drain and
+start operation IDs to recover replies and leaves a later operator generation in
+place. A canceled or expired window starts the fleet-wide reservation cooldown
+when cleanup finishes. Normal idle rollouts can continue after cleanup.
+
+For a deployed observation, use `status` to record the reservation's machine,
+image revision, drain deadline and operation, receiver update operation, verified
+version, and final admission generation. If runnable work exists, confirm that
+the restored generation admits a fresh grant on the updated machine.
+
 Admission requests are saved in `state.json` before sending, with explicit operation
 IDs and the original expected generation. Both drain and start inspect the operation
 journal, including after an uncertain CLI reply. Only a definite `rejected` receipt

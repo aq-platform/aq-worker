@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,7 +17,7 @@ OLD_INSTALLER, NEW_INSTALLER = "1" * 64, "2" * 64
 PINNED = "ghcr.io/electricjack/aq-worker@sha256:" + "d" * 64
 
 
-class FakeHost:
+class FakeHost(wd.Host):
     def __init__(self, cfg):
         self.cfg = cfg
         self.manifest = {"installer_sha256": OLD_INSTALLER, "bundle_sha256": "9" * 64, "worker_revision": OLD}
@@ -118,6 +119,9 @@ class FakeHost:
 
     def clock(self):
         return self.now
+
+    def wall(self):
+        return 1_796_638_820 + self.now
 
 
 @pytest.fixture
@@ -855,3 +859,328 @@ def test_confirmed_original_with_later_generation_does_not_authorize_start(cfg):
     assert ("start", "laptop") not in host.calls
     assert not any(c[:2] == ("update", "n1") for c in host.calls)
     assert d.load()["deployments"]["laptop"]["final_machine"]["control"]["generation"] == "7"
+
+
+@pytest.fixture
+def reservation_config(cfg):
+    config_path = cfg.state_dir.parent / "cfg.toml"
+    with config_path.open("a") as config:
+        config.write('\nreservation_machines = ["desktop", "laptop"]\nreservation_cooldown_secs = 60\n')
+    return wd.Config.load(config_path)
+
+
+class DispatchingHost(FakeHost):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.claims = {}
+        self.grants = []
+        self.finishes = []
+        self.update_times = []
+        self.duration = 20
+        self.digest = PINNED.rpartition("@")[2]
+        self.dispatch()
+
+    def release_digest(self, ref):
+        return self.digest
+
+    def dispatch(self):
+        for mid in ("laptop", "desktop"):
+            control = self.machines[mid]["control"]
+            if mid in self.claims and self.now >= self.claims[mid][1]:
+                self.finishes.append(self.claims.pop(mid)[0])
+            if mid not in self.claims and control["desired"] == "running":
+                attempt = f"attempt-{len(self.grants)}"
+                self.claims[mid] = attempt, self.now + self.duration
+                self.grants.append((mid, control["generation"], attempt))
+
+    def swarm(self):
+        self.dispatch()
+        reply = super().swarm()
+        for machine in reply["machines"]:
+            claim = self.claims.get(machine["id"])
+            for index, node in enumerate(machine["nodes"]):
+                occupied = int(index == 0 and claim is not None)
+                node["agents"] = [{"attempt_id": claim[0]}] if occupied else []
+                node["allocation"]["compute_claims"] = occupied
+                node["capability_observed_at"] = reply["server_time"]
+                node["slots"] = {"total": 2, "idle": 2 - occupied, "occupied": occupied,
+                                 "availability": {"state": "fresh"}}
+        return reply
+
+    def request_update(self, node, operation, installer):
+        mid = next(mid for mid, machine in self.machines.items() if any(n["node"]["id"] == node for n in machine["nodes"]))
+        assert mid not in self.claims
+        assert self.machines[mid]["control"]["desired"] == "draining"
+        spare = "laptop" if mid == "desktop" else "desktop"
+        assert self.machines[spare]["control"]["desired"] == "running"
+        self.update_times.append(self.now)
+        super().request_update(node, operation, installer)
+
+
+@pytest.fixture
+def fleet(reservation_config):
+    host = DispatchingHost(reservation_config)
+    return wd.Deployer(reservation_config, host), host
+
+
+def defer_rollout(deployer, count=1):
+    for _ in range(count):
+        with pytest.raises(wd.Deferred):
+            deployer.apply()
+
+
+def test_reservation_continuous_dispatch_keeps_spare_and_waits_for_fresh_zero(fleet):
+    d, host = fleet
+    original = host.claims["desktop"][0]
+    swarm = host.swarm
+
+    def delayed_zero():
+        reply = swarm()
+        if "desktop" not in host.claims and host.now < 40:
+            desktop = next(m for m in reply["machines"] if m["id"] == "desktop")
+            desktop["nodes"][0]["allocation"]["observed_at"] = "1970-01-01T00:00:00Z"
+        return reply
+
+    host.swarm = delayed_zero
+    defer_rollout(d, wd.RESERVATION_DEFERRALS - 1)
+    assert not host.admission_requests
+    defer_rollout(d)
+    assert [(r[0], r[1], r[2]) for r in host.admission_requests] == [("drain", "desktop", "5"), ("start", "desktop", "6")]
+    assert original in host.finishes
+    assert host.update_times == [40]
+    assert versions(host, "desktop") == {"0.5.1+" + NEW}
+    assert versions(host, "laptop") == {"0.5.1+" + OLD}
+    assert host.manifest["worker_revision"] == NEW
+    assert len([g for g in host.grants if g[:2] == ("laptop", "5")]) == 3
+    assert any(g[:2] == ("desktop", "7") for g in host.grants)  # Dispatch reached the restored worker.
+    rollout = d.load()["deployments"]["desktop"]
+    assert rollout["updated"] and rollout["window"]["status"] == "released"
+    assert rollout["window"]["owner"]["drain_operation_id"] == host.admission_requests[0][3]
+    assert rollout["final_control"] == {"desired": "running", "generation": "7"}
+
+
+@pytest.mark.parametrize("evidence", ["full", "stale_slots", "stale_capability", "stale_allocation", "missing_allocation", "holding"])
+def test_reservation_requires_fresh_eligible_spare_slot(fleet, evidence):
+    d, host = fleet
+    swarm = host.swarm
+
+    def unavailable():
+        reply = swarm()
+        for machine in reply["machines"]:
+            for node in machine["nodes"]:
+                if evidence == "full":
+                    node["slots"].update(idle=0, occupied=2)
+                elif evidence == "stale_slots":
+                    node["slots"]["availability"]["state"] = "stale"
+                elif evidence == "stale_capability":
+                    node["capability_observed_at"] = "1970-01-01T00:00:00Z"
+                elif evidence == "stale_allocation":
+                    node["allocation"]["observed_at"] = "1970-01-01T00:00:00Z"
+                elif evidence == "missing_allocation":
+                    node.pop("allocation")
+                else:
+                    node["holding"] = [{"code": "sandbox_admission_deferred"}]
+        return reply
+
+    host.swarm = unavailable
+    defer_rollout(d, wd.RESERVATION_DEFERRALS + 1)
+    assert not host.admission_requests and not host.update_times
+
+
+def test_reservation_two_controller_processes_share_fleet_lock(fleet, tmp_path, monkeypatch):
+    d, host = fleet
+    config = d.cfg.state_dir.parent / "cfg.toml"
+    alias = tmp_path / "shared-state"
+    alias.symlink_to(d.cfg.state_dir, target_is_directory=True)
+    controller_two = tmp_path / "controller-two.toml"
+    controller_two.write_text(config.read_text().replace(str(d.cfg.state_dir), str(alias)))
+    monkeypatch.setattr(wd, "Host", lambda cfg: host)
+    admission = host.admission
+    results = []
+
+    def compete(verb, mid, generation, operation):
+        if verb == "drain":
+            results.append(subprocess.run([sys.executable, wd.__file__, "--config", str(controller_two), "apply"],
+                                          capture_output=True, text=True))
+        admission(verb, mid, generation, operation)
+
+    host.admission = compete
+    for _ in range(wd.RESERVATION_DEFERRALS):
+        assert wd.main(["--config", str(config), "apply"]) == wd.DEFERRED
+    assert len(results) == 1 and results[0].returncode == wd.DEFERRED
+    assert "holds the lock" in results[0].stdout
+    assert [(r[0], r[1]) for r in host.admission_requests] == [("drain", "desktop"), ("start", "desktop")]
+
+
+@pytest.mark.parametrize("change", ["superseded", "operator", "spare_lost", "registry_outage"])
+def test_reservation_cancels_during_active_work(fleet, change):
+    d, host = fleet
+    sleep, digest = host.sleep, host.release_digest
+    attempt = host.claims["desktop"][0]
+
+    def changed(seconds):
+        sleep(seconds)
+        if change == "operator":
+            host.machines["desktop"]["control"] = {"desired": "draining", "generation": "7"}
+        elif change == "spare_lost":
+            host.machines["laptop"]["state"] = "offline"
+        elif change == "superseded":
+            host.digest = "sha256:" + "e" * 64
+
+    def unavailable(ref):
+        if change == "registry_outage" and host.now > 0:
+            raise wd.Failure("registry unavailable")
+        return digest(ref)
+
+    host.sleep, host.release_digest = changed, unavailable
+    defer_rollout(d, wd.RESERVATION_DEFERRALS)
+    assert host.now == d.cfg.poll_secs
+    assert host.claims["desktop"][0] == attempt and not host.update_times
+    assert host.machines["desktop"]["control"] == {"desired": "draining" if change == "operator" else "running", "generation": "7"}
+    assert len([r for r in host.admission_requests if r[0] == "start"]) == (0 if change == "operator" else 1)
+    window = d.load()["deployments"]["desktop"]["window"]
+    expected = {"superseded": "release superseded", "operator": "admission_generation_changed",
+                "spare_lost": "spare capacity unavailable", "registry_outage": "registry unavailable"}
+    assert expected[change] in window["reason"]
+
+
+def test_reserved_drain_needs_its_own_confirmed_operation(fleet):
+    d, host = fleet
+
+    def competing(verb, mid, generation, operation):
+        assert verb == "drain"
+        host.admission_requests.append((verb, mid, str(generation), operation))
+        host.operations[operation] = {"status": "rejected", "error": {"code": "stale_generation"}}
+        host.machines[mid]["control"] = {"desired": "draining", "generation": "6"}
+
+    host.admission = competing
+    defer_rollout(d, wd.RESERVATION_DEFERRALS)
+    assert len(host.admission_requests) == 1 and not host.update_times
+    assert host.machines["desktop"]["control"] == {"desired": "draining", "generation": "6"}
+    assert d.load()["deployments"]["desktop"]["window"]["owner"]["drain_operation_id"] is None
+
+
+def test_reservation_expiry_includes_slow_idle_read(fleet):
+    d, host = fleet
+    swarm = host.swarm
+
+    def slow_after_claim_finishes():
+        reply = swarm()
+        if "desktop" not in host.claims and host.now < d.cfg.drain_timeout_secs:
+            host.sleep(d.cfg.drain_timeout_secs)
+        return reply
+
+    host.swarm = slow_after_claim_finishes
+    defer_rollout(d, wd.RESERVATION_DEFERRALS)
+    assert not host.update_times
+    assert host.machines["desktop"]["control"]["desired"] == "running"
+    assert d.load()["deployments"]["desktop"]["window"]["reason"] == "reservation_expired"
+
+
+def test_reservation_http_budget_limits_the_entire_inventory_read(cfg, monkeypatch):
+    host = wd.Host(cfg)
+
+    class StalledResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            wd.signal.raise_signal(wd.signal.SIGALRM)
+            pytest.fail("inventory read exceeded its deadline")
+
+    def urlopen(request, timeout):
+        assert 0 < timeout <= 5
+        return StalledResponse()
+
+    monkeypatch.setattr(wd.urllib.request, "urlopen", urlopen)
+    handler = wd.signal.getsignal(wd.signal.SIGALRM)
+    with host.until(host.wall() + 5), pytest.raises(wd.Deferred, match="reservation_expired"):
+        host.swarm()
+    assert wd.signal.getsignal(wd.signal.SIGALRM) == handler
+
+
+def test_reservation_recovers_queued_update_before_restoring_admission(fleet):
+    d, host = fleet
+    request = host.request_update
+
+    class Interrupted(BaseException):
+        pass
+
+    def queued(node, operation, installer):
+        host.jobs.append({"id": operation, "node_id": node, "status": "queued"})
+        raise Interrupted()
+
+    host.request_update = queued
+    defer_rollout(d, wd.RESERVATION_DEFERRALS - 1)
+    with pytest.raises(Interrupted):
+        d.apply()
+    rollout = d.load()["deployments"]["desktop"]
+    operation = rollout["updates"][0]
+    host.sleep(d.cfg.drain_timeout_secs)
+    restarted = wd.Deployer(d.cfg, host)
+    with pytest.raises(wd.Deferred, match="update still in flight"):
+        restarted.reconcile()
+    assert host.machines["desktop"]["control"] == {"desired": "draining", "generation": "6"}
+    host.jobs.clear()
+    request(rollout["node"], operation, NEW_INSTALLER)  # Receiver completed the original queued job.
+    restarted.reconcile()
+    assert restarted.load()["deployments"]["desktop"]["updated"]
+    assert host.machines["desktop"]["control"] == {"desired": "running", "generation": "7"}
+    assert len(host.update_times) == 1
+
+
+@pytest.mark.parametrize("lost_start_reply", [False, True])
+def test_reservation_restart_during_cleanup_and_cooldown(fleet, lost_start_reply):
+    d, host = fleet
+    host.duration = 10_000
+    host.claims.clear()
+    host.dispatch()
+    original = host.claims["desktop"][0]
+    swarm, admission = host.swarm, host.admission
+    outage = True
+
+    def unavailable():
+        if outage and host.now >= d.cfg.drain_timeout_secs:
+            raise wd.Failure("swarm HTTP 503")
+        return swarm()
+
+    class Interrupted(BaseException):
+        pass
+
+    def lost_reply(verb, mid, generation, operation):
+        admission(verb, mid, generation, operation)
+        if verb == "start":
+            raise Interrupted()
+
+    if lost_start_reply:
+        host.admission = lost_reply
+    else:
+        host.swarm = unavailable
+    defer_rollout(d, wd.RESERVATION_DEFERRALS - 1)
+    if lost_start_reply:
+        with pytest.raises(Interrupted):
+            d.apply()
+    else:
+        with pytest.raises(wd.Deferred, match="cleanup pending.*503"):
+            d.apply()
+    before = d.load()["deployments"]["desktop"]
+    assert before["phase"] == "restoring" and before["window"]["reason"] == "reservation_expired"
+    restarted = wd.Deployer(d.cfg, host)
+    if not lost_start_reply:
+        with pytest.raises(wd.Deferred, match="503"):
+            restarted.reconcile()
+        outage = False
+    host.admission = admission
+    restarted.reconcile()
+    restarted.reconcile()
+    assert host.claims["desktop"][0] == original and not host.update_times
+    assert [(r[0], r[1], r[2]) for r in host.admission_requests] == [("drain", "desktop", "5"), ("start", "desktop", "6")]
+    assert restarted.load()["reservation_cooldown_until"] == host.wall() + d.cfg.reservation_cooldown_secs
+    defer_rollout(restarted, wd.RESERVATION_DEFERRALS + 1)
+    assert len(host.admission_requests) == 2
+    host.sleep(d.cfg.reservation_cooldown_secs)
+    defer_rollout(restarted, wd.RESERVATION_DEFERRALS)
+    assert [(r[0], r[2]) for r in host.admission_requests[2:]] == [("drain", "7"), ("start", "8")]
