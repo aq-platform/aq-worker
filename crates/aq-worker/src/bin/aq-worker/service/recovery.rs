@@ -83,18 +83,25 @@ impl Recovery<'_> {
 
     /// Registers the repository this attempt's recorded offer names with the slot's aq-git,
     /// from the offer's own binding (the worker lists none). A binding that differs from the
-    /// one aq-git holds is refused. `false` when the attempt recorded no source.
+    /// one aq-git holds is refused. Returns whether a frozen upload needs recovery.
     async fn register_recorded_source(&self, attempt: Uuid) -> Result<bool> {
-        let binding = {
+        let (binding, frozen_output) = {
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
             let capacity = self.cfg.capacity.clone();
             let journal = Journal::open(&root, self.worker.node_id, capacity)?;
             let recorded = (journal.state().attempts.get(&attempt))
                 .context("native recovery attempt absent")?;
-            (recorded.source.as_ref())
+            let binding = recorded
+                .source
+                .as_ref()
                 .and_then(|s| s.manifest.as_ref())
-                .map(|m| m.source.clone())
+                .map(|m| m.source.clone());
+            let frozen_output = recorded
+                .result
+                .as_ref()
+                .is_some_and(|h| h.report.is_none() && h.source.export.is_some());
+            (binding, frozen_output)
         };
         let Some(binding) = binding else {
             return Ok(false);
@@ -104,15 +111,25 @@ impl Recovery<'_> {
             git.registering(&binding, || git.validate_binding(&binding))
         })
         .await??;
-        Ok(true)
+        Ok(frozen_output)
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
         // The worker lists no repositories: the one this attempt's offer named is registered
         // again from the offer, as it was when the attempt began.
-        self.register_recorded_source(attempt)
+        let frozen_output = self
+            .register_recorded_source(attempt)
             .await
             .with_context(|| format!("register the repository of attempt {attempt}"))?;
+        if frozen_output {
+            return Ok(Box::pin(detach::confirm(
+                &self.cfg,
+                &self.worker,
+                &self.link,
+                attempt,
+            ))
+            .await);
+        }
         // R4: boxed (as are the recovery futures inside): about 78 KiB inline.
         let salvaged = Box::pin(salvage_interrupted(&self.worker, &self.cfg, attempt)).await;
         if let Some(refusal) = salvaged
