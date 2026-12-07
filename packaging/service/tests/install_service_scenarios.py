@@ -277,7 +277,7 @@ def restart_receiver(tmp_path, monkeypatch, sessions=()):
         session.mkdir(parents=True)
         (session / 'state.json').write_text(json.dumps({'id': session.name, 'status': status, 'spec': {'provider': 'anthropic'}}))
     server = {'clock': 1000, 'inventory': {'recorded_at_ms': 900, 'expires_at_ms': 5000}, 'jobs': [], 'reports': [], 'slots': set()}
-    def worker_request(_config, body, slot=1, endpoint='/v1/worker/logins', timeout=12):
+    def worker_request(_config, body, slot=1, endpoint='/v1/worker/logins', timeout=12, **_kwargs):
         server['slots'].add((endpoint, slot))
         if endpoint == '/v1/worker/profiled/inventory-status':
             server['clock'] += 10
@@ -382,14 +382,22 @@ def test_control_bootstrap_failure_reports_to_queued_diagnostic(tmp_path, monkey
     (config / 'slots/1').mkdir(parents=True)
     (config / 'slots/1/worker.toml').write_text('server_url = "https://worker.example"\n')
     requests = []
-    def report(_config, body):
+    job = {'operation_id': 'fixture-operation'}
+    def report(_config, body, *, advertise=True):
+        if body == {}:
+            assert not advertise
         requests.append(body)
-        return {'operation_id': 'fixture-operation'}
+        return job
     monkeypatch.setattr(helper, 'diagnostic_request', report)
     with pytest.raises(ValueError, match='receiver was not found'):
         helper.upgrade_controls(config, 'https://worker.example')
     assert requests[1]['report']['phase'] == 'controls_upgrade'
     assert requests[1]['report']['ok'] is False
+
+    requests.clear()
+    job['kind'] = 'held_slot_diagnosis_v1'
+    helper.report_upgrade_failure(config, 'fixture failure')
+    assert requests == [{}]
 
 
 def test_diagnostics_poll_survives_a_broken_service_configuration(tmp_path, monkeypatch):
