@@ -96,7 +96,8 @@ async fn replay_result(
         return Ok(ReconcileDisposition::ResultRecorded);
     }
     let Some(intent) = &history.report else {
-        // A missing claim/source receipt cannot be invented from historical data.
+        // A missing claim/source receipt cannot be invented from historical data. A source
+        // that failed live is re-run from its workspace (`source::recover_source`).
         return Ok(ReconcileDisposition::StopReported);
     };
     ensure!(

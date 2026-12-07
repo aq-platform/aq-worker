@@ -38,6 +38,8 @@ mod replay;
 #[cfg(test)]
 use replay::Receipt;
 use replay::replay;
+mod source;
+pub use source::source_retention_unknown;
 
 /// The state-dir lock, so a running node never shares the scope with recovery.
 pub fn lock_recovery_scope(config: &NativeConfig) -> Result<std::fs::File> {
@@ -143,10 +145,20 @@ pub async fn reconcile_native(
         );
     }
     let client = NativeClient::from_config(worker)?;
-    replay(&client, &attempt, |receipt| {
+    let replayed = replay(&client, &attempt, |receipt| {
         check_root(config, &held)?;
         receipt.retain(&mut journal, attempt_id)
     })
+    .await?;
+    if replayed != ReconcileDisposition::StopReported || !source_retention_unknown(&attempt) {
+        return Ok(replayed);
+    }
+    Box::pin(source::recover_source(
+        worker,
+        config,
+        (&held, journal),
+        attempt_id,
+    ))
     .await
 }
 
