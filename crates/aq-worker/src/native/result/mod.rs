@@ -28,12 +28,12 @@ pub use salvage::{SalvageRoots, finish_salvage, salvage_roots};
 use source::snapshot;
 pub(crate) use source::transfer_bound;
 pub use stopped::{DurableStoppedResult, ResultStopCause, StoppedSubmissionPending};
-use storage::ChannelStorage;
+use storage::{ChannelStorage, RetainedSubmissionError};
 pub(in crate::native) fn retained_submission(
     scope: &ScopeRecord,
-) -> Result<Option<wire::Submission>> {
+) -> Result<Option<wire::Submission>, RetainedSubmissionError> {
     let StorageStage::Ready { pins, .. } = &scope.storage else {
-        return Ok(None);
+        return Err(RetainedSubmissionError::CustodyChanged);
     };
     let original = storage::retained_submission(&scope.root, pins, &scope.binding)?;
     Ok(original.filter(|submission| {
