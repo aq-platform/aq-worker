@@ -29,7 +29,9 @@ impl NativeSlotBackend {
         let mut outcome = RecoverOutcome::Clean;
         for attempt in attempts {
             recovery.notify(attempt).await;
-            match recovery.one(attempt).await? {
+            // A failed recovery names its attempt: a bounded-out hold says which one.
+            let recovered = recovery.one(attempt).await;
+            match recovered.map_err(|e| e.context(aq_node_service::RecoveringAttempt(attempt)))? {
                 held @ RecoverOutcome::Held(_) => return Ok(held),
                 RecoverOutcome::Clean => {}
                 RecoverOutcome::Reported if outcome != RecoverOutcome::Clean => {}

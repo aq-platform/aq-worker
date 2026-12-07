@@ -259,12 +259,21 @@ A slot whose recovery is held (for example its sandbox is gone) stays held
 until the owner releases it; the other slots and the service keep running,
 even when every slot is held.
 
+Recovery errors that are not a hold (`recovery_retry`) are retried at most
+six times in a row (about 12 minutes at the default back-off). After that
+the slot is held as `recovery_exhausted: attempt ATTEMPT: ...` with the last
+error, shown in `service status` (the server sees `local_recovery`). The
+slot's state and the attempt's sandbox are kept. The held slot is rechecked
+every minute and freed as soon as recovery succeeds; a recheck that fails
+again keeps the hold without another round of retries.
+
 ### Stopped npm workspaces
 
 Stopped-work recovery can omit a disposable top-level `node_modules` symlink
 from copy-back. It never follows the target or changes the stopped original.
-The node checkout must have no entry at that path, neither Git HEAD nor the
-index may track it or its descendants, and the root `.gitignore` in HEAD,
+The node checkout must have no entry at that path, or only the same link
+(same target, untracked), which the copy-back then removes without following
+it. Neither Git HEAD nor the index may track it or its descendants, and the root `.gitignore` in HEAD,
 the node checkout and the returned tree must ignore it. A directory-only
 `node_modules/` rule counts as install intent even though Git would not ignore
 a symlink with that name.
