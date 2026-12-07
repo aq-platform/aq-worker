@@ -1,7 +1,7 @@
 //! Intent before side effect: the journal is authoritative because boat names
 //! carry only node/attempt, not boot/digest/deadline. No secrets are stored here.
 use super::*;
-use fs2::FileExt;
+use crate::journal::OwnerLock;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -40,7 +40,7 @@ struct Disk {
 }
 pub(super) struct Journal {
     path: PathBuf,
-    _lock: File,
+    _lock: OwnerLock,
     disk: Disk,
     poisoned: bool,
 }
@@ -159,8 +159,7 @@ impl Journal {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path.with_extension("lock"))
             .map_err(|_| unknown())?;
-        lock.try_lock_exclusive()
-            .map_err(|_| BackendError::Conflict)?;
+        let lock = OwnerLock::acquire(lock).map_err(|_| BackendError::Conflict)?;
         let disk = Disk::load(c)?;
         disk.validate(c)?;
         Ok(Self {

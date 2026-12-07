@@ -115,12 +115,12 @@ pub enum WriteFault {
 // inherit even with CLOEXEC. Closing the parent's last descriptor therefore
 // does not necessarily release it. An orderly owner release must explicitly
 // unlock; an inherited copy must never unlock the still-live parent's guard.
-struct OwnerLock {
+pub(crate) struct OwnerLock {
     file: File,
     owner_pid: u32,
 }
 impl OwnerLock {
-    fn acquire(file: File) -> Result<Self> {
+    pub(crate) fn acquire(file: File) -> Result<Self> {
         file.try_lock_exclusive()
             .context("another runtime owns journal")?;
         Ok(Self {
