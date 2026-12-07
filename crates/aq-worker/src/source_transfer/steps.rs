@@ -163,35 +163,12 @@ fn finalize_claim(
         status.receipt.context("central retention unconfirmed")?,
     ))
 }
-/// Association validation only: the caller must own the authenticated central
-/// exchange and actual retained export. A deserialized receipt is not authority.
-pub(crate) fn validate_retention_claim(
-    receipt: &CentralRetentionReceipt,
-    transfer: &TransferManifest,
-    native: &GitManifest,
-    (binding, checkpoint): (&SourceBinding, &ObjectId),
-) -> Result<()> {
-    receipt.validate()?;
-    ensure!(
-        receipt.transfer_id == transfer.transfer_id
-            && receipt.retention_handle == native.transfer_id
-            && receipt.manifest_digest == native.canonical_digest()?,
-        "central receipt manifest/transfer mismatch"
-    );
-    ensure!(
-        receipt.repository_id == binding.repository_id
-            && receipt.binding_generation == binding.binding_generation
-            && receipt.source == *checkpoint,
-        "central source receipt binding mismatch"
-    );
-    Ok(())
-}
+pub(crate) use aq_worker_protocol::retained_git::validate_retention_claim;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
-    fn fixture() -> (UploadState, TransferManifest, GitManifest) {
+    fn fixture() -> (UploadState, TransferManifest) {
         let binding = SourceBinding {
             repository_id: Uuid::new_v4(),
             binding_generation: 1,
@@ -201,29 +178,13 @@ mod tests {
                 hex: "a".repeat(40),
             },
         };
-        let native = GitManifest {
-            format_version: 1,
-            repository_id: binding.repository_id,
-            repository_identity: binding.logical_identity.clone(),
-            binding_generation: 1,
-            transfer_id: Uuid::new_v4(),
-            object_format: "sha1".into(),
-            base: binding.base.clone(),
-            source: ObjectId {
-                algorithm: ObjectAlgorithm::Sha1,
-                hex: "b".repeat(40),
-            },
-            prerequisites: vec![],
-            bundle_size: 0,
-            bundle_sha256: None,
-            producer_installation_id: Uuid::new_v4(),
-            reference_only: true,
-            caller_correlation: Value::Null,
-        };
         let manifest = TransferManifest {
             transfer_id: Uuid::new_v4(),
             role: SourceRole::Checkpoint,
-            checkpoint: native.source.clone(),
+            checkpoint: ObjectId {
+                algorithm: ObjectAlgorithm::Sha1,
+                hex: "b".repeat(40),
+            },
             attempt: AttemptRef {
                 attempt_id: Uuid::new_v4(),
                 session_id: Uuid::new_v4(),
@@ -231,7 +192,7 @@ mod tests {
             },
             resolved_spec_digest: "c".repeat(64),
             source: binding,
-            artifact_id: native.transfer_id,
+            artifact_id: Uuid::new_v4(),
             manifest_digest: "d".repeat(64),
             bundle_digest: None,
             manifest_bytes: 3,
@@ -249,11 +210,11 @@ mod tests {
             bundle_offset: 0,
             pending: None,
         };
-        (state, manifest, native)
+        (state, manifest)
     }
     #[test]
     fn planning_does_not_commit_a_chunk_and_reopened_proposal_reuses_exact_identity() {
-        let (mut state, manifest, _) = fixture();
+        let (mut state, manifest) = fixture();
         state.begun = true;
         let root = tempfile::tempdir().unwrap();
         let directory = root
@@ -295,7 +256,7 @@ mod tests {
     }
     #[test]
     fn source_http_progress_is_not_retention_and_changed_ids_cannot_advance() {
-        let (state, manifest, _) = fixture();
+        let (state, manifest) = fixture();
         let proposed = propose_upload(&state, &manifest, None, state.identity.node_id).unwrap();
         let mut status = TransferStatus {
             transfer_id: manifest.transfer_id,
@@ -345,45 +306,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-    #[test]
-    fn central_claim_binds_both_distinct_transport_and_artifact_and_canonical_manifest() {
-        let (_, manifest, native) = fixture();
-        let receipt = CentralRetentionReceipt {
-            receipt_id: Uuid::new_v4(),
-            transfer_id: manifest.transfer_id,
-            repository_id: manifest.source.repository_id,
-            binding_generation: 1,
-            source: native.source.clone(),
-            retention_handle: native.transfer_id,
-            manifest_digest: native.canonical_digest().unwrap(),
-        };
-        assert_ne!(receipt.transfer_id, receipt.retention_handle);
-        validate_retention_claim(
-            &receipt,
-            &manifest,
-            &native,
-            (&manifest.source, &native.source),
-        )
-        .unwrap();
-        for mismatch in ["transfer", "artifact", "digest", "source"] {
-            let mut changed = receipt.clone();
-            match mismatch {
-                "transfer" => changed.transfer_id = native.transfer_id,
-                "artifact" => changed.retention_handle = manifest.transfer_id,
-                "digest" => changed.manifest_digest = manifest.manifest_digest.clone(),
-                _ => changed.source = manifest.source.base.clone(),
-            }
-            assert!(
-                validate_retention_claim(
-                    &changed,
-                    &manifest,
-                    &native,
-                    (&manifest.source, &native.source),
-                )
-                .is_err(),
-                "accepted changed {mismatch}"
-            );
-        }
     }
 }
