@@ -7,9 +7,12 @@ use crate::{
         UploadState,
         steps::{self, UploadAcknowledgment},
     },
-    transfer_client::TransferClient,
+    transfer_client::{TransferClient, TransferHttpError},
 };
-use aq_worker_protocol::{AttemptRef, NodeIdentity, SourceRole, TransferManifest, Validate as _};
+use aq_worker_protocol::{
+    AttemptRef, NodeIdentity, SourceRole, TransferFile, TransferManifest, TransferStatus,
+    TransferStatusRequest, Validate as _,
+};
 use export::verify_export;
 use sha2::{Digest as _, Sha256};
 use std::io::Read;
@@ -140,6 +143,91 @@ pub(super) async fn snapshot<O: StoppedOwner>(o: &O) -> Result<ResultHistory> {
 pub(super) async fn capture<O: StoppedOwner>(o: &O) -> Result<()> {
     git_effect(o, "checkpoint").await?;
     git_effect(o, "export").await
+}
+pub(super) async fn verify_frozen_export(o: &impl StoppedOwner) -> Result<()> {
+    let history = snapshot(o).await?;
+    tokio::task::spawn_blocking(move || {
+        let export = history
+            .source
+            .export
+            .as_ref()
+            .context("frozen output export missing")?;
+        let saved = history.source.operations["export"].result.as_ref().unwrap();
+        let actual = verify_export(&history.scope.managed_root, saved, &history)?;
+        ensure!(
+            actual.manifest_digest == export.manifest_digest
+                && actual.manifest_bytes == export.manifest_bytes,
+            "frozen output export bytes changed; preserve the checkout and contact the AQ owner"
+        );
+        Ok(())
+    })
+    .await?
+}
+pub(super) async fn inspect_frozen_upload(
+    client: &TransferClient,
+    history: &ResultHistory,
+) -> Result<Option<TransferStatus>> {
+    let upload = history
+        .source
+        .upload
+        .as_ref()
+        .context("original frozen output upload missing")?;
+    let manifest = history
+        .source
+        .transfer
+        .as_ref()
+        .context("original frozen output transfer missing")?;
+    let request = TransferStatusRequest {
+        identity: upload.identity.clone(),
+        operation_id: Uuid::new_v4(),
+        transfer_id: manifest.transfer_id,
+    };
+    let status = match client.status(&request).await {
+        Ok(status) => status,
+        Err(error)
+            if !upload.begun
+                && error
+                    .downcast_ref::<TransferHttpError>()
+                    .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error)
+                .context("inspect original stopped output transfer with the AQ server");
+        }
+    };
+    let offsets = (status.manifest_offset, status.bundle_offset);
+    let local = (upload.manifest_offset, upload.bundle_offset);
+    let pending = upload.pending.as_ref().map(|p| match p.file {
+        TransferFile::Manifest => (local.0 + u64::from(p.length), local.1),
+        TransferFile::Bundle => (local.0, local.1 + u64::from(p.length)),
+    });
+    ensure!(
+        offsets == local || Some(offsets) == pending,
+        "AQ server upload offsets conflict with the original stopped upload; reconcile the transfer with the AQ owner"
+    );
+    let Some(receipt) = &status.receipt else {
+        return Ok(None);
+    };
+    ensure!(
+        upload.begun
+            && upload.pending.is_none()
+            && local == (manifest.manifest_bytes, manifest.bundle_bytes),
+        "AQ server receipt conflicts with local upload progress; reconcile the transfer with the AQ owner"
+    );
+    let export = history
+        .source
+        .export
+        .as_ref()
+        .context("original frozen output export missing")?;
+    steps::validate_retention_claim(
+        receipt,
+        manifest,
+        &export.manifest,
+        (&history.scope.source, &export.manifest.source),
+    )?;
+    Ok(Some(status))
 }
 /// Finite transfer bound: every manifest and bundle chunk, plus begin and finalize.
 pub(crate) fn transfer_bound(h: &ResultHistory) -> Result<u64> {
@@ -327,6 +415,14 @@ fn freeze_operation(
     Ok(())
 }
 pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClient) -> Result<bool> {
+    upload_step(o, client, None).await
+}
+
+pub(super) async fn upload_step<O: StoppedOwner>(
+    o: &O,
+    client: &TransferClient,
+    confirmed: Option<TransferStatus>,
+) -> Result<bool> {
     let id = o.attempt_id();
     let mut history = snapshot(o).await?;
     if history.source.receipt.is_some() {
@@ -358,7 +454,10 @@ pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClien
         })
         .await?;
     o.verify()?;
-    let status = action.execute(client).await?;
+    let status = match confirmed {
+        Some(status) => status,
+        None => action.execute(client).await?,
+    };
     o.verify()?;
     let next = steps::acknowledge_upload(
         history.source.upload.as_ref().unwrap(),
@@ -367,28 +466,18 @@ pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClien
         node,
     )?;
     let digest = history.digest()?;
-    let done = o
-        .journal(move |journal| {
-            let updated = journal.update_result(id, &digest, |h, _| {
-                match next {
-                    UploadAcknowledgment::Progress(state) => h.source.upload = Some(state),
-                    UploadAcknowledgment::RetentionClaim(receipt) => {
-                        let e = h.source.export.as_ref().unwrap();
-                        steps::validate_retention_claim(
-                            &receipt,
-                            &manifest,
-                            &e.manifest,
-                            (&h.scope.source, &e.manifest.source),
-                        )?;
-                        h.source.receipt = Some(receipt);
-                    }
-                }
-                Ok(())
-            })?;
-            Ok(updated.source.receipt.is_some())
-        })
-        .await?;
-    Ok(done)
+    o.journal(move |journal| {
+        let updated = journal.update_result(id, &digest, |h, _| {
+            match next {
+                UploadAcknowledgment::Progress(state) => h.source.upload = Some(state),
+                UploadAcknowledgment::RetentionClaim(receipt) => h.source.receipt = Some(receipt),
+            }
+            // Journal persistence validates the exact export against any new receipt.
+            Ok(())
+        })?;
+        Ok(updated.source.receipt.is_some())
+    })
+    .await
 }
 fn start_upload(h: &mut ResultHistory) -> Result<()> {
     let e = h.source.export.as_ref().context("result export absent")?;
@@ -433,100 +522,5 @@ fn start_upload(h: &mut ResultHistory) -> Result<()> {
     Ok(())
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    fn export() -> (tempfile::TempDir, ResultHistory, serde_json::Value, Vec<u8>) {
-        let root = tempfile::tempdir().unwrap();
-        let mut h = super::super::tests::history();
-        let checkpoint = aq_worker_protocol::ObjectId {
-            algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
-            hex: "b".repeat(40),
-        };
-        h.source.checkpoint = Some(crate::source::Checkpoint {
-            workspace_id: h.scope.workspace.workspace_id,
-            workspace_generation: 2,
-            source: checkpoint.clone(),
-            retention_handle: Uuid::new_v4(),
-        });
-        let bundle = b"actual finite bundle bytes for file verifier only".to_vec();
-        let id = Uuid::new_v4();
-        let native = GitManifest {
-            format_version: 1,
-            repository_id: h.scope.source.repository_id,
-            repository_identity: h.scope.source.logical_identity.clone(),
-            binding_generation: h.scope.source.binding_generation,
-            transfer_id: id,
-            object_format: "sha1".into(),
-            base: h.scope.source.base.clone(),
-            source: checkpoint,
-            prerequisites: vec![h.scope.source.base.clone()],
-            bundle_size: bundle.len() as u64,
-            bundle_sha256: Some(format!("{:x}", Sha256::digest(&bundle))),
-            producer_installation_id: Uuid::new_v4(),
-            reference_only: false,
-            caller_correlation: serde_json::json!({}),
-        };
-        let dir = root.path().join("artifacts").join(id.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        let bytes = serde_json::to_vec_pretty(&native).unwrap();
-        for (name, data) in [
-            ("manifest.json", bytes.as_slice()),
-            ("objects.bundle", bundle.as_slice()),
-        ] {
-            let p = dir.join(name);
-            std::fs::write(&p, data).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        (
-            root,
-            h,
-            serde_json::json!({"artifact_handle":id,"manifest":native}),
-            bytes,
-        )
-    }
-    #[test]
-    fn result_export_distinguishes_raw_upload_hash_from_native_receipt_hash() {
-        let (root, h, value, bytes) = export();
-        let actual = verify_export(root.path(), &value, &h).unwrap();
-        assert_eq!(
-            actual.manifest_digest,
-            format!("{:x}", Sha256::digest(&bytes))
-        );
-        assert_ne!(
-            actual.manifest_digest,
-            actual.manifest.canonical_digest().unwrap(),
-            "pretty raw upload bytes must not be silently relabeled canonical"
-        );
-        assert_eq!(actual.manifest_bytes, bytes.len() as u64);
-    }
-    #[test]
-    fn result_export_rejects_changed_bundle_before_retention() {
-        let (root, h, value, _) = export();
-        let first = verify_export(root.path(), &value, &h).unwrap();
-        std::fs::write(
-            root.path()
-                .join("artifacts")
-                .join(first.artifact.to_string())
-                .join("objects.bundle"),
-            vec![b'x'; first.manifest.bundle_size as usize],
-        )
-        .unwrap();
-        assert!(verify_export(root.path(), &value, &h).is_err());
-    }
-    #[test]
-    fn result_export_refuses_symlink_manifest_and_out_of_scope_reply() {
-        let (root, h, mut value, _) = export();
-        let actual = verify_export(root.path(), &value, &h).unwrap();
-        let dir = root
-            .path()
-            .join("artifacts")
-            .join(actual.artifact.to_string());
-        let manifest = dir.join("manifest.json");
-        std::fs::rename(&manifest, dir.join("retained.json")).unwrap();
-        std::os::unix::fs::symlink(dir.join("retained.json"), &manifest).unwrap();
-        assert!(verify_export(root.path(), &value, &h).is_err());
-        value["manifest"]["repository_id"] = Uuid::new_v4().to_string().into();
-        assert!(verify_export(root.path(), &value, &h).is_err());
-    }
-}
+#[path = "../../../tests/source/frozen_output.rs"]
+mod tests;

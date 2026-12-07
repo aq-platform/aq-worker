@@ -297,6 +297,30 @@ journal, result and grant records. Confirm recovery using a later Started
 receipt with a distinct attempt on the same node and slot. Check subsequent
 Started receipts on sibling slots for continued work.
 
+### Stopped output uploads
+
+A stopped journal can have a frozen output checkpoint and upload with a missing
+source receipt. `service diagnose-hold` includes its output commit, transfer ID
+and any journaled receipt ID. Normal service recovery checks the original
+transfer with the AQ server and replays its saved upload when necessary. A
+matching central Git receipt is required before the service detaches the
+generation. The custody directory keeps the original result outbox and checkout.
+
+An enrolled host owner can request the same recovery for an absent sandbox with
+`service recover-checkout --terminal-retention --detach`, using the original
+attempt ID and `--expected-head` set to the frozen output commit. For
+`terminal_retention_pending`, share the slot diagnosis and recorded cause with
+the AQ owner. Have the server owner check the transfer under the original node,
+boot, attempt, generation and repository binding. If status or replay is
+refused, keep the generation held until the server can confirm the exact output.
+A terminal custody receipt for the admitted input covers only that input.
+
+After detachment, use `service status` to locate the custody checkout. Verify
+the output commit with `git cat-file -e <commit>^{commit}` and compare the log's
+output receipt with the server's retained transfer. Record a distinct later
+Started receipt for each recovered slot. Central source custody and result
+report recording are separate operations.
+
 ### Stopped npm workspaces
 
 Stopped-work recovery can omit a disposable top-level `node_modules` symlink
