@@ -21,22 +21,30 @@ impl Node {
                 "primary checkout differs from the stopped attempt's source"
             );
             git.retain_tree(&tree)?;
-            for entry in workspaces::load(&primary)?.workspaces {
-                let sibling =
-                    NodeGit::open(&workspaces::checkout_path(&primary, entry.project_id))?;
-                ensure!(
-                    sibling.attempt == attempt && sibling.grant == entry.git,
-                    "sibling checkout differs from the stopped attempt's source"
-                );
-                git.retain_tree(&sibling)?;
-            }
-            Ok(())
+            git.retain_siblings(attempt, &primary)
         })
         .await
+    }
+
+    pub async fn retain_sibling_checkouts(&self, attempt: Uuid, primary: PathBuf) -> Result<()> {
+        let git = self.git.clone();
+        blocking(move || git.retain_siblings(attempt, &primary)).await
     }
 }
 
 impl NodeGit {
+    fn retain_siblings(&self, attempt: Uuid, primary: &Path) -> Result<()> {
+        for entry in workspaces::load(primary)?.workspaces {
+            let sibling = NodeGit::open(&workspaces::checkout_path(primary, entry.project_id))?;
+            ensure!(
+                sibling.attempt == attempt && sibling.grant == entry.git,
+                "sibling checkout differs from the stopped attempt's source"
+            );
+            self.retain_tree(&sibling)?;
+        }
+        Ok(())
+    }
+
     fn retain_tree(&self, tree: &Worktree) -> Result<()> {
         let id = tree.grant.repository_id;
         let repo = self.repository(id);
@@ -49,17 +57,30 @@ impl NodeGit {
         Ok(())
     }
 
-    fn retain_link(&self, repo: &Path, path: &Path) -> Result<()> {
-        let admin = PathBuf::from(self.ok(path, &["rev-parse", "--absolute-git-dir"], None)?);
-        let worktrees = repo.canonicalize()?.join("worktrees");
+    pub(super) fn verified_link(&self, repo: &Path, path: &Path) -> Result<PathBuf> {
+        let dot_git = path.join(".git");
         ensure!(
-            path.canonicalize()? == path
-                && admin.canonicalize()? == admin
-                && admin.parent() == Some(worktrees.as_path())
-                && Path::new(std::fs::read_to_string(admin.join("gitdir"))?.trim())
-                    == path.join(".git"),
+            path.canonicalize()? == path && dot_git.symlink_metadata()?.is_file(),
+            "linked checkout path or Git file changed"
+        );
+        let admin = PathBuf::from(self.ok(path, &["rev-parse", "--absolute-git-dir"], None)?);
+        let repo = repo.canonicalize()?;
+        ensure!(
+            admin.canonicalize()? == admin
+                && admin.parent() == Some(repo.join("worktrees").as_path())
+                && Path::new(&self.ok(
+                    path,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    None,
+                )?) == repo
+                && Path::new(std::fs::read_to_string(admin.join("gitdir"))?.trim()) == dot_git,
             "linked checkout metadata differs from its recorded path and repository"
         );
+        Ok(admin)
+    }
+
+    fn retain_link(&self, repo: &Path, path: &Path) -> Result<()> {
+        let admin = self.verified_link(repo, path)?;
         let pin = admin.join("locked");
         if !pin.exists() {
             let target = path.to_str().context("worktree path UTF-8")?;
@@ -78,8 +99,8 @@ impl NodeGit {
         for entry in ["locked", "HEAD", "index"] {
             File::open(admin.join(entry))?.sync_all()?;
         }
-        File::open(admin)?.sync_all()?;
-        File::open(worktrees)?.sync_all()?;
+        File::open(&admin)?.sync_all()?;
+        File::open(admin.parent().context("linked checkout metadata parent")?)?.sync_all()?;
         Ok(())
     }
 }

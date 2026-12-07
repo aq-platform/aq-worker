@@ -88,6 +88,7 @@ pub enum RecoverOutcome {
     TerminalRetained {
         attempt: Uuid,
         generation: u64,
+        managed: Option<crate::ManagedCheckout>,
     },
     Held(String),
 }
@@ -596,6 +597,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
     /// by the caller with backoff.
     async fn settle(&self, slot: u32, node_id: Uuid) -> Result<bool> {
         let layout = &self.sup.layout;
+        layout.resume_terminal_detach(slot)?;
         let current = layout.current(slot);
         let ctx = self.ctx(slot, node_id, current.clone());
         let has_journal = current.join("journal").exists();
@@ -639,10 +641,11 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             RecoverOutcome::TerminalRetained {
                 attempt,
                 generation,
+                managed,
             } => {
                 let layout = layout.clone();
                 let detached = tokio::task::spawn_blocking(move || {
-                    layout.detach_terminal(slot, attempt, generation)
+                    layout.detach_terminal(slot, attempt, generation, managed)
                 })
                 .await
                 .context("wait for terminal detach")

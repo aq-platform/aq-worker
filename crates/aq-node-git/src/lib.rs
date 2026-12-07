@@ -426,6 +426,8 @@ impl Node {
         &self,
         attempt: Uuid,
         path: PathBuf,
+        repository: Uuid,
+        task_ref: String,
         expected: String,
     ) -> Result<()> {
         let git = self.git.clone();
@@ -433,9 +435,12 @@ impl Node {
             let worktree = NodeGit::open(&path)?;
             ensure!(
                 worktree.attempt == attempt
-                    && worktree.repository == git.repository(worktree.grant.repository_id),
+                    && worktree.grant.repository_id == repository
+                    && worktree.grant.task_ref == task_ref
+                    && worktree.repository == git.repository(repository),
                 "checkout does not belong to this attempt and repository"
             );
+            git.verified_link(&worktree.repository, &path)?;
             ensure!(
                 git.ok(&path, &["rev-parse", "HEAD"], None)?.trim() == expected,
                 "retained checkout revision differs"

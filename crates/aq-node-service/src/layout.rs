@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod terminal;
+pub use terminal::ManagedCheckout;
+
 const ADMISSION_WAIT_FILE: &str = "admission-wait";
 
 /// Publishes a slot's temporary readiness failure for service status and the machine report
@@ -372,45 +375,6 @@ impl Layout {
         }
         Ok(current)
     }
-    /// Move a confirmed terminal generation outside the polling lifecycle.
-    /// One rename preserves the original inodes and never enters archive pruning.
-    pub(crate) fn detach_terminal(
-        &self,
-        slot: u32,
-        attempt: uuid::Uuid,
-        generation: u64,
-    ) -> Result<PathBuf> {
-        use std::{
-            fs::{File, OpenOptions},
-            os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-        };
-        let current = self.current(slot);
-        let held = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&current)?;
-        ensure!(
-            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "native state scope already owned"
-        );
-        crate::session::check_state_root(&current, &held)?;
-        let target = self.terminal_custody(slot, attempt, generation);
-        ensure!(
-            target
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-            "terminal custody destination already exists or is inaccessible"
-        );
-        wipe_materials(&current)?;
-        sync_terminal_tree(&current).context("sync terminal custody before detaching")?;
-        let parent = File::open(self.slot_state(slot))?;
-        std::fs::rename(&current, &target)
-            .with_context(|| format!("move custody to {}", target.display()))?;
-        parent
-            .sync_all()
-            .context("sync terminal custody directory name")?;
-        Ok(target)
-    }
     /// Wipes current/materials/*/material.bin, then renames current to
     /// archive/<UTC %Y%m%dT%H%M%SZ>-<4 hex>; writes EMPTY there when `empty`. The slot's
     /// runtime directory (sockets, and the host root with its leased files) is removed.
@@ -448,25 +412,6 @@ impl Layout {
         }
         Ok(removed)
     }
-}
-
-fn sync_terminal_tree(path: &Path) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let kind = path.symlink_metadata()?.file_type();
-    if kind.is_dir() {
-        for entry in path.read_dir()? {
-            sync_terminal_tree(&entry?.path())?;
-        }
-    }
-    if kind.is_dir() || kind.is_file() {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .and_then(|file| file.sync_all())
-            .with_context(|| format!("sync {}", path.display()))?;
-    }
-    Ok(())
 }
 
 /// Writes {"key","label","kind":"local","host_load_file"} (0600, create-new then rename);
@@ -685,7 +630,7 @@ mod tests {
         let attempt = uuid::Uuid::from_u128(1);
         if let Some(root) = std::env::var_os(CUT_ROOT) {
             layout(Path::new(&root))
-                .detach_terminal(1, attempt, 1)
+                .detach_terminal(1, attempt, 1, None)
                 .unwrap();
             // No new current was created before the process stopped.
             std::process::exit(EXIT_AFTER_DETACH);
@@ -698,7 +643,7 @@ mod tests {
         write_private(&current.join("journal/stopped"), b"original journal").unwrap();
         let target = layout.terminal_custody(1, attempt, 1);
         std::fs::create_dir(&target).unwrap();
-        assert!(layout.detach_terminal(1, attempt, 1).is_err());
+        assert!(layout.detach_terminal(1, attempt, 1, None).is_err());
         assert!(current.join(material).exists());
         std::fs::remove_dir(&target).unwrap();
         let test_name = format!(
