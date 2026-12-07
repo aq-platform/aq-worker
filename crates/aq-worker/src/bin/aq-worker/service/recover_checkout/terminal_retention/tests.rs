@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 
+mod service_loop;
+
 fn fixture() -> Value {
     serde_json::from_slice(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -216,17 +218,26 @@ fn lock(root: &Path) -> File {
 
 #[tokio::test]
 async fn terminal_retention_replays_two_retries_after_process_exit_before_local_ack() {
+    const EXIT_BEFORE_CONFIRMATION: i32 = 72;
     const EXIT_AFTER_CONFIRMATION: i32 = 73;
+    const EXIT_AFTER_LOCAL_ACK: i32 = 74;
     const ROOT: &str = "AQ_TEST_TERMINAL_RETENTION_CRASH_ROOT";
     const ORIGIN: &str = "AQ_TEST_TERMINAL_RETENTION_CRASH_ORIGIN";
+    const CUT: &str = "AQ_TEST_TERMINAL_RETENTION_CUT";
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let held = lock(&root);
         let operation = Operation::open(&root, &held, identity()).unwrap();
-        operation
-            .exchange(&link(&std::env::var(ORIGIN).unwrap()))
-            .await
-            .unwrap();
+        let cut = std::env::var(CUT).unwrap();
+        if cut == "before_post" {
+            std::process::exit(EXIT_BEFORE_CONFIRMATION);
+        }
+        let link = link(&std::env::var(ORIGIN).unwrap());
+        if cut == "after_local_ack" {
+            operation.acknowledge(&link).await.unwrap();
+            std::process::exit(EXIT_AFTER_LOCAL_ACK);
+        }
+        operation.exchange(&link).await.unwrap();
         // A process cut here leaves the server confirmation and only the local outbox.
         std::process::exit(EXIT_AFTER_CONFIRMATION);
     }
@@ -236,27 +247,31 @@ async fn terminal_retention_replays_two_retries_after_process_exit_before_local_
     let rq = path(&custody.current, custody.attempt, "request");
     let ack = path(&custody.current, custody.attempt, "receipt");
     let mut original = None;
-    for _ in 0..2 {
+    for (cut, exit) in [
+        ("before_post", EXIT_BEFORE_CONFIRMATION),
+        ("after_confirmation", EXIT_AFTER_CONFIRMATION),
+        ("after_confirmation", EXIT_AFTER_CONFIRMATION),
+        ("after_local_ack", EXIT_AFTER_LOCAL_ACK),
+    ] {
         let test_name = format!(
             "{}::terminal_retention_replays_two_retries_after_process_exit_before_local_ack",
             module_path!().split_once("::").unwrap().1,
         );
-        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", &test_name])
             .env(ROOT, &custody.current)
             .env(ORIGIN, &origin)
-            .output()
-            .await
-            .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(EXIT_AFTER_CONFIRMATION),
-            "{child:?}"
-        );
+            .env(CUT, cut);
+        let child = command.output().await.unwrap();
+        assert_eq!(child.status.code(), Some(exit), "{child:?}");
         let bytes = fs::read(&rq).unwrap();
         assert_eq!(&bytes, original.get_or_insert(bytes.clone()));
-        assert!(!ack.exists());
+        assert_eq!(ack.exists(), exit == EXIT_AFTER_LOCAL_ACK);
         custody.assert_preserved("copy_back_refused");
+        if exit == EXIT_BEFORE_CONFIRMATION {
+            assert!(peer.received.lock().unwrap().is_empty());
+        }
     }
     let held = lock(&custody.current);
     let operation_id = confirm(&custody.current, &held, identity(), &link(&origin))
@@ -285,6 +300,7 @@ async fn terminal_retention_replays_two_retries_after_process_exit_before_local_
 #[tokio::test]
 async fn terminal_retention_refusals_and_transport_failures_keep_quarantine_and_request() {
     let cases = [
+        (Mode::Refuse("unknown_attempt"), "unknown_attempt"),
         (
             Mode::Refuse("retention_identity_mismatch"),
             "retention_identity_mismatch",
@@ -457,4 +473,44 @@ fn terminal_retention_refuses_to_replace_mismatched_journal_request() {
         operation.bytes
     );
     custody.assert_preserved("copy_back_refused");
+}
+
+#[test]
+fn terminal_retention_automatic_fence_keeps_the_original_binding_and_generation() {
+    use crate::service::recover_checkout::detach;
+    let custody = Custody::new("copy_back_refused");
+    let held = lock(&custody.current);
+    let original = identity().request.binding;
+    detach::fence(&custody.current, &held, &original).unwrap();
+    let mut changed = original.clone();
+    changed.assignment_generation += 1;
+    if let SessionIdentity::Remote {
+        assignment_generation,
+        ..
+    } = &mut changed.session
+    {
+        *assignment_generation += 1;
+    }
+    assert!(
+        detach::fence(&custody.current, &held, &changed)
+            .unwrap_err()
+            .to_string()
+            .contains("binding or generation changed")
+    );
+    assert_eq!(
+        detach::pending(&custody.current).unwrap(),
+        Some(original.clone())
+    );
+
+    let manual = Custody::new("credential_in_workspace");
+    let manual_lock = lock(&manual.current);
+    Operation::open(&manual.current, &manual_lock, identity()).unwrap();
+    assert!(
+        detach::fence(&manual.current, &manual_lock, &original)
+            .unwrap_err()
+            .to_string()
+            .contains("journaled by the operator")
+    );
+    assert!(detach::pending(&manual.current).unwrap().is_none());
+    manual.assert_preserved("credential_in_workspace");
 }

@@ -246,6 +246,10 @@ pub(super) struct Identity {
 }
 
 impl Identity {
+    pub(super) fn scope(&self) -> (&LaunchBinding, Uuid) {
+        (&self.request.binding, self.task_id)
+    }
+
     /// Journal::open has already checked the stop outbox, original owner and input manifest.
     pub(super) fn from_attempt(a: &Attempt, node: Uuid, head: &str) -> Result<Self> {
         let offered = &a.reservation.offer.offered.offer;
@@ -336,7 +340,7 @@ pub(in crate::service) fn journaled_attempt(root: &Path) -> Result<Option<Uuid>>
     Ok(None)
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
