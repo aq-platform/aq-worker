@@ -455,6 +455,12 @@ class Deployer:
                 return target
             attempt["status"] = status or "pending"
             self.save(state)
+            if verb == "start" and status == "rejected":
+                current, _ = self.machine(mid)
+                if not self.same_control(current["control"], control):
+                    rollout["final_machine"], rollout["final_control"] = current, current["control"]
+                    self.save(state)
+                    raise Deferred(f"{mid}: admission_generation_changed; operator control preserved")
             raise Deferred(f"{mid}: admission_{status or 'pending'} ({attempt['operation_id']})")
 
     def update_machine(self, state, machine, node, entry):
@@ -497,6 +503,8 @@ class Deployer:
             if not any(r["node_id"] == node and 0 <= diagnostics["server_time_ms"] - r["seen_at_ms"]
                        <= self.cfg.receiver_fresh_secs * 1000 for r in diagnostics["receivers"]):
                 raise Deferred(f"{mid}: receiver is no longer fresh; trying again next run")
+            if drained and not rollout["updates"] and self.host.wall() >= window["deadline"]:
+                raise Deferred(f"{mid}: rollout window expired before installation")
             try:
                 if not rollout.get("updated"):
                     self.receiver_update(state, mid, node, entry["installer_sha256"], "+" + entry["revision"])
@@ -519,18 +527,17 @@ class Deployer:
                 rollout["phase"] = "restoring"
                 rollout["status"] = "restoring"
                 self.save(state)
-                try:
-                    self.restore_admission(state, mid)
-                except Failure as cleanup:
-                    # The window is persisted: the next run reconciles it. An unreachable API
-                    # during cleanup is not a failure of the revision.
-                    log(f"{mid}: window_release_pending ({cleanup}); the next run reconciles the window")
-                    if failing is None:
-                        raise Deferred(f"{mid}: window_release_pending ({cleanup})") from None
-        rollout["status"] = "completed"
-        rollout["final_machine"] = self.machine(mid)[0]
-        rollout["final_control"] = rollout["final_machine"]["control"]
-        self.save(state)
+                reason = self.reconcile_window(state, mid, rollout, window)
+                if failing is None:
+                    if reason is not None:
+                        raise Deferred(f"{mid}: window_release_pending ({reason})")
+                    if window["status"] == "superseded":
+                        raise Deferred(f"{mid}: {window['reason']}")
+        if not drained:
+            rollout["status"] = "completed"
+            rollout["final_machine"] = self.machine(mid)[0]
+            rollout["final_control"] = rollout["final_machine"]["control"]
+            self.save(state)
 
     def restore_admission(self, state, mid):
         rollout = state.get("deployments", {}).get(mid)
@@ -539,11 +546,22 @@ class Deployer:
             raise Deferred(f"{mid}: admission_ownership_unknown; operator review required")
         initial = rollout["initial_control"]
         control = {"desired": "draining", "generation": str(int(initial["generation"]) + 1)}
+        window = rollout.get("window")
+        if window is not None:
+            drain = (rollout.get("drain") or [{}])[-1]
+            owner = {"controller": "ms1-worker-deploy", "revision": rollout["revision"],
+                     "drain_operation_id": drain.get("operation_id")}
+            if (window.get("status") != "open" or window.get("machine") != mid
+                    or window.get("owner") != owner or not owner["drain_operation_id"]
+                    or window.get("generation") != control["generation"]
+                    or drain.get("expected_control") != initial
+                    or (drain.get("receipt") or {}).get("status") != "confirmed"):
+                raise Deferred(f"{mid}: admission_ownership_unknown (missing or mismatched window drain receipt)")
+            control["generation"] = window["generation"]
         self.admission(state, mid, rollout, "start", control)
         state["drained"] = [m for m in state.get("drained", []) if m != mid]
         rollout["status"] = "completed"
-        window = rollout.get("window")
-        if window is not None and window.get("status") in ("requested", "open"):
+        if window is not None:
             window["status"] = "released"
             window["reason"] = None
             window["released"] = {"at": self.stamp(), "control": rollout["final_control"],
@@ -572,17 +590,14 @@ class Deployer:
             self.save(state)
         return window
 
-    def confirm_window(self, state, rollout, control, restart=True):
-        """The window opens when its drain is confirmed; a recovered receipt keeps the old deadline."""
+    def confirm_window(self, state, rollout, control):
+        """Record the confirmed drain without extending the saved deadline."""
         window = rollout["window"]
         if window["status"] != "requested":
             return
         window["status"] = "open"
         window["generation"] = str(control["generation"])
         window["owner"]["drain_operation_id"] = rollout["drain"][-1]["operation_id"]
-        if restart:
-            window["opened_at"] = self.stamp()
-            window["deadline"] = self.host.wall() + self.cfg.drain_timeout_secs
         self.note(window, "open", f"drain confirmed at generation {window['generation']}")
         self.save(state)
 
@@ -600,14 +615,19 @@ class Deployer:
                 continue
             reason = self.reconcile_window(state, mid, rollout, window)
             if reason is not None:
-                window["reason"] = reason
-                self.note(window, "kept", reason)
-                self.save(state)
-                log(f"{mid}: rollout window kept draining: {reason}")
                 pending.append(f"{mid}: {reason}")
         return pending
 
     def reconcile_window(self, state, mid, rollout, window):
+        reason = self.release_window(state, mid, rollout, window)
+        if reason is not None:
+            window["reason"] = reason
+            self.note(window, "kept", reason)
+            self.save(state)
+            log(f"{mid}: rollout window kept: {reason}")
+        return reason
+
+    def release_window(self, state, mid, rollout, window):
         """None once the window is closed; otherwise the precise reason it stays."""
         if mid in state["held"]:
             return f"deployer_hold ({state['held'][mid]}); run `release {mid}` after review"
@@ -625,14 +645,9 @@ class Deployer:
             status = receipt.get("status") if isinstance(receipt, dict) else None
             if status != "confirmed":
                 return f"drain_unconfirmed ({status or 'unknown'} {attempt['operation_id']})"
-            self.confirm_window(state, rollout, {"generation": window["generation"]}, restart=False)
-        try:
-            current, _ = self.machine(mid)
-        except Failure as error:
-            return f"evidence_unavailable ({error})"
-        owned = {"desired": "draining", "generation": window["generation"]}
-        if not rollout.get("start") and not self.same_control(current["control"], owned):
-            return self.supersede(state, mid, rollout, window, current)
+            attempt["receipt"] = receipt
+            attempt["status"] = "confirmed"
+            self.confirm_window(state, rollout, {"generation": window["generation"]})
         try:
             self.restore_admission(state, mid)
         except Failure as error:
@@ -653,8 +668,9 @@ class Deployer:
         self.note(window, "superseded", reason)
         rollout["status"] = "superseded"
         rollout["final_machine"], rollout["final_control"] = current, control
+        state["drained"] = [m for m in state.get("drained", []) if m != mid]
         self.save(state)
-        log(f"{mid}: rollout window not released: {reason}")
+        log(f"{mid}: rollout window closed ({reason})")
         return None
 
     # -------------------------------------------------------------- apply
@@ -714,6 +730,9 @@ class Deployer:
         deferred = []
         for machine, node in hosted:
             rollout = state.get("deployments", {}).get(machine["id"], {})
+            if (rollout.get("phase") == "restoring"
+                    and (rollout.get("window") or {}).get("status") in ("requested", "open")):
+                continue  # reconciliation already tried this window before image resolution
             resuming = rollout and rollout.get("status") not in FINISHED
             if self.runs(machine, "+" + revision) and not resuming:
                 continue
