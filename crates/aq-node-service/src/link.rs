@@ -195,6 +195,37 @@ impl ServerLink {
             .await
             .map(drop)
     }
+    /// Sends the exact stored terminal retention request under the node credential.
+    pub async fn confirm_terminal_retention(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        const LIMIT: usize = 8192;
+        ensure!(bytes.len() <= LIMIT, "terminal retention request size");
+        let response = self
+            .send(
+                "/v1/worker/profiled/terminal-retention",
+                "application/json",
+                bytes,
+            )
+            .await?;
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            return Err(LinkError {
+                status: status.as_u16(),
+                code: None,
+            }
+            .into());
+        }
+        ensure!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(';').next() == Some("application/json")),
+            "terminal retention response must be JSON"
+        );
+        Ok(crate::native_transport::body(response, LIMIT)
+            .await?
+            .to_vec())
+    }
     /// D2 ruling C: releases an attempt whose host was lost, with an outside stop proof.
     pub async fn lost_attempt(
         &self,
