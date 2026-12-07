@@ -247,6 +247,36 @@ impl GitClient {
         )?;
         inspect_checkpoint_workspace(&inspection, allocation, binding, workspace)
     }
+    /// Verify the journaled allocation and physical checkout without changing files or refs.
+    pub fn verify_retained_workspace(
+        &self,
+        binding: &SourceBinding,
+        workspace: &Workspace,
+        allocation: &Value,
+        expected: &ObjectId,
+    ) -> Result<()> {
+        let git_dir = workspace.path.join(".git");
+        ensure!(
+            workspace.path.canonicalize()? == workspace.path
+                && git_dir.is_dir()
+                && git_dir.canonicalize()? == git_dir,
+            "retained workspace or Git directory follows a symlink"
+        );
+        self.validate_workspace(workspace)?;
+        self.validate_binding(binding)?;
+        let inspection = self.query(
+            binding,
+            "workspace.inspect",
+            json!({"workspace_id": workspace.workspace_id}),
+        )?;
+        let head = inspect_checkpoint_workspace(&inspection, allocation, binding, workspace)?;
+        ensure!(&head == expected, "retained checkout revision differs");
+        ensure!(
+            inspection["clean"] == true && inspection["status"] == "",
+            "retained checkout has uncommitted changes"
+        );
+        Ok(())
+    }
     /// Adopt retained history before checkpointing. The caller must establish
     /// that the sandbox writer has stopped before calling this method.
     pub fn stopped_checkpoint_head(
@@ -307,7 +337,7 @@ fn inspect_checkpoint_workspace(
             && allocation["binding_generation"] == binding.binding_generation
             && allocation["base"] == binding.base.hex
             && allocation["lifecycle"] == "active",
-        "result workspace changed before checkpoint"
+        "workspace differs from its recorded AQ Git allocation"
     );
     let head: ObjectId = serde_json::from_value(inspection["head"].clone())?;
     head.validate()?;
