@@ -35,6 +35,8 @@ class FakeHost:
         self.broken = set()           # installers whose worker never reports in
         self.calls = []
         self.removed = []
+        self.operations = {}
+        self.admission_requests = []
 
     @staticmethod
     def machine(mid, nodes):
@@ -88,12 +90,17 @@ class FakeHost:
             for n in machine["nodes"]:
                 n["worker_version"], n["capability_observed_at"] = "0.5.1+" + revision, self.timestamp()
 
-    def admission(self, verb, machine, generation):
+    def admission(self, verb, machine, generation, operation):
+        self.admission_requests.append((verb, machine, str(generation), operation))
+        self.operations[operation] = {"status": "confirmed"}
         assert str(generation) == self.machines[machine]["control"]["generation"]
         control = self.machines[machine]["control"]
         control["desired"] = "draining" if verb == "drain" else "running"
         control["generation"] = str(int(generation) + 1)
         self.calls.append((verb, machine))
+
+    def operation(self, operation):
+        return self.operations[operation]
 
     def read_manifest(self):
         return dict(self.manifest)
@@ -165,10 +172,10 @@ def test_rerun_is_a_no_op(cfg):
 def test_waits_for_running_agents_before_updating(cfg):
     d, host = deployer(cfg)
     admission = host.admission
-    def claim_before_drain(verb, machine, generation):
+    def claim_before_drain(verb, machine, generation, operation):
         if verb == "drain" and machine == "laptop":
             host.busy_until[machine] = 30
-        admission(verb, machine, generation)
+        admission(verb, machine, generation, operation)
     host.admission = claim_before_drain
     d.apply()
     assert host.now >= 30 and versions(host, "laptop") == {"0.5.1+" + NEW}
@@ -259,15 +266,15 @@ def test_pruning_keeps_recent_publications_and_the_manifest():
     assert wd.bundles_to_prune(published, 2, manifest) == ["i1.sh", "b1.tar.gz"]
 
 
-def test_a_run_that_died_with_a_machine_drained_restores_it(cfg):
+def test_legacy_drained_state_does_not_prove_admission_ownership(cfg):
     d, host = deployer(cfg)
-    d.apply()
     state = d.load()
     state["drained"] = ["laptop"]
     d.save(state)
     host.machines["laptop"]["control"]["desired"] = "draining"
-    d.apply()
-    assert host.machines["laptop"]["control"]["desired"] == "running" and d.load()["drained"] == []
+    with pytest.raises(wd.Deferred, match="admission_ownership_unknown"):
+        d.restore_admission(state, "laptop")
+    assert ("start", "laptop") not in host.calls
 
 
 def test_publication_requires_the_gateway_to_serve_the_template_image(cfg, monkeypatch):
@@ -373,8 +380,8 @@ def test_post_drain_rechecks_evidence(cfg, change):
             reply["machines"][0]["nodes"][0]["allocation"]["observed_at"] = "1970-01-01T00:00:00Z"
         return reply
     host.swarm = changed_swarm
-    def on_drain(verb, machine, generation):
-        admission(verb, machine, generation)
+    def on_drain(verb, machine, generation, operation):
+        admission(verb, machine, generation, operation)
         if verb != "drain" or machine != "laptop":
             return
         if change == "claim":
@@ -452,3 +459,266 @@ def test_inventory_recovers_after_one_503(cfg, monkeypatch):
     monkeypatch.setattr(wd.urllib.request, "urlopen", request)
     monkeypatch.setattr(host, "sleep", lambda seconds: None)
     assert host.swarm() == {"machines": [], "server_time": "now"}
+
+
+@pytest.mark.parametrize("verb", ["drain", "start"])
+def test_busy_rejection_uses_new_id_at_original_generation(cfg, verb):
+    d, host = deployer(cfg)
+    admission = host.admission
+    rejected = []
+    inspected = []
+    operation = host.operation
+
+    def inspect(op):
+        inspected.append(op)
+        return operation(op)
+
+    def busy(action, mid, generation, op):
+        if action == verb and mid == "laptop" and not rejected:
+            rejected.append(op)
+            host.admission_requests.append((action, mid, str(generation), op))
+            host.operations[op] = {"status": "rejected", "error": {"code": "busy"}}
+            raise wd.Failure("operation_unconfirmed")
+        if rejected:
+            assert rejected[0] in inspected  # inspect before a replacement request
+        admission(action, mid, generation, op)
+
+    host.admission, host.operation = busy, inspect
+    d.apply()
+    requests = [r for r in host.admission_requests if r[:2] == (verb, "laptop")]
+    assert len(requests) == 2 and requests[0][3] != requests[1][3]
+    assert requests[0][2] == requests[1][2] == ("5" if verb == "drain" else "6")
+    receipt = d.load()["deployments"]["laptop"]
+    assert receipt[verb][0]["status"] == "busy"
+    assert receipt[verb][1]["status"] == "confirmed"
+    assert receipt["status"] == "completed"
+    assert receipt["updates"]
+    assert receipt["final_control"] == {"desired": "running", "generation": "7"}
+
+
+@pytest.mark.parametrize("action", ["drain", "start"])
+def test_ambiguous_original_is_confirmed_on_resume_without_replacement(cfg, action):
+    d, host = deployer(cfg)
+    admission, operation = host.admission, host.operation
+    uncertain = []
+
+    def lost_reply(verb, mid, generation, op):
+        admission(verb, mid, generation, op)
+        if mid == "laptop" and verb == action:
+            uncertain.append(op)
+            raise wd.Failure("operation_unconfirmed")
+
+    def pending(op):
+        return {"status": "pending"} if op in uncertain else operation(op)
+
+    host.admission, host.operation = lost_reply, pending
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):
+        d.apply()
+    if action == "drain":
+        assert not any(c[:2] == ("update", "n1") for c in host.calls)
+    host.operation = operation
+    wd.Deployer(cfg, host).apply()
+    assert len([r for r in host.admission_requests if r[:2] == (action, "laptop")]) == 1
+    assert versions(host, "laptop") == {"0.5.1+" + NEW}
+    assert d.load()["deployments"]["laptop"][action][0]["operation_id"] == uncertain[0]
+
+
+@pytest.mark.parametrize("receipt", ["pending", "unavailable"])
+@pytest.mark.parametrize("action", ["drain", "start"])
+def test_missing_definite_receipt_never_replaces_operation(cfg, receipt, action):
+    d, host = deployer(cfg)
+    admission = host.admission
+
+    def unconfirmed(verb, mid, generation, op):
+        if mid != "laptop" or verb != action:
+            return admission(verb, mid, generation, op)
+        host.admission_requests.append((verb, mid, str(generation), op))
+        raise wd.Failure("operation_unconfirmed")
+
+    operation = host.operation
+    def inspect(op):
+        if any(r[3] == op and r[:2] == (action, "laptop") for r in host.admission_requests):
+            if receipt == "unavailable":
+                raise wd.Failure("journal unavailable")
+            return {"status": "pending"}
+        return operation(op)
+
+    host.admission, host.operation = unconfirmed, inspect
+    for _ in range(2):
+        with pytest.raises(wd.Deferred):
+            d.apply()
+    assert len([r for r in host.admission_requests if r[:2] == (action, "laptop")]) == 1
+    assert not d.load()["failed"]
+    assert versions(host, "laptop") == {"0.5.1+" + (OLD if action == "drain" else NEW)}
+
+
+@pytest.mark.parametrize("verb", ["drain", "start"])
+@pytest.mark.parametrize("desired", ["draining", "revoked"])
+def test_other_operation_advancing_generation_is_not_overridden(cfg, verb, desired):
+    d, host = deployer(cfg)
+    admission = host.admission
+
+    def competing(action, mid, generation, op):
+        if mid == "laptop" and action == verb:
+            host.admission_requests.append((action, mid, str(generation), op))
+            host.operations[op] = {"status": "rejected", "error": {"code": "busy"}}
+            host.machines[mid]["control"] = {"desired": desired, "generation": str(int(generation) + 1)}
+            return
+        admission(action, mid, generation, op)
+
+    host.admission = competing
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    assert len([r for r in host.admission_requests if r[:2] == (verb, "laptop")]) == 1
+    assert host.machines["laptop"]["control"]["desired"] == desired
+    if verb == "drain":
+        assert not any(c[:2] == ("update", "n1") for c in host.calls)
+        assert ("start", "laptop") not in host.calls
+
+
+@pytest.mark.parametrize("verb", ["drain", "start"])
+def test_busy_exhaustion_is_recoverable_and_resume_does_not_repeat_update(cfg, verb):
+    d, host = deployer(cfg)
+    admission = host.admission
+
+    def busy(action, mid, generation, op):
+        if mid == "laptop" and action == verb:
+            host.admission_requests.append((action, mid, str(generation), op))
+            host.operations[op] = {"status": "rejected", "error": {"code": "busy"}}
+            raise wd.Failure("operation_unconfirmed")
+        admission(action, mid, generation, op)
+
+    host.admission = busy
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    state = d.load()
+    assert state["deployments"]["laptop"]["status"] == "admission_busy_exhausted"
+    assert len([r for r in host.admission_requests if r[:2] == (verb, "laptop")]) == wd.ADMISSION_ATTEMPTS
+    assert not state["failed"]
+    host.admission = admission
+    wd.Deployer(cfg, host).apply()
+    assert len([c for c in host.calls if c[:2] == ("update", "n1")]) == 1
+    assert host.machines["laptop"]["control"] == {"desired": "running", "generation": "7"}
+
+
+@pytest.mark.parametrize("point", ["drain", "update", "start"])
+def test_process_interruption_resumes_original_operations(cfg, point):
+    d, host = deployer(cfg)
+    admission, request_update = host.admission, host.request_update
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt_admission(verb, mid, generation, op):
+        admission(verb, mid, generation, op)
+        if verb == point and mid == "laptop":
+            raise Interrupted()
+
+    def interrupt_update(node, operation, installer):
+        request_update(node, operation, installer)
+        if point == "update" and node == "n1":
+            raise Interrupted()
+
+    host.admission, host.request_update = interrupt_admission, interrupt_update
+    with pytest.raises(Interrupted):
+        d.apply()
+    host.admission, host.request_update = admission, request_update
+    wd.Deployer(cfg, host).apply()
+    assert len([c for c in host.calls if c[:2] == ("update", "n1")]) == 1
+    for verb in ("drain", "start"):
+        assert len([r for r in host.admission_requests if r[:2] == (verb, "laptop")]) == 1
+    receipt = d.load()["deployments"]["laptop"]
+    assert receipt["status"] == "completed"
+    assert receipt["final_control"] == {"desired": "running", "generation": "7"}
+
+
+def test_revoked_host_is_left_to_operator(cfg):
+    d, host = deployer(cfg)
+    host.machines["laptop"]["control"]["desired"] = "revoked"
+    d.apply()
+    assert not any(c[0] in ("drain", "start", "update") and c[1] in ("laptop", "n1") for c in host.calls)
+
+
+def test_installed_entry_point_reports_busy_as_exit_75(cfg, tmp_path, monkeypatch, capsys):
+    source = Path(__file__).parents[1]
+    installed = tmp_path / "bin" / "ms1-worker-deploy.py"
+    subprocess.run(["sh", str(source / "install-ms1-worker-deploy.sh"), str(installed.parent)], check=True)
+    installed_spec = importlib.util.spec_from_file_location("installed_busy_deployer", installed)
+    module = importlib.util.module_from_spec(installed_spec)
+    installed_spec.loader.exec_module(module)
+    host = FakeHost(cfg)
+    admission = host.admission
+    def busy(verb, mid, generation, op):
+        if mid == "laptop":
+            host.admission_requests.append((verb, mid, str(generation), op))
+            host.operations[op] = {"status": "rejected", "error": {"code": "busy"}}
+            return
+        admission(verb, mid, generation, op)
+    host.admission = busy
+    monkeypatch.setattr(module, "Host", lambda config: host)
+    config_path = cfg.state_dir.parent / "cfg.toml"
+    assert module.main(["--config", str(config_path), "apply"]) == 75
+    assert "admission_busy_exhausted" in capsys.readouterr().out
+    host.admission = admission
+    assert module.main(["--config", str(config_path), "apply"]) == 0
+    receipt = json.loads((cfg.state_dir / "state.json").read_text())["deployments"]["laptop"]
+    assert len(receipt["drain"]) == 4
+    assert len({r["operation_id"] for r in receipt["drain"]}) == 4
+    assert receipt["final_control"] == {"desired": "running", "generation": "7"}
+    assert receipt["updates"]
+
+
+def test_host_passes_explicit_operation_id_and_inspects_journal(cfg, monkeypatch):
+    host = wd.Host(cfg)
+    calls = []
+    def run(argv):
+        calls.append(argv)
+        return json.dumps({"schema_version": 1, "data": {"status": "confirmed"}})
+    monkeypatch.setattr(host, "run", run)
+    op = str(wd.uuid.uuid4())
+    host.admission("drain", "desktop", "108", op)
+    assert calls[0][-6:] == ["--expected-generation", "108", "--operation-id", op,
+                            "--reason", "ms1-worker-deploy receiver update"]
+    assert host.operation(op) == {"status": "confirmed"}
+    assert calls[1][-3:] == ["operations", "show", op]
+
+
+def test_resume_keeps_original_revision_when_image_tag_moves(cfg):
+    d, host = deployer(cfg)
+    admission = host.admission
+    op = []
+    def uncertain(verb, mid, generation, operation):
+        admission(verb, mid, generation, operation)
+        if mid == "laptop" and verb == "drain":
+            op.append(operation)
+    host.admission = uncertain
+    inspect = host.operation
+    host.operation = lambda operation: {"status": "pending"} if operation in op else inspect(operation)
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    host.operation = inspect
+    newer = "c" * 40
+    host.image = lambda ref: {"Id": "sha256:next", "Config": {"Labels": {wd.REVISION: newer}}}
+    # Prepublished next tag: resumption must still use the original deployment's installer.
+    state = d.load()
+    entry = {**state["published"][0], "revision": newer, "worker_revision": newer, "installer_sha256": "3" * 64}
+    state["published"].append(entry)
+    d.save(state)
+    host.installers["3" * 64] = newer
+    d.apply()
+    assert versions(host, "laptop") == {"0.5.1+" + NEW}
+    assert d.load()["deployments"]["laptop"]["revision"] == NEW
+
+
+def test_confirmed_original_with_later_generation_does_not_authorize_start(cfg):
+    d, host = deployer(cfg)
+    admission = host.admission
+    def later(verb, mid, generation, operation):
+        admission(verb, mid, generation, operation)
+        if mid == "laptop" and verb == "drain":
+            host.machines[mid]["control"]["generation"] = "7"
+    host.admission = later
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    assert ("start", "laptop") not in host.calls
+    assert not any(c[:2] == ("update", "n1") for c in host.calls)
+    assert d.load()["deployments"]["laptop"]["final_machine"]["control"]["generation"] == "7"
