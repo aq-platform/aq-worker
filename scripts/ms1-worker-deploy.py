@@ -270,7 +270,7 @@ class Deployer:
 
     # ------------------------------------------------------------ publish
 
-    def publish(self, state, revision, image_id):
+    def publish(self, state, revision, info):
         for entry in state["published"]:
             if entry["revision"] == revision:
                 return entry
@@ -278,13 +278,15 @@ class Deployer:
         base = self.cfg.gateway / "install" / f"{previous['bundle_sha256']}.tar.gz"
         with tempfile.TemporaryDirectory(dir=self.cfg.state_dir) as work:
             worker = Path(work) / "aq-worker"
-            version = self.host.extract_worker(image_id, worker)
+            version = self.host.extract_worker(info["Id"], worker)
             if not version.endswith("+" + revision):
                 raise Failure(f"the image's worker reports {version!r}, not revision {revision}")
             published = self.host.restage(revision, base, worker, Path(work) / "install-manifest.json")
         if published.get("worker_revision") != revision:
             raise Failure(f"the published bundle names worker revision {published.get('worker_revision')}")
         entry = {**published, "revision": revision, "previous": previous}
+        entry["qualified_image"] = {"id": info["Id"], "digests": info.get("RepoDigests") or [],
+                                    "worker_version": version}
         state["published"].append(entry)
         self.save(state)
         log(f"published installer {entry['installer_sha256'][:12]} for {revision[:12]} (base bundle {previous['bundle_sha256'][:12]})")
@@ -657,12 +659,48 @@ class Deployer:
 
     # -------------------------------------------------------------- apply
 
+    def resolve(self, state, ref):
+        immutable = re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", ref) is not None
+        try:
+            self.host.pull(ref)
+        except (Failure, subprocess.SubprocessError) as error:
+            reason = "use --image repository@sha256:<digest> for a previously qualified publication"
+            if immutable:
+                for entry in reversed(state["published"]):
+                    evidence = entry.get("qualified_image") or {}
+                    if ref not in (evidence.get("digests") or []):
+                        continue
+                    try:
+                        info = self.host.image(ref)
+                        revision = (info.get("Config", {}).get("Labels") or {}).get(REVISION)
+                        if (not evidence.get("id") or info.get("Id") != evidence["id"]
+                                or ref not in (info.get("RepoDigests") or [])
+                                or revision != entry["revision"] or entry.get("worker_revision") != revision
+                                or not re.fullmatch(r"[0-9a-f]{40}", revision or "")
+                                or not (evidence.get("worker_version") or "").endswith("+" + revision)):
+                            raise Failure("local image identity or qualified revision does not match")
+                        with tempfile.TemporaryDirectory(dir=self.cfg.state_dir) as work:
+                            version = self.host.extract_worker(info["Id"], Path(work) / "aq-worker")
+                        if version != evidence["worker_version"]:
+                            raise Failure("local worker does not match the qualified binary version")
+                        log(f"registry unavailable; resuming qualified {ref} ({revision})")
+                        return info
+                    except (Failure, subprocess.SubprocessError) as local:
+                        reason = f"{local}; restore the qualified local image or registry access and retry {ref}"
+                        break
+                else:
+                    reason = f"no qualified publication for {ref}; restore registry access and retry"
+            raise Deferred(f"registry resolution failed ({error}); {reason}") from None
+        info = self.host.image(ref)
+        if immutable and ref not in (info.get("RepoDigests") or []):
+            raise Failure(f"{ref}: resolved image does not carry the requested digest")
+        return info
+
     def apply(self, ref=None, retry_failed=False):
         state = self.load()
         windows = self.reconcile_windows(state)  # before anything that can fail or skip the run
         ref = ref or self.cfg.image
-        self.host.pull(ref)
-        info = self.host.image(ref)
+        info = self.resolve(state, ref)
         revision = (info["Config"]["Labels"] or {}).get(REVISION, "")
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise Failure(f"{ref} has no source revision label")
@@ -671,7 +709,7 @@ class Deployer:
             if windows:
                 raise Deferred(f"rollout windows kept: {'; '.join(windows)}")
             return
-        entry = self.publish(state, revision, info["Id"])
+        entry = self.publish(state, revision, info)
         hosted = self.hosted_machines()
         deferred = []
         for machine, node in hosted:
