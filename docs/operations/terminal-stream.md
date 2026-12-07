@@ -6,7 +6,7 @@ WebSocket:
 
 - **Agent panes**: a queued attempt's pane in its session host's tmux (tmux 3.4).
 - **Hand-started panes**, including supervisor sessions: the `aq` session in a manual
-  sandbox's own tmux, reached through Podman exec (the sandbox image's Debian tmux 3.3a).
+  sandbox's own tmux, reached through Podman exec (the sandbox image's tmux 3.4).
 
 Both kinds follow the same resize policy. Host shells (`host_terminal`) are not agent
 or supervisor panes and are not covered here.
@@ -54,29 +54,49 @@ and the `ready` dimensions.
 
 ## Emoji with VS16 (U+FE0F)
 
-Tracked as task `02006333-e08e-4faf-a345-0dd6d5e39d64`. The measurements and how to
-reproduce them are in
-[docs/evidence/terminal-vs16-2026-12-06](../evidence/terminal-vs16-2026-12-06/README.md).
+Task `02006333-e08e-4faf-a345-0dd6d5e39d64`. Measurements:
+[terminal-vs16-2026-12-06](../evidence/terminal-vs16-2026-12-06/README.md) (the finding)
+and [terminal-vs16-2026-12-07](../evidence/terminal-vs16-2026-12-07/README.md) (the fix).
 
-How wide `⚠️` (U+26A0 U+FE0F) is depends on the tmux version:
+**Width model: a base character followed by VS16, such as `⚠️` (U+26A0 U+FE0F), is two
+columns everywhere.** Agent TUIs count it as two columns, so the tmux grid and the
+dashboard viewer must count it the same way.
 
-| tmux | Cell width (agents count 2) | Redraw of `⚠️X` | Columns match only on a viewer that draws `⚠️` as |
-| --- | --- | --- | --- |
-| 3.3a (sandbox image, hand-started panes) | 1 | `⚠️X` | 1 column (but the agent's own layout is off by one) |
-| 3.4 (agent panes) | 2, but the padding is placed one column too far right | `⚠️ ESC[1X ESC[C X` | 1 column |
-| 3.5a | 2 | `⚠️X` | 2 columns |
+- **tmux:** 3.4 built from the pinned upstream archive with
+  [`packaging/tmux/tmux-3.4-vs16-padding.patch`](../../packaging/tmux/tmux-3.4-vs16-padding.patch),
+  the one-line `screen_write_combine` fix that tmux 3.5a shipped. Unpatched 3.4 counts the
+  sequence as two columns but leaves the second column an ordinary blank, so a redraw
+  sends `⚠️ ESC[1X ESC[C X`, and a full row loses its last character. `tmux -V` still says
+  `tmux 3.4`, which the session host requires.
+  - Agent panes: the native runtime build (`packaging/native-runtime`) applies the
+    patch, and its smoke refuses an unpatched tmux. The worker bundle ships the operator's
+    pinned host tmux (`host.tmux` in the native configuration, copied by
+    `packaging/service/prepare-worker-install.py`). That pin must name a patched build.
+    The sandbox OS image's `/usr/local/bin/tmux` links libevent statically and needs only
+    glibc and `libtinfo.so.6`. The native runtime image's `/opt/aq-runtime/tmux` also
+    needs the host's `libevent_core-2.1.so.7`. A distribution tmux 3.4 is not patched.
+  - Hand-started and supervisor panes: the sandbox OS image builds the same patched 3.4
+    (`/usr/local/bin/tmux`) instead of Debian's 3.3a, which counted the sequence as one
+    column. Universal-image templates copy that binary instead of installing their
+    distribution's tmux. Templates built on an older sandbox OS image keep 3.3a until they
+    are rebuilt.
+- **Viewer:** the dashboard must draw a VS16 sequence as two columns, with a VS16- or
+  grapheme-aware width provider. This replaces the earlier workaround (draw it as one
+  column), which matched unpatched 3.4 only for rows that were not full.
 
-Live output is unaffected in 3.4 and 3.5a: after the combined cell tmux moves the
-cursor with an absolute position. Redraws are affected. The redraw on attach was
-measured; repaint and resize use the same re-attach. Other full redraws, such as
-copy-mode scrolling, use the same drawing code but were not measured.
+With this model, live output and a redraw put each character in the column the agent
+meant. This was measured for the attach redraw, on rows with one sequence, with several,
+and on a full row. Repaint and resize use the same re-attach. Copy-mode redraws were not
+measured.
 
-**Workaround in force:** for tmux 3.4 agent panes, the dashboard viewer must draw a
-VS16 sequence as one column. That means its default width table, not a grapheme- or
-VS16-aware width provider. With a two-column viewer, every such emoji pushes the rest
-of the row one column right after a redraw, and full-width rows wrap.
+**Release together.** A patched tmux with a one-column viewer is wrong after every redraw
+(text after each `⚠️` moves one column left), and a two-column viewer with unpatched tmux is
+also wrong (text after each `⚠️` moves one column right). Ship the patched tmux for both pane
+kinds (worker bundle host tmux pin, sandbox OS image, rebuilt templates) in the same
+release as the dashboard's VS16-aware viewer, never one without the other.
 
-The worker cannot fix this alone. A fix needs one width model end to end: a tmux pin
-with correct padding (3.5a or a patched 3.4) together with a VS16-aware viewer, and
-then a decision on the sandbox image's tmux. Changing a tmux pin requires the reviewed
-`pins.json` process and fresh qualifications. Task `02006333` covers that.
+Changing the tmux build, including the patch, is a pin change. Both `pins.json` files
+pin the patch by path and SHA-256 under `patches`. It needs the reviewed pins.json
+process and fresh qualifications of the resulting images and installation, as the
+[native runtime README](../../packaging/native-runtime/README.md) and the
+[sandbox README](../../packaging/sandbox/README.md) describe.

@@ -449,6 +449,18 @@ class TemplateTests(unittest.TestCase):
         universal = {**cfg, 'universal_image': 'codex-universal@sha256:' + 'c' * 64}
         self.assertEqual(tool.dockerfile(recipe(), universal['universal_image'], universal).count(env), 1)
 
+    def test_universal_template_uses_the_sandbox_os_tmux(self):
+        tool = load('template_tool')
+        cfg = {**config(), 'universal_image': 'codex-universal@sha256:' + 'c' * 64}
+        text = tool.dockerfile(recipe(), cfg['universal_image'], cfg)
+        apt = next(line for line in text.splitlines() if line.startswith('RUN apt-get'))
+        self.assertNotIn(' tmux ', apt)
+        copy = 'COPY --from=' + cfg['os_image'] + ' /usr/local/bin/tmux /usr/local/bin/tmux\n'
+        self.assertEqual(text.count(copy), 1)
+        self.assertLess(text.index(copy), text.index('RUN ["/usr/local/bin/tmux", "-V"]'))
+        self.assertLess(text.index('RUN ["/usr/local/bin/tmux", "-V"]'), text.index('RUN ["sh"'))
+        self.assertNotIn('/usr/local/bin/tmux', tool.dockerfile(recipe(), cfg['os_image'], cfg))
+
     def test_dockerfile_disables_node_compile_cache_before_install_steps(self):
         tool = load('template_tool')
         cfg = config()
