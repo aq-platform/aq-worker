@@ -136,30 +136,20 @@ fn checkpoint_mediation_trusts_only_the_verified_retained_summary() {
     assert_missing_agent_summary();
 }
 fn assert_missing_agent_summary() {
-    // End to end: an agent that never answers parks with a missing claim.
+    // A missing claim is recorded but cannot authorize stop or release.
     let a = node();
     dirty_workspace(&a.layout);
     let mut retention = FakeRetention::default();
     let mut ports = FakeNode::new(&mut retention);
     ports.agent_checkpoint = None;
     let mut aq = FakeAq::new(predecessor());
-    let parked = Suspender::new(&a.journal, predecessor(), a.layout.clone())
+    let error = Suspender::new(&a.journal, predecessor(), a.layout.clone())
         .suspend(&suspend_directive(), &mut ports, &mut aq, &mut retention)
-        .unwrap();
-    parked.report.validate().unwrap();
-    assert_eq!(
-        ports.pending,
-        [Vec::<Uuid>::new()],
-        "no invented pending ids"
-    );
-    let checkpoint = retention
-        .all_bytes()
-        .into_iter()
-        .find(|(r, _)| *r == ArtifactRole::Checkpoint)
-        .unwrap()
-        .1;
-    let checkpoint: Checkpoint = serde_json::from_slice(&checkpoint).unwrap();
-    assert!(matches!(checkpoint.claim, CheckpointClaim::Missing { .. }));
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot park without the harness checkpoint"));
+    assert!(ports.pending.is_empty(), "no invented pending ids");
+    assert!(retention.all_bytes().is_empty());
+    assert_eq!(aq.sent.len(), 1);
 }
 
 #[test]

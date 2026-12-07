@@ -6,14 +6,9 @@ use aq_session_host::ownership::ProcessEvidence;
 use aq_worker_protocol::{AttemptRef, MAX_GRANT_MS, NodeIdentity, ProcessOutcome};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{File, OpenOptions},
-    io::Write,
     os::{
         fd::OwnedFd,
-        unix::{
-            fs::OpenOptionsExt,
-            net::{UnixListener, UnixStream},
-        },
+        unix::net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -109,33 +104,7 @@ struct Reply {
     error: Option<String>,
 }
 
-pub fn durable_replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("state parent")?;
-    let temporary = parent.join(format!(".guardian.{}.tmp", Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        write_new_file(&temporary, bytes)?;
-        std::fs::rename(&temporary, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(temporary);
-    result
-}
-pub fn durable_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_new_file(path, bytes)?;
-    File::open(path.parent().unwrap())?.sync_all()?;
-    Ok(())
-}
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
-}
+pub use aq_node_service::lifecycle_journal::{durable_new, durable_replace};
 use aq_session_host::ownership::{
     guardian::{
         connect_control, host_identity, peer_pid, probe_subreaper, read_bounded, socket_address,

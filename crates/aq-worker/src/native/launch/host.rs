@@ -3,6 +3,34 @@ impl LocalPhaseHost {
     pub fn attempt_id(&self) -> Uuid {
         self.entry.id
     }
+    /// The producer for the existing per-attempt channel, scoped to this launch.
+    pub fn suspension_checkpoint(
+        &self,
+    ) -> Result<Option<Arc<crate::hibernation::HarnessCheckpoint>>> {
+        let Some(directory) = self
+            .claude_driver_dir()
+            .map(|p| p.join("suspension"))
+            .filter(|p| p.is_dir())
+        else {
+            return Ok(None);
+        };
+        let binding = lock(&self.owner)?
+            .journal
+            .state()
+            .attempts
+            .get(&self.entry.id)
+            .context("native suspension attempt absent")?
+            .reservation
+            .offer
+            .offered
+            .lifecycle_binding
+            .clone();
+        Ok(Some(Arc::new(crate::hibernation::HarnessCheckpoint::open(
+            &directory,
+            binding,
+            vec![],
+        )?)))
+    }
     pub fn observe(&self) -> Result<HostObservation> {
         lock(&self.entry.physical)?
             .handle
