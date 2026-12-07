@@ -299,6 +299,7 @@ fn wall() -> u64 {
         .as_millis() as u64
 }
 struct Rig {
+    history: Arc<Mutex<aq_machine_load::slot_availability::SlotHistory>>,
     _dir: tempfile::TempDir,
     layout: Layout,
     config: ServiceConfig,
@@ -342,6 +343,7 @@ fn rig(slots: u32) -> Rig {
         environments: Default::default(),
     };
     Rig {
+        history: Default::default(),
         _dir: dir,
         layout,
         config,
@@ -383,7 +385,8 @@ fn start_with(
         backend.clone(),
         control.clone(),
         git,
-    );
+    )
+    .with_slot_history(rig.history.clone());
     let (tx, rx) = watch::channel(false);
     (tokio::spawn(sup.run(rx)), tx)
 }
