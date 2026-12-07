@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# New PR heads supersede their own checks. Push and manual runs qualify exact commits.
+concurrency:
+  group: worker-check-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # CI builds are one-shot: incremental state only costs time and cache space.
