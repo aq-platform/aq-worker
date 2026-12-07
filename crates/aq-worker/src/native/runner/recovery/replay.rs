@@ -95,26 +95,10 @@ async fn replay_result(
     if history.receipt.is_some() {
         return Ok(ReconcileDisposition::ResultRecorded);
     }
-    let Some(intent) = &history.report else {
-        // A missing claim/source receipt cannot be invented from historical data.
+    if history.report.is_none() {
         return Ok(ReconcileDisposition::StopReported);
-    };
-    ensure!(
-        intent.bytes == serde_json::to_vec(&intent.request)?,
-        "result request bytes changed"
-    );
-    let receipt = client
-        .report(
-            &intent.request,
-            &history.scope.binding.expected_outcome,
-            &history
-                .stop
-                .as_ref()
-                .context("result actual stop absent")?
-                .stopped_receipt,
-            history.source.pushed_headers(),
-        )
-        .await?;
-    retain(Receipt::Result(intent.digest.clone(), receipt))?;
+    }
+    let (digest, receipt) = crate::native::result::send_report(client, history).await?;
+    retain(Receipt::Result(digest, receipt))?;
     Ok(ReconcileDisposition::ResultRecorded)
 }

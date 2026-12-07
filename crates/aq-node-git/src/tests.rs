@@ -161,6 +161,81 @@ fn a_push_whose_connection_dropped_is_retried_with_the_same_lease() {
 }
 
 #[test]
+fn stopped_result_push_reuses_the_frozen_commit_after_a_lost_reply() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let mut config = config(state.path());
+    config.push_attempts = 1;
+    let node = config.node(remote(&central));
+    let (attempt, path) = (Uuid::from_u128(34), at(state.path(), 34));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let tree = runtime
+        .block_on(node.start(attempt, path.clone(), central.grant("r2", None)))
+        .unwrap();
+    std::fs::write(path.join("result.txt"), "stopped source").unwrap();
+    let mut frozen = None;
+    central.drop_push.store(true, Ordering::SeqCst);
+    let result =
+        runtime.block_on(
+            node.finish_result(path.clone(), attempt, None, None, async |commit| {
+                assert!(central.head(&tree.grant.task_ref).is_none());
+                frozen = Some(commit);
+                Ok(())
+            }),
+        );
+    assert!(result.is_err(), "the first push's reply is lost");
+    let frozen = frozen.unwrap();
+    assert_eq!(
+        central.head(&tree.grant.task_ref).as_deref(),
+        Some(frozen.hex.as_str())
+    );
+    let publication_requests = central.requests("POST git-receive-pack");
+    let push_advertisements = central.requests("GET info/refs?service=git-receive-pack");
+    let reads = central.requests("GET info/refs?service=git-upload-pack");
+    assert!(publication_requests > 0);
+    let retry = || {
+        node.finish_result(
+            path.clone(),
+            attempt,
+            None,
+            Some(frozen.clone()),
+            async |_| panic!("the original commit must be reused"),
+        )
+    };
+    let pushed = runtime.block_on(retry()).unwrap();
+    assert_eq!(
+        pushed,
+        Pushed::Pushed {
+            commit: frozen.hex.clone(),
+            task_ref: tree.grant.task_ref
+        }
+    );
+    assert_eq!(
+        central.requests("GET info/refs?service=git-upload-pack"),
+        reads + 1
+    );
+    assert_eq!(
+        central.requests("GET info/refs?service=git-receive-pack"),
+        push_advertisements
+    );
+    assert_eq!(
+        central.requests("POST git-receive-pack"),
+        publication_requests
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD^"]), tree.start);
+    git(&path, &["reset", "--hard", "HEAD^"]);
+    let changed = runtime.block_on(retry()).unwrap_err();
+    assert!(changed.is::<client::WorkspaceChanged>());
+    assert_eq!(
+        central.requests("POST git-receive-pack"),
+        publication_requests
+    );
+}
+
+#[test]
 fn a_task_ref_moved_since_the_offer_is_a_push_conflict_and_never_forced() {
     let central = Central::start();
     let state = tempfile::tempdir().unwrap();

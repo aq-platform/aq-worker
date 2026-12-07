@@ -20,36 +20,13 @@ use std::io::Read;
 #[path = "../../../tests/source/managed_recording.rs"]
 mod managed_recording;
 impl InputPipeline {
-    /// Only an actual stopped owner can checkpoint/export. Fresh current grant
-    /// is intentionally unnecessary for preserving already-produced source.
-    pub async fn capture_result_source(&self, stopped: &DurableStoppedResult) -> Result<()> {
-        let _lane = self
-            .bulk_slots
-            .clone()
-            .try_acquire_owned()
-            .context("native source capture overloaded")?;
-        capture(&Live(self, stopped)).await
-    }
-    /// One bounded authenticated transfer step; intent precedes I/O and the
-    /// original pending chunk/finalize is reused after response loss.
-    pub async fn transfer_result_source_step(
+    /// Retains source through the stopped owner, with a bounded upload and durable intents.
+    pub async fn retain_result_source(
         &self,
         stopped: &DurableStoppedResult,
         client: &TransferClient,
-    ) -> Result<bool> {
-        let _lane = self
-            .bulk_slots
-            .clone()
-            .try_acquire_owned()
-            .context("native result transfer overloaded")?;
-        transfer_step(&Live(self, stopped), client).await
-    }
-}
-impl InputPipeline {
-    /// Spec 0016 §5.3: a worktree attempt commits and pushes its task ref
-    /// instead of checkpoint, export and upload. False: not a worktree attempt.
-    pub async fn push_result_source(&self, stopped: &DurableStoppedResult) -> Result<bool> {
-        push(&Live(self, stopped)).await
+    ) -> Result<()> {
+        retain(&Live(self, stopped), client).await
     }
     /// Removes a worktree attempt's worktree once its report is recorded.
     pub async fn end_result_source(&self, stopped: &DurableStoppedResult) {
@@ -71,14 +48,14 @@ pub(super) async fn cleanup<O: StoppedOwner>(o: &O) {
     }
 }
 /// After the stopped-writer proof: commit and push under the grant's lease.
-pub(super) async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
+async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
     o.verify()?;
     let id = o.attempt_id();
-    let (at, required) = o
+    let (path, required) = o
         .journal(move |j| {
             let attempt = &j.state().attempts[&id];
             Ok((
-                attempt.source.clone(),
+                attempt.source.as_ref().and_then(|s| s.worktree.clone()),
                 attempt.reservation.workspace_required,
             ))
         })
@@ -93,7 +70,6 @@ pub(super) async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         "supplemental result needs node Git"
     );
     if let Some(node) = o.git().node.clone() {
-        o.roots().verify()?;
         node.finish_siblings(
             id,
             &expected.scope.workspace.path,
@@ -102,7 +78,7 @@ pub(super) async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         .await?;
         o.verify()?;
     }
-    let Some(path) = at.and_then(|s| s.worktree) else {
+    let Some(path) = path else {
         return Ok(false);
     };
     if expected.source.pushed.is_some() {
@@ -110,39 +86,68 @@ pub(super) async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
     }
     let node = o.git().node.clone().context("node git is not configured")?;
     // A moved task ref is recorded as push_conflict and reported; never forced.
-    let (_, pushed) = node
-        .finish_as(
+    let pushed = node
+        .finish_result(
             path,
-            format!("AQ attempt {id}"),
+            id,
             expected.scope.git_author.clone(),
+            expected.source.head.clone(),
+            async |head| {
+                update(o, expected.digest()?, move |h| {
+                    h.source.head = Some(head);
+                    Ok(())
+                })
+                .await?;
+                o.verify()
+            },
         )
         .await?;
-    o.verify()?;
-    o.journal(move |journal| {
-        let digest = expected.digest()?;
-        journal.update_result(id, &digest, |h, _| {
-            h.source.pushed = Some(pushed);
-            Ok(())
-        })?;
-        Ok(true)
+    let digest = snapshot(o).await?.digest()?;
+    update(o, digest, move |h| {
+        h.source.pushed = Some(pushed);
+        Ok(())
     })
-    .await
+    .await?;
+    Ok(true)
 }
 pub(super) async fn snapshot<O: StoppedOwner>(o: &O) -> Result<ResultHistory> {
     o.verify()?;
     let id = o.attempt_id();
-    o.journal(move |journal| {
-        Ok(journal.state().attempts[&id]
-            .result
-            .as_ref()
-            .context("result history absent")?
-            .clone())
-    })
-    .await
+    o.journal(move |j| j.state().result_history(id).cloned())
+        .await
 }
-pub(super) async fn capture<O: StoppedOwner>(o: &O) -> Result<()> {
-    git_effect(o, "checkpoint").await?;
-    git_effect(o, "export").await
+async fn update(
+    o: &impl StoppedOwner,
+    digest: Digest,
+    change: impl FnOnce(&mut ResultHistory) -> Result<()> + Send + 'static,
+) -> Result<ResultHistory> {
+    o.verify()?;
+    let id = o.attempt_id();
+    o.journal(move |j| j.update_result(id, &digest, |h, _| change(h)))
+        .await
+}
+pub(super) async fn retain(o: &impl StoppedOwner, transfer: &TransferClient) -> Result<()> {
+    if !push(o).await? {
+        {
+            let _lane = o.source_lane()?;
+            git_effect(o, "checkpoint").await?;
+            git_effect(o, "export").await?;
+        }
+        complete_upload(o, transfer).await?;
+    }
+    Ok(())
+}
+pub(super) async fn complete_upload(
+    o: &impl StoppedOwner,
+    transfer: &TransferClient,
+) -> Result<()> {
+    for _ in 0..transfer_bound(&snapshot(o).await?)? {
+        let _lane = o.source_lane()?;
+        if transfer_step(o, transfer).await? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("native result source transfer step bound exhausted")
 }
 pub(super) async fn verify_upload_replay(client: &TransferClient, h: &ResultHistory) -> Result<()> {
     let upload = h.source.upload.as_ref().context("frozen upload missing")?;
@@ -244,7 +249,7 @@ pub(super) async fn inspect_frozen_upload(
     Ok(Some(status))
 }
 /// Finite transfer bound: every manifest and bundle chunk, plus begin and finalize.
-pub(crate) fn transfer_bound(h: &ResultHistory) -> Result<u64> {
+fn transfer_bound(h: &ResultHistory) -> Result<u64> {
     let export = h
         .source
         .export
@@ -260,7 +265,6 @@ pub(crate) fn transfer_bound(h: &ResultHistory) -> Result<u64> {
 }
 async fn git_effect<O: StoppedOwner>(o: &O, key: &'static str) -> Result<()> {
     o.verify()?;
-    let id = o.attempt_id();
     let expected = snapshot(o).await?;
     if expected
         .source
@@ -291,26 +295,23 @@ async fn git_effect<O: StoppedOwner>(o: &O, key: &'static str) -> Result<()> {
         Ok((value, export))
     })
     .await??;
-    o.verify()?;
-    o.journal(move |journal| {
-        journal.update_result(id, &expected_digest, |h, _| {
-            let op = h
-                .source
-                .operations
-                .get_mut(key)
-                .context("result source intent absent")?;
-            ensure!(op.result.is_none(), "result source effect raced");
-            op.result = Some(value.clone());
-            if key == "checkpoint" {
-                h.source.checkpoint = Some(serde_json::from_value(value)?)
-            } else {
-                h.source.export = export
-            }
-            Ok(())
-        })?;
+    update(o, expected_digest, move |h| {
+        let op = h
+            .source
+            .operations
+            .get_mut(key)
+            .context("result source intent absent")?;
+        ensure!(op.result.is_none(), "result source effect raced");
+        op.result = Some(value.clone());
+        if key == "checkpoint" {
+            h.source.checkpoint = Some(serde_json::from_value(value)?)
+        } else {
+            h.source.export = export
+        }
         Ok(())
     })
     .await
+    .map(drop)
 }
 async fn prepare_git_intent<O: StoppedOwner>(
     o: &O,
@@ -321,7 +322,6 @@ async fn prepare_git_intent<O: StoppedOwner>(
     if expected.source.operations.contains_key(key) {
         return Ok(expected);
     }
-    let id = o.attempt_id();
     // Query/census before freezing ONLY the first checkpoint intent.
     // A retry always uses the original expected head/generation/UUID.
     let (head, size) = if key == "checkpoint" {
@@ -330,16 +330,14 @@ async fn prepare_git_intent<O: StoppedOwner>(
     } else {
         (None, None)
     };
-    o.verify()?;
     ensure!(
         key != "checkpoint"
             || expected.scope.git_author.is_none()
             || git.supports_checkpoint_author(),
         "local aq-git no longer supports the reserved checkpoint author"
     );
-    o.journal(move |journal| {
-        let digest = expected.digest()?;
-        journal.update_result(id, &digest, |h, _| freeze_operation(h, key, head, size))
+    update(o, expected.digest()?, move |h| {
+        freeze_operation(h, key, head, size)
     })
     .await
 }
@@ -429,7 +427,6 @@ fn freeze_operation(
     Ok(())
 }
 pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClient) -> Result<bool> {
-    let id = o.attempt_id();
     let mut history = prepare_upload(o).await?;
     if history.source.receipt.is_some() {
         return Ok(true);
@@ -442,14 +439,11 @@ pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClien
     let observed = history.digest()?;
     let state = plan.state;
     let action = plan.action;
-    history = o
-        .journal(move |journal| {
-            journal.update_result(id, &observed, |h, _| {
-                h.source.upload = Some(state);
-                Ok(())
-            })
-        })
-        .await?;
+    history = update(o, observed, move |h| {
+        h.source.upload = Some(state);
+        Ok(())
+    })
+    .await?;
     o.verify()?;
     let status = action.execute(client).await?;
     o.verify()?;
@@ -460,18 +454,16 @@ pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClien
         node,
     )?;
     let digest = history.digest()?;
-    o.journal(move |journal| {
-        let updated = journal.update_result(id, &digest, |h, _| {
-            match next {
-                UploadAcknowledgment::Progress(state) => h.source.upload = Some(state),
-                UploadAcknowledgment::RetentionClaim(receipt) => h.source.receipt = Some(receipt),
-            }
-            // Journal persistence validates the exact export against any new receipt.
-            Ok(())
-        })?;
-        Ok(updated.source.receipt.is_some())
+    let updated = update(o, digest, move |h| {
+        match next {
+            UploadAcknowledgment::Progress(state) => h.source.upload = Some(state),
+            UploadAcknowledgment::RetentionClaim(receipt) => h.source.receipt = Some(receipt),
+        }
+        // Journal persistence validates the exact export against any new receipt.
+        Ok(())
     })
-    .await
+    .await?;
+    Ok(updated.source.receipt.is_some())
 }
 
 pub(super) async fn prepare_upload(o: &impl StoppedOwner) -> Result<ResultHistory> {
@@ -479,11 +471,8 @@ pub(super) async fn prepare_upload(o: &impl StoppedOwner) -> Result<ResultHistor
     if history.source.transfer.is_some() {
         return Ok(history);
     }
-    let id = o.attempt_id();
-    let digest = history.digest()?;
     // Commit the transport ID and original attempt binding before the first request.
-    o.journal(move |journal| journal.update_result(id, &digest, |h, _| start_upload(h)))
-        .await
+    update(o, history.digest()?, start_upload).await
 }
 
 fn start_upload(h: &mut ResultHistory) -> Result<()> {
