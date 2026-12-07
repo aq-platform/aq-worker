@@ -173,6 +173,7 @@ pub(super) fn snapshot(
     let (column, row) = screen.cursor;
     let snapshot = json!({
         "kind": "snapshot",
+        "version": PROTOCOL,
         "connection_id": connection,
         "columns": columns,
         "rows": rows,

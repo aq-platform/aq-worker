@@ -492,9 +492,11 @@ mod tests {
             "kind",
             "rows",
             "truncated",
+            "version",
         ];
         assert_eq!(keys, fields, "{snapshot}");
         assert_eq!(snapshot["kind"], "snapshot");
+        assert_eq!(snapshot["version"], 1);
         assert_eq!(snapshot["connection_id"], ready["connection_id"]);
         assert_eq!(snapshot["columns"], ready["columns"]);
         assert_eq!(snapshot["rows"], ready["rows"]);

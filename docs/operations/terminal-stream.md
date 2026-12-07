@@ -55,7 +55,7 @@ behave the same.
   example after a `resize-window` through the command channel), it attaches a fresh viewer
   at the new size and sends a new `ready`, followed by tmux's full redraw.
 - At watch start (each `attach`), the `ready` is followed by one `snapshot`, before any
-  binary output: `{"kind":"snapshot","connection_id":…,"columns":…,"rows":…,
+  binary output: `{"kind":"snapshot","version":1,"connection_id":…,"columns":…,"rows":…,
   "cursor":{"column":…,"row":…},"alternate_screen":…,"truncated":…,"content":…}`.
   `columns`/`rows` equal the `ready`; the cursor is zero-based (`#{cursor_x}`,
   `#{cursor_y}`, kept inside the size); `alternate_screen` is `#{alternate_on}`; `content`
