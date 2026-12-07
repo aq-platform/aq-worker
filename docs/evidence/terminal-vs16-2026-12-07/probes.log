@@ -1,0 +1,67 @@
+$ python3 -I width_model_probe.py /usr/bin/tmux /tmp/vs16/probe.sock
+== /usr/bin/tmux: tmux 3.3a
+tmux 3.3a | live bytes from first U+26A0: b'\xe2\x9a\xa0\x1b[H\xe2\x9a\xa0\xef\xb8\x8fX|\r\n\xe2\x9a\xa0\r\xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\x08\xe2\x9a\xa0\xef\xb8\x8fY|\r\n'
+tmux 3.3a | redraw bytes from first U+26A0: b'\xe2\x9a\xa0\xef\xb8\x8fX|\x1b[K\r\n\xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\xef\xb8\x8fY|\x1b[K\r\na\xe2\x9a\xa0\xef\xb8\x8f '
+tmux 3.3a | viewer VS16=1 col | live==redraw: yes | matches agent columns: NO rows [0, 1, 2, 4]
+    row 0: live '⚠️X|' redraw '⚠️X|' agent '⚠️_X|'
+    row 1: live '⚠️⚠️Y|' redraw '⚠️⚠️Y|' agent '⚠️_⚠️_Y|'
+    row 2: live 'a⚠️ b|' redraw 'a⚠️ b|' agent 'a⚠️_ b|'
+    row 4: live '⚠️0123456789012345678901234567' redraw '⚠️0123456789012345678901234567' agent '⚠️_0123456789012345678901234567'
+tmux 3.3a | viewer VS16=2 col | live==redraw: NO rows [4] | matches agent columns: NO rows [4]
+    row 4: live '⚠️_0123456789012345678901234567' redraw '⚠️_012345678901234567890123456' agent '⚠️_0123456789012345678901234567'
+$ python3 -I width_model_probe.py /tmp/vs16/bin/tmux-3.4 /tmp/vs16/probe.sock
+== /tmp/vs16/bin/tmux-3.4: tmux 3.4
+tmux 3.4 | live bytes from first U+26A0: b'\xe2\x9a\xa0\x1b[H\xe2\x9a\xa0\xef\xb8\x8f\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b['
+tmux 3.4 | redraw bytes from first U+26A0: b'\xe2\x9a\xa0\xef\xb8\x8f\x1b[1X\x1b[CX|\x1b[K\r\n\xe2\x9a\xa0\xef\xb8\x8f \xe2\x9a\xa0\xef\xb8\x8f\x1b[1X\x1b[C'
+tmux 3.4 | viewer VS16=1 col | live==redraw: NO rows [4] | matches agent columns: NO rows [4]
+    row 4: live '⚠️ 0123456789012345678901234567' redraw '⚠️ 012345678901234567890123456' agent '⚠️_0123456789012345678901234567'
+tmux 3.4 | viewer VS16=2 col | live==redraw: NO rows [0, 1, 2, 4] | matches agent columns: NO rows [0, 1, 2, 4]
+    row 0: live '⚠️_X|' redraw '⚠️_ X|' agent '⚠️_X|'
+    row 1: live '⚠️_⚠️_Y|' redraw '⚠️_ ⚠️_ Y|' agent '⚠️_⚠️_Y|'
+    row 2: live 'a⚠️_ b|' redraw 'a⚠️_  b|' agent 'a⚠️_ b|'
+    row 4: live '⚠️_0123456789012345678901234567' redraw '⚠️_ 012345678901234567890123456' agent '⚠️_0123456789012345678901234567'
+$ python3 -I width_model_probe.py /tmp/vs16/bin/tmux-3.4-vs16-patch /tmp/vs16/probe.sock
+== /tmp/vs16/bin/tmux-3.4-vs16-patch: tmux 3.4
+tmux 3.4 | live bytes from first U+26A0: b'\xe2\x9a\xa0\x1b[H\xe2\x9a\xa0\xef\xb8\x8f\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b['
+tmux 3.4 | redraw bytes from first U+26A0: b'\xe2\x9a\xa0\xef\xb8\x8fX|\x1b[K\r\n\xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\xef\xb8\x8fY|\x1b[K\r\na\xe2\x9a\xa0\xef\xb8\x8f '
+tmux 3.4 | viewer VS16=1 col | live==redraw: NO rows [0, 1, 2, 4] | matches agent columns: NO rows [0, 1, 2, 4]
+    row 0: live '⚠️ X|' redraw '⚠️X|' agent '⚠️_X|'
+    row 1: live '⚠️ ⚠️ Y|' redraw '⚠️⚠️Y|' agent '⚠️_⚠️_Y|'
+    row 2: live 'a⚠️  b|' redraw 'a⚠️ b|' agent 'a⚠️_ b|'
+    row 4: live '⚠️ 0123456789012345678901234567' redraw '⚠️0123456789012345678901234567' agent '⚠️_0123456789012345678901234567'
+tmux 3.4 | viewer VS16=2 col | live==redraw: yes | matches agent columns: yes
+$ python3 -I width_model_probe.py /tmp/vs16/bin/tmux-3.4-vs16-patch-static /tmp/vs16/probe.sock
+== /tmp/vs16/bin/tmux-3.4-vs16-patch-static: tmux 3.4
+tmux 3.4 | live bytes from first U+26A0: b'\xe2\x9a\xa0\x1b[H\xe2\x9a\xa0\xef\xb8\x8f\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b['
+tmux 3.4 | redraw bytes from first U+26A0: b'\xe2\x9a\xa0\xef\xb8\x8fX|\x1b[K\r\n\xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\xef\xb8\x8fY|\x1b[K\r\na\xe2\x9a\xa0\xef\xb8\x8f '
+tmux 3.4 | viewer VS16=1 col | live==redraw: NO rows [0, 1, 2, 4] | matches agent columns: NO rows [0, 1, 2, 4]
+    row 0: live '⚠️ X|' redraw '⚠️X|' agent '⚠️_X|'
+    row 1: live '⚠️ ⚠️ Y|' redraw '⚠️⚠️Y|' agent '⚠️_⚠️_Y|'
+    row 2: live 'a⚠️  b|' redraw 'a⚠️ b|' agent 'a⚠️_ b|'
+    row 4: live '⚠️ 0123456789012345678901234567' redraw '⚠️0123456789012345678901234567' agent '⚠️_0123456789012345678901234567'
+tmux 3.4 | viewer VS16=2 col | live==redraw: yes | matches agent columns: yes
+$ python3 -I width_model_probe.py /tmp/vs16/bin/tmux-3.5a /tmp/vs16/probe.sock
+== /tmp/vs16/bin/tmux-3.5a: tmux 3.5a
+tmux 3.5a | live bytes from first U+26A0: b'\xe2\x9a\xa0\x1b[H\xe2\x9a\xa0\xef\xb8\x8f\x1b(B\x1b[m\x1b[?12l\x1b[?25h\x1b[?1006l\x1b['
+tmux 3.5a | redraw bytes from first U+26A0: b'\xe2\x9a\xa0\xef\xb8\x8fX|\x1b[K\r\n\xe2\x9a\xa0\xef\xb8\x8f\xe2\x9a\xa0\xef\xb8\x8fY|\x1b[K\r\na\xe2\x9a\xa0\xef\xb8\x8f '
+tmux 3.5a | viewer VS16=1 col | live==redraw: NO rows [0, 1, 2, 4] | matches agent columns: NO rows [0, 1, 2, 4]
+    row 0: live '⚠️ X|' redraw '⚠️X|' agent '⚠️_X|'
+    row 1: live '⚠️ ⚠️ Y|' redraw '⚠️⚠️Y|' agent '⚠️_⚠️_Y|'
+    row 2: live 'a⚠️  b|' redraw 'a⚠️ b|' agent 'a⚠️_ b|'
+    row 4: live '⚠️ 0123456789012345678901234567' redraw '⚠️0123456789012345678901234567' agent '⚠️_0123456789012345678901234567'
+tmux 3.5a | viewer VS16=2 col | live==redraw: yes | matches agent columns: yes
+
+$ python3 -I docs/evidence/terminal-vs16-2026-12-07/smoke_check.py /usr/bin/tmux /tmp/vs16/bin/tmux-3.4 /tmp/vs16/bin/tmux-3.4-vs16-patch /tmp/vs16/bin/tmux-3.4-vs16-patch-static /tmp/vs16/bin/tmux-3.5a
+/usr/bin/tmux refused: /usr/bin/tmux: VS16 width model not patched (cursor_x 2, row '⚠️X')
+/tmp/vs16/bin/tmux-3.4 refused: /tmp/vs16/bin/tmux-3.4: VS16 width model not patched (cursor_x 3, row '⚠️ X')
+/tmp/vs16/bin/tmux-3.4-vs16-patch accepted
+/tmp/vs16/bin/tmux-3.4-vs16-patch-static accepted
+/tmp/vs16/bin/tmux-3.5a accepted
+
+$ ldd /tmp/vs16/bin/tmux-3.4-vs16-patch-static
+	linux-vdso.so.1
+	libtinfo.so.6 => /lib/x86_64-linux-gnu/libtinfo.so.6
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6
+	libresolv.so.2 => /lib/x86_64-linux-gnu/libresolv.so.2
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6
+	/lib64/ld-linux-x86-64.so.2

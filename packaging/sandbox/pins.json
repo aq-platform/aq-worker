@@ -4,11 +4,23 @@
   "base": "debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3",
   "builder": "rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663",
   "debian_snapshot": "20261030T000000Z",
+  "patches": {
+    "tmux-3.4-vs16-padding.patch": {
+      "path": "packaging/tmux/tmux-3.4-vs16-padding.patch",
+      "applies_to": "tmux.tar.gz",
+      "sha256": "2d87c9026274d8d024114eea34524c9edab7d7e1f640c852d98a38e6cd4dabf4"
+    }
+  },
   "inputs": {
     "git.tar.xz": {
       "version": "2.56.0",
       "url": "https://www.kernel.org/pub/software/scm/git/git-2.56.0.tar.xz",
       "sha256": "26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3"
+    },
+    "tmux.tar.gz": {
+      "version": "3.4",
+      "url": "https://github.com/tmux/tmux/releases/download/3.4/tmux-3.4.tar.gz",
+      "sha256": "551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa"
     },
     "aq-git": {
       "version": "0.2.0",
