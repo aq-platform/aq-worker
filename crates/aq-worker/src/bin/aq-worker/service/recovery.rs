@@ -12,8 +12,7 @@ struct Recovery<'a> {
 impl NativeSlotBackend {
     pub(super) async fn recover_attempts(&self, ctx: SlotContext) -> Result<RecoverOutcome> {
         let pending = detach::pending(&ctx.state_dir)?;
-        // An operator's confirmation retains the original hold. Only the
-        // unattended publication recovery writes a detach intent.
+        // A confirmation without a detach intent retains the original hold.
         if pending.is_none()
             && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
         {
