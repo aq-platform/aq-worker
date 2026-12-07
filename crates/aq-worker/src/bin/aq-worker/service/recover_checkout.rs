@@ -1,5 +1,6 @@
 //! Owner recovery of a stopped attempt from its pinned, clean checkout.
 pub(super) mod detach;
+pub(super) mod diagnose;
 mod source;
 pub(super) mod terminal_retention;
 
