@@ -15,11 +15,13 @@ build-budget.toml to keep the gain, and two pull requests never conflict on it.
 
 The numbers in build-budget.toml are ceilings. Growth is allowed only when this
 tree raises a ceiling above the base's value, an explicit, reviewed edit that
-says why; the tree may then grow up to the new ceiling. Without a base (no
-origin/main), the ceilings alone are checked.
+says why; the tree may then grow up to the new ceiling. A full comparison
+requires a readable baseline; ceilings alone are checked only when requested.
 
     python3 scripts/build-budget.py                  # check against origin/main (CI lint job)
     python3 scripts/build-budget.py --base REF       # check against another ref
+    python3 scripts/build-budget.py --base-dir /aq/main  # verified sandbox base checkout
+    python3 scripts/build-budget.py --ceilings-only  # static ceilings, no ratchet comparison
 """
 
 import argparse
@@ -99,22 +101,52 @@ def measure(root=ROOT):
     return test_binaries, lines, unbuilt
 
 
+def checkout_state(root):
+    """Use identical measurements and budget policy for either baseline source."""
+    test_binaries, lines, _ = measure(root)
+    budget = tomllib.loads((root / BUDGET.name).read_text())
+    return test_binaries, lines, budget
+
+
 def base_state(ref):
-    """(test binaries, lib lines, budget) of `ref`, or None when the ref is missing."""
-    if subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-                      cwd=ROOT, capture_output=True).returncode != 0:
-        return None
+    """Return the Git baseline's state and its resolved commit identity."""
+    resolved = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if resolved.returncode != 0:
+        raise ValueError(f"cannot resolve Git baseline {ref!r}")
+    commit = resolved.stdout.strip()
     with tempfile.TemporaryDirectory(prefix="build-budget-base-") as tmp:
         tree = Path(tmp) / "base"
-        subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(tree), ref],
+        subprocess.run(["git", "worktree", "add", "--detach", "--quiet", str(tree), commit],
                        cwd=ROOT, check=True, capture_output=True)
         try:
-            test_binaries, lines, _ = measure(tree)
-            budget = tomllib.loads((tree / BUDGET.name).read_text())
+            state = checkout_state(tree)
         finally:
             subprocess.run(["git", "worktree", "remove", "--force", str(tree)],
                            cwd=ROOT, capture_output=True)
-    return test_binaries, lines, budget
+    return state, f"Git {ref} ({commit})"
+
+
+def comparison_base(args):
+    if args.ceilings_only:
+        return None, "static ceilings only (no baseline or ratchet comparison)"
+    name = f"checkout {args.base_dir.resolve()}" if args.base_dir is not None else f"Git {args.base}"
+    try:
+        if args.base_dir is not None:
+            return checkout_state(args.base_dir.resolve()), name
+        return base_state(args.base)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace")
+        raise ValueError(
+            f"cannot read baseline {name}: {detail or error}. "
+            "Fetch the base ref (git fetch origin main), use --base REF, or use "
+            "--base-dir /aq/main with the verified read-only checkout supplied by AQ. "
+            "For a deliberately limited static check, select --ceilings-only."
+        ) from error
 
 
 def allowed(base_count, ceiling, base_ceiling):
@@ -169,19 +201,26 @@ def check_libraries(lines, policy, base_name, base):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default="origin/main", help="ref to compare with (default origin/main)")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--base", default="origin/main", help="ref to compare with (default origin/main)")
+    baseline.add_argument("--base-dir", type=Path, help="verified base checkout to measure directly (no Git required)")
+    baseline.add_argument("--ceilings-only", action="store_true", help="check static ceilings only; omit baseline ratchets")
     if "--update" in sys.argv[1:]:
         print("build-budget: --update is gone: the check compares with origin/main, so a lower count "
               "needs no edit of build-budget.toml. Run the script without arguments.", file=sys.stderr)
         return 2
     args = parser.parse_args()
 
+    try:
+        base, base_name = comparison_base(args)
+    except ValueError as error:
+        print(f"build-budget: error: {error}", file=sys.stderr)
+        return 1
+    print("build-budget: scope: " + (base_name if base is None else f"full comparison with {base_name}"))
+
     budget = tomllib.loads(BUDGET.read_text())
     test_budget = budget["test_binaries"]["max"]
     test_binaries, lines, unbuilt = measure()
-    base = base_state(args.base)
-    message = f"no {args.base}; checking the ceilings only" if base is None else f"comparing with {args.base}"
-    print("build-budget: " + message)
 
     errors = []
     check_test_binaries(test_binaries, test_budget, base, errors)
@@ -191,14 +230,14 @@ def main():
             f"{path} is not a test target, so it is never built or run (the crate sets "
             "autotests = false). Make it a module of an existing tests/<group>/main.rs.")
 
-    errors.extend(check_libraries(lines, budget["lib_lines"], args.base, base))
+    errors.extend(check_libraries(lines, budget["lib_lines"], base_name, base))
 
     for error in errors:
         print(f"::error::build-budget: {error}" if os.environ.get("GITHUB_ACTIONS")
               else f"build-budget: error: {error}", file=sys.stderr)
     if errors:
         return 1
-    print("build-budget: OK")
+    print(f"build-budget: OK ({'ceilings only' if base is None else 'full comparison'}; {base_name})")
     return 0
 
 

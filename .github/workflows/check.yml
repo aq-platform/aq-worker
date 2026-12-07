@@ -1,5 +1,9 @@
 name: check
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,8 +16,30 @@ env:
 
 # Lint and test run as parallel jobs; each keeps its own dependency cache.
 jobs:
+  ci-policy:
+    name: select CI coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      run-heavy: ${{ steps.policy.outputs.run-heavy }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-push-policy.py
+
   packaging:
     name: worker installer
+    needs: ci-policy
+    # A failed selector must not suppress any quality gate.
+    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -29,6 +55,8 @@ jobs:
 
   lint:
     name: fmt, clippy and contracts
+    needs: ci-policy
+    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -42,7 +70,9 @@ jobs:
           toolchain: 1.96.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: python3 scripts/build-budget.py
+      - run: python3 -B -m unittest discover -s scripts/tests -p test_build_budget.py -v
+      - run: python3 -B -m unittest discover -s scripts/tests -p test_ci_push_policy.py -v
+      - run: python3 scripts/build-budget.py --base origin/main
       - run: cmp protocol/execution-v2.schema.json crates/aq-worker-protocol/fixtures/execution-v2.schema.json
       - run: cmp protocol/conformance-v2.json crates/aq-worker-protocol/fixtures/conformance-v2.json
       - run: python3 scripts/package-admission.py --check
@@ -51,6 +81,8 @@ jobs:
 
   test:
     name: tests
+    needs: ci-policy
+    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

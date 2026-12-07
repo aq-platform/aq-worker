@@ -1,0 +1,19 @@
+{
+  "repository": "aq-platform/aq-server",
+  "commit": "83dea05e5bc1c0174b4b01214b7cd457bec0d1b1",
+  "pull_request": "https://github.com/aq-platform/aq-server/pull/465",
+  "sha256": {
+    "v1/README.md": "9749134ecf3e0142758a9ffad9c49074143e8b2e634e69110a9c1880f5cb2845",
+    "v1/fixtures.json": "a7be960c0bc9e8185987b92f91ee14f57bc0c0dd295f9b43e21be71cd57a81cc"
+  },
+  "reviewed_source_sha256": {
+    "crates/aq-profiled-state/src/terminal_retention.rs": "301f19fb6b4cb54a3ab0446a1ce06cd4931468af40cce22677d627ac4e175370",
+    "crates/aq-server/src/profiled_execution/terminal_retention.rs": "9f6b667e494684b74c6b454df3accfe519da007649fbb32d9e8bcd4d4311f14c",
+    "crates/aq-profiled-state/Cargo.toml": "1fd58918d5cfc702a495e7e8aa79bdace0bf323e97449a57725a096085a6d163",
+    "crates/aq-server/tests/it_profiled/terminal_retention.rs": "24370d227cb46bacd237928e3e003dcf918358faa0a246d65f8841d81b750060",
+    "crates/aq-profiled-state/src/terminal_retention_tests.rs": "97051309f1cb9dadb3450523f6ed5f160965c66e4f6df943956c5060bbc70d0c",
+    "crates/aq-server/migrations/0231_terminal_retention_confirmations.sql": "833d4b3801b50aec5c59e51eb6efbe95c2521b869892af69baf2b4ecb3abc529",
+    "vendor/aq-session-protocol-0.1.0/src/lib.rs": "8fae1d3793800abf4586dc00303a3b14d895b90c58ec09aed98c3934cbd3c6a3",
+    "crates/aq-admission/src/control.rs": "8ce64ef118493a343310932342046e55ee9565372d3955b997ab40c96934e966"
+  }
+}

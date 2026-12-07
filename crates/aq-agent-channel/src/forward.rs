@@ -121,9 +121,10 @@ pub(crate) trait Credentials: Send + Sync {
     fn version(&self) -> Option<u64> {
         None
     }
-    /// The attempt's `aq environment try` checkpoint, when it has one.
+    /// The attempt's `aq environment try` checkpoint, when it has one; with a
+    /// message, the commit it records on the attempt's history.
     #[cfg(feature = "environment-try")]
-    fn checkpoint(&self) -> Option<crate::CheckpointFuture> {
+    fn checkpoint(&self, _record: Option<String>) -> Option<crate::CheckpointFuture> {
         None
     }
 }
@@ -161,6 +162,9 @@ pub(crate) enum Failure {
     /// The `aq environment try` checkpoint failed; nothing was forwarded.
     #[cfg(feature = "environment-try")]
     Checkpoint(crate::CheckpointError),
+    /// Recording a commit ([`crate::COMMIT_PATH`]) failed; nothing was forwarded.
+    #[cfg(feature = "environment-try")]
+    Record(crate::CheckpointError),
 }
 
 pub(crate) struct Forwarded {
@@ -290,6 +294,14 @@ impl Forwarder<'_> {
         seen: &mut Seen,
     ) -> Result<Forwarded, Failure> {
         let request = self.read_request(socket, seen).await?;
+        // The channel answers a recorded commit itself: aq-server never sees it.
+        #[cfg(feature = "environment-try")]
+        if self.rules.agent_paths
+            && request.method == reqwest::Method::POST
+            && request.url.path() == crate::COMMIT_PATH
+        {
+            return crate::checkpoint::record(&request.body, self.credentials).await;
+        }
         // Take credentials after reading the caller's body. If rotation raced an
         // unapplied request, retry once using the new credential.
         let taken = self.credentials.take().ok_or(Failure::Upstream)?;

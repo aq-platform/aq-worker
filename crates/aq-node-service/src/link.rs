@@ -24,6 +24,9 @@ pub struct LinkError {
     pub status: u16,
     pub code: Option<String>,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("older machine schema does not recognize slot_availability")]
+pub struct UnknownSlotAvailability;
 impl LinkError {
     /// AQ itself refused the credential: 401 or 403 in AQ's own error schema.
     pub fn revoked(&self) -> bool {
@@ -192,6 +195,37 @@ impl ServerLink {
             .await
             .map(drop)
     }
+    /// Sends the exact stored terminal retention request under the node credential.
+    pub async fn confirm_terminal_retention(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        const LIMIT: usize = 8192;
+        ensure!(bytes.len() <= LIMIT, "terminal retention request size");
+        let response = self
+            .send(
+                "/v1/worker/profiled/terminal-retention",
+                "application/json",
+                bytes,
+            )
+            .await?;
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            return Err(LinkError {
+                status: status.as_u16(),
+                code: None,
+            }
+            .into());
+        }
+        ensure!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(';').next() == Some("application/json")),
+            "terminal retention response must be JSON"
+        );
+        Ok(crate::native_transport::body(response, LIMIT)
+            .await?
+            .to_vec())
+    }
     /// D2 ruling C: releases an attempt whose host was lost, with an outside stop proof.
     pub async fn lost_attempt(
         &self,
@@ -267,14 +301,21 @@ impl ServerLink {
             .await
             .map_err(|e| anyhow::anyhow!("read {path} reply: {}", e.without_url()))?;
         if !status.is_success() {
-            let code = serde_json::from_slice::<aq_protocol::ApiError>(&bytes)
-                .ok()
-                .map(|e| e.error);
-            return Err(LinkError {
+            let error = serde_json::from_slice::<aq_protocol::ApiError>(&bytes).ok();
+            let unknown_slots = path == "/v1/worker/machine"
+                && status.as_u16() == 400
+                && error
+                    .as_ref()
+                    .is_some_and(|e| e.message.contains("unknown field `slot_availability`"));
+            let refusal = anyhow::Error::new(LinkError {
                 status: status.as_u16(),
-                code,
-            }
-            .into());
+                code: error.map(|e| e.error),
+            });
+            return Err(if unknown_slots {
+                refusal.context(UnknownSlotAvailability)
+            } else {
+                refusal
+            });
         }
         let bytes = if bytes.is_empty() {
             &b"null"[..]

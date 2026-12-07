@@ -80,6 +80,20 @@ async fn held_recovery_disables_only_that_slot() {
         rig.layout.current(1).join("journal").exists(),
         "a held slot keeps its state"
     );
+    let report = rig
+        .history
+        .lock()
+        .unwrap()
+        .snapshot(Uuid::nil(), Uuid::nil(), 2, aq_machine_load::now_ms())
+        .unwrap();
+    assert_eq!(report.unavailable.len(), 1);
+    assert_eq!(
+        (
+            report.unavailable[0].slot,
+            report.unavailable[0].code.as_str()
+        ),
+        (1, "sandbox_absent")
+    );
     // R1: the holding reason is recorded for `service status`, only for the held slot.
     assert_eq!(
         [1, 2].map(|slot| rig.layout.held_reason(slot)),

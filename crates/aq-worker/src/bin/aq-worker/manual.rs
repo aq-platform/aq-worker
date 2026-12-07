@@ -36,7 +36,7 @@ use std::{
 use tokio::sync::watch;
 use uuid::Uuid;
 use zeroize::Zeroizing;
-const SOCKET: &str = "/aq/out/manual.sock";
+pub(crate) const SOCKET: &str = "/aq/out/manual.sock";
 const RUNNER: &str = r#"set -euo pipefail
 umask 077
 mkdir -p /aq/out /aq/work

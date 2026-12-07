@@ -709,6 +709,63 @@ fn the_final_result_push_still_succeeds_after_a_checkpoint() {
     node.end(&wt).unwrap();
 }
 
+/// A recorded commit moves only the attempt's HEAD: nothing is pushed, the
+/// worktree's files stay as they are, an unchanged tree records nothing, a
+/// HEAD that moved meanwhile is never overwritten, and the result is
+/// committed on top of the recorded commit.
+#[cfg(feature = "environment-try")]
+#[test]
+fn a_recorded_commit_moves_only_head_and_the_result_descends_from_it() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = node(&state.path().join("repositories"));
+    let remote = remote(&central);
+    let (attempt, path) = (Uuid::from_u128(51), at(state.path(), 51));
+    let wt = node
+        .start(&remote, &central.grant("c2", None), attempt, &path)
+        .unwrap();
+    let base = git(&path, &["rev-parse", "HEAD"]);
+    let live = |tree: &Path| -> Result<()> { Ok(std::fs::write(tree.join("t.txt"), "test\n")?) };
+    let recorded = node.record(&wt, "Add failing test", None, live).unwrap();
+    assert_ne!(recorded, base);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), recorded);
+    assert_eq!(git(&path, &["rev-parse", &format!("{recorded}^")]), base);
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%s"]),
+        "Add failing test"
+    );
+    assert!(
+        !path.join("t.txt").exists(),
+        "the worktree's files are untouched"
+    );
+    assert_eq!(central.head("refs/heads/aq/c2"), None, "nothing is pushed");
+    assert_eq!(central.head(&crate::try_ref(attempt)), None);
+    let worktrees = || git(&wt.repository, &["worktree", "list"]).lines().count();
+    assert_eq!(worktrees(), 2, "the snapshot's own worktree is removed");
+    // The same tree again records nothing.
+    assert_eq!(node.record(&wt, "again", None, live).unwrap(), recorded);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), recorded);
+    // HEAD moved while the snapshot ran: the snapshot's commit is not kept.
+    let race = |tree: &Path| -> Result<()> {
+        std::fs::write(tree.join("t.txt"), "other\n")?;
+        git(&path, &["update-ref", "--no-deref", "HEAD", &base]);
+        Ok(())
+    };
+    assert!(node.record(&wt, "raced", None, race).is_err());
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), base);
+    git(&path, &["update-ref", "--no-deref", "HEAD", &recorded]);
+    // The copy-back's final tree is committed on the recorded commit.
+    std::fs::write(path.join("t.txt"), "test\n").unwrap();
+    std::fs::write(path.join("a.txt"), "fixed\n").unwrap();
+    let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "AQ attempt").unwrap() else {
+        panic!("the push conflicted")
+    };
+    assert_eq!(central.head("refs/heads/aq/c2").as_ref(), Some(&commit));
+    let parent = git(&central.remote(), &["rev-parse", &format!("{commit}^")]);
+    assert_eq!(parent, recorded);
+    node.end(&wt).unwrap();
+}
+
 #[test]
 fn test_git_prefers_the_pinned_sandbox_git_then_the_native_runtime() {
     let all = |_: &Path| true;

@@ -23,38 +23,48 @@ impl Relay<'_> {
         let current = self.viewer.as_ref().is_some_and(|viewer| {
             viewer.connection == connection && viewer.generation == generation
         });
-        let fixed = matches!(self.target, Attachment::Attempt { .. });
-        let kind = message["kind"].as_str();
-        let repaint = kind == Some("repaint") && fixed && current;
-        if kind == Some("attach") || repaint {
-            return self.attach(message, connection, generation).await.map(Some);
-        }
-        if current && let Some(kind) = kind {
-            self.control(kind, message).await?;
-        }
-        Ok(None)
-    }
-
-    async fn attach(
-        &mut self,
-        message: &Value,
-        connection: Uuid,
-        generation: u64,
-    ) -> Result<Message> {
-        let dimensions = match self.target {
-            Attachment::Manual { .. } => Some(size(message)?),
-            Attachment::Attempt { .. } => {
-                if message["kind"] == "attach" {
-                    self.read_only = message["read_only"]
+        let manual = matches!(self.target, Attachment::Manual { .. });
+        let requested = match message["kind"].as_str() {
+            Some("attach") => {
+                // A hand-started session has one writable viewer that brings its size;
+                // an attempt viewer states its mode and is shown the pane as it is.
+                self.read_only = !manual
+                    && message["read_only"]
                         .as_bool()
                         .context("attempt viewer mode")?;
-                }
-                None
+                manual.then(|| size(message)).transpose()?
             }
+            Some("repaint") if current => None,
+            Some("resize") if current && !self.read_only => Some(size(message)?),
+            // A view-only viewer never resizes the pane; it is shown the pane's size.
+            Some("resize") if current => None,
+            Some(kind) if current => {
+                self.control(kind, message).await?;
+                return Ok(None);
+            }
+            _ => return Ok(None),
         };
+        self.show(connection, generation, requested).await.map(Some)
+    }
+
+    /// The resize policy (`docs/operations/terminal-stream.md`): a size a writable viewer
+    /// asked for is applied to the pane first and confirmed; then a fresh viewer is
+    /// attached at the pane's actual size, which `ready` reports. The pane and the viewer
+    /// never differ, and every attach, repaint or resize is answered by exactly one
+    /// `ready` followed by tmux's full redraw at that size.
+    async fn show(
+        &mut self,
+        connection: Uuid,
+        generation: u64,
+        requested: Option<(u16, u16)>,
+    ) -> Result<Message> {
         self.viewer = None;
         self.redactor = redact::Redactor::default();
-        let (pty, (columns, rows)) = self.target.open(dimensions, self.read_only).await?;
+        if let Some(requested) = requested {
+            self.target.resize_pane(requested).await?;
+        }
+        let (columns, rows) = self.target.pane_size().await?;
+        let pty = self.target.open((columns, rows), self.read_only)?;
         self.viewer = Some(Viewer {
             connection,
             generation,
@@ -78,18 +88,6 @@ impl Relay<'_> {
                 pty.write(&bytes).await?;
             }
             "escape" if fixed && !self.read_only => pty.write(b"\x1b").await?,
-            "resize" => match &self.target {
-                Attachment::Manual { .. } => {
-                    let (c, r) = size(message)?;
-                    pty.resize(c, r)?;
-                }
-                Attachment::Attempt { attempt, tmux } if !self.read_only => {
-                    let (c, r) = size(message)?;
-                    let (c, r) = attempt.resize_pane(tmux, c, r).await?;
-                    pty.resize(c, r)?;
-                }
-                _ => {}
-            },
             "detach" => self.viewer = None,
             _ => {}
         }

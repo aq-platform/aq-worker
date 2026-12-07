@@ -66,7 +66,7 @@ pub fn collect_tree(root: &Path, max_bytes: u64) -> Result<Vec<TreeEntry>> {
     Ok(entries)
 }
 
-fn git_path(path: &str) -> bool {
+pub(crate) fn git_path(path: &str) -> bool {
     path == ".git" || path.starts_with(".git/")
 }
 
@@ -90,6 +90,36 @@ impl std::fmt::Display for CredentialRefused {
         f.write_str("credential check refused the stopped sandbox")
     }
 }
+/// The path a refused copy-back names ([`CopyBackRefused`]), bounded for a slot's hold reason:
+/// at most [`RefusedPath::BOUND`] bytes of printable ASCII, anything else shown as `?`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedPath(String);
+impl RefusedPath {
+    pub const BOUND: usize = 160;
+    pub fn new(path: &str) -> Self {
+        let shown = path
+            .chars()
+            .map(|c| if c.is_ascii_graphic() { c } else { '?' });
+        let mut shown: String = shown.take(Self::BOUND + 1).collect();
+        if shown.len() > Self::BOUND {
+            shown.truncate(Self::BOUND - 3);
+            shown.push_str("...");
+        }
+        Self(shown)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Display for RefusedPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused path {}", self.0)
+    }
+}
+/// The bounded path a copy-back refusal names, if it names one.
+pub fn refused_path(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<RefusedPath>().map(RefusedPath::as_str)
+}
 /// The hold reason for a salvage the stopped sandbox's own content refuses
 /// ([`CredentialRefused`], [`CopyBackRefused`]): a retry reads the same content and refuses
 /// it again, so recovery holds the slot instead. `None`: any other error, which is retried
@@ -104,66 +134,114 @@ pub fn refusal_code(e: &anyhow::Error) -> Option<&'static str> {
     }
 }
 
+/// Why a salvage is held: its code and, for a refused copy-back path, that path (bounded).
+pub type Hold = (&'static str, Option<String>);
+/// A salvage the stopped sandbox's own content refuses is unsalvageable, held with its reason:
+/// the copy-back's checks ([`refusal_code`], all before the first write, with the path they
+/// name) or a tree the backend refuses to read (`ArchiveRefused`: its archive shape, a path,
+/// its size). `None`: any other error, which is retried.
+pub fn salvage_hold(e: &anyhow::Error) -> Option<Hold> {
+    use crate::placement_api::BackendError;
+    let unread = matches!(e.downcast_ref(), Some(BackendError::ArchiveRefused(_)));
+    let code = refusal_code(e).or(unread.then_some("copy_back_refused"))?;
+    Some((code, refused_path(e).map(str::to_owned)))
+}
+
 /// Make `root` (except `.git`) hold exactly `entries`. Writes never follow an
 /// existing symlink; removed paths are deleted. Returns the changed paths.
+///
+/// An entry the path checks refuse at a path `root`'s Git ignores and does not track (an
+/// install tree such as pnpm's `node_modules`) is left out, and `root`'s own paths there are
+/// left as they are ([`crate::ignored_paths`]); any other refused entry refuses the whole
+/// copy-back before any write.
 pub fn sync_tree(root: &Path, entries: &[TreeEntry]) -> Result<Vec<String>> {
-    let wanted = check_tree(entries)?;
-    // From here the worktree changes: a failure leaves part of the tree behind.
-    apply_tree(root, entries, &wanted).context(CopyBackIncomplete)
-}
-/// The path checks of `sync_tree`, without writing: the paths it would keep, or an error
-/// carrying [`CopyBackRefused`].
-pub fn check_tree(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
-    checked_paths(entries).context(CopyBackRefused)
-}
-fn checked_paths(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
-    let mut wanted = BTreeSet::new();
-    for entry in entries {
-        let rel = entry.path();
-        ensure!(
-            Path::new(rel)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_))),
-            "copy-back path shape"
+    let (wanted, omitted) = planned(root, entries)?;
+    if !omitted.is_empty() {
+        let first: Vec<_> = omitted.iter().take(3).collect();
+        tracing::warn!(
+            count = omitted.len(),
+            ?first,
+            "copy-back omits refused links at untracked, Git-ignored paths (not followed)"
         );
-        if git_path(rel) {
-            continue;
-        }
-        if let TreeEntry::Symlink { target, .. } = entry {
-            // A link may only point inside the workspace, relatively.
-            let target = Path::new(target);
-            ensure!(
-                !target.is_absolute()
-                    && target
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-                "copy-back symlink target must be relative and stay inside the workspace"
-            );
-        }
-        wanted.insert(rel.to_owned());
     }
-    validate_parents(entries)?;
-    Ok(wanted)
+    // From here the worktree changes: a failure leaves part of the tree behind.
+    apply_tree(root, entries, &wanted, &omitted).context(CopyBackIncomplete)
 }
-fn validate_parents(entries: &[TreeEntry]) -> Result<()> {
+/// The path checks of `sync_tree` into `root`, without writing: an error carrying
+/// [`CopyBackRefused`] when `sync_tree` would refuse `entries`.
+pub fn check_tree_in(root: &Path, entries: &[TreeEntry]) -> Result<()> {
+    planned(root, entries).map(drop)
+}
+/// The paths a copy-back into `root` writes, and the refused ones it leaves out.
+fn planned(root: &Path, entries: &[TreeEntry]) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut omitted = crate::ignored_paths::omissible(root, entries);
+    crate::dependency_links::prove_install_links(root, entries, &mut omitted);
+    let wanted = checked_paths(entries, &omitted).context(CopyBackRefused)?;
+    Ok((wanted, omitted))
+}
+/// The path checks of `sync_tree` without a worktree (nothing is left out): the paths it
+/// would keep, or an error carrying [`CopyBackRefused`].
+pub fn check_tree(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
+    checked_paths(entries, &BTreeSet::new()).context(CopyBackRefused)
+}
+fn checked_paths(entries: &[TreeEntry], omitted: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let mut wanted = BTreeSet::new();
+    let kept = || entries.iter().filter(|e| !omitted.contains(e.path()));
+    for entry in kept() {
+        let rel = entry.path();
+        checked_entry(entry).with_context(|| RefusedPath::new(rel))?;
+        if !git_path(rel) {
+            wanted.insert(rel.to_owned());
+        }
+    }
     // No entry may sit below a path the archive itself makes a symlink: a
     // later write would otherwise go through that link.
-    let links: BTreeSet<&str> = entries
-        .iter()
-        .filter(|e| matches!(e, TreeEntry::Symlink { .. }))
-        .map(|e| e.path())
-        .collect();
-    for entry in entries {
-        let mut parents = Path::new(entry.path())
-            .ancestors()
-            .skip(1)
-            .take_while(|path| !path.as_os_str().is_empty());
-        ensure!(
-            parents.all(|path| !links.contains(path.to_str().unwrap_or_default())),
-            "copy-back entry below a symlinked parent"
+    let links = archive_links(entries);
+    if let Some(entry) = kept().find(|e| below_link(e.path(), &links)) {
+        let below = anyhow::anyhow!(
+            "copy-back entry below a symlinked parent (only an untracked, Git-ignored path is left out)"
         );
+        return Err(below.context(RefusedPath::new(entry.path())));
     }
+    Ok(wanted)
+}
+pub(crate) fn checked_entry(entry: &TreeEntry) -> Result<()> {
+    let rel = entry.path();
+    ensure!(plain_path(rel), "copy-back path shape");
+    if git_path(rel) {
+        return Ok(());
+    }
+    ensure!(
+        !escaping_link(entry),
+        "copy-back symlink target must be relative and stay inside the workspace (only an untracked, Git-ignored path is left out)"
+    );
     Ok(())
+}
+/// A path of plain components only.
+pub(crate) fn plain_path(rel: &str) -> bool {
+    (Path::new(rel).components()).all(|c| matches!(c, Component::Normal(_)))
+}
+/// A link that does not point inside the workspace, relatively and without `..`.
+pub(crate) fn escaping_link(entry: &TreeEntry) -> bool {
+    let TreeEntry::Symlink { target, .. } = entry else {
+        return false;
+    };
+    let target = Path::new(target);
+    target.is_absolute()
+        || !(target.components()).all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+/// The paths the archive makes symlinks.
+pub(crate) fn archive_links(entries: &[TreeEntry]) -> BTreeSet<&str> {
+    (entries.iter())
+        .filter(|e| matches!(e, TreeEntry::Symlink { .. }))
+        .map(TreeEntry::path)
+        .collect()
+}
+/// Whether `rel` sits below one of the archive's `links`.
+pub(crate) fn below_link(rel: &str, links: &BTreeSet<&str>) -> bool {
+    let mut parents =
+        (Path::new(rel).ancestors().skip(1)).take_while(|path| !path.as_os_str().is_empty());
+    parents.any(|path| links.contains(path.to_str().unwrap_or_default()))
 }
 
 fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
@@ -174,13 +252,23 @@ fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
     }
 }
 
-fn remove_stale(root: &Path, wanted: &BTreeSet<String>) -> Result<Vec<String>> {
-    // Remove what the sandbox no longer has (deepest first).
+/// Whether `rel` is one of the `omitted` paths or below one.
+fn left_out(rel: &str, omitted: &BTreeSet<String>) -> bool {
+    !omitted.is_empty()
+        && (Path::new(rel).ancestors()).any(|p| omitted.contains(p.to_str().unwrap_or_default()))
+}
+
+fn remove_stale(
+    root: &Path,
+    wanted: &BTreeSet<String>,
+    omitted: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    // Remove what the sandbox no longer has (deepest first); a path left out stays as it is.
     let current = collect_tree(root, u64::MAX)?;
     let mut stale: Vec<_> = current
         .iter()
         .map(|e| e.path().to_owned())
-        .filter(|p| !wanted.contains(p))
+        .filter(|p| !wanted.contains(p) && !left_out(p, omitted))
         .collect();
     stale.sort_by_key(|p| std::cmp::Reverse(p.len()));
     for rel in &stale {
@@ -194,15 +282,16 @@ fn apply_tree(
     root: &Path,
     entries: &[TreeEntry],
     wanted: &BTreeSet<String>,
+    omitted: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let mut changed = remove_stale(root, wanted)?;
+    let mut changed = remove_stale(root, wanted, omitted)?;
     let current: BTreeMap<String, TreeEntry> = collect_tree(root, u64::MAX)?
         .into_iter()
         .map(|e| (e.path().to_owned(), e))
         .collect();
     for entry in entries {
         let rel = entry.path();
-        if git_path(rel) {
+        if git_path(rel) || omitted.contains(rel) {
             continue;
         }
         let path = root.join(rel);
@@ -374,6 +463,41 @@ mod tests {
         ] {
             assert_eq!(held(retried), None);
         }
+    }
+
+    /// A salvage hold names the path a copy-back refused, bounded and printable; an unread
+    /// archive holds without a path; anything else is retried.
+    #[test]
+    fn salvage_holds_name_the_refused_path() {
+        let link = |path: &str| TreeEntry::Symlink {
+            path: path.into(),
+            target: "/tmp/aq-dashboard-node_modules".into(),
+        };
+        let refused = check_tree(&[link("node_modules")]).unwrap_err();
+        let hold = salvage_hold(&refused.context("copy-back of project 1"));
+        assert_eq!(
+            hold,
+            Some(("copy_back_refused", Some("node_modules".into())))
+        );
+        let long = format!("a\nb {}", "x".repeat(400));
+        let (_, shown) = salvage_hold(&check_tree(&[link(&long)]).unwrap_err()).unwrap();
+        let shown = shown.unwrap();
+        assert!(
+            shown.starts_with("a?b?xxx") && shown.ends_with("..."),
+            "{shown}"
+        );
+        assert_eq!(shown.len(), RefusedPath::BOUND);
+        let unread = anyhow::Error::from(crate::placement_api::BackendError::ArchiveRefused("cap"));
+        assert_eq!(salvage_hold(&unread), Some(("copy_back_refused", None)));
+        let credential = anyhow::anyhow!("credential").context(CredentialRefused);
+        assert_eq!(
+            salvage_hold(&credential),
+            Some(("credential_in_workspace", None))
+        );
+        assert_eq!(
+            salvage_hold(&anyhow::anyhow!("sandbox container changed")),
+            None
+        );
     }
 
     #[test]

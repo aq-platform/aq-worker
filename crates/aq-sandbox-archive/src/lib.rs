@@ -3,7 +3,9 @@
 pub mod build_cache;
 pub mod codex_runtime;
 pub mod conversation;
+pub mod dependency_links;
 pub mod docker_engine;
+mod ignored_paths;
 pub mod inputs;
 pub mod pane;
 pub mod placement_api;

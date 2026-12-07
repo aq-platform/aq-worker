@@ -270,8 +270,21 @@ fn mkdir(path: &Path) -> Result<()> {
         .mode(0o700)
         .create(path)?)
 }
+/// A parent-owned cache lock. A spawning subprocess briefly inherits another
+/// descriptor for the same open file description before close-on-exec.
+struct CacheLock {
+    file: fs::File,
+}
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        // Closing our descriptor alone would leave the lock with that child.
+        let _ = self.file.unlock();
+    }
+}
+
 /// An exclusive `flock`; without `wait`, an error when another process holds it.
-fn lock(path: &Path, wait: bool) -> Result<fs::File> {
+fn lock(path: &Path, wait: bool) -> Result<CacheLock> {
     use std::os::fd::AsRawFd;
     let file = fs::OpenOptions::new()
         .create(true)
@@ -284,7 +297,7 @@ fn lock(path: &Path, wait: bool) -> Result<fs::File> {
         "build cache {} is in use",
         path.display()
     );
-    Ok(file)
+    Ok(CacheLock { file })
 }
 fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
@@ -484,7 +497,8 @@ impl SlotCache {
             fs::write(slot.join("gen"), generation.as_deref().map_or("", name))?;
         }
         let held = lock(&slot.join("lock"), false)?;
-        held.set_modified(UNIX_EPOCH + Duration::from_millis(now))?;
+        held.file
+            .set_modified(UNIX_EPOCH + Duration::from_millis(now))?;
         let generation = fs::read_to_string(slot.join("gen"))?;
         let generation = (!generation.is_empty()).then(|| variant.join("gen").join(generation));
         for i in 0..self.cache.paths.len() {
@@ -614,7 +628,7 @@ pub struct Opened {
     fresh: bool,
     /// When the slot was last measured (Unix ms).
     watched: std::sync::atomic::AtomicU64,
-    _held: fs::File,
+    _held: CacheLock,
 }
 impl Drop for Opened {
     /// The driver may be killed before this runs; the next open's sweep does the same.
@@ -1163,9 +1177,12 @@ mod tests {
         config.discard_task(project, tasks[2]).unwrap();
         assert!(held.slot.exists());
         let slot = held.slot.clone();
+        // A child between fork and exec has another descriptor for this open file description.
+        let inherited = held._held.file.try_clone().unwrap();
         drop(held);
         config.discard_task(project, tasks[2]).unwrap();
         assert!(!slot.exists());
+        drop(inherited);
         // Idle longer than the age limit: deleted at the next open.
         let slot = last.slot.clone();
         drop(last);

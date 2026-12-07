@@ -1,0 +1,75 @@
+{
+  "request": {
+    "schema_version": 1,
+    "operation_id": "00000000-0000-4000-8000-000000000031",
+    "binding": {
+      "assignment_generation": 1,
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "execution_spec_digest": "2216aaf5d51b083b3de578dce247ffd6e2ff962d402bd2ca071019d09c932c05",
+      "graph_access_profile_digest": "dda30c4c8d08587b8c44dd7abf339e79bec531f615ae02c4bb2ef7f9d467e2a6",
+      "launch_manifest_digest": "a0a26e1882d76ead6172a45916c1f7ea0cb5aa732d4fa37f1ec4c37d325f4d8d",
+      "offer_id": "00000000-0000-4000-8000-000000000003",
+      "schema_version": 1,
+      "session": {
+        "assignment_generation": 1,
+        "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+        "boot_id": "00000000-0000-4000-8000-000000000006",
+        "kind": "remote",
+        "node_id": "00000000-0000-4000-8000-000000000005",
+        "session_id": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    "owner": {
+      "reservation_id": "00000000-0000-4000-8000-000000000011",
+      "guardian_id": "00000000-0000-4000-8000-000000000012",
+      "launch_id": "00000000-0000-4000-8000-000000000013"
+    },
+    "grant_id": "00000000-0000-4000-8000-000000000014",
+    "stopped_receipt": {
+      "id": "aq.native-stopped/fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "version": "1",
+      "digest": "653b943e715634ac93baf868374816ffe71335285079907121c33087393dae1c"
+    },
+    "retention": {
+      "kind": "source_export",
+      "artifact_id": "00000000-0000-4000-8000-000000000021",
+      "manifest_digest": "3c0676567d7afd1e8d8e2d664c59db0c135d6127d75d47460caa3d78d6c06d16",
+      "checkpoint": "5c36db931c8739f129ec7adccf91f558a68cd22d"
+    }
+  },
+  "confirmed": {
+    "outcome": "confirmed",
+    "receipt": {
+      "schema_version": 1,
+      "operation_id": "00000000-0000-4000-8000-000000000031",
+      "request_digest": "eb5b677d31c8e6c7d348892b4ae58c406be53d45837312cacdb02c27fbf3c751",
+      "node_id": "00000000-0000-4000-8000-000000000005",
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "task_id": "00000000-0000-4000-8000-000000000002",
+      "disposition": "terminal_retention_confirmed",
+      "owner": {
+        "reservation_id": "00000000-0000-4000-8000-000000000011",
+        "guardian_id": "00000000-0000-4000-8000-000000000012",
+        "launch_id": "00000000-0000-4000-8000-000000000013"
+      },
+      "grant_id": "00000000-0000-4000-8000-000000000014",
+      "stopped_receipt": {
+        "id": "aq.native-stopped/fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+        "version": "1",
+        "digest": "653b943e715634ac93baf868374816ffe71335285079907121c33087393dae1c"
+      },
+      "retention_identity": {
+        "kind": "source_export",
+        "artifact_id": "00000000-0000-4000-8000-000000000021",
+        "manifest_digest": "3c0676567d7afd1e8d8e2d664c59db0c135d6127d75d47460caa3d78d6c06d16",
+        "checkpoint": "5c36db931c8739f129ec7adccf91f558a68cd22d"
+      },
+      "retention": {
+        "id": "aq.source-export/00000000-0000-4000-8000-000000000021",
+        "version": "1",
+        "digest": "ee2b4a113c4fdc8fbc9de9ed3c37fd825905c394762146f9f949d8a7aa9dfc9f"
+      },
+      "recorded_at_ms": 1796544000000
+    }
+  }
+}

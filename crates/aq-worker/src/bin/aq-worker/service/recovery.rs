@@ -10,6 +10,11 @@ struct Recovery<'a> {
 
 impl NativeSlotBackend {
     pub(super) async fn recover_attempts(&self, ctx: SlotContext) -> Result<RecoverOutcome> {
+        // The supervisor owns aq-git's socket. RecoverCheckout publishes its local
+        // fence while it owns that socket, then stops the helper before the POST.
+        if let Some(why) = terminal_retention_hold(&ctx.state_dir)? {
+            return Ok(RecoverOutcome::Held(why));
+        }
         let worker = WorkerConfig::load(&ctx.enrollment)?;
         let cfg = self.native_config(&ctx)?;
         let link = ServerLink::from_enrollment(&EnrollmentFile::load(&ctx.enrollment)?)?;
@@ -33,6 +38,18 @@ impl NativeSlotBackend {
         }
         Ok(outcome)
     }
+}
+
+pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> {
+    let Some(attempt) = recover_checkout::terminal_retention::journaled_attempt(current)? else {
+        return Ok(None);
+    };
+    // Layout places the hold beside current. Preserve its reason and operator command.
+    let why = std::fs::read_to_string(current.with_file_name("held"))
+        .ok()
+        .filter(|why| !why.trim().is_empty())
+        .unwrap_or_else(|| held_attempt("terminal_retention_journaled", attempt));
+    Ok(Some(why))
 }
 impl Recovery<'_> {
     async fn notify(&self, attempt: Uuid) {
@@ -154,7 +171,11 @@ pub(super) fn disposition(
     Ok(match salvaged? {
         // The reason names its attempt, so `service status` gives the owner the exact
         // recovery command (`hold_code` reads the reason back).
-        SalvageDisposition::Unsalvageable(why) => RecoverOutcome::Held(held_attempt(why, attempt)),
+        // A refused copy-back also names its (bounded, printable) path for the owner.
+        SalvageDisposition::Unsalvageable(why, path) => RecoverOutcome::Held(match path {
+            Some(path) => format!("{}: path {path}", held_attempt(why, attempt)),
+            None => held_attempt(why, attempt),
+        }),
         SalvageDisposition::Salvaged => RecoverOutcome::Salvaged,
         SalvageDisposition::AlreadyReported | SalvageDisposition::NotStarted => {
             RecoverOutcome::Reported

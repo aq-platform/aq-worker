@@ -70,6 +70,11 @@ crate's lib lines may not be higher than on main.
 | aq-worker lib lines | 68,081 (ratchet) | Over the target until it is split into crates. May only go down. |
 
 - Check locally with `python3 scripts/build-budget.py` (after `git fetch`).
+- In an AQ sandbox without `origin/main`, run
+  `python3 scripts/build-budget.py --base-dir /aq/main` against the verified,
+  read-only main checkout provided by the runner. Record the runner's main
+  revision together with the output's baseline path and the exit code. See
+  [README.md](README.md) for baseline selection and limited ceiling checks.
 - **When a number goes down**, nothing to do: main's lower value is the next
   limit. Pull requests do not edit `build-budget.toml` to keep a gain, so two
   pull requests never conflict on it.
