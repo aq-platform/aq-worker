@@ -15,6 +15,12 @@ pub(crate) fn normalize(
         return Ok(vec![]);
     }
     identity(state.observed_native_identity)?;
+    // Codex 0.166.0 writes these top-level records without a payload subtype.
+    // Only event_msg/token_count supplies cumulative observations.
+    if matches!(kind, "world_state" | "token_usage_record") {
+        ensure!(p.is_object(), "auxiliary rollout payload absent");
+        return Ok(vec![]);
+    }
     if kind == "turn_context" {
         if let Some(model) = p["model"].as_str() {
             let model = Text::new(model)?;
