@@ -2,11 +2,14 @@
 //! link, the aq-git child, the slot supervisor and the OS service layer. It
 //! knows nothing about the native pipeline; `aq-worker` supplies a `SlotBackend`.
 
+pub mod agent_checkpoint;
+pub mod artifacts;
 pub mod config;
 pub mod enrollment_file;
 pub mod git;
 pub mod invocation;
 pub mod layout;
+pub mod lifecycle_journal;
 pub mod link;
 pub mod os_service;
 pub mod supervisor;
@@ -14,7 +17,7 @@ pub mod supervisor;
 pub use config::{AqGitConfig, ManualConfig, ObservationConfig, RetryConfig, ServiceConfig};
 pub use enrollment_file::{EnrollmentFile, write_private};
 pub use git::AqGit;
-pub use layout::{Layout, write_machine_json};
+pub use layout::{Layout, ManagedCheckout, write_machine_json};
 pub use link::{LinkError, ServerLink, checked_origin, default_machine_key};
 pub use os_service::{Preflight, ServiceManager, ServiceState, UnitSpec, detect, preflight};
 pub use supervisor::{

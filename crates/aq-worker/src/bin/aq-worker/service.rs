@@ -70,6 +70,8 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
+    /// Read the current hold and journal identity for one slot of an enrolled node.
+    DiagnoseHold(recover_checkout::diagnose::DiagnoseHold),
     /// Destroy the stopped sandbox an attempt of this slot preserved (its work was never
     /// copied back, so the service never destroys it). The reason is recorded as the destroy
     /// evidence.
@@ -109,6 +111,7 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
+        ServiceCmd::DiagnoseHold(diagnose) => diagnose.run(),
         ServiceCmd::ReleaseSandbox(release) => release.run().await,
     }
 }
@@ -784,7 +787,10 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
         )
     };
     match hold_code(why) {
-        "sandbox_absent" => command("the retained checkout's commit", ""),
+        "sandbox_absent" => format!(
+            "{} Add `--terminal-retention --detach` to keep the stopped generation in custody and return the slot to polling after confirmation.",
+            command("the retained checkout's commit", "")
+        ),
         "credential_in_workspace" | "copy_back_refused" => command(
             "the attempt's original input checkpoint",
             " --original-checkpoint",

@@ -17,6 +17,7 @@ mod forward;
 mod issuer;
 pub mod login;
 mod loopback;
+mod suspension;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +30,7 @@ pub use checkpoint::{
 pub use forward::{AGENT_PREFIXES, NODE_PREFIXES, agent_path, node_origin};
 pub use issuer::{AttemptIdentity, CredentialIssuer, IssueError, IssueFuture, Issued, NodeIssuer};
 pub use loopback::LoopbackProxy;
+pub use suspension::{CHECKPOINT_PATH, SuspensionEndpoint};
 
 use anyhow::{Result, ensure};
 use serde::Deserialize;
