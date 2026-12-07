@@ -53,6 +53,7 @@ REVISION = "org.opencontainers.image.revision"
 WORKER_PATH = "/usr/local/bin/aq-worker"
 BUSY_SESSIONS = ("pending", "preparing", "running", "stopping")
 DEFERRED = 75
+ADMISSION_ATTEMPTS = 3
 
 
 class Failure(Exception):
@@ -191,9 +192,14 @@ class Host:
         self.http(f"/api/worker-diagnostics/{node}",
                   {"operation_id": operation, "kind": "receiver_update_v1", "installer_sha256": installer})
 
-    def admission(self, verb, machine, generation):
+    def admission(self, verb, machine, generation, operation):
         self.run([self.cfg.aq, "--local", "--origin", self.cfg.origin, "--json", "worker", verb, "--machine", machine,
-                  "--expected-generation", str(generation), "--reason", "ms1-worker-deploy receiver update"])
+                  "--expected-generation", str(generation), "--operation-id", operation, "--reason", "ms1-worker-deploy receiver update"])
+
+    def operation(self, operation):
+        reply = json.loads(self.run([self.cfg.aq, "--local", "--origin", self.cfg.origin,
+                                     "--json", "operations", "show", operation]))
+        return reply.get("data", reply)
 
     def write_manifest(self, content):
         staged = self.cfg.manifest.with_name(self.cfg.manifest.name + ".next")
@@ -335,8 +341,16 @@ class Deployer:
         key = f"{node}/{installer}"
         operation = state["requests"].setdefault(key, str(uuid.uuid4()))
         self.save(state)
-        _, requested_at = self.machine(machine_id)
-        self.host.request_update(node, operation, installer)
+        observations = state.setdefault("update_observations", {})
+        if key not in observations:
+            observations[key] = self.machine(machine_id)[1]
+        requested_at = observations[key]
+        rollout = state.get("deployments", {}).get(machine_id)
+        if rollout is not None and operation not in rollout["updates"]:
+            rollout["updates"].append(operation)
+        self.save(state)
+        if not any(j["id"] == operation for j in self.host.diagnostics()["jobs"]):
+            self.host.request_update(node, operation, installer)
 
         def job():
             found = next((j for j in self.host.diagnostics()["jobs"] if j["id"] == operation), None)
@@ -344,10 +358,11 @@ class Deployer:
                 return None
             return found["result"] or {}
         result = eventually(self.host, self.cfg.update_timeout_secs, job, f"receiver update {operation}")
-        state["requests"].pop(key, None)  # completed: a retry needs a new operation
-        self.save(state)
         worker = (result.get("details") or {}).get("worker") or {}
         if not result.get("ok") or "error" in worker or not str(worker.get("version", "")).endswith(version_suffix):
+            state["requests"].pop(key, None)
+            observations.pop(key, None)
+            self.save(state)
             raise Failure(f"receiver update on {node} reported {json.dumps(result)[:400]}")
 
         def fresh():
@@ -355,22 +370,96 @@ class Deployer:
             return all(n.get("health") == "online" and (n.get("worker_version") or "").endswith(version_suffix)
                        and (n.get("capability_observed_at") or "") > requested_at for n in machine["nodes"])
         eventually(self.host, self.cfg.update_timeout_secs, fresh, f"fresh inventory from {machine_id}")
+        if rollout is not None and installer == rollout["entry"]["installer_sha256"]:
+            rollout["updated"] = True
+        state["requests"].pop(key, None)
+        observations.pop(key, None)
+        self.save(state)
+
+    @staticmethod
+    def same_control(left, right):
+        return all(str(left.get(k)) == str(right.get(k)) for k in ("desired", "generation"))
+
+    def admission(self, state, mid, rollout, verb, control):
+        """Only a journaled rejected/busy permits a new identity at the same fence."""
+        attempts = rollout.setdefault(verb, [])
+        limit = len(attempts) + ADMISSION_ATTEMPTS
+        target = {"desired": "draining" if verb == "drain" else "running",
+                  "generation": str(int(control["generation"]) + 1)}
+        while True:
+            if not attempts or attempts[-1].get("status") == "busy":
+                current, _ = self.machine(mid)
+                rollout["final_machine"] = current
+                rollout["final_control"] = current["control"]
+                self.save(state)
+                if not self.same_control(current["control"], control):
+                    raise Deferred(f"{mid}: admission_generation_changed; operator control preserved")
+                if len(attempts) >= limit:
+                    rollout["status"] = "admission_busy_exhausted"
+                    self.save(state)
+                    raise Deferred(f"{mid}: admission_busy_exhausted ({verb})")
+                attempt = {"operation_id": str(uuid.uuid4()), "expected_control": control, "status": "pending"}
+                attempts.append(attempt)
+                self.save(state)  # an interrupted request is inspected, never blindly replaced
+                try:
+                    self.host.admission(verb, mid, control["generation"], attempt["operation_id"])
+                except (Failure, subprocess.SubprocessError):
+                    pass  # a lost reply and operation_unconfirmed have the same recovery path
+            attempt = attempts[-1]
+            try:
+                receipt = self.host.operation(attempt["operation_id"])
+            except (Failure, subprocess.SubprocessError, ValueError):
+                raise Deferred(f"{mid}: admission_receipt_unavailable ({attempt['operation_id']})") from None
+            if not isinstance(receipt, dict):
+                raise Deferred(f"{mid}: admission_receipt_unavailable ({attempt['operation_id']})")
+            attempt["receipt"] = receipt
+            status = receipt.get("status")
+            if status == "rejected" and (receipt.get("error") or {}).get("code") == "busy":
+                attempt["status"] = "busy"
+                self.save(state)
+                self.host.sleep(self.cfg.poll_secs)
+                continue
+            if status == "confirmed":
+                current, _ = self.machine(mid)
+                rollout["final_control"] = current["control"]
+                rollout["final_machine"] = current
+                if not self.same_control(current["control"], target):
+                    self.save(state)
+                    raise Deferred(f"{mid}: admission_generation_changed; operator control preserved")
+                attempt["status"] = "confirmed"
+                self.save(state)
+                return target
+            attempt["status"] = status or "pending"
+            self.save(state)
+            raise Deferred(f"{mid}: admission_{status or 'pending'} ({attempt['operation_id']})")
 
     def update_machine(self, state, machine, node, entry):
         mid = machine["id"]
-        before = next(n["worker_version"] for n in machine["nodes"] if n["node"]["id"] == node)
-        drained = machine["control"]["desired"] == "running"
+        rollouts = state.setdefault("deployments", {})
+        rollout = rollouts.get(mid)
+        if rollout is None or rollout.get("status") == "completed":
+            rollout = {"revision": entry["revision"], "entry": entry, "node": node,
+                       "before": next(n["worker_version"] for n in machine["nodes"] if n["node"]["id"] == node),
+                       "initial_control": dict(machine["control"]), "status": "updating", "updates": []}
+            rollouts[mid] = rollout
+            self.save(state)
+        if rollout.get("phase") == "restoring":
+            self.restore_admission(state, mid)
+            rollout["status"] = "completed"
+            self.save(state)
+            return
+        entry, node = rollout["entry"], rollout["node"]
+        before = rollout["before"]
+        control = rollout["initial_control"]
+        drained = control["desired"] == "running"
+        if control["desired"] not in ("running", "draining"):
+            raise Deferred(f"{mid}: operator admission {control['desired']}; left alone")
         if drained:
-            # Recorded first, so a run that dies here is followed by one that restores admission.
+            control = self.admission(state, mid, rollout, "drain", control)
             state["drained"] = sorted({*state.get("drained", []), mid})
             self.save(state)
-            self.host.admission("drain", mid, machine["control"]["generation"])
-            log(f"{mid}: drained")
         held = False
         try:
-            control = dict(machine["control"])
-            if drained:
-                control.update(desired="draining", generation=str(int(control["generation"]) + 1))
             try:
                 eventually(self.host, self.cfg.drain_timeout_secs, lambda: self.idle(mid, control), f"{mid} idle")
             except Failure:
@@ -380,7 +469,10 @@ class Deployer:
                        <= self.cfg.receiver_fresh_secs * 1000 for r in diagnostics["receivers"]):
                 raise Deferred(f"{mid}: receiver is no longer fresh; trying again next run")
             try:
-                self.receiver_update(state, mid, node, entry["installer_sha256"], "+" + entry["revision"])
+                if not rollout.get("updated"):
+                    self.receiver_update(state, mid, node, entry["installer_sha256"], "+" + entry["revision"])
+                    rollout["updated"] = True
+                    self.save(state)
                 log(f"{mid}: runs {entry['revision'][:12]} with a fresh inventory")
             except Failure as error:
                 log(f"{mid}: update failed ({error}); rolling back to {before}")
@@ -393,18 +485,27 @@ class Deployer:
                     raise Failure(f"{mid}: {state['held'][mid]}; left drained") from None
                 raise Failure(f"{mid}: update failed and was rolled back: {error}") from None
         finally:
-            if drained and not held:
+            if drained and not held and (sys.exc_info()[0] is None
+                                        or isinstance(sys.exc_info()[1], (Failure, Deferred))):
+                rollout["phase"] = "restoring"
+                rollout["status"] = "restoring"
+                self.save(state)
                 self.restore_admission(state, mid)
+                rollout["status"] = "completed"
+                self.save(state)
+        rollout["status"] = "completed"
+        rollout["final_machine"] = self.machine(mid)[0]
+        rollout["final_control"] = rollout["final_machine"]["control"]
+        self.save(state)
 
     def restore_admission(self, state, mid):
-        try:
-            current, _ = self.machine(mid)
-            if current["control"]["desired"] != "running":
-                self.host.admission("start", mid, current["control"]["generation"])
-            log(f"{mid}: admission restored")
-        except Failure as error:
-            log(f"{mid}: admission not restored yet ({error}); the next run tries again")
-            return
+        rollout = state.get("deployments", {}).get(mid)
+        if rollout is None:
+            # Old state has no operation/fence proving ownership. Never reopen on that evidence.
+            raise Deferred(f"{mid}: admission_ownership_unknown; operator review required")
+        initial = rollout["initial_control"]
+        control = {"desired": "draining", "generation": str(int(initial["generation"]) + 1)}
+        self.admission(state, mid, rollout, "start", control)
         state["drained"] = [m for m in state.get("drained", []) if m != mid]
         self.save(state)
 
@@ -418,9 +519,6 @@ class Deployer:
         revision = (info["Config"]["Labels"] or {}).get(REVISION, "")
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise Failure(f"{ref} has no source revision label")
-        for mid in state.get("drained", []):
-            if mid not in state["held"]:
-                self.restore_admission(state, mid)
         if revision in state["failed"] and not retry_failed:
             log(f"skipping {revision[:12]}: it failed here before ({state['failed'][revision]})")
             return
@@ -428,7 +526,11 @@ class Deployer:
         hosted = self.hosted_machines()
         deferred = []
         for machine, node in hosted:
-            if self.runs(machine, "+" + revision):
+            rollout = state.get("deployments", {}).get(machine["id"], {})
+            resuming = rollout and rollout.get("status") != "completed"
+            if self.runs(machine, "+" + revision) and not resuming:
+                continue
+            if machine["control"]["desired"] not in ("running", "draining"):
                 continue
             ours = set(state["requests"].values())
             blocking = [j["id"] for j in self.host.diagnostics()["jobs"]
