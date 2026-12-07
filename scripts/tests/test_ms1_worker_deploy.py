@@ -837,6 +837,21 @@ def test_host_passes_explicit_operation_id_and_inspects_journal(cfg, monkeypatch
     assert calls[1][-3:] == ["operations", "show", op]
 
 
+@pytest.mark.parametrize("disposition", ["confirmed", "rejected", "pending"])
+def test_dashboard_operation_receipt(cfg, monkeypatch, disposition):
+    host = wd.Host(cfg)
+    operation = str(wd.uuid.uuid4())
+    receipt = {"operation_id": operation, "disposition": disposition, "reason": "busy"}
+    reply = {"data": {"api_version": "dashboard-actions-1", "data": receipt}}
+    monkeypatch.setattr(host, "run", lambda argv: json.dumps(reply))
+    result = host.operation(operation)
+    assert result["status"] == disposition
+    if disposition == "rejected":
+        assert result["error"]["code"] == "busy"
+    with pytest.raises(wd.Failure, match="mismatched"):
+        host.operation(str(wd.uuid.uuid4()))
+
+
 def test_resume_keeps_original_revision_when_image_tag_moves(cfg):
     d, host = deployer(cfg)
     admission = host.admission
