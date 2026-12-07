@@ -590,6 +590,24 @@ receiver must still be fresh after the drain, and successful installation still
 requires the expected worker revision and a fresh capability inventory from all
 nodes. No journal, sandbox or quarantine cleanup is part of this tool.
 
+Admission requests are saved in `state.json` before sending, with explicit operation
+IDs and the original expected generation. Both drain and start inspect the operation
+journal, including after an uncertain CLI reply. Only a definite `rejected` receipt
+with error code `busy` permits a new operation ID; each invocation sends at most
+three requests per admission transition, separated by `poll_secs`. Exhaustion is
+`admission_busy_exhausted` and returns recoverable exit status 75, without marking
+the worker revision failed. Pending or unavailable receipts also defer; the next
+run inspects the same operation rather than issuing a replacement.
+
+`status` includes per-machine `deployments` receipts with drain/start operation IDs,
+receiver update IDs, the pinned revision, original admission generation, and final
+machine observation. Interrupted runs resume the pinned deployment and reconcile
+existing receiver jobs before sending an update. Admission reopens only at this
+rollout's confirmed drain generation. A later operator action, an initially drained
+host, or a revoked host does not authorize reopening. Legacy `drained` entries
+without an operation and generation fence do not prove ownership and require
+operator review if admission needs reopening.
+
 The linked Server prerequisite is task
 `eb1267c2-267c-4188-a158-cc747d368e01` (a draft contract handoff under worker
 task `733b6eff-de82-4c53-899d-b0c53e02d288`; server implementation and deployment
