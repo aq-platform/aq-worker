@@ -584,6 +584,23 @@ host, or a revoked host does not authorize reopening. Legacy `drained` entries
 without an operation and generation fence do not prove ownership and require
 operator review if admission needs reopening.
 
+Each drain the tool makes is a rollout window. Before the drain request, `state.json`
+records the window under `deployments.<machine>.window`: the machine, the owner
+(controller, pinned revision and drain operation), the wall-clock deadline
+(`drain_timeout_secs` after the drain is confirmed) and the confirmed generation.
+The idle wait is bounded by that deadline, including after a restart. If the server
+or the process is unavailable when the window closes, a later `apply`, or
+`ms1-worker-deploy.py reconcile`, handles the expired window first, before pulling
+the image or skipping a failed revision. It lifts the drain with the journaled start
+operation exactly once, and only while the machine is still draining at the window's
+generation. Running attempts are left alone, and the release receipt records the
+control and per-node capacity it observed. A window is kept, with its reason in
+`window.reason`, `window.history` and exit status 75, for `deployer_hold`,
+`receiver_update_in_flight`, `drain_unconfirmed` and `evidence_unavailable`, or for a
+pending or busy start receipt. A newer operator action (`operator_generation_changed`)
+closes the window without sending anything. An API outage during cleanup does not
+mark the revision failed.
+
 The linked Server prerequisite is task
 `eb1267c2-267c-4188-a158-cc747d368e01` (a draft contract handoff under worker
 task `733b6eff-de82-4c53-899d-b0c53e02d288`; server implementation and deployment
