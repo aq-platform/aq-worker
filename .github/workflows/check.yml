@@ -83,6 +83,8 @@ jobs:
       - run: python3 scripts/package-admission.py --check
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Check the production worker feature set
+        run: cargo check --locked -p aq-worker --bin aq-worker --features project_environments
 
   test:
     name: tests
