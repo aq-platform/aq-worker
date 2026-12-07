@@ -112,7 +112,7 @@ fn refused_retention_and_unresolved_effects_keep_compute_held() {
     assert!(
         error
             .to_string()
-            .contains("reconcile the checkpoint's pending operations")
+            .contains("pending operations require authoritative reconciliation")
     );
     assert_eq!((ports.stops, ports.computes, aq.sent.len()), (1, 0, 1));
     assert_eq!(retention.commits, 3);
