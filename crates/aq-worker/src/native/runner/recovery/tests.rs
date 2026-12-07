@@ -511,19 +511,11 @@ fn refresh_profile_unstarted_launch_closes_with_the_refresh_envelope() {
 
 // W4 salvage. A coherent result journal needs a live launch, so these pin each
 // seam: the copy-back and claim, the journal salvage record and the dispositions.
+use super::test_archive::salvage_workspace;
 use crate::native::{journal::salvage_history, result::history::ResultHistory};
 use {ReconcileDisposition as R, SalvageDisposition as S};
 fn salvage_fixture() -> (tempfile::TempDir, ResultHistory, Attempt) {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let work = dir.path().join("work");
-    std::fs::create_dir(&work).unwrap();
-    let kept = work.join("kept.txt");
-    std::fs::write(&kept, b"base").unwrap();
-    // Match the fake archive's mode so the host umask cannot add a change.
-    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let mut h = crate::native::result::tests::history();
-    h.scope.workspace.path = work;
+    let (dir, h) = salvage_workspace();
     let mut a = stopped_attempt(false);
     let t = a.native_host.as_mut().unwrap().terminal.as_mut().unwrap();
     let receipt = fixture(false)["stopped_receipt"].clone();

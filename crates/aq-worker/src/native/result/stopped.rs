@@ -136,7 +136,7 @@ impl DurableStoppedResult {
 }
 pub(super) fn stopped_submission(history: &ResultHistory) -> Result<Option<wire::Submission>> {
     ensure!(history.intake_closed, "stopped result intake is open");
-    super::retained_submission(&history.scope)
+    Ok(super::retained_submission(&history.scope)?)
 }
 impl InputPipeline {
     pub async fn retain_stopped_result(

@@ -296,11 +296,19 @@ async fn salvage_claim(
     (sandboxes, container_id): (&[SandboxIdentity], Option<&str>),
     archive: impl AsyncFnOnce(&SandboxIdentity) -> Result<Vec<TreeEntry>>,
 ) -> Result<Result<local::Submission, Hold>> {
+    use aq_agent_client::completion::storage::RetainedSubmissionError::{CustodyChanged, Invalid};
+
     let (sandbox, phase) =
         match driver::staging::recoverable(&h.scope.workspace.path, sandboxes, container_id) {
             Ok(proven) => proven,
             Err(reason) => return Ok(Err((reason, None))),
         };
+    let original = match crate::native::result::retained_submission(&h.scope) {
+        Ok(original) => original,
+        Err(CustodyChanged) => return Ok(Err(("result_outbox_custody_unverified", None))),
+        Err(Invalid) => return Ok(Err(("result_outbox_invalid", None))),
+        Err(error) => return Err(error.into()),
+    };
     let changed = match phase {
         driver::staging::Phase::PrepareFailed => Vec::new(),
         driver::staging::Phase::Started => {
@@ -316,7 +324,7 @@ async fn salvage_claim(
             }
         }
     };
-    if let Ok(Some(original)) = crate::native::result::retained_submission(&h.scope) {
+    if let Some(original) = original {
         return Ok(Ok(original));
     }
     let conclusion = local::Conclusion::new(salvage_note(reason, &changed, proof))?;
