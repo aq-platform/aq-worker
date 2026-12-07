@@ -165,13 +165,17 @@ class Host:
     def http(self, path, body=None):
         request = urllib.request.Request(self.cfg.origin + path, data=None if body is None else json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json", "X-AQ-Request": "1"})
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return json.loads(response.read(), strict=False)
-        except urllib.error.HTTPError as error:
-            raise Failure(f"{path}: HTTP {error.code} {error.read()[:300].decode(errors='replace')}") from None
-        except (urllib.error.URLError, OSError) as error:
-            raise Failure(f"{path}: {error}") from None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    return json.loads(response.read(), strict=False)
+            except urllib.error.HTTPError as error:
+                with error:
+                    if body is not None or attempt == 2 or error.code not in (502, 503, 504):
+                        raise Failure(f"{path}: HTTP {error.code} {error.read()[:300].decode(errors='replace')}") from None
+                self.sleep(attempt + 1)
+            except (urllib.error.URLError, OSError) as error:
+                raise Failure(f"{path}: {error}") from None
 
     def swarm(self):
         reply = self.http("/api/v1/swarm")
