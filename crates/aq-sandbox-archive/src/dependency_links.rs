@@ -565,8 +565,14 @@ mod tests {
         let (kept, omitted) =
             omit_install_links(Path::new("git"), dir.path(), directory.clone()).unwrap();
         assert!(omitted.is_empty() && kept == directory);
+        // A nested install link this module keeps is left out by the generic checks: the
+        // checkout's directory-only rule ignores it (AQ 341735b1).
+        let nested = vec![link("web/node_modules", TARGET)];
+        assert_eq!(
+            salvage_tree(dir.path(), nested.clone(), None).unwrap(),
+            nested
+        );
         for (entries, path) in [
-            (vec![link("web/node_modules", TARGET)], "web/node_modules"),
             (vec![link("vendor", "/etc")], "vendor"),
             (vec![link("d", "sub"), file("d/x.txt", b"x")], "d/x.txt"),
             (vec![file("../escape.txt", b"x")], "../escape.txt"),
