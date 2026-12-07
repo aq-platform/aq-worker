@@ -693,6 +693,34 @@ host, or a revoked host does not authorize reopening. Legacy `drained` entries
 without an operation and generation fence do not prove ownership and require
 operator review if admission needs reopening.
 
+Before sending the drain, the deployer saves the machine, owner and wall-clock
+deadline under `deployments.<machine>.window` in `state.json`. The deadline is
+`drain_timeout_secs` from the first request and bounds the idle wait across
+restarts. The deployer records the confirmed generation and drain operation ID
+when it verifies the receipt.
+
+The supervisor's scheduled `apply` reconciles expired windows and interrupted
+cleanup before image resolution, including for failed revisions. Run
+`ms1-worker-deploy.py reconcile` to perform the same recovery independently.
+Reconciliation verifies the drain receipt, checks for deployer holds, and uses
+a journaled start operation fenced to the confirmed drain generation. Running
+attempts retain their IDs. The release receipt records the resulting control
+and observed per-node capacity.
+
+Inspect `window.reason` and `window.history` for `deployer_hold`,
+`receiver_update_in_flight`, `drain_unconfirmed`, `admission_ownership_unknown`,
+`evidence_unavailable`, and pending or busy start receipts. These defer
+reconciliation with exit status 75. A newer operator generation closes the
+window as `operator_generation_changed` and preserves the operator's control.
+An API outage during cleanup leaves the revision eligible for a future rollout.
+
+In the simulated outage test, laptop's generation 6 window expired at
+10:22:00 UTC. The cleanup and the first restarted run both recorded
+`evidence_unavailable` for HTTP 503. After recovery at 10:22:15 UTC, the receipt
+showed one confirmed start at generation 6 and running admission at generation
+7. Node `n1` was online with four occupied slots and four compute claims.
+Attempts `attempt-0` through `attempt-3` retained their IDs.
+
 The linked Server prerequisite is task
 `eb1267c2-267c-4188-a158-cc747d368e01` (a draft contract handoff under worker
 task `733b6eff-de82-4c53-899d-b0c53e02d288`; server implementation and deployment

@@ -1,5 +1,6 @@
 """ms1-worker-deploy.py's publish, drain, update and rollback decisions against a fake host."""
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -121,7 +122,7 @@ class FakeHost(wd.Host):
         return self.now
 
     def wall(self):
-        return 1_796_638_820 + self.now
+        return 1_796_638_820 + self.now  # 2026-12-07T10:20:20Z plus fake time
 
 
 @pytest.fixture
@@ -1184,3 +1185,250 @@ def test_reservation_restart_during_cleanup_and_cooldown(fleet, lost_start_reply
     host.sleep(d.cfg.reservation_cooldown_secs)
     defer_rollout(restarted, wd.RESERVATION_DEFERRALS)
     assert [(r[0], r[2]) for r in host.admission_requests[2:]] == [("drain", "7"), ("start", "8")]
+
+
+ATTEMPTS = [{"id": f"attempt-{n}"} for n in range(4)]
+
+
+@pytest.fixture
+def expired_window(cfg, monkeypatch):
+    """Dec 7: the laptop gains four claims after its drain; the window expires while /api/v1/swarm
+    answers 503, so cleanup cannot read the machine and the process exits leaving it draining."""
+    d, host = deployer(cfg)
+    host.receivers = {"n1": 0}
+    host.machines["operator"]["control"] = {"desired": "draining", "generation": "3"}  # unrelated operator drain
+    admission, swarm = host.admission, host.swarm
+    host.outage, host.outage_reads, host.window_before_outage = None, 0, None
+
+    def claim(verb, mid, generation, op):
+        admission(verb, mid, generation, op)
+        if verb == "drain" and mid == "laptop":
+            host.busy_until["laptop"] = 10 ** 6
+            host.machines["laptop"]["nodes"][0]["agents"] = [dict(a) for a in ATTEMPTS]
+
+    http_host = wd.Host(cfg)
+    http_host.sleep = host.sleep
+
+    def swarm_response(request, timeout):
+        assert request.full_url == cfg.origin + "/api/v1/swarm"
+        laptop = host.machines["laptop"]["control"]
+        if host.outage is None and host.now >= cfg.drain_timeout_secs and laptop["desired"] == "draining":
+            host.outage = True
+            host.window_before_outage = json.loads((cfg.state_dir / "state.json").read_text())["deployments"]["laptop"]["window"]
+        if host.outage:
+            host.outage_reads += 1
+            raise wd.urllib.error.HTTPError(request.full_url, 503, "unavailable", {},
+                                           io.BytesIO(b"temporarily unavailable"))
+        reply = swarm()
+        if host.now < host.busy_until.get("laptop", -1):
+            node = reply["machines"][0]["nodes"][0]
+            node["allocation"]["compute_claims"] = node["slots"]["occupied"] = len(ATTEMPTS)
+        return io.BytesIO(json.dumps({"data": {"machines": reply["machines"]},
+                                      "server_time": reply["server_time"]}).encode())
+
+    monkeypatch.setattr(wd.urllib.request, "urlopen", swarm_response)
+    host.admission, host.swarm = claim, http_host.swarm
+    with pytest.raises(wd.Failure, match="HTTP 503"):
+        d.apply()
+    assert host.machines["laptop"]["control"] == {"desired": "draining", "generation": "6"}
+    assert host.outage_reads == 9  # three each for idle polling, cleanup and the manifest check
+    state = d.load()
+    assert not state["failed"]  # an outage during cleanup is not a failed revision
+    window = state["deployments"]["laptop"]["window"]
+    assert window == {**host.window_before_outage, "history": window["history"], "reason": window["reason"]}
+    assert window["reason"] == "evidence_unavailable (/api/v1/swarm: HTTP 503 temporarily unavailable)"
+    drain = state["deployments"]["laptop"]["drain"][0]["operation_id"]
+    assert window["machine"] == "laptop" and window["status"] == "open" and window["generation"] == "6"
+    assert window["owner"] == {"controller": "ms1-worker-deploy", "revision": NEW, "drain_operation_id": drain}
+    assert window["deadline"] == host.wall() - host.now + cfg.drain_timeout_secs
+    return d, host
+
+
+def starts(host, mid="laptop"):
+    return [r for r in host.admission_requests if r[:2] == ("start", mid)]
+
+
+def test_window_expired_during_outage_is_released_once_after_restart(cfg, expired_window, monkeypatch):
+    d, host = expired_window
+    monkeypatch.setattr(wd, "Host", lambda config: host)
+    args = ["--config", str(cfg.state_dir.parent / "cfg.toml"), "apply"]
+    # Restart while the API is still down: the reason is recorded and nothing is sent.
+    assert wd.main(args) == 1
+    window = d.load()["deployments"]["laptop"]["window"]
+    assert window["status"] == "open" and window["reason"].startswith("evidence_unavailable")
+    assert not starts(host)
+    # The API recovers; the next supervised run lifts exactly the rollout's drain.
+    host.outage = False
+    assert wd.main(args) == wd.DEFERRED  # still four claims: no update
+    assert len(starts(host)) == 1 and starts(host)[0][2] == "6"
+    assert host.machines["laptop"]["control"] == {"desired": "running", "generation": "7"}
+    assert host.machines["laptop"]["nodes"][0]["agents"] == ATTEMPTS  # attempts keep their IDs
+    assert not any(c[:2] == ("update", "n1") for c in host.calls)
+    assert host.machines["operator"]["control"] == {"desired": "draining", "generation": "3"}
+    rollout = d.load()["deployments"]["laptop"]
+    window = rollout["window"]
+    assert rollout["status"] == "completed" and window["status"] == "released" and window["reason"] is None
+    assert [h["result"] for h in window["history"]] == ["open", "kept", "kept", "released"]
+    assert window["released"]["control"] == {"desired": "running", "generation": "7"}
+    observed = window["released"]["capacity"]["n1"]
+    assert observed["health"] == "online" and observed["occupied"] == observed["allocation"]["compute_claims"] == 4
+    assert observed["agents"] == [a["id"] for a in ATTEMPTS]
+    # Duplicate reconciliation never sends a second start.
+    for _ in range(2):
+        with pytest.raises(wd.Deferred, match="deferred: laptop"):
+            wd.Deployer(cfg, host).apply()
+        wd.Deployer(cfg, host).reconcile()
+    assert len(starts(host)) == 1
+
+
+@pytest.mark.parametrize("desired", ["running", "draining"])
+def test_window_with_newer_operator_generation_is_not_released(cfg, expired_window, desired):
+    d, host = expired_window
+    host.outage = False
+    host.machines["laptop"]["control"] = {"desired": desired, "generation": "7"}  # operator acted at 10:46
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):
+        wd.Deployer(cfg, host).apply()
+    wd.Deployer(cfg, host).reconcile()
+    assert not starts(host)
+    assert host.machines["laptop"]["control"] == {"desired": desired, "generation": "7"}
+    assert host.machines["laptop"]["nodes"][0]["agents"] == ATTEMPTS
+    rollout = d.load()["deployments"]["laptop"]
+    assert rollout["status"] == rollout["window"]["status"] == "superseded"
+    assert rollout["window"]["reason"].startswith(
+        f"operator_generation_changed (window drained at generation 6; now {desired} at generation 7)")
+
+
+def test_operator_action_between_read_and_start_supersedes_window(cfg, expired_window):
+    d, host = expired_window
+    host.outage = False
+
+    def newer_operator_drain(verb, mid, generation, op):
+        assert (verb, mid, generation) == ("start", "laptop", "6")
+        host.admission_requests.append((verb, mid, generation, op))
+        host.machines[mid]["control"] = {"desired": "draining", "generation": "7"}
+        host.operations[op] = {"status": "rejected", "error": {"code": "conflict"}}
+
+    host.admission = newer_operator_drain
+    wd.Deployer(cfg, host).reconcile()
+    wd.Deployer(cfg, host).reconcile()
+    rollout = d.load()["deployments"]["laptop"]
+    assert rollout["window"]["status"] == "superseded"
+    assert rollout["window"]["reason"].startswith("operator_generation_changed")
+    assert len(starts(host)) == 1 and ("start", "laptop") not in host.calls
+    assert host.machines["laptop"]["control"] == {"desired": "draining", "generation": "7"}
+
+
+def test_window_with_missing_drain_receipt_stays_drained(cfg, expired_window):
+    d, host = expired_window
+    host.outage = False
+    state = d.load()
+    del state["deployments"]["laptop"]["drain"][-1]["receipt"]
+    d.save(state)
+    with pytest.raises(wd.Deferred, match="admission_ownership_unknown"):
+        wd.Deployer(cfg, host).apply()
+    assert not starts(host)
+    assert d.load()["deployments"]["laptop"]["window"]["status"] == "open"
+
+
+def test_expired_confirmed_window_recovers_before_image_resolution(cfg):
+    d, host = deployer(cfg)
+    idle = d.idle
+
+    def interrupt_after_confirmation(mid, control=None):
+        if control is not None:
+            raise SystemExit(1)
+        return idle(mid)
+
+    d.idle = interrupt_after_confirmation
+    with pytest.raises(SystemExit):
+        d.apply()
+    rollout = d.load()["deployments"]["laptop"]
+    assert rollout["window"]["status"] == "open" and "phase" not in rollout
+    wd.Deployer(cfg, host).reconcile()
+    assert not starts(host)
+    host.now += cfg.drain_timeout_secs
+    registry_unavailable(host)
+    with pytest.raises(wd.Deferred, match="registry resolution failed"):
+        wd.Deployer(cfg, host).apply()
+    assert len(starts(host)) == 1
+    assert d.load()["deployments"]["laptop"]["window"]["status"] == "released"
+
+
+def test_window_under_deployer_hold_is_kept_until_release(cfg):
+    d, host = deployer(cfg)
+    host.receivers = {"n1": 0}
+    host.broken.update({NEW_INSTALLER, OLD_INSTALLER})
+    with pytest.raises(wd.Failure, match="left drained"):
+        d.apply()
+    host.now += cfg.drain_timeout_secs + 1
+    with pytest.raises(wd.Deferred, match="laptop: deployer_hold"):
+        wd.Deployer(cfg, host).apply()
+    with pytest.raises(wd.Deferred, match="deployer_hold"):
+        wd.Deployer(cfg, host).reconcile()
+    assert not starts(host)
+    assert host.machines["laptop"]["control"] == {"desired": "draining", "generation": "6"}
+    d.release("laptop")
+    wd.Deployer(cfg, host).apply()  # the revision stays failed; only the window is closed
+    assert len(starts(host)) == 1
+    assert host.machines["laptop"]["control"] == {"desired": "running", "generation": "7"}
+    assert d.load()["deployments"]["laptop"]["window"]["status"] == "released"
+
+
+def test_lost_start_reply_during_reconciliation_is_inspected_not_repeated(cfg, expired_window, monkeypatch):
+    d, host = expired_window
+    host.outage = False
+    admission, operation = host.admission, host.operation
+    lost = []
+
+    def lost_reply(verb, mid, generation, op):
+        admission(verb, mid, generation, op)
+        if verb == "start":
+            lost.append(op)
+            raise wd.Failure("operation_unconfirmed")
+
+    host.admission = lost_reply
+    host.operation = lambda op: {"status": "pending"} if op in lost else operation(op)
+    monkeypatch.setattr(wd, "Host", lambda config: host)
+    config = ["--config", str(cfg.state_dir.parent / "cfg.toml")]
+    assert wd.main([*config, "reconcile"]) == wd.DEFERRED
+    assert d.load()["deployments"]["laptop"]["window"]["reason"].startswith("admission_pending")
+    host.operation = operation
+    assert wd.main([*config, "reconcile"]) == 0
+    assert wd.main([*config, "reconcile"]) == 0
+    assert len(starts(host)) == 1 and starts(host)[0][3] == lost[0]
+    assert d.load()["deployments"]["laptop"]["window"]["status"] == "released"
+
+
+def test_window_saved_before_an_unconfirmed_drain_is_recovered(cfg):
+    """The process exits between the drain request and its receipt; claims arrive meanwhile."""
+    d, host = deployer(cfg)
+    host.receivers = {"n1": 0}
+    admission, operation = host.admission, host.operation
+    unconfirmed = []
+
+    def lost_drain(verb, mid, generation, op):
+        admission(verb, mid, generation, op)
+        if verb == "drain":
+            unconfirmed.append(op)
+            host.busy_until["laptop"] = 10 ** 6
+            host.machines["laptop"]["nodes"][0]["agents"] = [dict(a) for a in ATTEMPTS]
+            raise wd.Failure("operation_unconfirmed")
+
+    host.admission = lost_drain
+    host.operation = lambda op: {"status": "pending"} if op in unconfirmed else operation(op)
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):
+        d.apply()
+    window = d.load()["deployments"]["laptop"]["window"]
+    assert window["status"] == "requested" and window["generation"] == "6"
+    host.now += cfg.drain_timeout_secs
+    with pytest.raises(wd.Deferred, match="drain_unconfirmed"):
+        wd.Deployer(cfg, host).reconcile()
+    host.operation = operation
+    with pytest.raises(wd.Deferred, match="deferred: laptop"):
+        wd.Deployer(cfg, host).apply()
+    assert len([r for r in host.admission_requests if r[:2] == ("drain", "laptop")]) == 1
+    assert len(starts(host)) == 1
+    assert host.machines["laptop"]["control"] == {"desired": "running", "generation": "7"}
+    assert host.machines["laptop"]["nodes"][0]["agents"] == ATTEMPTS
+    window = d.load()["deployments"]["laptop"]["window"]
+    assert window["status"] == "released" and window["owner"]["drain_operation_id"] == unconfirmed[0]
