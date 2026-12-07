@@ -1,6 +1,8 @@
 # AQ sandbox artifacts (linux/amd64)
 
-`aq-sandbox-os` contains Debian bookworm, Git 2.56.0, tmux, bubblewrap,
+`aq-sandbox-os` contains Debian bookworm, Git 2.56.0, tmux 3.4 (built from the
+pinned upstream source with the committed VS16 padding patch, at
+`/usr/local/bin/tmux`), bubblewrap,
 CA certificates and separate `runner` (10001) and `agent` (10002) users.
 It starts as root; B6b owns the runner's privilege transitions. A dated,
 signature-verified Debian snapshot fixes the OS dependency inputs. Scheduled
@@ -43,9 +45,18 @@ with `cargo build --locked`.
 ## Prepare and build
 
 Use Python 3.11+ (`hashlib.file_digest` and `tomllib`), Git and
-Docker BuildKit. Supply a directory containing the following eight public files:
+Docker BuildKit. Supply a directory containing the following nine public files:
 
 - `git.tar.xz`: the upstream Git archive at its pinned URL.
+- `tmux.tar.gz`: the upstream tmux 3.4 release archive at its pinned URL (the same
+  archive and SHA-256 as the native runtime's `tmux-3.4.tar.gz`). The OS build applies
+  [`packaging/tmux/tmux-3.4-vs16-padding.patch`](../tmux/tmux-3.4-vs16-padding.patch),
+  which the generator reads from the selected revision and checks against
+  `patches` in pins.json. It is not read from the inputs directory. The patch gives
+  hand-started (supervisor) panes the same VS16 width model as agent panes
+  ([docs/operations/terminal-stream.md](../../docs/operations/terminal-stream.md#emoji-with-vs16-ufe0f)).
+  libevent is linked statically, and the build refuses any `tmux -V` other than
+  `tmux 3.4`.
 - `aq-git`: the published aq-git linux-x86_64 binary at its pinned URL.
 - `aqv2`: the static (musl) v2 CLI from aq-server at the pinned
   `source_revision`. aq-server publishes no release asset for it yet, so build
@@ -74,7 +85,7 @@ Docker BuildKit. Supply a directory containing the following eight public files:
   `bundle_sha256` and `gemini --version` against the pinned version.
 - `node.tar.xz`: the official Node archive at its pinned URL.
 
-Only those eight names are read from the public inputs directory. Use no
+Only those nine names are read from the public inputs directory. Use no
 credentials, login homes or private build configuration. Example:
 
 ```sh
