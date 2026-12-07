@@ -787,7 +787,10 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
         )
     };
     match hold_code(why) {
-        "sandbox_absent" => command("the retained checkout's commit", ""),
+        "sandbox_absent" => format!(
+            "{} Add `--terminal-retention --detach` to keep the stopped generation in custody and return the slot to polling after confirmation.",
+            command("the retained checkout's commit", "")
+        ),
         "credential_in_workspace" | "copy_back_refused" => command(
             "the attempt's original input checkpoint",
             " --original-checkpoint",
