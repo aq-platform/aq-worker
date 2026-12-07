@@ -25,7 +25,9 @@ permissions:
 
 concurrency:
   group: worker-image-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Finish the running release and keep the newest pending revision. Each
+  # completed build publishes its immutable digest before checking the main tag.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/aq-platform/aq-worker
