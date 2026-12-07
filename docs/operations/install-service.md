@@ -291,6 +291,24 @@ holds with missing or mismatching evidence and send the scoped JSON to the AQ
 owner. Retry `current_state_unavailable` or `slot_state_changed` between
 background recovery checks.
 
+The hosted receiver can collect the same evidence over its authenticated
+`POST /v1/worker/diagnostics` poll. Version 2 retains the empty poll body and
+advertises `X-AQ-Receiver-Version: 2` and
+`X-AQ-Receiver-Features: held_slot_diagnosis_v1`. The server can deliver a
+`held_slot_diagnosis_v1` job to an enrolled node that advertises the feature.
+The job supplies `operation_id`, `node_id`, the historical attempt's `boot_id`,
+one runtime `slot`, `expected_attempt_id` and `expected_generation`. The
+receiver selects the profile and local node number from its installation.
+
+The acknowledgement uses the existing `operation_id` and `report` envelope.
+The report has phase `held_slot_diagnosis` and a `details.status` of
+`observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,
+`unavailable`, `unsupported` or `invalid_scope`. `ok` is true for
+`observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
+when the journal identity matches. An unavailable journal can carry a gap
+when the hold marker names the requested attempt. Repeating a pending
+operation with the same scope returns its saved report.
+
 Before native recovery, verify the physical stop, retained checkout or sandbox
 custody, and server disposition for that exact generation. Preserve the source,
 journal, result and grant records. Confirm recovery using a later Started
