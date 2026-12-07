@@ -128,9 +128,11 @@ impl DiagnoseHold {
         })?;
         let root = current.join("journal");
         let journal = Journal::inspect(&root, self.node_id, limits);
-        if check_state_root(&current, &held).is_err()
-            || !matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes)
-        {
+        let unchanged = check_state_root(&current, &held).is_ok()
+            && matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes);
+        // A concurrent fork can retain this file description after the inspection returns.
+        fs2::FileExt::unlock(&held).map_err(|_| "current_state_unavailable")?;
+        if !unchanged {
             return Err("slot_state_changed");
         }
         let journal = journal.map_err(|e| journal_gap(&root, &e))?;
