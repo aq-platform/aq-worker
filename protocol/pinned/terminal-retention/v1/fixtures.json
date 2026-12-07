@@ -1,0 +1,249 @@
+{
+  "confirmed": {
+    "outcome": "confirmed",
+    "receipt": {
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "disposition": "terminal_retention_confirmed",
+      "grant_id": "00000000-0000-4000-8000-000000000014",
+      "node_id": "00000000-0000-4000-8000-000000000005",
+      "operation_id": "00000000-0000-4000-8000-000000000031",
+      "owner": {
+        "guardian_id": "00000000-0000-4000-8000-000000000012",
+        "launch_id": "00000000-0000-4000-8000-000000000013",
+        "reservation_id": "00000000-0000-4000-8000-000000000011"
+      },
+      "recorded_at_ms": 1796544000000,
+      "request_digest": "eb5b677d31c8e6c7d348892b4ae58c406be53d45837312cacdb02c27fbf3c751",
+      "retention": {
+        "digest": "ee2b4a113c4fdc8fbc9de9ed3c37fd825905c394762146f9f949d8a7aa9dfc9f",
+        "id": "aq.source-export/00000000-0000-4000-8000-000000000021",
+        "version": "1"
+      },
+      "retention_identity": {
+        "artifact_id": "00000000-0000-4000-8000-000000000021",
+        "checkpoint": "5c36db931c8739f129ec7adccf91f558a68cd22d",
+        "kind": "source_export",
+        "manifest_digest": "3c0676567d7afd1e8d8e2d664c59db0c135d6127d75d47460caa3d78d6c06d16"
+      },
+      "schema_version": 1,
+      "stopped_receipt": {
+        "digest": "653b943e715634ac93baf868374816ffe71335285079907121c33087393dae1c",
+        "id": "aq.native-stopped/fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+        "version": "1"
+      },
+      "task_id": "00000000-0000-4000-8000-000000000002"
+    }
+  },
+  "operation_conflict": {
+    "outcome": "refused",
+    "refusal": {
+      "action": "retry with the original request bytes of the recorded operation",
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "code": "operation_conflict",
+      "operation_id": "00000000-0000-4000-8000-000000000031",
+      "schema_version": 1
+    }
+  },
+  "request": {
+    "binding": {
+      "assignment_generation": 1,
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "execution_spec_digest": "2216aaf5d51b083b3de578dce247ffd6e2ff962d402bd2ca071019d09c932c05",
+      "graph_access_profile_digest": "dda30c4c8d08587b8c44dd7abf339e79bec531f615ae02c4bb2ef7f9d467e2a6",
+      "launch_manifest_digest": "a0a26e1882d76ead6172a45916c1f7ea0cb5aa732d4fa37f1ec4c37d325f4d8d",
+      "offer_id": "00000000-0000-4000-8000-000000000003",
+      "schema_version": 1,
+      "session": {
+        "assignment_generation": 1,
+        "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+        "boot_id": "00000000-0000-4000-8000-000000000006",
+        "kind": "remote",
+        "node_id": "00000000-0000-4000-8000-000000000005",
+        "session_id": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    "grant_id": "00000000-0000-4000-8000-000000000014",
+    "operation_id": "00000000-0000-4000-8000-000000000031",
+    "owner": {
+      "guardian_id": "00000000-0000-4000-8000-000000000012",
+      "launch_id": "00000000-0000-4000-8000-000000000013",
+      "reservation_id": "00000000-0000-4000-8000-000000000011"
+    },
+    "retention": {
+      "artifact_id": "00000000-0000-4000-8000-000000000021",
+      "checkpoint": "5c36db931c8739f129ec7adccf91f558a68cd22d",
+      "kind": "source_export",
+      "manifest_digest": "3c0676567d7afd1e8d8e2d664c59db0c135d6127d75d47460caa3d78d6c06d16"
+    },
+    "schema_version": 1,
+    "stopped_receipt": {
+      "digest": "653b943e715634ac93baf868374816ffe71335285079907121c33087393dae1c",
+      "id": "aq.native-stopped/fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "version": "1"
+    }
+  },
+  "request_mismatch": {
+    "binding": {
+      "assignment_generation": 1,
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "execution_spec_digest": "2216aaf5d51b083b3de578dce247ffd6e2ff962d402bd2ca071019d09c932c05",
+      "graph_access_profile_digest": "dda30c4c8d08587b8c44dd7abf339e79bec531f615ae02c4bb2ef7f9d467e2a6",
+      "launch_manifest_digest": "a0a26e1882d76ead6172a45916c1f7ea0cb5aa732d4fa37f1ec4c37d325f4d8d",
+      "offer_id": "00000000-0000-4000-8000-000000000003",
+      "schema_version": 1,
+      "session": {
+        "assignment_generation": 1,
+        "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+        "boot_id": "00000000-0000-4000-8000-000000000006",
+        "kind": "remote",
+        "node_id": "00000000-0000-4000-8000-000000000005",
+        "session_id": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    "grant_id": "00000000-0000-4000-8000-000000000014",
+    "operation_id": "00000000-0000-4000-8000-000000000033",
+    "owner": {
+      "guardian_id": "00000000-0000-4000-8000-000000000012",
+      "launch_id": "00000000-0000-4000-8000-000000000013",
+      "reservation_id": "00000000-0000-4000-8000-000000000011"
+    },
+    "retention": {
+      "artifact_id": "00000000-0000-4000-8000-000000000021",
+      "checkpoint": "0123456789abcdef0123456789abcdef01234567",
+      "kind": "source_export",
+      "manifest_digest": "3c0676567d7afd1e8d8e2d664c59db0c135d6127d75d47460caa3d78d6c06d16"
+    },
+    "schema_version": 1,
+    "stopped_receipt": {
+      "digest": "653b943e715634ac93baf868374816ffe71335285079907121c33087393dae1c",
+      "id": "aq.native-stopped/fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "version": "1"
+    }
+  },
+  "request_quarantined": {
+    "binding": {
+      "assignment_generation": 1,
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "execution_spec_digest": "2216aaf5d51b083b3de578dce247ffd6e2ff962d402bd2ca071019d09c932c05",
+      "graph_access_profile_digest": "dda30c4c8d08587b8c44dd7abf339e79bec531f615ae02c4bb2ef7f9d467e2a6",
+      "launch_manifest_digest": "a0a26e1882d76ead6172a45916c1f7ea0cb5aa732d4fa37f1ec4c37d325f4d8d",
+      "offer_id": "00000000-0000-4000-8000-000000000003",
+      "schema_version": 1,
+      "session": {
+        "assignment_generation": 1,
+        "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+        "boot_id": "00000000-0000-4000-8000-000000000006",
+        "kind": "remote",
+        "node_id": "00000000-0000-4000-8000-000000000005",
+        "session_id": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    "grant_id": "00000000-0000-4000-8000-000000000014",
+    "operation_id": "00000000-0000-4000-8000-000000000032",
+    "owner": {
+      "guardian_id": "00000000-0000-4000-8000-000000000012",
+      "launch_id": "00000000-0000-4000-8000-000000000013",
+      "reservation_id": "00000000-0000-4000-8000-000000000011"
+    },
+    "retention": {
+      "checkpoint": "0123456789abcdef0123456789abcdef01234567",
+      "kind": "quarantined_sandbox"
+    },
+    "schema_version": 1,
+    "stopped_receipt": {
+      "digest": "653b943e715634ac93baf868374816ffe71335285079907121c33087393dae1c",
+      "id": "aq.native-stopped/fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "version": "1"
+    }
+  },
+  "request_retained": {
+    "binding": {
+      "assignment_generation": 1,
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "execution_spec_digest": "2216aaf5d51b083b3de578dce247ffd6e2ff962d402bd2ca071019d09c932c05",
+      "graph_access_profile_digest": "dda30c4c8d08587b8c44dd7abf339e79bec531f615ae02c4bb2ef7f9d467e2a6",
+      "launch_manifest_digest": "a0a26e1882d76ead6172a45916c1f7ea0cb5aa732d4fa37f1ec4c37d325f4d8d",
+      "offer_id": "00000000-0000-4000-8000-000000000003",
+      "schema_version": 1,
+      "session": {
+        "assignment_generation": 1,
+        "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+        "boot_id": "00000000-0000-4000-8000-000000000006",
+        "kind": "remote",
+        "node_id": "00000000-0000-4000-8000-000000000005",
+        "session_id": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    "grant_id": "00000000-0000-4000-8000-000000000014",
+    "operation_id": "00000000-0000-4000-8000-000000000034",
+    "owner": {
+      "guardian_id": "00000000-0000-4000-8000-000000000012",
+      "launch_id": "00000000-0000-4000-8000-000000000013",
+      "reservation_id": "00000000-0000-4000-8000-000000000011"
+    },
+    "retention": {
+      "kind": "retained",
+      "receipt": {
+        "digest": "d0f92a9a72f199de588d5ba8705218603a2898536e408b037b1df2393a458936",
+        "id": "aq.source-retention/00000000-0000-4000-8000-000000000021",
+        "version": "1"
+      }
+    },
+    "schema_version": 1,
+    "stopped_receipt": {
+      "digest": "653b943e715634ac93baf868374816ffe71335285079907121c33087393dae1c",
+      "id": "aq.native-stopped/fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "version": "1"
+    }
+  },
+  "retention_identity_mismatch": {
+    "outcome": "refused",
+    "refusal": {
+      "action": "keep the local hold: the named retention differs from the server's; escalate to the owner",
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "code": "retention_identity_mismatch",
+      "operation_id": "00000000-0000-4000-8000-000000000033",
+      "schema_version": 1
+    }
+  },
+  "retention_quarantined": {
+    "outcome": "refused",
+    "refusal": {
+      "action": "keep the quarantined material: name the admitted source export or a retained receipt instead",
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "code": "retention_quarantined",
+      "operation_id": "00000000-0000-4000-8000-000000000032",
+      "schema_version": 1
+    }
+  },
+  "retention_unknown": {
+    "outcome": "refused",
+    "refusal": {
+      "action": "keep the local hold: the server has no such retention for this attempt; escalate to the owner",
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "code": "retention_unknown",
+      "operation_id": "00000000-0000-4000-8000-000000000034",
+      "schema_version": 1
+    }
+  },
+  "stop_not_recorded": {
+    "outcome": "refused",
+    "refusal": {
+      "action": "keep the local hold: report the guardian stop or reconcile, then retry",
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "code": "stop_not_recorded",
+      "operation_id": "00000000-0000-4000-8000-000000000031",
+      "schema_version": 1
+    }
+  },
+  "unknown_attempt": {
+    "outcome": "refused",
+    "refusal": {
+      "action": "keep the local hold: this node owns no such attempt; escalate to the owner",
+      "attempt_id": "fe520f9f-c3c4-5329-9c9e-72e35c528e02",
+      "code": "unknown_attempt",
+      "operation_id": "00000000-0000-4000-8000-000000000031",
+      "schema_version": 1
+    }
+  }
+}

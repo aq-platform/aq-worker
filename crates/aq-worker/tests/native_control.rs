@@ -1,4 +1,7 @@
 //! Actual loopback transport over published fixtures, not daemon authorization.
+#[path = "native_control/terminal_retention_contract.rs"]
+mod terminal_retention_contract;
+
 use aq_admission::{startup::NativeOffer, transport::*};
 use aq_worker::{
     config::WorkerConfig,
