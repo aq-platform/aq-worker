@@ -67,7 +67,7 @@ pub enum ServiceCmd {
         #[arg(long)]
         profile: String,
     },
-    /// Record a failed handoff from a retained checkout for an absent or quarantined sandbox.
+    /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
     /// Destroy the stopped sandbox an attempt of this slot preserved (its work was never
     /// copied back, so the service never destroys it). The reason is recorded as the destroy
@@ -775,7 +775,7 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
     let attempt = hold_attempt(why).map_or_else(|| "<attempt>".to_owned(), |a| a.to_string());
     let command = |source: &str, flag: &str| {
         format!(
-            "recovery: verify {source}, then run `aq-worker service recover-checkout --profile {profile} --node {node} --slot {slot} --attempt-id {attempt} --expected-head <commit>{flag}` to record one failed handoff; the stopped sandbox is kept for `service release-sandbox`"
+            "recovery: verify {source}, then run `aq-worker service recover-checkout --profile {profile} --node {node} --slot {slot} --attempt-id {attempt} --expected-head <commit>{flag}` to record one failed handoff. For an expired publication grant, add `--terminal-retention` to confirm the admitted export and keep the slot held."
         )
     };
     match hold_code(why) {
