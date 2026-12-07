@@ -308,7 +308,16 @@ class Host:
     def operation(self, operation):
         reply = json.loads(self.run([self.cfg.aq, "--local", "--origin", self.cfg.origin,
                                      "--json", "operations", "show", operation]))
-        return reply.get("data", reply)
+        envelope = reply.get("data", reply)
+        if envelope.get("api_version") != "dashboard-actions-1":
+            return envelope
+        receipt = envelope.get("data")
+        if not isinstance(receipt, dict) or receipt.get("operation_id") != operation:
+            raise Failure("operation journal returned a mismatched or missing receipt")
+        result = {**receipt, "status": receipt.get("disposition")}
+        if result["status"] == "rejected":
+            result["error"] = {"code": receipt.get("reason")}
+        return result
 
     def write_manifest(self, content):
         staged = self.cfg.manifest.with_name(self.cfg.manifest.name + ".next")
