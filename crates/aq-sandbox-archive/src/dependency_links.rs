@@ -23,13 +23,15 @@ use std::{
 };
 
 /// Install trees an ordinary package-manager layout puts at the checkout root.
-const INSTALL_TREES: [&str; 1] = ["node_modules"];
+const INSTALL_TREES: &[&str] = &["node_modules"];
+/// Stopped checkouts may also contain a disposable link to compiled output.
+const SALVAGE_TREES: &[&str] = &["node_modules", "dist"];
 /// The most of a `.gitignore` read from the source checkout.
 const IGNORE_FILE_BOUND: u64 = 1 << 20;
 
 /// The stopped tree without its disposable top-level install links, and the links it dropped.
 ///
-/// A top-level `node_modules` symlink is dropped when all of these hold:
+/// A top-level `node_modules` or `dist` symlink is dropped when all of these hold:
 /// - the source checkout (`checkout`, the node's clean checkout of the attempt's base, which
 ///   the sandbox never writes) has nothing at that path, or only the same link (its own
 ///   untracked copy, which the copy-back then removes, never following it), and neither its
@@ -47,7 +49,7 @@ fn omit_install_links(
     checkout: &Path,
     entries: Vec<TreeEntry>,
 ) -> Result<(Vec<TreeEntry>, Vec<String>)> {
-    let links: Vec<String> = escaping_install_links(&entries)
+    let links: Vec<String> = escaping_links(&entries, SALVAGE_TREES)
         .map(str::to_owned)
         .collect();
     for link in &links {
@@ -69,7 +71,7 @@ pub(crate) fn prove_install_links(
     entries: &[TreeEntry],
     omitted: &mut std::collections::BTreeSet<String>,
 ) {
-    for link in escaping_install_links(entries) {
+    for link in escaping_links(entries, INSTALL_TREES) {
         // An ordinary return keeps the checkout's own omitted paths, so it needs them absent.
         let git = Path::new("git");
         if !omitted.contains(link) && disposable(git, checkout, entries, link, Held::None).is_ok() {
@@ -78,11 +80,14 @@ pub(crate) fn prove_install_links(
     }
 }
 
-fn escaping_install_links(entries: &[TreeEntry]) -> impl Iterator<Item = &str> {
+fn escaping_links<'a>(
+    entries: &'a [TreeEntry],
+    names: &'a [&str],
+) -> impl Iterator<Item = &'a str> {
     entries
         .iter()
-        .filter(|entry| {
-            INSTALL_TREES.contains(&entry.path())
+        .filter(move |entry| {
+            names.contains(&entry.path())
                 && matches!(entry, TreeEntry::Symlink { .. })
                 && crate::workspace::checked_entry(entry).is_err()
         })
@@ -102,7 +107,7 @@ pub fn salvage_tree(
     if !omitted.is_empty() {
         tracing::warn!(
             ?omitted,
-            "salvage copy-back omits untracked, ignored dependency links (not followed)"
+            "salvage copy-back omits untracked, ignored dependency or build-output links (not followed)"
         );
     }
     Ok(entries)
@@ -428,6 +433,32 @@ mod tests {
         let e = salvage_tree(checkout, entries, None).unwrap_err();
         assert_eq!(refusal_code(&e), Some("copy_back_refused"), "{e:#}");
         refused_path(&e).unwrap().to_owned()
+    }
+
+    #[test]
+    fn stopped_dist_link_requires_matching_git_and_archive_evidence() {
+        let rules = b"dist/\n";
+        let dir = checkout(rules);
+        let external = tempfile::tempdir().unwrap();
+        let sentinel = external.path().join("untouched");
+        std::fs::write(&sentinel, b"outside").unwrap();
+        let target = external.path().to_str().unwrap();
+        let mut entries = stopped(rules);
+        *entries.last_mut().unwrap() = link("dist", target);
+        std::os::unix::fs::symlink(target, dir.path().join("dist")).unwrap();
+        let kept = salvage_tree(dir.path(), entries.clone(), None).unwrap();
+        assert_eq!(kept, entries[..3]);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
+
+        let mut changed_rules = entries.clone();
+        changed_rules[0] = file(".gitignore", b"!dist/\n");
+        assert_eq!(refused(dir.path(), changed_rules), "dist");
+        let mut with_child = entries.clone();
+        with_child.push(file("dist/source.js", b"source"));
+        assert_eq!(refused(dir.path(), with_child), "dist");
+        git(dir.path(), &["add", "--force", "--", "dist"]);
+        assert_eq!(refused(dir.path(), entries), "dist");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
     }
 
     #[test]
