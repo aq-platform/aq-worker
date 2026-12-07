@@ -16,6 +16,7 @@
 //! [`NodeGit`] blocks (it runs git); [`Node`] is its async face.
 pub mod client;
 pub mod managed;
+mod retention;
 pub mod seed;
 pub mod service;
 pub mod transport;
@@ -214,6 +215,21 @@ pub enum Pushed {
     Conflict,
 }
 
+/// A receive-pack request was explicitly denied by the HTTP endpoint.
+#[derive(Debug)]
+pub struct PublicationRefused {
+    pub attempt: Uuid,
+    pub target: String,
+}
+
+impl std::fmt::Display for PublicationRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "publication of {} refused (HTTP 403)", self.target)
+    }
+}
+
+impl std::error::Error for PublicationRefused {}
+
 struct Output {
     ok: bool,
     code: Option<i32>,
@@ -410,6 +426,8 @@ impl Node {
         &self,
         attempt: Uuid,
         path: PathBuf,
+        repository: Uuid,
+        task_ref: String,
         expected: String,
     ) -> Result<()> {
         let git = self.git.clone();
@@ -417,9 +435,12 @@ impl Node {
             let worktree = NodeGit::open(&path)?;
             ensure!(
                 worktree.attempt == attempt
-                    && worktree.repository == git.repository(worktree.grant.repository_id),
+                    && worktree.grant.repository_id == repository
+                    && worktree.grant.task_ref == task_ref
+                    && worktree.repository == git.repository(repository),
                 "checkout does not belong to this attempt and repository"
             );
+            git.verified_link(&worktree.repository, &path)?;
             ensure!(
                 git.ok(&path, &["rev-parse", "HEAD"], None)?.trim() == expected,
                 "retained checkout revision differs"
@@ -838,7 +859,15 @@ impl NodeGit {
         if !self.run(dir, &["diff", "--cached", "--quiet"], None)?.ok {
             self.ok_as(
                 dir,
-                &["commit", "--quiet", "--no-verify", "-m", message],
+                &[
+                    "-c",
+                    "core.fsync=all",
+                    "commit",
+                    "--quiet",
+                    "--no-verify",
+                    "-m",
+                    message,
+                ],
                 None,
                 author,
             )?;
@@ -859,7 +888,7 @@ impl NodeGit {
         let url = remote.url(&worktree.grant.endpoint);
         let refspec = format!("{commit}:{target}");
         let args = ["push", "--porcelain", "--no-verify", force, &url, &refspec];
-        let mut last = String::new();
+        let mut last = None;
         for n in 0..self.limits.push_attempts {
             if n > 0 {
                 std::thread::sleep(self.limits.retry_delay);
@@ -885,9 +914,24 @@ impl NodeGit {
                 Some(l) if l.starts_with('!') && l.contains("(stale info)") => {
                     return Ok(Pushed::Conflict);
                 }
-                _ => last = format!("{}{}", out.stdout, out.stderr),
+                _ => last = Some(out),
             }
         }
+        if last.as_ref().is_some_and(|out| {
+            !out.ok
+                && out.stderr.lines().any(|line| {
+                    (line.starts_with("fatal: unable to access '")
+                        && line.ends_with("': The requested URL returned error: 403"))
+                        || line.starts_with("error: RPC failed; HTTP 403 curl ")
+                })
+        }) {
+            return Err(PublicationRefused {
+                attempt: worktree.attempt,
+                target: target.to_owned(),
+            }
+            .into());
+        }
+        let last = last.map_or_else(String::new, |out| format!("{}{}", out.stdout, out.stderr));
         bail!(
             "push to {target} failed {} times: {}",
             self.limits.push_attempts,

@@ -74,13 +74,17 @@ pub fn serve(shared: Shared) -> String {
             .build()
             .unwrap();
         rt.block_on(async move {
-            let app = Router::new()
-                .route("/v1/worker/lifecycle/directives", get(directives))
-                .route("/v1/worker/lifecycle/packets", post(packets))
-                .with_state(shared);
+            let app = router(shared);
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             axum::serve(listener, app).await.unwrap();
         });
     });
     base
+}
+
+pub fn router(shared: Shared) -> Router {
+    Router::new()
+        .route("/v1/worker/lifecycle/directives", get(directives))
+        .route("/v1/worker/lifecycle/packets", post(packets))
+        .with_state(shared)
 }

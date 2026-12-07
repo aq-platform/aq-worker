@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::CStr,
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -79,11 +79,9 @@ fn member(root: &File, name: &CStr, create: bool, mode: u32) -> Result<File> {
             mode,
         )
     };
-    ensure!(
-        fd >= 0,
-        "result member open: {}",
-        std::io::Error::last_os_error()
-    );
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("open result member");
+    }
     let file = unsafe { File::from_raw_fd(fd) };
     let m = file.metadata()?;
     ensure!(
@@ -227,7 +225,7 @@ impl ChannelStorage {
     }
     pub fn read_submission(&self) -> Result<Option<Vec<u8>>> {
         self.verify()?;
-        super::read_submission_bytes(&self.submissions)
+        Ok(super::read_submission_bytes(&self.submissions)?)
     }
     pub fn write_ack(&self, ack: &wire::Acknowledgment) -> Result<()> {
         self.verify()?;
@@ -253,33 +251,99 @@ impl ChannelStorage {
         Ok(())
     }
 }
-/// Read the original outbox after stopped recovery has taken the state lock.
-pub fn retained_submission(
-    path: &Path,
-    pins: &StoragePins,
-    binding: &wire::Binding,
-) -> Result<Option<wire::Submission>> {
+#[derive(Debug)]
+pub enum RetainedSubmissionError {
+    WriterBusy,
+    Unavailable(io::Error),
+    CustodyChanged,
+    Invalid,
+}
+
+impl std::fmt::Display for RetainedSubmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WriterBusy => f.write_str("result outbox writer lock is busy"),
+            Self::Unavailable(error) => write!(f, "result outbox read unavailable: {error}"),
+            Self::CustodyChanged => f.write_str("result outbox custody could not be verified"),
+            Self::Invalid => f.write_str("result outbox submission is invalid"),
+        }
+    }
+}
+
+impl std::error::Error for RetainedSubmissionError {}
+
+fn custody_error(error: anyhow::Error) -> RetainedSubmissionError {
+    match error.downcast::<io::Error>() {
+        Ok(error)
+            if !matches!(
+                error.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+            ) =>
+        {
+            RetainedSubmissionError::Unavailable(error)
+        }
+        _ => RetainedSubmissionError::CustodyChanged,
+    }
+}
+
+fn retained_directories(path: &Path, pins: &StoragePins) -> Result<(File, File)> {
     let root = directory(path)?;
     let submissions = directory(&path.join(wire::SUBMISSIONS_DIRECTORY))?;
     ensure!(
         pin(&root)? == pins.root && pin(&submissions)? == pins.submissions,
         "retained result storage differs from the launch"
     );
-    let writer = member(&submissions, c"writer.lock", false, 0o600)?;
-    writer
-        .try_lock_exclusive()
-        .context("retained submission is still being written")?;
-    let bytes = super::read_submission_bytes(&submissions)?;
-    bytes
-        .map(|bytes| {
-            let s: wire::Submission = wire::decode(&bytes)?;
-            ensure!(
-                &s.binding == binding && wire::encode(&s)? == bytes,
-                "retained result submission differs from the launch"
-            );
-            Ok(s)
-        })
-        .transpose()
+    Ok((root, submissions))
+}
+
+/// Read the original outbox after stopped recovery has taken the state lock.
+pub fn retained_submission(
+    path: &Path,
+    pins: &StoragePins,
+    binding: &wire::Binding,
+) -> Result<Option<wire::Submission>, RetainedSubmissionError> {
+    use RetainedSubmissionError::{CustodyChanged, Invalid, Unavailable, WriterBusy};
+
+    let (root, submissions) = retained_directories(path, pins).map_err(custody_error)?;
+    let writer = member(&submissions, c"writer.lock", false, 0o600).map_err(custody_error)?;
+    match writer.try_lock_exclusive() {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(WriterBusy),
+        Err(error) => return Err(Unavailable(error)),
+    }
+    let result = (|| {
+        let submission = match super::read_submission_bytes(&submissions)? {
+            Some(bytes) => {
+                let submission: wire::Submission = wire::decode(&bytes).map_err(|_| Invalid)?;
+                if &submission.binding != binding {
+                    return Err(CustodyChanged);
+                }
+                if wire::encode(&submission).map_err(|_| Invalid)? != bytes {
+                    return Err(Invalid);
+                }
+                Some(submission)
+            }
+            None => {
+                // A missing submission with evidence of an acknowledgement is ambiguous.
+                for name in [c"ack.json", c"ack.pending"] {
+                    match member(&root, name, false, 0o400) {
+                        Err(error)
+                            if error
+                                .downcast_ref::<io::Error>()
+                                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+                        Err(error) => return Err(custody_error(error)),
+                        Ok(_) => return Err(CustodyChanged),
+                    }
+                }
+                None
+            }
+        };
+        retained_directories(path, pins).map_err(custody_error)?;
+        Ok(submission)
+    })();
+    // A concurrent fork can inherit this open file description before exec.
+    let unlocked = FileExt::unlock(&writer).map_err(Unavailable);
+    result.and_then(|submission| unlocked.map(|()| submission))
 }
 impl Drop for ChannelStorage {
     fn drop(&mut self) {

@@ -108,12 +108,23 @@ struct Shared {
     /// still the held version (bounded).
     stale: StaleSignal,
     not_after_ms: u64,
+    suspension: std::sync::OnceLock<Arc<dyn crate::SuspensionEndpoint>>,
+    exchanges: tokio::sync::RwLock<()>,
     #[cfg(feature = "environment-try")]
     checkpoint: RwLock<Option<(crate::Checkpoint, bool)>>,
     #[cfg(feature = "environment-try")]
     checkpointing: Arc<tokio::sync::Mutex<()>>,
 }
 impl Credentials for Shared {
+    fn suspension(&self) -> Option<crate::forward::Suspension<'_>> {
+        Some(crate::forward::Suspension {
+            endpoint: self.suspension.get()?.clone(),
+            exchanges: &self.exchanges,
+            closed: &self.closed,
+            #[cfg(feature = "environment-try")]
+            checkpointing: &self.checkpointing,
+        })
+    }
     fn take(&self) -> Option<Taken> {
         let credential = self.credential.read().ok()?;
         let bearer = Zeroizing::new(format!("Bearer {}", credential.token.as_str()));
@@ -372,6 +383,8 @@ impl AgentChannel {
             closed: watch::channel(false).0,
             stale: StaleSignal::default(),
             not_after_ms: config.not_after_ms,
+            suspension: Default::default(),
+            exchanges: Default::default(),
             #[cfg(feature = "environment-try")]
             checkpoint: RwLock::new(None),
             #[cfg(feature = "environment-try")]
@@ -415,6 +428,12 @@ impl AgentChannel {
     }
     pub fn is_closed(&self) -> bool {
         *self.shared.closed.borrow()
+    }
+    pub fn set_suspension(&self, endpoint: Arc<dyn crate::SuspensionEndpoint>) -> Result<()> {
+        self.shared
+            .suspension
+            .set(endpoint)
+            .map_err(|_| anyhow::anyhow!("suspension endpoint already installed"))
     }
     /// Resolves once the channel has closed for any reason.
     pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {

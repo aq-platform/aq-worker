@@ -573,7 +573,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
 
     # A pull that fails leaves the worker and its template as they were, and says why.
     report = helper.run_diagnostic(config, job)
-    assert report["ok"] and "was not pulled: manifest unknown" in report["details"]["worker"]["error"]
+    assert report["ok"] and "was not pulled: manifest unknown" in report["details"]["worker"]["error"], report
     assert (runtime / "aq-worker").read_text() == "old worker"
     assert "rust@sha256:" in native.read_text() and "rust-node" not in native.read_text()
     assert not any("restart" in c for c in commands)
@@ -586,6 +586,16 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     state = tmp_path / "state/agent-q/service/config"
     worktree = state / "slots/1/current/git/worktrees/attempt"
     worktree.mkdir(parents=True)
+    # A recovery fix must install without consuming stopped source custody.
+    custody = {
+        state / "slots/1/held": b"copy_back_refused\n",
+        state / "slots/1/current/journal.json": b'{"state":"stopped","retention":"pending"}\n',
+        worktree / "source.txt": b"retained agent edits\n",
+        state / "quarantine/attempt/source.txt": b"quarantined agent edits\n",
+    }
+    for path, content in custody.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
     for directory in (worktree, worktree.parent, worktree.parent.parent):
         directory.chmod(0o775)
     monkeypatch.setattr(helper, "__file__", str(target))
@@ -617,6 +627,9 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert pull < restart and reload < restart and commands[restart][-1] == "aq-node@config.service"
     assert json.loads((config / "hosted-install.json").read_text()) == {"origin": origin, "bundle_sha256": bundle_digest}
     assert (config / "slots/1/worker.toml").read_text() == f'server_url = "{origin}"\n', "the enrollment is kept"
+    assert worker["released_slots"] == []
+    assert all(path.read_bytes() == content for path, content in custody.items())
+    assert not (state / "slots/1/current/server-refused").exists()
     # An image already present is not pulled again.
     monkeypatch.setattr(helper, "__file__", str(target))
     commands.clear()

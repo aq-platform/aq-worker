@@ -13,7 +13,9 @@ on:
   pull_request:
     paths:
       - scripts/ms1-worker-deploy.py
+      - scripts/install-ms1-worker-deploy.sh
       - scripts/tests/test_ms1_worker_deploy.py
+      - packaging/service/tests/test_install.py
       - packaging/worker/Dockerfile
       - .github/workflows/worker-image.yml
   workflow_dispatch:
@@ -42,7 +44,7 @@ jobs:
       - name: Run the deploy script's tests
         run: |
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
-          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py
+          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py packaging/service/tests/test_install.py -k 'ms1 or receiver_update_applies'
 
   image:
     name: build and publish

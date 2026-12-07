@@ -23,16 +23,20 @@ use std::{
 };
 
 /// Install trees an ordinary package-manager layout puts at the checkout root.
-const INSTALL_TREES: [&str; 1] = ["node_modules"];
+const INSTALL_TREES: &[&str] = &["node_modules"];
+/// Stopped checkouts may also contain a disposable link to compiled output or a Playwright report.
+const SALVAGE_TREES: &[&str] = &["node_modules", "dist", "playwright-report"];
 /// The most of a `.gitignore` read from the source checkout.
 const IGNORE_FILE_BOUND: u64 = 1 << 20;
 
 /// The stopped tree without its disposable top-level install links, and the links it dropped.
 ///
-/// A top-level `node_modules` symlink is dropped when all of these hold:
+/// A top-level symlink in the applicable list is dropped when all of these hold:
 /// - the source checkout (`checkout`, the node's clean checkout of the attempt's base, which
-///   the sandbox never writes) has nothing at that path, and neither its Git HEAD nor its
-///   index tracks it or a descendant: dropping it neither deletes nor replaces a tracked path;
+///   the sandbox never writes) has nothing at that path, or only the same link (its own
+///   untracked copy, which the copy-back then removes, never following it), and neither its
+///   Git HEAD nor its index tracks it or a descendant: dropping it neither deletes nor
+///   replaces a tracked path;
 /// - nothing in the archive sits below it;
 /// - the root `.gitignore` in HEAD, the checkout and the returned tree ignore that name. A
 ///   directory-only rule (`node_modules/`) counts as the project's intent, although Git would
@@ -45,11 +49,11 @@ fn omit_install_links(
     checkout: &Path,
     entries: Vec<TreeEntry>,
 ) -> Result<(Vec<TreeEntry>, Vec<String>)> {
-    let links: Vec<String> = escaping_install_links(&entries)
+    let links: Vec<String> = escaping_links(&entries, SALVAGE_TREES)
         .map(str::to_owned)
         .collect();
     for link in &links {
-        disposable(git, checkout, &entries, link)
+        disposable(git, checkout, &entries, link, Held::SameLink)
             .with_context(|| RefusedPath::new(link))
             .context(CopyBackRefused)?;
     }
@@ -67,19 +71,23 @@ pub(crate) fn prove_install_links(
     entries: &[TreeEntry],
     omitted: &mut std::collections::BTreeSet<String>,
 ) {
-    for link in escaping_install_links(entries) {
-        if !omitted.contains(link) && disposable(Path::new("git"), checkout, entries, link).is_ok()
-        {
+    for link in escaping_links(entries, INSTALL_TREES) {
+        // An ordinary return keeps the checkout's own omitted paths, so it needs them absent.
+        let git = Path::new("git");
+        if !omitted.contains(link) && disposable(git, checkout, entries, link, Held::None).is_ok() {
             omitted.insert(link.to_owned());
         }
     }
 }
 
-fn escaping_install_links(entries: &[TreeEntry]) -> impl Iterator<Item = &str> {
+fn escaping_links<'a>(
+    entries: &'a [TreeEntry],
+    names: &'a [&str],
+) -> impl Iterator<Item = &'a str> {
     entries
         .iter()
-        .filter(|entry| {
-            INSTALL_TREES.contains(&entry.path())
+        .filter(move |entry| {
+            names.contains(&entry.path())
                 && matches!(entry, TreeEntry::Symlink { .. })
                 && crate::workspace::checked_entry(entry).is_err()
         })
@@ -99,19 +107,39 @@ pub fn salvage_tree(
     if !omitted.is_empty() {
         tracing::warn!(
             ?omitted,
-            "salvage copy-back omits untracked, ignored dependency links (not followed)"
+            "salvage copy-back omits untracked, ignored dependency or build-output links (not followed)"
         );
     }
     Ok(entries)
 }
 
-fn disposable(git: &Path, checkout: &Path, entries: &[TreeEntry], link: &str) -> Result<()> {
-    ensure!(
-        entries.iter().filter(|entry| entry.path() == link).count() == 1,
-        "conflicting entries for {link}"
-    );
+/// What the source checkout may already hold at a dropped install link's path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Nothing: an ordinary return leaves the checkout's own omitted paths as they are.
+    None,
+    /// The returned link itself (same target). A salvage drops the entry from the tree it
+    /// writes back, so the copy-back removes this untracked copy (a link is never followed)
+    /// and the result commit holds no link. Git evidence below still decides tracking.
+    SameLink,
+}
+
+fn disposable(
+    git: &Path,
+    checkout: &Path,
+    entries: &[TreeEntry],
+    link: &str,
+    held: Held,
+) -> Result<()> {
+    let mut named = entries.iter().filter(|entry| entry.path() == link);
+    let (Some(TreeEntry::Symlink { target, .. }), None) = (named.next(), named.next()) else {
+        bail!("conflicting entries for {link}");
+    };
+    let same_link =
+        || std::fs::read_link(checkout.join(link)).is_ok_and(|t| t == Path::new(target));
     match std::fs::symlink_metadata(checkout.join(link)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(m) if held == Held::SameLink && m.file_type().is_symlink() && same_link() => {}
         Ok(_) => bail!("the source checkout holds {link}: it may be tracked"),
         Err(e) => return Err(e).context("read the source checkout"),
     }
@@ -408,6 +436,38 @@ mod tests {
     }
 
     #[test]
+    fn stopped_output_links_require_matching_git_and_archive_evidence() {
+        for name in ["dist", "playwright-report"] {
+            assert_stopped_output_link_evidence(name);
+        }
+    }
+
+    fn assert_stopped_output_link_evidence(name: &str) {
+        let rules = format!("{name}/\n");
+        let dir = checkout(rules.as_bytes());
+        let external = tempfile::tempdir().unwrap();
+        let sentinel = external.path().join("untouched");
+        std::fs::write(&sentinel, b"outside").unwrap();
+        let target = external.path().to_str().unwrap();
+        let mut entries = stopped(rules.as_bytes());
+        *entries.last_mut().unwrap() = link(name, target);
+        std::os::unix::fs::symlink(target, dir.path().join(name)).unwrap();
+        let kept = salvage_tree(dir.path(), entries.clone(), None).unwrap();
+        assert_eq!(kept, entries[..3]);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
+
+        let mut changed_rules = entries.clone();
+        changed_rules[0] = file(".gitignore", format!("!{name}/\n").as_bytes());
+        assert_eq!(refused(dir.path(), changed_rules), name);
+        let mut with_child = entries.clone();
+        with_child.push(file(&format!("{name}/source.js"), b"source"));
+        assert_eq!(refused(dir.path(), with_child), name);
+        git(dir.path(), &["add", "--force", "--", name]);
+        assert_eq!(refused(dir.path(), entries), name);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
+    }
+
+    #[test]
     fn ordinary_return_checks_the_directory_only_rule_before_copying_source() {
         let rules = b"node_modules/\n";
         let dir = checkout(rules);
@@ -536,6 +596,50 @@ mod tests {
             assert_eq!(refused(dir.path(), stopped(ignore)), "node_modules");
             assert_eq!(std::fs::symlink_metadata(&path).unwrap().is_file(), tracked);
         }
+    }
+
+    /// AQ a3e62332: the node checkout already holds the same untracked `node_modules` link
+    /// the stopped tree returns. Git (HEAD, index) proves it untracked, so a salvage drops the
+    /// link and its copy-back removes the checkout's copy (never following it). A different
+    /// link, a tracked one, or an ordinary return (which keeps the checkout's own omitted
+    /// paths, and would commit them) is still refused before any write.
+    #[test]
+    fn a_salvage_replaces_the_checkouts_own_untracked_install_link() {
+        let rules = b"node_modules/\n";
+        let dir = checkout(rules);
+        let held = dir.path().join("node_modules");
+        std::os::unix::fs::symlink(TARGET, &held).unwrap();
+        let kept = salvage_tree(dir.path(), stopped(rules), None).unwrap();
+        assert_eq!(kept, stopped(rules)[..3]);
+        let changed = sync_tree(dir.path(), &kept).unwrap();
+        assert_eq!(changed, ["node_modules", "src/app.js"]);
+        assert!(std::fs::symlink_metadata(&held).is_err());
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(status.stdout).unwrap(), " M src/app.js\n");
+
+        let dir = checkout(rules);
+        std::os::unix::fs::symlink("/elsewhere", dir.path().join("node_modules")).unwrap();
+        assert_eq!(refused(dir.path(), stopped(rules)), "node_modules");
+        let refused_return = sync_tree(dir.path(), &stopped(rules)).unwrap_err();
+        assert_eq!(refused_path(&refused_return), Some("node_modules"));
+
+        let dir = checkout(rules);
+        std::os::unix::fs::symlink(TARGET, dir.path().join("node_modules")).unwrap();
+        let ordinary = sync_tree(dir.path(), &stopped(rules)).unwrap_err();
+        assert_eq!(refused_path(&ordinary), Some("node_modules"));
+        test_git(dir.path(), &["add", "-f", "--", "node_modules"]);
+        assert_eq!(refused(dir.path(), stopped(rules)), "node_modules");
+        test_git(dir.path(), &["commit", "-q", "-m", "tracked link"]);
+        assert_eq!(refused(dir.path(), stopped(rules)), "node_modules");
+        assert_eq!(
+            std::fs::read(dir.path().join("src/app.js")).unwrap(),
+            b"base\n"
+        );
     }
 
     #[test]
