@@ -24,7 +24,7 @@ mod recovery;
 pub(crate) use recovery::StoppedArchive as TestStoppedArchive;
 pub use recovery::{
     ReconcileDisposition, SalvageDisposition, claimed_attempts, lock_recovery_scope,
-    reconcile_native, retained_attempts, salvage_interrupted,
+    reconcile_native, retained_attempts, salvage_interrupted, source_retention_unknown,
 };
 pub(super) mod publish_output;
 use super::{

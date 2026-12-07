@@ -114,6 +114,11 @@ fn managed_recording_survives_export_replay_and_publication() {
         checkpoint.workspace_generation,
         fixture.workspace.generation + 1
     );
+    fixture
+        .worker
+        .client
+        .verify_result_checkpoint(&fixture.binding, &checkpoint)
+        .unwrap();
     let green = checkpoint.source.clone();
     history.source.checkpoint = Some(checkpoint);
     freeze_operation(&mut history, "export", None, None).unwrap();
