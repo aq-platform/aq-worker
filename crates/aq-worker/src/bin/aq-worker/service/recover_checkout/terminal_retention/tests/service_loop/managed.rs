@@ -267,7 +267,9 @@ fn terminal_retention_managed_workspace_service_reuses_slot_after_ack_and_detach
             generation: 2,
         })),
     );
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let layout = Layout {
         node: Some(1),
         config_dir: dir.path().join("cfg"),
