@@ -74,8 +74,12 @@ pub(crate) fn prove_install_links(
     for link in escaping_links(entries, INSTALL_TREES) {
         // An ordinary return keeps the checkout's own omitted paths, so it needs them absent.
         let git = Path::new("git");
-        if !omitted.contains(link) && disposable(git, checkout, entries, link, Held::None).is_ok() {
+        // Git only sees the checkout. The returned tree must still agree that this
+        // root link is disposable, even when the generic ignore check accepted it.
+        if disposable(git, checkout, entries, link, Held::None).is_ok() {
             omitted.insert(link.to_owned());
+        } else {
+            omitted.remove(link);
         }
     }
 }
@@ -707,8 +711,14 @@ mod tests {
         let (kept, omitted) =
             omit_install_links(Path::new("git"), dir.path(), directory.clone()).unwrap();
         assert!(omitted.is_empty() && kept == directory);
+        // A nested install link this module keeps is left out by the generic checks: the
+        // checkout's directory-only rule ignores it (AQ 341735b1).
+        let nested = vec![link("web/node_modules", TARGET)];
+        assert_eq!(
+            salvage_tree(dir.path(), nested.clone(), None).unwrap(),
+            nested
+        );
         for (entries, path) in [
-            (vec![link("web/node_modules", TARGET)], "web/node_modules"),
             (vec![link("vendor", "/etc")], "vendor"),
             (vec![link("d", "sub"), file("d/x.txt", b"x")], "d/x.txt"),
             (vec![file("../escape.txt", b"x")], "../escape.txt"),

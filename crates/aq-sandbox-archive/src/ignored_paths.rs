@@ -9,6 +9,16 @@
 //! worktree's Git as evidence, read before any write: a tracked path (in the index or HEAD, or
 //! with a tracked path below it), a path the rules do not ignore, or Git that cannot answer
 //! keeps the refusal. A link is never followed.
+//!
+//! Directory-only rules (`node_modules/`): Git applies such a rule only to a path it sees as a
+//! directory, through the index or the worktree. An archived link at that name is not one, and
+//! the worktree usually has nothing there, so `git check-ignore node_modules` is silent (AQ
+//! 341735b1: a top-level `node_modules -> /…` link refused the whole copy-back). Policy: an
+//! untracked link the checks refuse is also left out when the last rule matching its path as
+//! a directory is a directory-only rule that ignores it. A link at such a name stands in for
+//! the install directory the rule names, and leaving it out writes nothing. A rule that only
+//! ignores the contents (`node_modules/*`), a negation, a tracked path or a worktree link on
+//! the way keep the refusal.
 use crate::{tar::TreeEntry, workspace};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -34,7 +44,7 @@ pub(crate) fn omissible(root: &Path, entries: &[TreeEntry]) -> BTreeSet<String> 
 
 /// Plain paths (not `.git`) the link checks refuse: a link leaving the workspace, or an entry
 /// below a path the archive makes a link. A malformed path is never a candidate.
-fn refused_links(entries: &[TreeEntry]) -> Vec<&str> {
+fn refused_links(entries: &[TreeEntry]) -> Vec<Candidate<'_>> {
     let links = workspace::archive_links(entries);
     (entries.iter())
         .filter(|e| {
@@ -43,11 +53,20 @@ fn refused_links(entries: &[TreeEntry]) -> Vec<&str> {
                 && !workspace::git_path(rel)
                 && (workspace::escaping_link(e) || workspace::below_link(rel, &links))
         })
-        .map(TreeEntry::path)
+        .map(|e| Candidate {
+            path: e.path(),
+            link: matches!(e, TreeEntry::Symlink { .. }),
+        })
         .collect()
 }
 
-fn ignored_untracked(root: &Path, candidates: &[&str]) -> Result<BTreeSet<String>> {
+/// A refused entry's path, and whether the archive makes it a link.
+struct Candidate<'a> {
+    path: &'a str,
+    link: bool,
+}
+
+fn ignored_untracked(root: &Path, candidates: &[Candidate<'_>]) -> Result<BTreeSet<String>> {
     // The worktree's own Git, not a repository above it.
     let git_dir = std::fs::symlink_metadata(root.join(".git")).context("worktree Git metadata")?;
     ensure!(
@@ -55,8 +74,8 @@ fn ignored_untracked(root: &Path, candidates: &[&str]) -> Result<BTreeSet<String
         "worktree Git metadata is not local"
     );
     let mut input = Vec::new();
-    for path in candidates {
-        input.extend_from_slice(path.as_bytes());
+    for candidate in candidates {
+        input.extend_from_slice(candidate.path.as_bytes());
         input.push(0);
     }
     // Without --no-index, a path the index tracks is never reported as ignored.
@@ -65,7 +84,11 @@ fn ignored_untracked(root: &Path, candidates: &[&str]) -> Result<BTreeSet<String
         matches!(ignored.status.code(), Some(0 | 1)),
         "git check-ignore failed"
     );
-    let ignored: BTreeSet<&[u8]> = paths(&ignored.stdout).collect();
+    let mut ignored: BTreeSet<Vec<u8>> = paths(&ignored.stdout).map(<[u8]>::to_vec).collect();
+    let unmatched_links = (candidates.iter())
+        .filter(|c| c.link && !ignored.contains(c.path.as_bytes()))
+        .map(|c| c.path);
+    ignored.extend(directory_ignored(root, unmatched_links));
     if ignored.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -81,9 +104,49 @@ fn ignored_untracked(root: &Path, candidates: &[&str]) -> Result<BTreeSet<String
     );
     let tracked: BTreeSet<&[u8]> = paths(&index.stdout).chain(paths(&head.stdout)).collect();
     Ok((candidates.iter())
+        .map(|candidate| candidate.path)
         .filter(|path| ignored.contains(path.as_bytes()) && !tracks(&tracked, path))
-        .map(|path| (*path).to_owned())
+        .map(str::to_owned)
         .collect())
+}
+
+/// The `links` a directory-only rule ignores as directories (see the module notes): Git asked
+/// about `<link>/`, accepting only a non-negated rule that ends in `/`. A link whose worktree
+/// path, or a parent of it, is a link is not asked (Git refuses a path beyond a link). Git
+/// that cannot answer adds nothing; the refusal stands.
+fn directory_ignored<'a>(root: &Path, links: impl Iterator<Item = &'a str>) -> Vec<Vec<u8>> {
+    let mut input = Vec::new();
+    for link in links.filter(|link| !through_worktree_link(root, link)) {
+        input.extend_from_slice(link.as_bytes());
+        input.extend_from_slice(b"/\0");
+    }
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let answer = match git(root, &["check-ignore", "-v", "-z", "--stdin"], input) {
+        Ok(answer) if matches!(answer.status.code(), Some(0 | 1)) => answer,
+        Ok(_) | Err(_) => {
+            tracing::warn!("copy-back cannot read directory-only ignore rules for its links");
+            return Vec::new();
+        }
+    };
+    // `-v -z` answers <source> NUL <line> NUL <pattern> NUL <path> NUL per matched path.
+    let fields: Vec<&[u8]> = answer.stdout.split(|b| *b == 0).collect();
+    (fields.chunks_exact(4))
+        .filter(|f| f[2].ends_with(b"/") && !f[2].starts_with(b"!"))
+        .filter_map(|f| f[3].strip_suffix(b"/"))
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Whether `rel` in the worktree `root`, or a parent of it, is a link (or cannot be read).
+fn through_worktree_link(root: &Path, rel: &str) -> bool {
+    (Path::new(rel).ancestors())
+        .take_while(|path| !path.as_os_str().is_empty())
+        .any(|path| match std::fs::symlink_metadata(root.join(path)) {
+            Ok(meta) => meta.file_type().is_symlink(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
 }
 
 fn paths(output: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -170,10 +233,14 @@ mod tests {
     }
     /// A committed checkout that ignores `node_modules`, with the archive's modes.
     fn checkout() -> tempfile::TempDir {
+        checkout_with(PLAIN_RULE)
+    }
+    /// A committed checkout whose `.gitignore` holds `rules`, with the archive's modes.
+    fn checkout_with(rules: &str) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
         git_ok(path, &["init", "--quiet"]);
-        std::fs::write(path.join(".gitignore"), b"node_modules\n").unwrap();
+        std::fs::write(path.join(".gitignore"), rules).unwrap();
         std::fs::create_dir(path.join("src")).unwrap();
         std::fs::write(path.join("src/app.js"), b"base\n").unwrap();
         for (rel, mode) in [(".gitignore", 0o644), ("src", 0o755), ("src/app.js", 0o644)] {
@@ -185,6 +252,9 @@ mod tests {
         root
     }
 
+    const PLAIN_RULE: &str = "node_modules\n";
+    /// The directory-only rule of the usual Node `.gitignore` (AQ 341735b1).
+    const DIRECTORY_RULE: &str = "node_modules/\n";
     const PNPM_LINK: &str =
         "node_modules/.pnpm/@asamuzakjp+css-color@7.1.9/node_modules/@csstools/css-calc";
     const PNPM_STORE: &str =
@@ -193,8 +263,11 @@ mod tests {
     /// The sandbox after an edit and a `pnpm install`: a real `node_modules` tree whose
     /// package links climb out of their directory (`..`), plus absolute links.
     fn pnpm_tree() -> Vec<TreeEntry> {
+        pnpm_tree_with(PLAIN_RULE)
+    }
+    fn pnpm_tree_with(rules: &str) -> Vec<TreeEntry> {
         let mut entries = vec![
-            file(".gitignore", b"node_modules\n"),
+            file(".gitignore", rules.as_bytes()),
             dir("src"),
             file("src/app.js", b"edited\n"),
         ];
@@ -240,17 +313,27 @@ mod tests {
     /// AQ 3b1b4e29: an untracked, ignored pnpm `node_modules` with escaping and absolute
     /// links no longer refuses the copy-back. The source edit is copied back; the refused
     /// links are left out (never followed); the worktree's own paths there stay as they were.
+    /// Also under the directory-only rule `node_modules/` (AQ 341735b1).
     #[test]
     fn a_pnpm_node_modules_tree_is_copied_back_without_its_escaping_links() {
-        let root = checkout();
+        for rules in [PLAIN_RULE, DIRECTORY_RULE] {
+            pnpm_tree_is_copied_back_without_its_escaping_links(rules);
+        }
+    }
+    fn pnpm_tree_is_copied_back_without_its_escaping_links(rules: &str) {
+        let root = checkout_with(rules);
         let path = root.path();
         std::fs::create_dir_all(path.join("node_modules/.bin")).unwrap();
         std::fs::write(path.join("node_modules/.bin/tsc"), b"node's own\n").unwrap();
-        assert!(check_tree_in(path, &pnpm_tree()).is_ok());
-        let entries = crate::dependency_links::salvage_tree(path, pnpm_tree(), None).unwrap();
+        assert!(
+            check_tree_in(path, &pnpm_tree_with(rules)).is_ok(),
+            "{rules}"
+        );
+        let entries =
+            crate::dependency_links::salvage_tree(path, pnpm_tree_with(rules), None).unwrap();
         assert_eq!(
             entries,
-            pnpm_tree(),
+            pnpm_tree_with(rules),
             "salvage keeps the tree; the copy-back omits"
         );
         let changed = sync_tree(path, &entries).unwrap();
@@ -275,6 +358,102 @@ mod tests {
         let kept = path.join("node_modules/css-calc/index.js");
         assert_eq!(std::fs::read(kept).unwrap(), b"module.exports = 1;\n");
         assert!(sync_tree(path, &entries).unwrap().is_empty(), "idempotent");
+    }
+
+    /// The sandbox after an edit and an install that links `node_modules` itself to a store
+    /// outside the workspace (absolute), and a nested package's `node_modules` that climbs out.
+    fn linked_install_tree(rules: &str, nested: bool) -> Vec<TreeEntry> {
+        let mut entries = vec![
+            file(".gitignore", rules.as_bytes()),
+            dir("src"),
+            file("src/app.js", b"edited\n"),
+            link("node_modules", "/opt/shared-store/node_modules"),
+        ];
+        if nested {
+            entries.extend([
+                dir("packages"),
+                dir("packages/web"),
+                link("packages/web/node_modules", "../../../store/web"),
+            ]);
+        }
+        entries
+    }
+
+    /// AQ 341735b1 (dashboard case 133950ee): a top-level `node_modules` that is an absolute
+    /// link, and a nested one that leaves the workspace, are left out (never followed, never
+    /// written) under the plain rule and under the directory-only rules Git would not apply to
+    /// a link. The source edit is copied back.
+    #[test]
+    fn a_top_level_node_modules_link_is_left_out_under_plain_and_directory_only_rules() {
+        let cases = [
+            (PLAIN_RULE, true),
+            (DIRECTORY_RULE, true),
+            ("**/node_modules/\n", true),
+            ("/node_modules/\n", false),
+        ];
+        for (rules, nested) in cases {
+            let root = checkout_with(rules);
+            let path = root.path();
+            let entries = linked_install_tree(rules, nested);
+            assert!(check_tree_in(path, &entries).is_ok(), "{rules}");
+            let changed = sync_tree(path, &entries).unwrap_or_else(|e| panic!("{rules}: {e:#}"));
+            assert!(changed.contains(&"src/app.js".to_owned()), "{changed:?}");
+            for omitted in ["node_modules", "packages/web/node_modules"] {
+                assert!(!changed.iter().any(|c| c == omitted), "{rules}: {omitted}");
+                assert!(
+                    std::fs::symlink_metadata(path.join(omitted)).is_err(),
+                    "{omitted}"
+                );
+            }
+            assert_eq!(std::fs::read(path.join("src/app.js")).unwrap(), b"edited\n");
+            assert!(sync_tree(path, &entries).unwrap().is_empty(), "idempotent");
+        }
+    }
+
+    /// The directory-only policy is narrow: a rule that ignores only the contents, a later
+    /// negation, a rule for another name, a tracked path below the link, or a worktree link
+    /// at that path (Git will not answer beyond it) keeps the refusal, before any write.
+    #[test]
+    fn a_directory_only_rule_does_not_leave_out_other_escaping_links() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("node_modules/*\n", &[]),
+            ("node_modules/\n!node_modules/\n", &[]),
+            ("build/\n", &[]),
+            (DIRECTORY_RULE, &["add", "--force", "node_modules/pinned"]),
+            (DIRECTORY_RULE, &["worktree link"]),
+        ];
+        for (rules, prepare) in cases {
+            let root = checkout_with(rules);
+            let path = root.path();
+            match prepare {
+                ["add", ..] => {
+                    std::fs::create_dir(path.join("node_modules")).unwrap();
+                    std::fs::write(path.join("node_modules/pinned"), b"x").unwrap();
+                    git_ok(path, prepare);
+                    std::fs::remove_dir_all(path.join("node_modules")).unwrap();
+                }
+                [_] => {
+                    std::os::unix::fs::symlink("/opt/elsewhere", path.join("node_modules")).unwrap()
+                }
+                _ => {}
+            }
+            let e = sync_tree(path, &linked_install_tree(rules, false)).unwrap_err();
+            assert_eq!(
+                refusal_code(&e),
+                Some("copy_back_refused"),
+                "{rules}: {e:#}"
+            );
+            assert_eq!(refused_path(&e), Some("node_modules"), "{rules}: {e:#}");
+            let shown = format!("{e:#}");
+            assert!(shown.contains("untracked, Git-ignored"), "{shown}");
+            assert_eq!(std::fs::read(path.join("src/app.js")).unwrap(), b"base\n");
+        }
+        // A link elsewhere under the directory-only rule is still refused.
+        let root = checkout_with(DIRECTORY_RULE);
+        let mut entries = linked_install_tree(DIRECTORY_RULE, false);
+        entries.push(link("src/out", "/etc"));
+        let e = sync_tree(root.path(), &entries).unwrap_err();
+        assert_eq!(refused_path(&e), Some("src/out"), "{e:#}");
     }
 
     /// Criterion 2: an escaping link at a path Git tracks (in the index, in HEAD, or with a
