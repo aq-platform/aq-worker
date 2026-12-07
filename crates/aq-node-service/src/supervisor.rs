@@ -205,6 +205,7 @@ pub struct Supervisor<B: SlotBackend, C: ControlSource> {
     control: Arc<C>,
     git: Arc<dyn GitFactory>,
     retiring: bool,
+    recovery_slots: Arc<Mutex<aq_machine_load::slot_availability::SlotHistory>>,
 }
 struct Shared<B: SlotBackend, C: ControlSource> {
     sup: Supervisor<B, C>,
@@ -230,7 +231,15 @@ impl<B: SlotBackend, C: ControlSource> Supervisor<B, C> {
             control,
             git,
             retiring: false,
+            recovery_slots: Default::default(),
         }
+    }
+    pub fn with_slot_history(
+        mut self,
+        history: Arc<Mutex<aq_machine_load::slot_availability::SlotHistory>>,
+    ) -> Self {
+        self.recovery_slots = history;
+        self
     }
     /// Retire an explicitly removed node: recover its own attempts and admit nothing new.
     pub fn retiring(mut self, retiring: bool) -> Self {
@@ -594,10 +603,19 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
     }
 
     fn mark_held(&self, slot: u32, why: &str) {
+        self.observe_slot(slot, Some(why));
         tracing::error!(slot, "slot held until the owner releases it: {why}");
         if let Err(e) = write_private(&self.sup.layout.slot_held(slot), why.as_bytes()) {
             tracing::warn!(slot, "holding reason not recorded: {e:#}");
         }
+    }
+
+    fn observe_slot(&self, slot: u32, reason: Option<&str>) {
+        self.sup
+            .recovery_slots
+            .lock()
+            .unwrap()
+            .observe(slot, reason, aq_machine_load::now_ms());
     }
 
     async fn recover(&self, ctx: &SlotContext) -> Result<RecoverOutcome> {

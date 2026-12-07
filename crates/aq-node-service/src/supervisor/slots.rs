@@ -103,7 +103,10 @@ impl SlotRun {
     ) -> SlotAction {
         let slot = self.slot;
         match shared.settle(slot, self.node_id).await {
-            Ok(true) => SlotAction::Attempt,
+            Ok(true) => {
+                shared.observe_slot(slot, None);
+                SlotAction::Attempt
+            }
             Ok(false) => {
                 // Recheck the journal after an operator records a handoff, when the sandbox
                 // runtime reconnects and on a timer. Recover still decides whether this slot can be archived and take new work.
@@ -123,6 +126,7 @@ impl SlotRun {
                 SlotAction::Retry
             }
             Err(e) => {
+                shared.observe_slot(slot, Some("recovery_retry"));
                 tracing::warn!(
                     slot,
                     "recovery failed, retrying in {}s: {e:#}",

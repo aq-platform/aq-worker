@@ -21,38 +21,71 @@ pub struct UnavailableSlot {
     pub since_ms: u64,
 }
 
-/// Keep first-observed times per node boot. Repeated recovery passes rewrite
-/// the on-disk marker even when the reason is unchanged.
+/// Observations belong to a single node session and start empty on every boot.
 #[derive(Default)]
-pub struct SlotHistory(BTreeMap<u32, UnavailableSlot>);
+pub struct SlotHistory {
+    observed: BTreeMap<u32, Option<UnavailableSlot>>,
+    last_report: Option<u64>,
+}
 
 impl SlotHistory {
-    pub fn snapshot(
-        &mut self,
-        node_id: Uuid,
-        boot_id: Uuid,
-        now: u64,
-        holds: BTreeMap<u32, &'static str>,
-    ) -> SlotAvailability {
-        self.0.retain(|slot, _| holds.contains_key(slot));
-        for (slot, code) in holds {
-            let entry = self.0.entry(slot).or_insert_with(|| UnavailableSlot {
+    pub fn observe(&mut self, slot: u32, reason: Option<&str>, now: u64) {
+        if !(1..=1024).contains(&slot) {
+            return;
+        }
+        let state = self.observed.entry(slot).or_default();
+        let code = reason.map(public_code);
+        if state.as_ref().map(|s| s.code.as_str()) != code {
+            *state = code.map(|code| UnavailableSlot {
                 slot,
                 code: code.into(),
                 since_ms: now,
             });
-            if entry.code != code {
-                entry.code = code.into();
-                entry.since_ms = now;
-            }
-            entry.since_ms = entry.since_ms.min(now);
         }
-        SlotAvailability {
+    }
+
+    pub fn snapshot(
+        &mut self,
+        node_id: Uuid,
+        boot_id: Uuid,
+        slots: u32,
+        now: u64,
+    ) -> Option<SlotAvailability> {
+        if !(1..=1024).contains(&slots)
+            || self.last_report.is_some_and(|last| now <= last)
+            || self.observed.range(..=slots).count() != slots as usize
+        {
+            return None;
+        }
+        let unavailable: Vec<_> = self
+            .observed
+            .range(..=slots)
+            .filter_map(|(_, state)| state.clone())
+            .collect();
+        if unavailable.iter().any(|s| s.since_ms > now) {
+            return None;
+        }
+        self.last_report = Some(now);
+        Some(SlotAvailability {
             node_id,
             boot_id,
             observed_at_ms: now,
-            unavailable: self.0.values().cloned().collect(),
-        }
+            unavailable,
+        })
+    }
+}
+
+// Journal messages may contain paths and operator details. Only named categories cross the wire.
+fn public_code(reason: &str) -> &'static str {
+    match reason.split(':').next() {
+        Some("sandbox_absent") => "sandbox_absent",
+        Some("copy_back_refused") => "copy_back_refused",
+        Some("credential_in_workspace") => "credential_in_workspace",
+        Some("journal_inconsistent") => "journal_inconsistent",
+        Some("journal_unreadable") => "journal_unreadable",
+        Some("prepare_disposition_unknown") => "prepare_disposition_unknown",
+        Some("recovery_retry") => "recovery_retry",
+        _ => "local_recovery",
     }
 }
 
@@ -61,23 +94,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_holds_keep_their_age_and_recovered_slots_clear() {
+    fn reports_complete_coverage_and_preserves_hold_onset() {
         let (node, boot) = (Uuid::new_v4(), Uuid::new_v4());
-        let mut history = SlotHistory::default();
-        history.snapshot(
-            node,
-            boot,
-            10,
-            [(2, "local_recovery"), (8, "recovery_retry")].into(),
+        let mut h = SlotHistory::default();
+        h.observe(2, Some("copy_back_refused: private details"), 5);
+        assert!(h.snapshot(node, boot, 2, 7).is_none());
+        h.observe(1, None, 8);
+        h.observe(2, Some("copy_back_refused: updated message"), 9);
+        let report = h.snapshot(node, boot, 2, 10).unwrap();
+        assert_eq!(
+            report.unavailable,
+            vec![UnavailableSlot {
+                slot: 2,
+                code: "copy_back_refused".into(),
+                since_ms: 5
+            }]
         );
-        let report = history.snapshot(node, boot, 20, [(2, "local_recovery")].into());
-        assert_eq!(report.unavailable.len(), 1);
-        assert_eq!(report.unavailable[0].since_ms, 10);
-        let changed = history.snapshot(node, boot, 30, [(2, "copy_back_refused")].into());
-        assert_eq!(changed.unavailable[0].since_ms, 30);
+        assert!(h.snapshot(node, boot, 2, 9).is_none());
+        h.observe(2, Some("private diagnostic"), 11);
+        assert_eq!(
+            h.snapshot(node, boot, 2, 12).unwrap().unavailable[0].code,
+            "local_recovery"
+        );
+        h.observe(2, None, 13);
         assert!(
-            history
-                .snapshot(node, boot, 40, BTreeMap::new())
+            h.snapshot(node, boot, 2, 14)
+                .unwrap()
                 .unavailable
                 .is_empty()
         );

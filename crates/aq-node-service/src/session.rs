@@ -72,6 +72,7 @@ impl InventoryState {
 pub struct NodeSession {
     pub boot_id: Uuid,
     pub registration_id: Uuid,
+    pub recovery_slots: Arc<Mutex<aq_machine_load::slot_availability::SlotHistory>>,
     pub inventory: Arc<InventoryState>,
     slots: AtomicU32,
     aware: AtomicBool,
@@ -108,6 +109,7 @@ impl Default for NodeSession {
         Self {
             boot_id: Uuid::new_v4(),
             registration_id: Uuid::new_v4(),
+            recovery_slots: Default::default(),
             inventory: Arc::default(),
             slots: AtomicU32::new(1),
             aware: AtomicBool::new(false),
@@ -165,6 +167,20 @@ impl NodeSession {
             0 => self.slots().max(1),
             n => n,
         }
+    }
+    pub fn slot_availability(
+        &self,
+        node_id: Uuid,
+        now: u64,
+    ) -> Option<aq_machine_load::slot_availability::SlotAvailability> {
+        let count = self.slots();
+        if self.retired() || self.advertised.load(Ordering::SeqCst) < count {
+            return None;
+        }
+        self.recovery_slots
+            .lock()
+            .unwrap()
+            .snapshot(node_id, self.boot_id, count, now)
     }
     /// Registers the boot, and registers it again (same boot, a fresh operation id) whenever
     /// the server's count has grown past the count it advertised: the server gives no offer
