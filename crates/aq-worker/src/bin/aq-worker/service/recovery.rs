@@ -40,15 +40,30 @@ impl NativeSlotBackend {
             link,
         };
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
-        let mut slot = SlotRecovery::default();
-        for attempt in attempts {
+        let recovery = &recovery;
+        recover_slot(attempts, |attempt| async move {
             recovery.notify(attempt).await;
-            // A failed recovery names its attempt: a bounded-out hold says which one.
-            let recovered = recovery.one(attempt).await;
-            slot.add(recovered.map_err(|e| e.context(aq_node_service::RecoveringAttempt(attempt))));
-        }
-        slot.finish()
+            recovery.one(attempt).await
+        })
+        .await
     }
+}
+
+pub(super) async fn recover_slot<F>(
+    attempts: Vec<Uuid>,
+    mut recover: impl FnMut(Uuid) -> F,
+) -> Result<RecoverOutcome>
+where
+    F: Future<Output = Result<RecoverOutcome>> + Send,
+{
+    let mut slot = SlotRecovery::default();
+    for attempt in attempts {
+        let recovered = recover(attempt).await;
+        slot.add(held_if_permanent(recovered.map_err(|e| {
+            e.context(aq_node_service::RecoveringAttempt(attempt))
+        })));
+    }
+    slot.finish()
 }
 
 /// The slot's recovery over all its attempts. A held or failed attempt does not stop the
@@ -95,46 +110,72 @@ pub(super) const SOURCE_RETRY_BOUND: u32 = aq_node_service::RECOVERY_RETRY_BOUND
 /// hold names the attempt, and its failed passes are counted in the slot's state (so across
 /// restarts too). An error is retried with the supervisor's back-off until the bound, after
 /// which the attempt is held as `result_source_retention_failed` instead of retried forever.
-pub(super) fn source_retries(
+pub(super) async fn source_retries(
     state: &Path,
     attempt: Uuid,
-    recovered: Result<RecoverOutcome>,
+    recover: impl Future<Output = Result<RecoverOutcome>> + Send,
 ) -> Result<RecoverOutcome> {
-    let e = match recovered {
+    let file = state.join(format!("result-source-{attempt}.failures"));
+    let saved = match std::fs::read_to_string(&file) {
+        Ok(saved) => saved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let (count, last) = saved.split_once('\n').unwrap_or((saved.as_str(), ""));
+    if let Some(why) = last.strip_prefix("held\n") {
+        return Ok(RecoverOutcome::Held(why.to_owned()));
+    }
+    let passes: u32 = if count.is_empty() {
+        0
+    } else {
+        count.trim().parse()?
+    };
+    let exhausted = |cause| {
+        let code = held_attempt("result_source_retention_failed", attempt);
+        RecoverOutcome::Held(format!(
+            "{code}: {SOURCE_RETRY_BOUND} recovery passes used: {cause}"
+        ))
+    };
+    if passes >= SOURCE_RETRY_BOUND {
+        let cause = if last.is_empty() {
+            "last pass interrupted"
+        } else {
+            last
+        };
+        return Ok(exhausted(cause));
+    }
+    // Count the pass before any effect, including a process cut during recovery.
+    let passes = passes + 1;
+    write_private(&file, passes.to_string().as_bytes())?;
+    std::fs::File::open(state)?.sync_all()?;
+    let e = match recover.await {
         Ok(outcome) => return Ok(outcome),
         Err(e) => e,
     };
-    let bounded = |e: &dyn std::fmt::Display| -> String {
+    let bounded = |e: &anyhow::Error| -> String {
         let cause = format!("{e:#}");
         let printable = cause.chars().map(|c| if c.is_control() { ' ' } else { c });
         printable.take(240).collect()
     };
     if let Some(RecoveryHold(code, cause)) = e.downcast_ref::<RecoveryHold>() {
-        if !code.starts_with("result_source_") {
-            return Err(e); // another permanent hold keeps its own reason (`held_if_permanent`)
-        }
-        let why = format!(
-            "{}: {}",
-            held_attempt(code, attempt),
-            bounded(&format!("{cause:#}"))
-        );
+        let reason = if code.starts_with("result_source_") {
+            held_attempt(code, attempt)
+        } else {
+            (*code).to_owned()
+        };
+        let why = format!("{reason}: {}", bounded(cause));
+        write_private(&file, format!("{passes}\nheld\n{why}").as_bytes())?;
+        std::fs::File::open(state)?.sync_all()?;
         tracing::error!(%attempt, "result source recovery held: {why}");
         return Ok(RecoverOutcome::Held(why));
     }
-    let file = state.join(format!("result-source-{attempt}.failures"));
-    let read = std::fs::read_to_string(&file).ok();
-    let failures = read.and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(0) + 1;
-    write_private(&file, failures.to_string().as_bytes())?;
-    if failures < SOURCE_RETRY_BOUND {
+    if passes < SOURCE_RETRY_BOUND {
         return Err(e);
     }
-    let code = held_attempt("result_source_retention_failed", attempt);
-    let why = format!(
-        "{code}: {failures} recoveries failed, the last: {}",
-        bounded(&e)
-    );
-    tracing::error!(%attempt, "result source recovery held: {why}");
-    Ok(RecoverOutcome::Held(why))
+    let cause = bounded(&e);
+    write_private(&file, format!("{passes}\n{cause}").as_bytes())?;
+    std::fs::File::open(state)?.sync_all()?;
+    Ok(exhausted(&cause))
 }
 
 pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> {
@@ -163,11 +204,7 @@ impl Recovery<'_> {
         }
     }
 
-    /// Registers the repository this attempt's recorded offer names with the slot's aq-git,
-    /// from the offer's own binding (the worker lists none). A binding that differs from the
-    /// one aq-git holds is refused. Returns whether a frozen upload needs recovery, and whether
-    /// the result's source failed live (it is re-run and reported, never detached).
-    async fn register_recorded_source(&self, attempt: Uuid) -> Result<(bool, bool)> {
+    async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
         let (binding, frozen_output, source_unknown) = {
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
@@ -186,24 +223,30 @@ impl Recovery<'_> {
                     .is_some_and(|h| h.report.is_none() && h.source.export.is_some());
             (binding, frozen_output, source_unknown)
         };
-        let Some(binding) = binding else {
-            return Ok((false, source_unknown));
+        let recover = async {
+            if !source_unknown && let Some(binding) = binding {
+                let git = self.cfg.git_client(&self.worker)?;
+                tokio::task::spawn_blocking(move || {
+                    git.registering(&binding, || git.validate_binding(&binding))
+                })
+                .await?
+                .with_context(|| format!("register the repository of attempt {attempt}"))?;
+            }
+            self.recover(attempt, frozen_output, source_unknown).await
         };
-        let git = self.cfg.git_client(&self.worker)?;
-        tokio::task::spawn_blocking(move || {
-            git.registering(&binding, || git.validate_binding(&binding))
-        })
-        .await??;
-        Ok((frozen_output, source_unknown))
+        if source_unknown {
+            source_retries(&self.cfg.state_dir, attempt, recover).await
+        } else {
+            recover.await
+        }
     }
 
-    async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
-        // The worker lists no repositories: the one this attempt's offer named is registered
-        // again from the offer, as it was when the attempt began.
-        let (frozen_output, source_unknown) = self
-            .register_recorded_source(attempt)
-            .await
-            .with_context(|| format!("register the repository of attempt {attempt}"))?;
+    async fn recover(
+        &self,
+        attempt: Uuid,
+        frozen_output: bool,
+        source_unknown: bool,
+    ) -> Result<RecoverOutcome> {
         if frozen_output {
             return Ok(Box::pin(detach::confirm(
                 &self.cfg,
@@ -215,10 +258,11 @@ impl Recovery<'_> {
         }
         // R4: boxed (as are the recovery futures inside): about 78 KiB inline.
         let salvaged = Box::pin(salvage_interrupted(&self.worker, &self.cfg, attempt)).await;
-        if let Some(refusal) = salvaged
-            .as_ref()
-            .err()
-            .and_then(|e| e.downcast_ref::<aq_node_git::PublicationRefused>())
+        if !source_unknown
+            && let Some(refusal) = salvaged
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<aq_node_git::PublicationRefused>())
         {
             ensure!(
                 refusal.attempt == attempt,
@@ -235,11 +279,7 @@ impl Recovery<'_> {
         if let Some((proof, why)) = unproven(&salvaged) {
             return self.unproven_attempt(attempt, proof, why).await;
         }
-        let recovered = disposition(attempt, salvaged);
-        if source_unknown {
-            return source_retries(&self.cfg.state_dir, attempt, recovered);
-        }
-        recovered
+        disposition(attempt, salvaged)
     }
     async fn unproven_attempt(
         &self,

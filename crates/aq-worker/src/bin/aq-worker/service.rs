@@ -801,7 +801,7 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
         "result_source_workspace_missing"
         | "result_source_workspace_changed"
         | "result_source_retention_failed" => format!(
-            "recovery: the stopped result of attempt {attempt} is not reported: its source was not retained when it stopped, and retaining it again from the stopped workspace failed as this reason says. No source is invented; the slot is rechecked and freed once recovery succeeds. Share this reason with the AQ owner"
+            "recovery: source retention is held for stopped attempt {attempt}. Share this reason with the AQ owner"
         ),
         aq_node_service::RECOVERY_EXHAUSTED => format!(
             "recovery: retries stopped after {} failures in a row; the attempt's sandbox and the slot's state are kept, and the slot is rechecked every minute and freed once recovery succeeds. Fix the cause in this reason, or escalate it with attempt {attempt} to the AQ owner",

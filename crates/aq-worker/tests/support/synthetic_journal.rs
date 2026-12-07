@@ -4,8 +4,18 @@ use super::*;
 use std::sync::Mutex;
 
 static SYNTHETIC: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
-pub(super) fn skips(state: &State) -> bool {
-    SYNTHETIC.lock().unwrap().contains(&state.identity.boot_id)
+pub(super) fn validate(state: &State) -> Option<Result<()>> {
+    SYNTHETIC
+        .lock()
+        .unwrap()
+        .contains(&state.identity.boot_id)
+        .then(|| {
+            state
+                .attempts
+                .values()
+                .filter_map(|attempt| attempt.result.as_ref())
+                .try_for_each(|history| history.validate())
+        })
 }
 impl Journal {
     /// Publishes `attempts` at `revision`; this journal's whole-state checks are skipped from now on.

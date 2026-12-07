@@ -369,8 +369,8 @@ impl State {
     fn validate(&self, limits: &Limits) -> Result<()> {
         limits.validate()?;
         #[cfg(test)]
-        if synthetic::skips(self) {
-            return Ok(());
+        if let Some(validated) = synthetic::validate(self) {
+            return validated;
         }
         self.identity.validate()?;
         self.validate_header()?;

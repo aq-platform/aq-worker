@@ -23,10 +23,10 @@ use aq_agent_client::completion::storage;
 use creation::{ChannelIntent, RecordedChannel};
 use history::*;
 pub use pins::ResultInstallationPins;
+pub(in crate::native) use report::send_report;
 use salvage::{Live, ResultJournal, StoppedOwner};
 pub use salvage::{SalvageRoots, finish_salvage, resume_frozen_output, salvage_roots};
 use source::snapshot;
-pub(crate) use source::transfer_bound;
 pub use stopped::{DurableStoppedResult, ResultStopCause, StoppedSubmissionPending};
 use storage::{ChannelStorage, RetainedSubmissionError};
 pub(in crate::native) fn retained_submission(

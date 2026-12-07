@@ -34,14 +34,19 @@ const ARTIFACT: u128 = 81;
 struct Git {
     requests: Arc<Mutex<Vec<Value>>>,
     head: Arc<Mutex<String>>,
+    checkpoint_applied: Arc<Mutex<Vec<Value>>>,
+    lose_checkpoint: Arc<Mutex<bool>>,
 }
 impl Git {
     fn serve(socket: &FsPath, root: PathBuf, allocation: Value) -> Self {
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         let requests = Arc::new(Mutex::new(vec![]));
-        let head = Arc::new(Mutex::new(FROZEN_HEAD.repeat(40)));
+        let head = Arc::new(Mutex::new(CHECKPOINT.repeat(40)));
+        let checkpoint_applied = Arc::new(Mutex::new(Vec::new()));
+        let lose_checkpoint = Arc::new(Mutex::new(false));
         let (recorded, current) = (requests.clone(), head.clone());
+        let (applied, lose) = (checkpoint_applied.clone(), lose_checkpoint.clone());
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let mut conn = conn.unwrap();
@@ -52,8 +57,25 @@ impl Git {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 recorded.lock().unwrap().push(req.clone());
                 let head = current.lock().unwrap().clone();
-                let result = git_reply(&req, &root, &allocation, &head);
-                let mut reply = serde_json::json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});
+                let mut reply = serde_json::json!({"protocol_version":1,"request_id":req["request_id"],"ok":true});
+                if req["operation"] == "workspace.checkpoint" {
+                    let mut applied = applied.lock().unwrap();
+                    if !applied.contains(&req["operation_id"]) {
+                        if req["params"]["expected_head"]["hex"] != head {
+                            reply["ok"] = false.into();
+                            reply["error"] = serde_json::json!({"code":"workspace_changed","message":"workspace generation or HEAD changed"});
+                        } else {
+                            applied.push(req["operation_id"].clone());
+                            *current.lock().unwrap() = CHECKPOINT.repeat(40);
+                            if std::mem::take(&mut *lose.lock().unwrap()) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if reply["ok"] == true {
+                    reply["result"] = git_reply(&req, &root, &allocation, &head);
+                }
                 if let Some(id) = req.get("operation_id") {
                     reply["operation_id"] = id.clone();
                 }
@@ -62,7 +84,12 @@ impl Git {
                 let _ = conn.write_all(&bytes);
             }
         });
-        Self { requests, head }
+        Self {
+            requests,
+            head,
+            checkpoint_applied,
+            lose_checkpoint,
+        }
     }
     /// The operation IDs of every `operation` request.
     fn operations(&self, operation: &str) -> Vec<Value> {
@@ -76,8 +103,15 @@ fn git_reply(req: &Value, root: &FsPath, allocation: &Value, head: &str) -> Valu
         "capabilities" => {
             serde_json::json!({"protocol_version":1,"artifact_format_version":1,"limits":{"artifact":{"max_expanded_bytes":536870912_u64,"max_bundle_bytes":67108864_u64}},"git":{"checkout_profile":"no_attributes_v1"},"operations":["repo.show","artifact.import","workspace.create","workspace.checkpoint","workspace.retire","artifact.export","retention.release","repo.cache-evict","workspace.inspect","retention.inspect"]})
         }
+        "repo.show" => {
+            serde_json::json!({"repository_id":Uuid::from_u128(20),"binding_generation":1,"identity":"fixture","mode":"worker"})
+        }
         "workspace.inspect" => {
-            serde_json::json!({"workspace":allocation,"head":{"algorithm":"sha1","hex":head},"clean":true,"status":""})
+            let mut workspace = allocation.clone();
+            if head == CHECKPOINT.repeat(40) {
+                workspace["generation"] = 2.into();
+            }
+            serde_json::json!({"workspace":workspace,"head":{"algorithm":"sha1","hex":head},"clean":true,"status":""})
         }
         "workspace.checkpoint" => serde_json::to_value(Checkpoint {
             workspace_id: Uuid::from_u128(31),
@@ -496,9 +530,17 @@ async fn interrupted_recovery_resumes_with_the_original_operations_and_report_by
     let id = Uuid::from_u128(0x5e2);
     slot.journal(vec![(
         id,
-        source_unknown(&slot.config.git_root, "one", true),
+        source_unknown(&slot.config.git_root, "one", false),
     )]);
+    *slot.git.head.lock().unwrap() = FROZEN_HEAD.repeat(40);
+    *slot.git.lose_checkpoint.lock().unwrap() = true;
     slot.central.lock().unwrap().lose = vec!["finalize", "report"];
+    assert!(
+        slot.reconcile(id).await.is_err(),
+        "checkpoint response lost"
+    );
+    assert!(slot.history(id).source.checkpoint.is_none());
+    assert_eq!(*slot.git.head.lock().unwrap(), CHECKPOINT.repeat(40));
     assert!(slot.reconcile(id).await.is_err(), "finalize response lost");
     let h = slot.history(id);
     assert!(h.source.receipt.is_none() && h.report.is_none());
@@ -507,13 +549,35 @@ async fn interrupted_recovery_resumes_with_the_original_operations_and_report_by
         .history(id)
         .report
         .expect("report intent before the report");
+    let mut journal = Journal::open(
+        &slot.config.state_dir.join("journal"),
+        slot.worker.node_id,
+        slot.config.capacity.clone(),
+    )
+    .unwrap();
+    let h = journal.state().result_history(id).unwrap();
+    std::fs::remove_dir_all(&h.scope.workspace.path).unwrap();
+    journal
+        .update_result(id, &h.digest().unwrap(), |h, _| {
+            h.failure = Some(local::RecoveryCode::ReportUnknown);
+            Ok(())
+        })
+        .unwrap();
+    drop(journal);
     let recorded = slot.reconcile(id).await.unwrap();
     assert_eq!(recorded, ReconcileDisposition::ResultRecorded);
 
     let h = slot.history(id);
     let ops = &h.scope.operations;
     assert_eq!(slot.git.operations("artifact.export"), [json(&ops.export)]);
-    assert!(slot.git.operations("workspace.checkpoint").is_empty());
+    assert_eq!(
+        slot.git.operations("workspace.checkpoint"),
+        vec![json(&ops.checkpoint); 2]
+    );
+    assert_eq!(
+        *slot.git.checkpoint_applied.lock().unwrap(),
+        [json(&ops.checkpoint)]
+    );
     let central = slot.central.lock().unwrap();
     let of = |route: &str| -> Vec<Uuid> {
         let calls = central.calls.iter().filter(|(r, _)| r == route);
@@ -568,10 +632,14 @@ async fn a_missing_or_moved_workspace_holds_its_attempt_and_the_slot_recovers_th
         slot.calls().is_empty(),
         "nothing reported for a held attempt"
     );
-    assert!(slot.git.operations("workspace.checkpoint").is_empty());
+    assert!(slot.git.checkpoint_applied.lock().unwrap().is_empty());
     assert_eq!(slot.history(missing).digest().unwrap(), before);
     assert!(slot.history(moved).report.is_none());
 
+    let e = slot.reconcile(healthy).await.unwrap_err();
+    assert_eq!(hold(e), Some("result_source_workspace_changed"));
+    assert!(slot.calls().is_empty());
+    *slot.git.head.lock().unwrap() = CHECKPOINT.repeat(40);
     let recorded = slot.reconcile(healthy).await.unwrap();
     assert_eq!(recorded, ReconcileDisposition::ResultRecorded);
     assert!(slot.history(healthy).receipt.is_some());
@@ -584,7 +652,7 @@ async fn a_missing_or_moved_workspace_holds_its_attempt_and_the_slot_recovers_th
     let checkpoint = slot.history(moved).scope.operations.checkpoint;
     assert_eq!(
         slot.git.operations("workspace.checkpoint"),
-        [json(&checkpoint)]
+        [json(&checkpoint), json(&checkpoint)]
     );
 }
 
