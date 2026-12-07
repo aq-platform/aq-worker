@@ -2,6 +2,7 @@
 //! the glue between `aq-node-service` and the native pipeline.
 mod enrollment;
 mod lost_attempt;
+mod machine_reporting;
 mod recover_checkout;
 mod recovery;
 mod release_sandbox;

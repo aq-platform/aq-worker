@@ -1,0 +1,127 @@
+//! Worker-machine/v1 journal coverage for one enrolled node and execution boot.
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotAvailability {
+    pub node_id: Uuid,
+    pub boot_id: Uuid,
+    pub observed_at_ms: u64,
+    pub unavailable: Vec<UnavailableSlot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnavailableSlot {
+    pub slot: u32,
+    pub code: String,
+    pub since_ms: u64,
+}
+
+/// Observations belong to a single node session and start empty on every boot.
+#[derive(Default)]
+pub struct SlotHistory {
+    observed: BTreeMap<u32, Option<UnavailableSlot>>,
+    last_report: Option<u64>,
+}
+
+impl SlotHistory {
+    pub fn observe(&mut self, slot: u32, reason: Option<&str>, now: u64) {
+        if !(1..=1024).contains(&slot) {
+            return;
+        }
+        let state = self.observed.entry(slot).or_default();
+        let code = reason.map(public_code);
+        if state.as_ref().map(|s| s.code.as_str()) != code {
+            *state = code.map(|code| UnavailableSlot {
+                slot,
+                code: code.into(),
+                since_ms: now,
+            });
+        }
+    }
+
+    pub fn snapshot(
+        &mut self,
+        node_id: Uuid,
+        boot_id: Uuid,
+        slots: u32,
+        now: u64,
+    ) -> Option<SlotAvailability> {
+        if !(1..=1024).contains(&slots)
+            || self.last_report.is_some_and(|last| now <= last)
+            || self.observed.range(..=slots).count() != slots as usize
+        {
+            return None;
+        }
+        let unavailable: Vec<_> = self
+            .observed
+            .range(..=slots)
+            .filter_map(|(_, state)| state.clone())
+            .collect();
+        if unavailable.iter().any(|s| s.since_ms > now) {
+            return None;
+        }
+        self.last_report = Some(now);
+        Some(SlotAvailability {
+            node_id,
+            boot_id,
+            observed_at_ms: now,
+            unavailable,
+        })
+    }
+}
+
+// Journal messages may contain paths and operator details. Only named categories cross the wire.
+fn public_code(reason: &str) -> &'static str {
+    match reason.split(':').next() {
+        Some("sandbox_absent") => "sandbox_absent",
+        Some("copy_back_refused") => "copy_back_refused",
+        Some("credential_in_workspace") => "credential_in_workspace",
+        Some("journal_inconsistent") => "journal_inconsistent",
+        Some("journal_unreadable") => "journal_unreadable",
+        Some("prepare_disposition_unknown") => "prepare_disposition_unknown",
+        Some("recovery_retry") => "recovery_retry",
+        _ => "local_recovery",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_complete_coverage_and_preserves_hold_onset() {
+        let (node, boot) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut h = SlotHistory::default();
+        h.observe(2, Some("copy_back_refused: private details"), 5);
+        assert!(h.snapshot(node, boot, 2, 7).is_none());
+        h.observe(1, None, 8);
+        h.observe(2, Some("copy_back_refused: updated message"), 9);
+        let report = h.snapshot(node, boot, 2, 10).unwrap();
+        assert_eq!(
+            report.unavailable,
+            vec![UnavailableSlot {
+                slot: 2,
+                code: "copy_back_refused".into(),
+                since_ms: 5
+            }]
+        );
+        assert!(h.snapshot(node, boot, 2, 9).is_none());
+        h.observe(2, Some("private diagnostic"), 11);
+        assert_eq!(
+            h.snapshot(node, boot, 2, 12).unwrap().unavailable[0].code,
+            "local_recovery"
+        );
+        h.observe(2, None, 13);
+        assert!(
+            h.snapshot(node, boot, 2, 14)
+                .unwrap()
+                .unavailable
+                .is_empty()
+        );
+    }
+}

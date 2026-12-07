@@ -1,3 +1,4 @@
+use super::machine_reporting::{machine_reporter, report_node};
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
@@ -38,42 +39,6 @@ fn watch_shutdown() -> (JoinHandle<()>, watch::Receiver<bool>) {
     });
     (watcher, rx)
 }
-fn machine_reporter(
-    layout: &Layout,
-    link: Arc<ServerLink>,
-    mut stop: watch::Receiver<bool>,
-) -> Option<JoinHandle<()>> {
-    // Only slot 1 reports; the server groups the sibling slots by the machine key.
-    let layout = layout.clone();
-    aq_machine_load::sampler_from_file(&layout.machine_json(), layout.state_root.clone()).map(
-        |(sampler, interval)| {
-            tokio::spawn(aq_machine_load::report_loop(
-                sampler,
-                interval,
-                move |mut report| {
-                    // Any slot's deferral is the machine's: they share its disk and daemon.
-                    report.sandbox_admission = layout
-                        .admission_deferral()
-                        .or_else(aq_node_service::transport_health::deferral);
-                    let link = link.clone();
-                    async move {
-                        link.machine_report(&report)
-                            .await
-                            .map_err(|e| e.to_string())
-                    }
-                },
-                async move {
-                    while !*stop.borrow() {
-                        if stop.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                },
-            ))
-        },
-    )
-}
-
 type NodeView = (u32, Layout, Arc<ServerLink>);
 #[derive(Default)]
 struct Nodes {
@@ -205,6 +170,7 @@ struct Supervisors<'a> {
     backend: Arc<NativeSlotBackend>,
     git: Arc<AqGitFactory>,
     tasks: JoinSet<Result<()>>,
+    samples: watch::Receiver<Option<aq_machine_load::MachineReport>>,
 }
 impl Supervisors<'_> {
     fn spawn(&mut self, (node, view, node_link): NodeView) -> Result<()> {
@@ -217,6 +183,15 @@ impl Supervisors<'_> {
             forward.send_replace(true);
         });
         let worker = WorkerConfig::load(&view.slot_enrollment(1))?;
+        let session = self.backend.sessions[&worker.node_id].clone();
+        let history = session.recovery_slots.clone();
+        let reporting = tokio::spawn(report_node(
+            worker.node_id,
+            node == 1,
+            session,
+            node_link.clone(),
+            self.samples.clone(),
+        ));
         let supervisor_rx = node_rx.clone();
         let conversations = tokio::spawn(upload_attempt_conversations(
             self.conversations.join(worker.node_id.to_string()),
@@ -243,6 +218,7 @@ impl Supervisors<'_> {
             control,
             self.git.clone(),
         )
+        .with_slot_history(history)
         .retiring(node > self.config.nodes);
         // Each node is isolated; a refused sibling never stops this supervisor.
         self.tasks.spawn(async move {
@@ -250,6 +226,7 @@ impl Supervisors<'_> {
             let result = sup.run(supervisor_rx).await;
             forwarding.abort();
             heartbeat.abort();
+            reporting.abort();
             conversations.abort();
             repositories.abort();
             #[cfg(feature = "project_environments")]
@@ -344,10 +321,9 @@ pub(crate) async fn run_service(service_config: &Path) -> Result<()> {
     // Every socket lives under the runtime root (D1): create and check it before any slot.
     layout.prepare_runtime()?;
     attest_prior_invocation();
-    let slot1 = EnrollmentFile::load(&layout.slot_enrollment(1))?;
-    let link = Arc::new(ServerLink::from_enrollment(&slot1)?);
+    let (sample_tx, samples) = watch::channel(None);
     let (watcher, rx) = watch_shutdown();
-    let machine = machine_reporter(&layout, link, rx.clone());
+    let machine = machine_reporter(&layout, sample_tx, rx.clone());
     tracing::info!(profile = %config.profile, machine = %config.machine_key, nodes = config.nodes,
         runtime = %layout.runtime_root.display(), "worker service starting");
     let mut nodes = Nodes::load(&layout, &config)?;
@@ -361,6 +337,7 @@ pub(crate) async fn run_service(service_config: &Path) -> Result<()> {
         backend,
         git: Arc::new(AqGitFactory(config.aq_git.clone())),
         tasks: JoinSet::new(),
+        samples,
     };
     for node in nodes.views {
         supervisors.spawn(node)?;

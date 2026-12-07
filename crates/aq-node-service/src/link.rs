@@ -24,6 +24,9 @@ pub struct LinkError {
     pub status: u16,
     pub code: Option<String>,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("older machine schema does not recognize slot_availability")]
+pub struct UnknownSlotAvailability;
 impl LinkError {
     /// AQ itself refused the credential: 401 or 403 in AQ's own error schema.
     pub fn revoked(&self) -> bool {
@@ -267,14 +270,21 @@ impl ServerLink {
             .await
             .map_err(|e| anyhow::anyhow!("read {path} reply: {}", e.without_url()))?;
         if !status.is_success() {
-            let code = serde_json::from_slice::<aq_protocol::ApiError>(&bytes)
-                .ok()
-                .map(|e| e.error);
-            return Err(LinkError {
+            let error = serde_json::from_slice::<aq_protocol::ApiError>(&bytes).ok();
+            let unknown_slots = path == "/v1/worker/machine"
+                && status.as_u16() == 400
+                && error
+                    .as_ref()
+                    .is_some_and(|e| e.message.contains("unknown field `slot_availability`"));
+            let refusal = anyhow::Error::new(LinkError {
                 status: status.as_u16(),
-                code,
-            }
-            .into());
+                code: error.map(|e| e.error),
+            });
+            return Err(if unknown_slots {
+                refusal.context(UnknownSlotAvailability)
+            } else {
+                refusal
+            });
         }
         let bytes = if bytes.is_empty() {
             &b"null"[..]
