@@ -1,0 +1,15 @@
+# Egress observed for one API-key headless text turn, AGY_CLI_DISABLE_AUTO_UPDATE=true, model endpoint on 127.0.0.1.
+## A. Through a refusing HTTP CONNECT proxy (HTTPS_PROXY/HTTP_PROXY=127.0.0.1:<p>, NO_PROXY=127.0.0.1,localhost):
+{"t": 1796674948.1, "method": "CONNECT", "target": "play.googleapis.com:443"}
+{"t": 1796674948.1, "method": "CONNECT", "target": "play.googleapis.com:443"}
+cli.log: auto_updater.go:285] Auto-update disabled via environment variable AGY_CLI_DISABLE_AUTO_UPDATE
+cli.log: server.go:5342] Failed to shutdown telemetry client: Post "https://play.googleapis.com/log": Forbidden
+run result: SUCCESS, rc=0
+
+## B. Without a proxy, /proc/net/{tcp,tcp6,udp,udp6} sampled every 10 ms; peers not present before the run:
+udp 169.254.1.1:53   (DNS lookup)
+tcp 172.217.115.4:443 (Google front end; matches the play.googleapis.com telemetry upload of A)
+
+## C. Without AGY_CLI_DISABLE_AUTO_UPDATE (first unauthenticated run, cli.log):
+auto_updater.go:372] Spawned background update process with PID 342
+updater/update_status.json: {"success":true,"message":"Already on the latest version."}
