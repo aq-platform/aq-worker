@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+from types import SimpleNamespace
 import uuid
 
 import pytest
@@ -46,15 +47,17 @@ from install_service_scenarios import (
 )
 
 
-@pytest.fixture
-def held_slot_receiver(tmp_path, monkeypatch):
+@pytest.fixture(params=["hosted", "local"])
+def held_slot_receiver(tmp_path, monkeypatch, request):
     builder_spec = importlib.util.spec_from_file_location(
         "install_builder", SCRIPT.with_name("prepare-worker-install.py"),
     )
     builder = importlib.util.module_from_spec(builder_spec)
     builder_spec.loader.exec_module(builder)
     helper = login_helper()
-    config = tmp_path / "config/agent-q/service/laptop"
+    local = request.param == "local"
+    profile = "ms1" if local else "laptop"
+    config = tmp_path / "config/agent-q/service" / profile
     package = tmp_path / "package"
     package.mkdir()
     config.mkdir(parents=True)
@@ -63,15 +66,13 @@ def held_slot_receiver(tmp_path, monkeypatch):
     # The installed config, rather than the receiver process's defaults, selects
     # the profile the service-owner command will inspect.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "other-config"))
-    target = config / "login-sync.py"
-    helper.install_receiver(builder.render_bootstrap("a" * 64), target)
-    receiver = helper.installed_receiver(target)
-    monkeypatch.setattr(receiver, "ensure_host_terminal", lambda _config: None)
-
-    origin = "https://laptop.example"
-    (config / "hosted-install.json").write_text(json.dumps({"origin": origin}))
-    state = tmp_path / "state"
-    (config / "service.toml").write_text(f'profile = "laptop"\nnodes = 2\nstate_root = "{state}"\n')
+    origin = "https://worker.example"
+    state = tmp_path / "custom state"
+    runtime = tmp_path / "custom runtime"
+    service_config = config / "service.toml"
+    service_config.write_text(f'profile = "{profile}"\nnodes = 2\nstate_root = "{state}"\nruntime_root = "{runtime}"\n')
+    if not local:
+        (config / "hosted-install.json").write_text(json.dumps({"origin": origin}))
     node, boot, attempt, task, operation = (str(uuid.uuid4()) for _ in range(5))
     for number, node_id in ((1, str(uuid.uuid4())), (2, node)):
         enrollment = config / f"slots/{number}/worker.toml"
@@ -86,7 +87,8 @@ def held_slot_receiver(tmp_path, monkeypatch):
     }
     diagnosis = {
         "schema_version": 1, "node_id": node, "slot": 4, "observed_at_ms": 531,
-        "expected_attempt_id": attempt, "expected_generation": 3, "hold_code": "sandbox_absent",
+        "expected_attempt_id": attempt, "expected_generation": 3,
+        "hold_code": "credential_in_workspace" if local else "sandbox_absent",
         "hold_attempt_id": attempt, "journal_attempt": journal,
         "missing_evidence": None, "recovery_owner": "enrolled_worker_owner",
     }
@@ -94,11 +96,14 @@ def held_slot_receiver(tmp_path, monkeypatch):
         "operation_id": operation, "kind": "held_slot_diagnosis_v1", "node_id": node,
         "boot_id": boot, "slot": 4, "expected_attempt_id": attempt, "expected_generation": 3,
     }
-    worker = home / ".local/share/agent-q/runtime/aq-worker"
+    worker = (tmp_path / "fixture/diagnostic-cli" if local else
+              home / ".local/share/agent-q/runtime/aq-worker")
     worker.parent.mkdir(parents=True)
     worker.write_text(f"#!{sys.executable}\n" + """
 import json, os, pathlib, sys
 root = pathlib.Path(__file__).parent
+if sys.argv[2:] == ["diagnose-hold", "--help"]:
+    sys.exit(2 if (root / "unsupported").exists() else 0)
 with (root / "calls").open("a") as calls:
     calls.write(json.dumps([os.environ["XDG_CONFIG_HOME"], sys.argv[1:]]) + "\\n")
 assert sys.stdin.read() == ""
@@ -110,16 +115,19 @@ print((root / "answer.json").read_text())
     worker.chmod(0o700)
     for slot in (4, 5):
         slot_state = state / f"nodes/2/slots/{slot}"
-        for name in ("held", "current/journal/journal.json", "current/git/fixture", "current/claim"):
+        names = ["current/journal/journal.json", "current/git/fixture", "current/claim"]
+        if slot == 4:
+            names += ["held", "current/quarantined-sandbox"]
+        for name in names:
             item = slot_state / name
             item.parent.mkdir(parents=True, exist_ok=True)
             item.write_text(f"{slot} {name}")
     def state_snapshot():
-        return {p.relative_to(state): (p.read_bytes(), p.stat().st_mode)
-                for p in state.rglob("*") if p.is_file()}
-    before = state_snapshot()
+        paths = [service_config, *config.glob("slots/*/worker.toml"), *state.rglob("*"), *runtime.rglob("*")]
+        return {p: (p.read_bytes(), p.stat().st_mode) for p in paths
+                if p.is_file()}
 
-    server = {"job": job, "reports": [], "polls": [], "lose_ack": False}
+    server = {"job": job, "reports": [], "polls": [], "lose_ack": False, "config": config}
     class Opener:
         def open(self, request, timeout):
             endpoint = request.full_url.removeprefix(origin)
@@ -128,7 +136,7 @@ print((root / "answer.json").read_text())
             assert headers["authorization"] in {"Bearer node-1", "Bearer node-2"}
             body = json.loads(request.data)
             if endpoint == "/v1/worker/logins":
-                assert body == {}
+                assert not local and body == {}
                 reply = {"generation": None, "logins": []}
             elif endpoint == "/v1/worker/diagnostics" and body == {}:
                 server["polls"].append(headers)
@@ -136,6 +144,7 @@ print((root / "answer.json").read_text())
             else:
                 assert endpoint == "/v1/worker/diagnostics" and headers["authorization"] == "Bearer node-2"
                 assert set(body) == {"operation_id", "report"}
+                assert "x-aq-receiver-features" not in headers and "x-aq-receiver-version" not in headers
                 server["reports"].append(body)
                 if server["lose_ack"]:
                     server["lose_ack"] = False
@@ -143,30 +152,97 @@ print((root / "answer.json").read_text())
                 reply = {}
             return io.BytesIO(json.dumps(reply).encode())
 
-    def opener(*handlers):
-        assert len(handlers) == 1 and isinstance(handlers[0], receiver.NoRedirect)
-        return Opener()
-    monkeypatch.setattr(receiver.urllib.request, "build_opener", opener)
+    process = None
+    if local:
+        # Exercise the real /proc executable lookup. Bash stands in for the worker, using one
+        # fixture script for its long-running `run` command and another for diagnostic calls.
+        runtime.mkdir()
+        live_worker = runtime / "aq-worker"
+        shutil.copy2(shutil.which("bash"), live_worker)
+        monkeypatch.chdir(runtime)
+        (runtime / "run").write_text("printf 'ready\\n'\nIFS= read -r\n")
+        (runtime / "service").write_text('exec "$AQ_DIAGNOSTIC_FIXTURE" service "$@"\n')
+        monkeypatch.setenv("AQ_DIAGNOSTIC_FIXTURE", str(worker))
+        process = subprocess.Popen(
+            [str(live_worker), "run", "--service-config", str(service_config)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+
+        def stop_process():
+            process.stdin.close()
+            process.stdout.close()
+            process.wait()
+
+        request.addfinalizer(stop_process)
+        assert process.stdout.readline().strip() == "ready"
+        live_worker.rename(runtime / "previous-worker")
+        live_worker.write_text("a replacement file which cannot execute")
+        (runtime / "previous-worker").unlink()
+
+        commands = []
+        server["commands"] = commands
+        real_run = subprocess.run
+
+        def run(args, **kwargs):
+            if args[:2] != ["systemctl", "--user"]:
+                return real_run(args, **kwargs)
+            commands.append(args[2:])
+            if args[2] == "show":
+                assert args[3] == "aq-node@ms1.service"
+                return SimpleNamespace(stdout=f"ActiveState=active\nMainPID={process.pid}\n")
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        monkeypatch.setattr(sys, "argv", [str(SCRIPT), "install-hold-receiver", str(config)])
+        before = state_snapshot()
+        helper.main()
+        target = config / "hold-diagnostic.py"
+        assert state_snapshot() == before
+        assert process.poll() is None
+    else:
+        target = config / "login-sync.py"
+        helper.install_receiver(builder.render_bootstrap("a" * 64), target)
 
     def poll(answer):
         (worker.parent / "answer.json").write_text(json.dumps(answer))
-        receiver.sync_logins(package, config)
-        assert state_snapshot() == before
+        before = state_snapshot()
+        # A fresh module represents a new oneshot process. Only the receipt persists.
+        receiver = helper.installed_receiver(target)
+
+        def opener(*handlers):
+            assert len(handlers) == 1 and isinstance(handlers[0], receiver.NoRedirect)
+            return Opener()
+
+        monkeypatch.setattr(receiver.urllib.request, "build_opener", opener)
+        try:
+            if local:
+                monkeypatch.setattr(sys, "argv", [str(target), "sync-hold-receiver", str(config)])
+                receiver.main()
+            else:
+                monkeypatch.setattr(receiver, "ensure_host_terminal", lambda _config: None)
+                if "startup" in server:
+                    monkeypatch.setattr(receiver, "sandbox_diagnostics", server["startup"])
+                    monkeypatch.setattr(receiver, "worker_service_report", lambda _config: {"umask": None})
+                receiver.sync_logins(package, config)
+        finally:
+            assert not local or process.poll() is None
+            assert state_snapshot() == before
         return server["reports"][-1]
 
     def calls():
         path = worker.parent / "calls"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    return receiver, server, job, diagnosis, worker, poll, calls
+    return server, job, diagnosis, worker, poll, calls
 
 
-def test_packaged_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path):
-    _, server, job, diagnosis, worker, poll, calls = held_slot_receiver
+def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    config = server["config"]
     answer = {**diagnosis, "local_path": str(worker)}
     answer["journal_attempt"] = {**diagnosis["journal_attempt"], "checkout": str(worker)}
     server["lose_ack"] = True
-    with pytest.raises(ValueError, match="Worker controls"):
+    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
         poll(answer)
     report = poll({"invalid": "a duplicate must reuse the recorded observation"})
     assert server["reports"] == [report, report]
@@ -176,7 +252,7 @@ def test_packaged_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, 
                    "details": {"status": "observed", "diagnosis": diagnosis}},
     }
     assert calls() == [[str(tmp_path / "config"), [
-        "service", "diagnose-hold", "--profile", "laptop", "--node", "2",
+        "service", "diagnose-hold", "--profile", config.name, "--node", "2",
         "--node-id", job["node_id"], "--slot", "4", "--expected-attempt-id",
         job["expected_attempt_id"], "--expected-generation", "3",
     ]]]
@@ -187,7 +263,7 @@ def test_packaged_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, 
     server["job"] = {**job, "slot": 5}
     assert poll(answer)["report"]["details"] == {"status": "invalid_scope"}
     server["job"] = job
-    enrollment = tmp_path / "config/agent-q/service/laptop/slots/2/worker.toml"
+    enrollment = config / "slots/2/worker.toml"
     enrollment.write_text(enrollment.read_text().replace(job["node_id"], str(uuid.uuid4())))
     assert poll(answer)["report"]["details"] == {"status": "stale_node"}
     assert len(calls()) == 1
@@ -204,10 +280,10 @@ def test_packaged_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, 
     ("bad_slot", "invalid_scope", 0),
     ("bad_output", "unavailable", 1),
 ])
-def test_packaged_held_slot_diagnosis_reports_only_scoped_evidence(
+def test_held_slot_diagnosis_reports_only_scoped_evidence(
     held_slot_receiver, case, status, invocations,
 ):
-    _, server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
     if case == "node":
         job["node_id"] = str(uuid.uuid4())
     elif case == "boot":
@@ -222,6 +298,11 @@ def test_packaged_held_slot_diagnosis_reports_only_scoped_evidence(
         diagnosis.update(journal_attempt=None, missing_evidence="journal_missing", recovery_owner="aq_owner")
     elif case == "older_worker":
         (worker.parent / "unsupported").touch()
+        if server["config"].name == "ms1":
+            with pytest.raises(ValueError, match="running worker does not support"):
+                poll(diagnosis)
+            assert not server["polls"] and not server["reports"] and not calls()
+            return
     elif case == "extra_command":
         job["command"] = "fixture-command"
     elif case == "bad_slot":
@@ -239,17 +320,53 @@ def test_packaged_held_slot_diagnosis_reports_only_scoped_evidence(
     assert len(server["reports"]) == 1
 
 
-def test_packaged_receiver_preserves_v1_diagnostic_poll(held_slot_receiver, monkeypatch):
-    receiver, server, job, diagnosis, _, poll, calls = held_slot_receiver
-    # A v1 server still receives the original empty poll and original acknowledgement.
+def test_receiver_handles_v1_diagnostic_poll(held_slot_receiver):
+    server, job, diagnosis, _, poll, calls = held_slot_receiver
     server["job"] = {"kind": "sandbox_startup_v1", "operation_id": job["operation_id"]}
-    monkeypatch.setattr(receiver, "sandbox_diagnostics", lambda _config: {"ok": True, "phase": "complete"})
-    monkeypatch.setattr(receiver, "worker_service_report", lambda _config: {"umask": None})
+    server["startup"] = lambda _config: {"ok": True, "phase": "complete"}
+    report = poll(diagnosis)
+    assert report["operation_id"] == job["operation_id"]
+    if server["config"].name == "ms1":
+        assert report["report"] == {"ok": False, "phase": "receiver",
+                                   "error": "This receiver does not support the requested check."}
+    else:
+        assert report["report"] == {"ok": True, "phase": "complete", "details": {"worker": {"umask": None}}}
+    assert calls() == []
+
+
+@pytest.mark.parametrize("held_slot_receiver", ["local"], indirect=True)
+@pytest.mark.parametrize("kind", ["service_restart_v1", "receiver_update_v1"])
+def test_local_hold_receiver_refuses_mutating_diagnostics(held_slot_receiver, kind):
+    server, job, diagnosis, _, poll, calls = held_slot_receiver
+    server["job"] = {"kind": kind, "operation_id": job["operation_id"]}
+    command_count = len(server["commands"])
     assert poll(diagnosis) == {
         "operation_id": job["operation_id"],
-        "report": {"ok": True, "phase": "complete", "details": {"worker": {"umask": None}}},
+        "report": {"ok": False, "phase": "receiver", "error": "This receiver does not support the requested check."},
     }
+    assert [args[0] for args in server["commands"][command_count:]] == ["show"]
     assert calls() == []
+
+
+@pytest.mark.parametrize("held_slot_receiver", ["local"], indirect=True)
+def test_local_hold_receiver_installs_only_its_profile_units(held_slot_receiver, tmp_path):
+    server, _, _, _, _, _ = held_slot_receiver
+    config = server["config"]
+    name = "aq-hold-diagnostic-ms1"
+    units = tmp_path / "other-config/systemd/user"
+    assert {p.name for p in units.iterdir()} == {name + ".service", name + ".timer"}
+    service = (units / (name + ".service")).read_text()
+    assert f'ExecStart=:"{sys.executable}" "{config / "hold-diagnostic.py"}" "sync-hold-receiver" "{config}"\n' in service
+    assert "Type=oneshot\nUMask=0077" in service
+    timer = (units / (name + ".timer")).read_text()
+    assert "OnUnitInactiveSec=10s\nAccuracySec=1s" in timer
+    assert "WantedBy=timers.target" in timer
+    assert server["commands"] == [
+        ["show", "aq-node@ms1.service", "--property=ActiveState,ActiveEnterTimestamp,ActiveEnterTimestampMonotonic,MainPID"],
+        ["daemon-reload"], ["enable", "--now", name + ".timer"], ["start", "--no-block", name + ".service"],
+    ]
+    assert (config / "hold-diagnostic.py").stat().st_mode & 0o777 == 0o600
+    assert not (config / "hosted-install.json").exists()
 
 
 def with_socket(host):

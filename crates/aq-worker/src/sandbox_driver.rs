@@ -1,4 +1,5 @@
-//! MS1: node-side driver for one Claude Code attempt in a docker-local sandbox.
+//! MS1: node-side driver for one Claude Code, Codex or OpenCode attempt in a
+//! docker-local sandbox (headless OpenCode: `OPENCODE_RUNNER`).
 //!
 //! The native pipeline owns the attempt: grant, renewal, Started/Stopped, the
 //! result channel, source capture and the report. Its session host starts this
@@ -53,12 +54,13 @@ use zeroize::Zeroizing;
 
 pub use aq_codex_mapper::docker_local::CODEX_RUNNER;
 
-pub use aq_handoff_note::harness::DriverHarness;
+pub use aq_handoff_note::harness::{DriverHarness, OPENCODE_RUNNER};
 /// The fixed in-sandbox runner of a harness.
 fn runner(harness: DriverHarness) -> &'static str {
     match harness {
         DriverHarness::Claude => RUNNER,
         DriverHarness::Codex => CODEX_RUNNER,
+        DriverHarness::OpenCode => OPENCODE_RUNNER,
     }
 }
 
@@ -138,7 +140,10 @@ pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEnt
         &LaunchInputs {
             arguments: &config.arguments,
             environment: &config.environment,
-            forbidden_environment: crate::native::adapter::claude::FORBIDDEN_ENVIRONMENT,
+            forbidden_environment: match config.harness {
+                DriverHarness::OpenCode => crate::native::adapter::opencode::FORBIDDEN_ENVIRONMENT,
+                _ => crate::native::adapter::claude::FORBIDDEN_ENVIRONMENT,
+            },
             codex_runtime_bundle: config.codex_runtime_bundle.as_deref(),
             build_cache: config.build_cache.as_ref(),
             harness: config.harness,
@@ -379,10 +384,14 @@ fn read_launch(config_path: &Path) -> Result<(DriverConfig, Login)> {
             let secrets = vec![token.clone()];
             (token, secrets)
         }
-        DriverHarness::Codex => {
+        harness => {
             let raw = raw?;
-            aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&raw)?;
-            let secrets = aq_handoff_note::harness::codex_login_tokens(&raw)?;
+            if harness == DriverHarness::OpenCode {
+                crate::native::adapter::opencode::validate_chatgpt_auth_json(&raw)?;
+            } else {
+                aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&raw)?;
+            }
+            let secrets = harness.login_secrets(&raw)?;
             (raw, secrets)
         }
     };

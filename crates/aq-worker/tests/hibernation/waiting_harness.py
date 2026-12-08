@@ -48,7 +48,10 @@ def exchange(method, route, body=None):
 
 status, question = exchange("POST", questions, {"question": "Keep the current approval?"})
 assert status == 200 and question["state"] == "pending", (status, question)
-(launch / "waiting").write_text(question["id"])
+# The reader treats a successful read as readiness, so publish the complete ID.
+waiting = launch / "waiting.tmp"
+waiting.write_text(question["id"])
+waiting.rename(launch / "waiting")
 while True:
     status, challenge = exchange("GET", checkpoint)
     assert status == 200
