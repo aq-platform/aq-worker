@@ -137,6 +137,65 @@ fn native_config_lists_one_docker_local_executor_with_claude_and_codex() {
     assert!(load(&dir, &native(&dir, executor(Some(codex())), &repeated)).is_err());
 }
 
+#[test]
+fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
+    use aq_worker::backend::TemplateDigest;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let mut executor = executor(Some(codex()));
+    executor["settings"]["antigravity"] = json!({
+        "adapter": artifact("aq.antigravity-docker-result-local-adapter"),
+        "environment": artifact("environment"),
+        "composite_definition": dir.join("antigravity-composite.json"),
+        "executable": "/opt/aq/harnesses/antigravity/agy",
+    });
+    let image = executor["settings"]["host"]["template"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let digest = TemplateDigest::parse(image.clone()).unwrap();
+    let wrong = TemplateDigest::parse(format!("sha256:{}", "6".repeat(64))).unwrap();
+    let mut config = native(&dir, executor, &["claude", "codex"]);
+    let default = load(&dir, &config).unwrap();
+    assert_eq!(
+        default.inventory_qualifications(Some(&digest)),
+        default.harness_qualifications
+    );
+    config["template_allowlist"] = json!({
+        "path": "template-allowlist.json", "antigravity": true,
+        "advertise": [{"environment": "qualified@2", "estimated_cold_start_ms": 0,
+                       "estimated_cold_start_cost": {"currency":"USD", "micros":0}}]
+    });
+    config["template_harness_qualifications"] = json!({"antigravity": artifact("antigravity")});
+    let allowlist = |version: &str| {
+        std::fs::write(dir.join("template-allowlist.json"), json!({
+            "schema_version": 1, "entries": [{"name":"qualified", "version":"2", "image_digest":image,
+               "harness_versions":{"antigravity":version, "opencode":"1.18.35"}}]
+        }).to_string()).unwrap();
+    };
+    allowlist("1.5.25");
+    let opted_in = load(&dir, &config).unwrap();
+    assert_eq!(
+        opted_in.inventory_qualifications(Some(&digest)),
+        ["claude", "codex", "antigravity"].map(reference)
+    );
+    for resolved in [None, Some(&wrong)] {
+        assert_eq!(
+            opted_in.inventory_qualifications(resolved),
+            default.harness_qualifications
+        );
+    }
+    allowlist("1.5.24");
+    assert!(load(&dir, &config).is_err());
+    allowlist("1.5.25");
+    config["executor"]["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("antigravity");
+    assert!(load(&dir, &config).is_err());
+}
+
 fn pins(adapter: &str) -> ResultInstallationPins {
     ResultInstallationPins {
         adapter: reference(adapter),

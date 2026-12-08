@@ -13,6 +13,7 @@ pub mod lifecycle_journal;
 pub mod link;
 pub mod os_service;
 pub mod supervisor;
+pub mod template_allowlist;
 
 pub use config::{AqGitConfig, ManualConfig, ObservationConfig, RetryConfig, ServiceConfig};
 pub use enrollment_file::{EnrollmentFile, write_private};

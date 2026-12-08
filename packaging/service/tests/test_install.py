@@ -1021,6 +1021,114 @@ def with_template_image(package, image):
     (package / "native.json").write_text(json.dumps(template))
 
 
+@pytest.mark.parametrize("enabled", [(), ("opencode",), ("antigravity",), ("opencode", "antigravity")])
+def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled):
+    helper = login_helper()
+    package, config, _ = hosted_profile(tmp_path, "a" * 64)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    origin, socket = "https://worker.example", tmp_path / "podman.sock"
+    image = "registry.invalid/owner/qualified@sha256:" + "1" * 64
+    with_template_image(package, image)
+    digest = image.rsplit("@", 1)[1]
+    native = json.loads((package / "native.json").read_text())
+    native["executor"]["settings"]["host"]["template"] = digest
+    def ref(name):
+        return {"id": name, "version": "1", "digest": hashlib.sha256(name.encode()).hexdigest()}
+    native["runtime"] = {"runtime": ref("test-runtime"), "qualification": ref("test-runtime-qualification")}
+    native["harness_qualifications"] = [ref("test-claude-qualification"), ref("test-codex-qualification")]
+    (package / "native.json").write_text(json.dumps(native))
+    original_path = config / "native.json"
+    work = tmp_path / "work"
+    work.mkdir()
+    helper.prepare(package, work, origin, socket, config, "a" * 64)
+    original = (work / "native.json").read_bytes()
+    helper.atomic_text(original_path, original.decode())
+    (config / "service.toml").write_text(f'slots = 1\nnative_template = "{original_path}"\n')
+    (config / "slots/1/worker.toml").write_text(f'server_url = "{origin}"\n')
+    settings = {
+        "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+        "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
+    }
+    allowlist = {"schema_version": 1, "entries": [{"name": "aq-tools", "version": "2",
+                 "image_digest": digest, "harness_versions": {key: value[0] for key, value in settings.items()}}]}
+    allowlist_path = package / "template-allowlist.json"
+    allowlist_path.write_text(json.dumps(allowlist))
+    policy = {"image_digest": digest, "harnesses": {}}
+    definition_refs = {"contract": ref("test-result-contract")}
+    for harness in enabled:
+        version, adapter_id, _ = settings[harness]
+        recipe = ref(f"aq.{harness}-docker-local-result-local-recipe")
+        definition_refs[harness + "_recipe"] = {**recipe, "body": "{}"}
+        definition = {
+            "schema_version": 1, "profile": f"{harness}-{version}-docker-local-result-local-v1",
+            "recipe": recipe, "contract": definition_refs["contract"],
+            "environment": ref("test-environment"), "runtime": native["runtime"]["runtime"],
+            "client_manifest": ref("aq.agent-result-client-installation"), "client_executable": ref("test-client"),
+            "permission_digest": ref("test-plan")["digest"], "reserved_client_bytes": 64 * 1024 * 1024,
+        }
+        body = json.dumps(definition, separators=(",", ":"), sort_keys=True)
+        definition_digest = hashlib.sha256(body.encode()).hexdigest()
+        helper.atomic_text(config / f"{harness}-{definition_digest}.json", body)
+        policy["harnesses"][harness] = {
+            "adapter": {**ref(adapter_id), "digest": definition_digest},
+            "qualification": ref(f"test-{harness}-qualification"),
+        }
+    policy_path = config / "template-harnesses.json"
+    policy_path.write_text(json.dumps(policy))
+
+    def definitions_command(argv, **kwargs):
+        assert enabled and argv == [str(package / "aq-worker"), "ms1-definitions"]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(definition_refs).encode(), b"")
+    monkeypatch.setattr(helper.subprocess, "run", definitions_command)
+    helper.prepare(package, work, origin, socket, config, "a" * 64)
+    installed = (work / "native.json").read_bytes()
+    path, received, received_image, received_socket = helper.bundle_template(config, package, origin)
+    assert (path, received.encode(), received_image, received_socket) == (
+        original_path, installed, "worker.example/" + image.split("/", 1)[1], str(socket))
+    generated = json.loads(installed)
+    if not enabled:
+        assert installed == original
+        assert not (config / "native.json.update").exists()
+        return
+    assert (config / "native.json.update").read_bytes() == installed
+    block = generated["template_allowlist"]
+    assert block["path"] == str(allowlist_path)
+    assert block["advertise"][0]["environment"] == "aq-tools@2"
+    assert generated["harness_qualifications"] == native["harness_qualifications"]
+    assert generated["template_harness_qualifications"] == {
+        harness: policy["harnesses"][harness]["qualification"] for harness in enabled}
+    for harness, (_, _, executable) in settings.items():
+        assert block.get(harness, False) == (harness in enabled)
+        if harness in enabled:
+            adapter_digest = policy["harnesses"][harness]["adapter"]["digest"]
+            path = config / f"{harness}-{adapter_digest}.json"
+            assert generated["executor"]["settings"][harness] == {
+                "adapter": policy["harnesses"][harness]["adapter"], "environment": ref("test-environment"),
+                "composite_definition": str(path), "executable": executable}
+        else:
+            assert harness not in generated["executor"]["settings"]
+
+    # A stale allowlist digest or any other enabled CLI version is refused in both paths.
+    for harness in enabled:
+        versions = allowlist["entries"][0]["harness_versions"]
+        version, versions[harness] = versions[harness], "9.9.9"
+        allowlist_path.write_text(json.dumps(allowlist))
+        with pytest.raises(ValueError, match=f"allowlisted {harness} version must be"):
+            helper.prepare(package, work, origin, socket, config, "a" * 64)
+        with pytest.raises(ValueError, match=f"allowlisted {harness} version must be"):
+            helper.bundle_template(config, package, origin)
+        versions[harness] = version
+    allowlist["entries"][0]["image_digest"] = "sha256:" + "2" * 64
+    allowlist_path.write_text(json.dumps(allowlist))
+    with pytest.raises(ValueError, match="allowlisted launch image digest"):
+        helper.bundle_template(config, package, origin)
+    policy_path.unlink()
+    helper.atomic_text(original_path, installed.decode())
+    helper.prepare(package, work, origin, socket, config, "a" * 64)
+    assert (config / "native.json.update").read_bytes() == original
+    assert helper.bundle_template(config, package, origin)[1].encode() == original
+
+
 def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first(tmp_path, monkeypatch):
     """LW2 (2026-11-28): a hosted update replaced the worker but kept the template of its first
     install, so it launched an older image than its environment names."""
@@ -1435,6 +1543,11 @@ def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(ho
         else:
             assert (restaged / rel).read_bytes() == (original / rel).read_bytes(), rel
 
+    plain = prepare.restage(argparse.Namespace(
+        base_bundle=base, worker=worker, output=output, manifest=manifest, max_workspace_bytes=None))
+    with tarfile.open(output / "install" / (plain["bundle_sha256"] + ".tar.gz")) as archive:
+        assert archive.extractfile("native.json").read() == (original / "native.json").read_bytes()
+
 
 
 class ImageRegistry:
@@ -1445,6 +1558,7 @@ class ImageRegistry:
         import http.server
         import threading
         self.content = {"/v2/": b"{}"}
+        self.unserved_at_gateway = set()
         self.calls = tmp_path / "nginx-calls"
         self.calls.write_text("")
         self.conf = tmp_path / "gateway/nginx.conf"
@@ -1481,7 +1595,8 @@ class ImageRegistry:
                     if registry.reloads != seen:
                         registry.reloads = seen
                         registry.allowed = set(re.findall(r"location = (/v2/\S*) \{", registry.conf.read_text()))
-                body = registry.content.get(self.path) if not gateway or self.path in registry.allowed else None
+                served = self.path in registry.allowed and self.path not in registry.unserved_at_gateway
+                body = registry.content.get(self.path) if not gateway or served else None
                 self.send_response(200 if body is not None else 404)
                 if body is not None and "/blobs/" in self.path:
                     self.send_header("Docker-Content-Digest", self.path.rsplit("/", 1)[1])
@@ -1520,7 +1635,7 @@ def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tm
     gateway.mkdir()
     source = ImageRegistry(tmp_path)
     try:
-        _, _, old_paths = source.add_image("owner/claude-rust", [b"old config", b"shared layer"])
+        old_image, old_digest, old_paths = source.add_image("owner/claude-rust", [b"old config", b"shared layer"])
         image, digest, paths = source.add_image("owner/rust-node", [b"new config", b"shared layer", b"node layer"])
         # The running gateway was configured for the older template.
         listener = argparse.Namespace(listen="127.0.0.1:28443", worker_port=28081, tls_cert=None, tls_key=None, output=gateway)
@@ -1558,13 +1673,117 @@ def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tm
         manifest.write_text("kept")
         with pytest.raises(ValueError, match="does not serve 2 of the 4 paths"):
             restage(missing, missing_digest)
+        assert (gateway / "nginx.conf").read_text() == conf
+        with urllib.request.urlopen(source.gateway_url + paths[-1], timeout=5) as response:
+            assert response.read() == source.content[paths[-1]]
         assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
         # A configuration nginx refuses is put back, and nothing is published.
         monkeypatch.setenv("FAKE_NGINX_T", "1")
         with pytest.raises(ValueError, match="did not take its new image routes"):
-            restage(image, digest)
-        assert "owner/rust-gpu" in (gateway / "nginx.conf").read_text() and "owner/rust-node" not in (gateway / "nginx.conf").read_text()
+            restage(old_image, old_digest)
+        assert (gateway / "nginx.conf").read_text() == conf
         assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
+    finally:
+        for server in source.servers:
+            server.shutdown()
+
+
+def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_serves(tmp_path, monkeypatch):
+    """A release ships a template built from a runtime bundle that pins OpenCode and Antigravity:
+    the restaged native template names it, and the gateway must serve its manifest and blobs."""
+    import re
+    spec = importlib.util.spec_from_file_location("prepare_template", SCRIPT.with_name("prepare-worker-install.py"))
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    monkeypatch.setattr(prepare, "GATEWAY_RETRY_SECS", 0)
+    pins = json.loads((ROOT / "packaging/sandbox/pins.json").read_text())["inputs"]
+    assert (pins["opencode"]["version"], pins["antigravity"]["version"]) == ("1.18.35", "1.5.25")
+    gateway = tmp_path / "gateway"
+    gateway.mkdir()
+    source = ImageRegistry(tmp_path)
+    try:
+        old, old_digest, old_paths = source.add_image("aq/template", [b"old config", b"shared layer"])
+        new, new_digest, new_paths = source.add_image("aq/template", [b"new config", b"shared layer", b"harness layer"])
+        no_blob, no_blob_digest, _ = source.add_image("aq/template", [b"unserved config", b"unserved layer"], served=False)
+        no_manifest, no_manifest_digest, _ = source.add_image("aq/template", [b"orphan config", b"orphan layer"])
+        manifest_path = f"/v2/aq/template/manifests/{no_manifest_digest}"
+        source.unserved_at_gateway.add(manifest_path)
+        listener = argparse.Namespace(listen="127.0.0.1:28443", worker_port=28081, tls_cert=None, tls_key=None, output=gateway)
+        (gateway / "nginx.conf").write_text(prepare.nginx_config(listener, source.registry, old_paths))
+        nginx = tmp_path / "nginx"
+        nginx.write_text(f'#!/bin/sh\necho "$@" >> {source.calls}\n')
+        nginx.chmod(0o755)
+        harnesses = {"codex": "0.166.0", "claude": "2.1.318", "opencode": "1.18.35", "antigravity": "1.5.25"}
+        allowlist = tmp_path / "allowlist.json"
+        allowlist.write_text(json.dumps({"schema_version": 1, "entries": [
+            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": "0.166.0"}},
+            {"name": "aq-tools", "version": "2", "image_digest": new_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "1.5.24"}},
+            {"name": "aq-tools", "version": "4", "image_digest": no_blob_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "5", "image_digest": no_manifest_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "6", "image_digest": old_digest, "harness_versions": harnesses},
+        ]}))
+        worker = tmp_path / "aq-worker"
+        worker.write_text("#!/bin/sh\necho 'aq-worker 0.6.0+" + "e" * 40 + "'\n")
+        worker.chmod(0o755)
+        manifest = tmp_path / "install-manifest.json"
+        base = gateway_base_bundle(tmp_path, old, old_digest)
+
+        def restage(template, image, gateway_url=source.gateway_url):
+            return prepare.restage(argparse.Namespace(
+                base_bundle=base, worker=worker, output=gateway, manifest=manifest, max_workspace_bytes=None,
+                gateway_url=gateway_url, nginx=nginx, template=template, template_allowlist=allowlist,
+                template_image=image))
+
+        with pytest.raises(ValueError, match="requires --gateway-url"):
+            restage("aq-tools@2", new, gateway_url=None)
+        assert not (gateway / "install").exists() and not manifest.exists()
+
+        published = restage("aq-tools@2", new)
+        with tarfile.open(gateway / "install" / (published["bundle_sha256"] + ".tar.gz")) as archive:
+            native = json.load(archive.extractfile("native.json"))
+            bundled_allowlist = json.load(archive.extractfile("template-allowlist.json"))
+        assert bundled_allowlist == {"schema_version": 1, "entries": [
+            {"name": "aq-tools", "version": "2", "image_digest": new_digest, "harness_versions": harnesses},
+        ]}
+        host = native["executor"]["settings"]["host"]
+        assert host["docker_local"]["templates"] == [{"image": new, "digest": new_digest}]
+        assert host["template"] == new_digest and new.endswith("@" + new_digest)
+        conf = (gateway / "nginx.conf").read_text()
+        assert re.findall(r"location = (/v2/\S*) \{ limit_except GET", conf) == new_paths
+
+        before = sorted((gateway / "install").iterdir())
+        manifest.write_text("kept")
+        refusals = [
+            ("aq-tools@3", new, "does not carry antigravity 1.5.25"),
+            ("aq-tools@1", old, "does not carry opencode 1.18.35"),
+            ("aq-tools@6", old, "already names"),
+            ("aq-tools@2", old, "by its allowlisted digest"),
+            ("aq-tools@9", new, "no single entry aq-tools@9"),
+            ("aq-tools@4", no_blob, "does not serve 2 of the 4 paths"),  # its blobs are missing
+            ("aq-tools@5", no_manifest, "does not serve 1 of the 4 paths"),
+        ]
+        for template, image, refusal in refusals:
+            with pytest.raises(ValueError, match=refusal):
+                restage(template, image)
+            assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
+            assert (gateway / "nginx.conf").read_text() == conf
+        del source.content[manifest_path]
+        with pytest.raises(ValueError, match="does not serve the image manifest"):
+            restage("aq-tools@5", no_manifest)
+        with pytest.raises(ValueError, match="together"):
+            restage("aq-tools@2", None)
+
+        base = gateway / "install" / (published["bundle_sha256"] + ".tar.gz")
+        carried = prepare.restage(argparse.Namespace(base_bundle=base, worker=worker, output=gateway,
+                                  manifest=manifest, gateway_url=source.gateway_url, nginx=nginx))
+        with tarfile.open(gateway / "install" / (carried["bundle_sha256"] + ".tar.gz")) as archive:
+            assert json.load(archive.extractfile("template-allowlist.json")) == bundled_allowlist
+        allowlist.write_text(json.dumps({"schema_version": 1, "entries": [
+            {"name": "aq-tools", "version": "2", "image_digest": old_digest, "harness_versions": harnesses},
+        ]}))
+        with pytest.raises(ValueError, match="bump the template version"):
+            restage("aq-tools@2", old)
     finally:
         for server in source.servers:
             server.shutdown()

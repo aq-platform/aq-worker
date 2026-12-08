@@ -617,6 +617,11 @@ and exits non-zero, so no machine is told to update to an image it cannot pull.
 `scripts/ms1-worker-deploy.py` always passes it (`gateway_url` and `nginx` in
 its configuration).
 
+A restage keeps the base bundle's template. To ship a newly built and
+allowlisted template, supply `--template NAME@VERSION`,
+`--template-allowlist ALLOWLIST`, `--template-image IMAGE@DIGEST` and
+`--gateway-url URL` together. See [template-rollout.md](template-rollout.md).
+
 - **Tailscale**. Run `tailscale serve --bg --https=8443 http://127.0.0.1:28443`
   on the server host. On Windows, use its PowerShell and the Windows Tailscale
   client. Complete the tailnet HTTPS approval if prompted. Copy the private
