@@ -129,9 +129,11 @@ fn plan_fixture(refresh: bool) -> Plan {
         ],
     }
 }
+type RecordedCall = (Kind, Vec<u8>, Vec<(&'static str, String)>);
+
 struct Fake {
     present: Mutex<Vec<Kind>>,
-    calls: Mutex<Vec<(Kind, Vec<u8>, Vec<(&'static str, String)>)>>,
+    calls: Mutex<Vec<RecordedCall>>,
     fail_result_once: Mutex<bool>,
     inventory_reads: Mutex<usize>,
     lose_stop_at: Option<usize>,
@@ -207,18 +209,19 @@ async fn acknowledged_outboxes_recover_missing_server_copies_and_allow_upgrade_c
         let report = recover(&fake, &plan, || Ok(())).await.unwrap();
         assert_eq!(report.replayed, [Kind::Stopped, Kind::Result]);
         assert!(report.receipts_verified && report.compute_released && report.delivery_handoff);
-        let calls = fake.calls.lock().unwrap();
-        for (call, original) in calls.iter().zip(&plan.outboxes) {
-            assert_eq!(
-                call,
-                &(
-                    original.kind,
-                    original.bytes.clone(),
-                    original.headers.clone()
-                )
-            );
+        {
+            let calls = fake.calls.lock().unwrap();
+            for (call, original) in calls.iter().zip(&plan.outboxes) {
+                assert_eq!(
+                    call,
+                    &(
+                        original.kind,
+                        original.bytes.clone(),
+                        original.headers.clone()
+                    )
+                );
+            }
         }
-        drop(calls);
         // Upgraded/restarted workers re-read the server instead of treating the
         // locally acknowledged journal as proof of central delivery.
         let report = recover(&fake, &plan, || Ok(())).await.unwrap();
