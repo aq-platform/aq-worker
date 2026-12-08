@@ -177,6 +177,32 @@ pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl NativeConfig {
+    pub(super) async fn check_checkpoint_worker(
+        &self,
+        manifest: &aq_session_protocol::LaunchManifest,
+    ) -> Result<()> {
+        use crate::backend::docker_local::DockerLocalBackend as Docker;
+        use crate::native::launch::claude_docker::own_driver;
+        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &self.executor
+        else {
+            return Ok(());
+        };
+        let host = &settings.host;
+        if !host.agent_channel.is_required()
+            || !matches!(manifest.harness.harness.as_str(), "claude" | "codex")
+        {
+            return Ok(());
+        }
+        let mut docker = host.docker_local.clone();
+        let template = docker.offered_template(&manifest.harness.environment, &host.template)?;
+        let worker = own_driver()?.0.checkpoint_worker();
+        Docker::connect_unix(docker)
+            .await?
+            .check_checkpoint_worker(&worker, &template)
+            .await
+    }
+
     /// Why the node cannot admit a sandbox now, if it cannot. A disk shortfall first
     /// reclaims stale build-cache keys and checks again.
     pub(super) async fn check_backend_admission(&self) -> Result<(), AdmissionDeferral> {
