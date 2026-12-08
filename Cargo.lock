@@ -177,6 +177,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-antigravity-mapper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aq-session-protocol",
+]
+
+[[package]]
 name = "aq-codex-mapper"
 version = "0.1.1"
 dependencies = [
@@ -573,6 +581,7 @@ dependencies = [
  "aq-agent-channel",
  "aq-agent-client",
  "aq-agent-result-local",
+ "aq-antigravity-mapper",
  "aq-codex-mapper",
  "aq-environment-builder",
  "aq-finite-responses",

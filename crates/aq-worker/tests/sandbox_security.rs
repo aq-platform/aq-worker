@@ -2,6 +2,9 @@ use aq_worker::native::runner::sandbox::{private::RunnerFiles, proxy::AqApiProxy
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "sandbox_security/antigravity_home.rs"]
+mod antigravity_home;
+
 #[test]
 fn runner_private_layout_refuses_unsafe_secret_files() {
     let root = tempfile::tempdir().unwrap();
