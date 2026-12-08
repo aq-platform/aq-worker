@@ -4,6 +4,7 @@ mod enrollment;
 mod lost_attempt;
 mod machine_reporting;
 mod recover_checkout;
+mod recover_receipts;
 mod recovery;
 mod release_sandbox;
 mod slot_attempt;
@@ -70,6 +71,8 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
+    /// Recover missing central terminal receipts from one enrolled slot's sealed history.
+    RecoverReceipts(recover_receipts::RecoverReceipts),
     /// Read the current hold and journal identity for one slot of an enrolled node.
     DiagnoseHold(recover_checkout::diagnose::DiagnoseHold),
     /// Destroy the stopped sandbox an attempt of this slot preserved (its work was never
@@ -111,6 +114,7 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
+        ServiceCmd::RecoverReceipts(request) => request.run().await,
         ServiceCmd::DiagnoseHold(diagnose) => diagnose.run(),
         ServiceCmd::ReleaseSandbox(release) => release.run().await,
     }
