@@ -6,7 +6,8 @@ mod tests;
 
 use super::*;
 use aq_session_protocol::Digest;
-use client::{HandoffState, ReceiptClient, ReleaseState};
+pub(super) use client::CONTRACT as INVENTORY_CONTRACT;
+use client::{Handoff, HandoffState, ReceiptClient, Release, ReleaseState, WireRefusal};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,18 +92,22 @@ impl RecoverReceipts {
             Err(e) => Report {
                 binding,
                 reason: reason(e),
+                refusal: e.downcast_ref::<WireRefusal>().copied(),
                 replayed: vec![],
                 journal_digest: None,
                 receipts_verified: false,
                 compute_released: false,
                 delivery_handoff: false,
+                release: None,
+                handoff: None,
             },
         };
-        let path = layout
-            .slot_state(self.slot)
-            .join(format!("receipt-recovery-{}.json", self.attempt_id));
-        write_private(&path, &serde_json::to_vec(&report)?)?;
-        std::fs::File::open(layout.slot_state(self.slot))?.sync_all()?;
+        let slot_state = layout.slot_state(self.slot);
+        if report.journal_digest.is_some() || slot_state.is_dir() {
+            let path = slot_state.join(format!("receipt-recovery-{}.json", self.attempt_id));
+            write_private(&path, &serde_json::to_vec(&report)?)?;
+            std::fs::File::open(&slot_state)?.sync_all()?;
+        }
         println!("{}", serde_json::to_string(&report)?);
         outcome.map(|_| ())
     }
@@ -112,11 +117,14 @@ impl RecoverReceipts {
 struct Report {
     binding: Binding,
     reason: &'static str,
+    refusal: Option<WireRefusal>,
     replayed: Vec<Kind>,
     journal_digest: Option<Digest>,
     receipts_verified: bool,
     compute_released: bool,
     delivery_handoff: bool,
+    release: Option<Release>,
+    handoff: Option<Handoff>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -168,6 +176,9 @@ fn reason(e: &anyhow::Error) -> &'static str {
     if let Some(failure) = e.downcast_ref::<RecoveryFailure>() {
         return failure.0.reason;
     }
+    if let Some(refusal) = e.downcast_ref::<WireRefusal>() {
+        return refusal.reason();
+    }
     e.downcast_ref::<Refusal>()
         .map_or("recovery_transport_unknown", |e| e.0)
 }
@@ -180,11 +191,14 @@ async fn recover(
     let mut report = Report {
         binding: plan.binding.clone(),
         reason: "verified",
+        refusal: None,
         replayed: vec![],
         journal_digest: Some(plan.journal_digest.clone()),
         receipts_verified: false,
         compute_released: false,
         delivery_handoff: false,
+        release: None,
+        handoff: None,
     };
     let outcome: Result<()> = async {
         check()?;
@@ -222,14 +236,16 @@ async fn recover(
         }
         check()?;
         report.receipts_verified = true;
-        report.compute_released = final_state.release == ReleaseState::Released;
-        report.delivery_handoff = final_state.handoff == HandoffState::Delivered;
-        match final_state.release {
+        report.release = Some(final_state.release);
+        report.handoff = Some(final_state.handoff);
+        report.compute_released = final_state.release.state == ReleaseState::Released;
+        report.delivery_handoff = final_state.handoff.state == HandoffState::Delivered;
+        match final_state.release.state {
             ReleaseState::Held => return Err(refuse("compute_release_held")),
             ReleaseState::None => return Err(refuse("compute_release_unverified")),
             ReleaseState::Released => {}
         }
-        match final_state.handoff {
+        match final_state.handoff.state {
             HandoffState::Pending => return Err(refuse("handoff_pending")),
             HandoffState::None => return Err(refuse("delivery_handoff_unverified")),
             HandoffState::Delivered => {}
@@ -241,6 +257,7 @@ async fn recover(
         Ok(()) => Ok(report),
         Err(e) => {
             report.reason = reason(&e);
+            report.refusal = e.downcast_ref::<WireRefusal>().copied();
             Err(RecoveryFailure(report).into())
         }
     }

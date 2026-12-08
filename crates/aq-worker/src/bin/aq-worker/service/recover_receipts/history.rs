@@ -84,12 +84,14 @@ pub(super) fn plan(state: &State, binding: Binding) -> Result<Plan> {
         .get(&binding.attempt_id)
         .ok_or_else(|| refuse("archived_attempt_missing"))?;
     let launch = &a.reservation.offer.offered.offer.binding;
-    if state.identity.node_id != binding.node_id
-        || state.identity.boot_id != binding.boot_id
-        || launch.assignment_generation != binding.generation
-        || launch.attempt_id != binding.attempt_id
-    {
+    if state.identity.node_id != binding.node_id || launch.attempt_id != binding.attempt_id {
         return Err(refuse("local_identity_conflict"));
+    }
+    if state.identity.boot_id != binding.boot_id {
+        return Err(refuse("local_boot_mismatch"));
+    }
+    if launch.assignment_generation != binding.generation {
+        return Err(refuse("local_generation_mismatch"));
     }
     let host = a
         .native_host

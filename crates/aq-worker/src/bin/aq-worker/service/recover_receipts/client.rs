@@ -5,7 +5,7 @@ use aq_worker::native::http::NativeClient;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::sync::OnceCell;
 
-const CONTRACT: &str = "receipt-inventory-v2";
+pub(in crate::service) const CONTRACT: &str = "receipt-inventory-v2";
 
 #[derive(Serialize)]
 struct InventoryRequest<'a> {
@@ -89,14 +89,13 @@ struct StartedEvidence {
     ack_body_b64: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Release {
-    state: ReleaseState,
-    #[serde(rename = "at_ms")]
-    _at_ms: Option<u64>,
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) struct Release {
+    pub state: ReleaseState,
+    pub at_ms: Option<u64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ReleaseState {
     Held,
@@ -104,13 +103,13 @@ pub(super) enum ReleaseState {
     None,
 }
 
-#[derive(Deserialize)]
-struct Handoff {
-    state: HandoffState,
-    report_id: Option<Uuid>,
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) struct Handoff {
+    pub state: HandoffState,
+    pub report_id: Option<Uuid>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum HandoffState {
     Pending,
@@ -118,9 +117,9 @@ pub(super) enum HandoffState {
     None,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum WireRefusal {
+pub(super) enum WireRefusal {
     UnknownAttempt,
     GenerationMismatch,
     BootMismatch,
@@ -131,10 +130,33 @@ enum WireRefusal {
     AmbiguousMatch,
 }
 
+impl std::fmt::Display for WireRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for WireRefusal {}
+
+impl WireRefusal {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::UnknownAttempt => "server_evidence_missing",
+            Self::GenerationMismatch | Self::BootMismatch | Self::NodeScopeMismatch => {
+                "server_identity_conflict"
+            }
+            Self::SlotReassigned => "server_slot_reassigned",
+            Self::DigestMismatch => "server_receipt_conflict",
+            Self::OutboxEntryUnknown => "server_outbox_entry_unknown",
+            Self::AmbiguousMatch => "server_evidence_ambiguous",
+        }
+    }
+}
+
 pub(super) struct ServerReceipts {
     pub missing: Vec<Kind>,
-    pub release: ReleaseState,
-    pub handoff: HandoffState,
+    pub release: Release,
+    pub handoff: Handoff,
 }
 
 fn inventory_digest(bytes: &[u8]) -> Digest {
@@ -231,16 +253,7 @@ fn inventory_reply(bytes: &[u8], plan: &Plan, report_id: Uuid) -> Result<ServerR
     }
     let invalid = || refuse("receipt_inventory_invalid_response");
     if matches!(item.status, InventoryStatus::Refused) {
-        return Err(refuse(match item.refusal.as_ref().ok_or_else(invalid)? {
-            WireRefusal::UnknownAttempt => "server_evidence_missing",
-            WireRefusal::GenerationMismatch
-            | WireRefusal::BootMismatch
-            | WireRefusal::NodeScopeMismatch => "server_identity_conflict",
-            WireRefusal::SlotReassigned => "server_slot_reassigned",
-            WireRefusal::DigestMismatch => "server_receipt_conflict",
-            WireRefusal::OutboxEntryUnknown => "server_outbox_entry_unknown",
-            WireRefusal::AmbiguousMatch => "server_evidence_ambiguous",
-        }));
+        return Err(item.refusal.ok_or_else(invalid)?.into());
     }
     if item.refusal.is_some() {
         return Err(invalid());
@@ -293,8 +306,8 @@ fn inventory_reply(bytes: &[u8], plan: &Plan, report_id: Uuid) -> Result<ServerR
     }
     Ok(ServerReceipts {
         missing: kinds,
-        release: release.state,
-        handoff: handoff.state,
+        release: *release,
+        handoff: *handoff,
     })
 }
 

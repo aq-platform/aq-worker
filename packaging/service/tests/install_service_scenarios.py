@@ -394,10 +394,11 @@ def test_control_bootstrap_failure_reports_to_queued_diagnostic(tmp_path, monkey
     assert requests[1]['report']['phase'] == 'controls_upgrade'
     assert requests[1]['report']['ok'] is False
 
-    requests.clear()
-    job['kind'] = 'held_slot_diagnosis_v1'
-    helper.report_upgrade_failure(config, 'fixture failure')
-    assert requests == [{}]
+    for kind in ('held_slot_diagnosis_v1', 'receipt_recovery_v1'):
+        requests.clear()
+        job['kind'] = kind
+        helper.report_upgrade_failure(config, 'fixture failure')
+        assert requests == [{}]
 
 
 def test_diagnostics_poll_survives_a_broken_service_configuration(tmp_path, monkeypatch):
