@@ -10,16 +10,18 @@ been set up for it.
 
 - Pin: `packaging/sandbox/pins.json` `inputs.opencode`: the npm tarball
   `opencode-linux-x64-1.18.35.tgz` (`archive_sha256`) and its member
-  `package/bin/opencode` (`sha256`). `scripts/package-sandbox.py` writes both
-  into the build context's `SHA256SUMS` and the runtime build refuses any other
-  bytes (`sha256sum --check`).
+  `package/bin/opencode` (`sha256`). `scripts/package-sandbox.py` verifies the
+  supplied executable and writes its digest into the build context's
+  `SHA256SUMS`; the runtime build checks it again (`sha256sum --check`). The
+  worker image installer verifies both the downloaded archive and its member.
 - Install: `/opt/aq/harnesses/opencode/opencode` (mode 0755), selected by the
   fixed path `/opt/aq/bin/opencode`. The runtime build checks
   `opencode --version` against the pin and `manifest.json` lists it under
   `harnesses` with its installed SHA-256.
 - Offline: the executable is a self-contained native binary that links only
-  glibc (`libc`, `libpthread`, `libdl`, `libm`), so it needs no Node, npm cache
-  or network at run time. The recipe sets `npm_config_offline`, so OpenCode's
+  glibc (`libc`, `libpthread`, `libdl`, `libm`), supplied by the Debian base.
+  It needs no Node or npm download to execute. The recipe sets
+  `npm_config_offline`, so OpenCode's
   background plugin-SDK install fails locally instead of reaching the registry.
 
 A template image built on this runtime bundle (see
@@ -58,8 +60,15 @@ only `container` confinement is qualified; the docker-local backend provides it.
 
 ## Checking a built image
 
+The worker image also installs the same digest-verified native executable at
+`/opt/aq/bin/opencode`. The `worker-image` workflow's `build and publish` job
+runs it with networking disabled, compares its version with `pins.json`, and
+records the output in the job summary. Copy that image digest and version
+output into the PR as build evidence.
+
 ```sh
-docker run --rm -e HOME=/tmp -e OPENCODE_DISABLE_AUTOUPDATE=1 \
+docker run --rm --network none -e HOME=/tmp -e OPENCODE_DISABLE_AUTOUPDATE=1 \
+  -e npm_config_offline=true \
   --entrypoint /opt/aq/bin/opencode <template-image> --version
 # prints 1.18.35
 ```

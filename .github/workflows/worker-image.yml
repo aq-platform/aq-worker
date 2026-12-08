@@ -15,8 +15,11 @@ on:
       - scripts/ms1-worker-deploy.py
       - scripts/install-ms1-worker-deploy.sh
       - scripts/tests/test_ms1_worker_deploy.py
+      - scripts/tests/test_package_sandbox.py
       - packaging/service/tests/test_install.py
       - packaging/worker/Dockerfile
+      - packaging/worker/install-opencode.py
+      - packaging/sandbox/pins.json
       - .github/workflows/worker-image.yml
   workflow_dispatch:
 
@@ -45,6 +48,7 @@ jobs:
           persist-credentials: false
       - name: Run the deploy script's tests
         run: |
+          python3 -B -m unittest scripts.tests.test_package_sandbox.OpenCodeInstallation
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
           PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py packaging/service/tests/test_install.py -k 'ms1 or receiver_update_applies'
 
@@ -63,6 +67,27 @@ jobs:
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the default-feature worker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./packaging/worker/Dockerfile
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          build-args: AQ_SOURCE_REVISION=${{ github.sha }}
+          tags: aq-worker:default-features
+
+      - name: Check OpenCode in the default-feature image
+        run: |
+          version=$(docker run --rm --network none -e HOME=/tmp \
+            -e OPENCODE_DISABLE_AUTOUPDATE=1 -e npm_config_offline=true \
+            --entrypoint /opt/aq/bin/opencode aq-worker:default-features --version)
+          expected=$(python3 -c 'import json; print(json.load(open("packaging/sandbox/pins.json"))["inputs"]["opencode"]["version"])')
+          test "$version" = "$expected"
+          echo "Default-feature image /opt/aq/bin/opencode --version (network disabled): $version" >>"$GITHUB_STEP_SUMMARY"
 
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -98,6 +123,11 @@ jobs:
           fi
           image=$IMAGE@$DIGEST
           docker pull --quiet "$image" >/dev/null
+          opencode_version=$(docker run --rm --network none -e HOME=/tmp \
+            -e OPENCODE_DISABLE_AUTOUPDATE=1 -e npm_config_offline=true \
+            --entrypoint /opt/aq/bin/opencode "$image" --version)
+          expected_opencode=$(python3 -c 'import json; print(json.load(open("packaging/sandbox/pins.json"))["inputs"]["opencode"]["version"])')
+          test "$opencode_version" = "$expected_opencode"
           id=$(docker create "$image")
           docker cp "$id:/usr/local/bin/aq-worker" aq-worker
           docker rm "$id" >/dev/null
@@ -115,6 +145,7 @@ jobs:
           fi
           {
             echo "### $version"
+            echo "OpenCode /opt/aq/bin/opencode --version (network disabled): $opencode_version"
             echo '```'
             echo "$image"
             cat aq-worker.sha256
