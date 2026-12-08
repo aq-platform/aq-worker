@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use aq_sandbox_archive::docker_engine::{CheckpointWorker, CheckpointWorkerError};
 use aq_sandbox_archive::docker_engine::{
     DaemonCache, PlacementRefusal, container_path_ok, exposes_daemon_socket, parent, under,
     validate_socket,
@@ -94,6 +95,8 @@ pub struct DockerLocalConfig {
     /// The attempt's build-cache binds; set by the driver, never read from a file.
     #[serde(skip)]
     pub cache_binds: Vec<String>,
+    #[serde(skip)]
+    pub(crate) checkpoint_worker: Option<CheckpointWorker>,
     /// Operator-owned mapping for projects mounted from a containerized worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_bind_paths: Option<WorkspaceBindPaths>,
@@ -150,6 +153,7 @@ impl DockerLocalConfig {
             channel_root: None,
             transcript: None,
             cache_binds: Vec::new(),
+            checkpoint_worker: None,
             workspace_bind_paths: None,
             readonly_projects: BTreeMap::new(),
             #[cfg(feature = "project_environments")]
@@ -356,22 +360,24 @@ impl DockerLocalConfig {
         let held = self.environments.get(environment)?;
         (self.templates.iter()).find(|t| t.digest.as_str() == held.digest)
     }
+}
 
+impl DockerLocalConfig {
     /// The template an offer in `environment` runs in: a held environment's,
     /// admitted into this copy, else `boot`. Only the boot environment reaches the
     /// fallback: the executor's `Held::select` refuses an unheld one before launch.
     pub fn offered_template(
         &mut self,
-        environment: &aq_session_protocol::ArtifactRef,
+        _environment: &aq_session_protocol::ArtifactRef,
         boot: &TemplateDigest,
     ) -> Result<TemplateDigest, BackendError> {
-        let Some(held) = self.environments.get(environment) else {
-            return Ok(boot.clone());
-        };
-        self.admit(&[held])?;
-        Ok(self
-            .template_for(environment)
-            .map_or(boot, |t| &t.digest)
-            .clone())
+        #[cfg(feature = "project_environments")]
+        if let Some(held) = self.environments.get(_environment) {
+            self.admit(&[held])?;
+            if let Some(template) = self.template_for(_environment) {
+                return Ok(template.digest.clone());
+            }
+        }
+        Ok(boot.clone())
     }
 }
