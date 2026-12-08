@@ -48,7 +48,7 @@ class PushPolicyTests(unittest.TestCase):
         return {"workflow_runs": self.runs}
 
     def select(self, event="push", ref="refs/heads/topic", protected=False):
-        return POLICY.select(event, self.event, ref, SHA, protected, self.get)[0]
+        return POLICY.select(event, self.event, ref, SHA, protected, self.get, lambda _: None)[0]
 
     def test_event_to_heavy_jobs_matrix(self):
         for event, ref in [("pull_request", "refs/pull/162/merge"),
@@ -64,6 +64,35 @@ class PushPolicyTests(unittest.TestCase):
         self.assertFalse(self.select())
         self.pulls = []
         self.assertTrue(self.select())  # branch-only push
+
+    def test_pr_appears_between_push_lookups(self):
+        self.pulls = []
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            self.pulls = [self.pull]
+
+        result, reason = POLICY.select("push", self.event, "refs/heads/topic", SHA, False,
+                                       self.get, wait)
+        self.assertFalse(result)
+        self.assertIn("integration run 123", reason)
+        self.assertEqual(waits, [10])
+        self.assertEqual([path for path, _ in self.calls].count("pulls"), 2)
+
+    def test_recheck_revalidates_the_head_and_does_not_wait_again(self):
+        self.runs = []
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            self.pull["head"]["sha"] = "b" * 40
+            self.runs = [self.run]
+
+        result, _ = POLICY.select("push", self.event, "refs/heads/topic", SHA, False,
+                                  self.get, wait)
+        self.assertTrue(result)
+        self.assertEqual(waits, [10])
 
     def test_pr_open_synchronize_reopen_always_execute(self):
         for action in ("opened", "synchronize", "reopened"):
@@ -163,7 +192,10 @@ class PushPolicyTests(unittest.TestCase):
         for job, name in [("packaging", "worker installer"),
                           ("lint", "fmt, clippy and contracts"), ("test", "tests")]:
             with self.subTest(job=job):
-                self.assertIn(f"    name: {name}\n", jobs[job])
+                suffix = ("${{ github.event_name == 'push' && github.ref_type == 'branch' "
+                          "&& !github.ref_protected && github.ref_name != github.event.repository.default_branch "
+                          "&& ' (branch push)' || '' }}")
+                self.assertIn(f"    name: {name}{suffix}\n", jobs[job])
                 self.assertIn("    needs: ci-policy\n", jobs[job])
                 output = "run-heavy" if job == "packaging" else "run-rust"
                 self.assertIn("if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}".replace('run-heavy', output), jobs[job])
