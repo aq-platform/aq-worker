@@ -229,12 +229,12 @@ Proposed format id: `antigravity-stream-json-1.5.25`. The source is the attempt'
 | `recorder/run.sh <name> <stub-mode> <prompt> [agy args]`, once per fixture (argv in `streams/index.json`) | 29 fixtures (F01–F29) with the exits listed there. Most came from `run.sh`; F17 and F24–F27 are direct `agy` invocations (argv in the index), and F18–F20 come from `cancel.sh`. 0 capability hits in the home or workspace after each `run.sh` run |
 | `recorder/cancel.sh cancel-term TERM`, `cancel-int INT`, and `cancel-pgrp TERM` (process-group kill) | Exit 1, `interrupted` result; the `sleep 300` child survived each time (killed by hand afterwards) |
 | `recorder/egress.py` as `HTTPS_PROXY`; `recorder/connwatch.py` sampling `/proc/net` | `runtime/egress.txt` |
-| `python3 scripts/build-budget.py --base-dir /aq/main` | `OK (full comparison; checkout /aq/main)`, exit 0 (105 test binaries; aq-worker lib 67343 lines, unchanged) |
+| `python3 scripts/build-budget.py --base-dir /aq/main` (re-run against main `4e6818953bd5`) | `OK (full comparison; checkout /aq/main)`, exit 0 (105 test binaries; aq-worker lib 67341 lines, unchanged from main) |
 | `python3 scripts/package-admission.py --check` | exit 0 |
 | `diff -rq /aq/main /aq/work` | Only this document and `evidence/antigravity-cli-1.5.25/` are added |
 | Credential scan of this document and the evidence (regular expressions for the proxy capability shape, JWT-like tokens, Anthropic/AQ/Google API-key prefixes, OAuth access and refresh tokens, PEM private-key headers) | No matches |
 
-This change is documentation only, so no Rust code changed and no Rust tests were run.
+This change is documentation only, so no Rust code changed. After a CI `tests` failure in the `hibernation` binary on an earlier delivery, `cargo test -p aq-worker --locked --all-features --test hibernation` was run on this tree (identical to main `4e6818953bd5` apart from this document and its evidence): 17 passed, 0 failed.
 
 ## Limits
 
