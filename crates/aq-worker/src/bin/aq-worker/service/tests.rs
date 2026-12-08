@@ -3,6 +3,7 @@ mod enrollment;
 mod guardian;
 mod lost_attempt;
 mod observation;
+mod source_retention;
 use self::enrollment::{count, fake_server, fake_server_with, profile};
 use observation::observation_peer;
 

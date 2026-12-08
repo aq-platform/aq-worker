@@ -1,7 +1,7 @@
 use super::*;
 use crate::native::{
     launch::{LocalPhaseHost, PhaseControlRelay},
-    result::{DurableStoppedResult, ResultStopCause},
+    result::ResultStopCause,
     runner::{
         profile::TerminalProfile,
         publish_output::{ControlPublisher, OutputPublisher},
@@ -232,7 +232,7 @@ impl RunningHost {
             .retain_stopped_result(id, cause)
             .await?
             .context("explicit local result claim absent; stopped attempt retained")?;
-        let source = self.transfer_source(&result, transfer).await;
+        let source = pipeline.retain_result_source(&result, transfer).await;
         if source.is_err() {
             let _ = pipeline
                 .result_needs_reconciliation(
@@ -251,35 +251,6 @@ impl RunningHost {
         report?;
         pipeline.end_result_source(&result).await;
         Ok(())
-    }
-    async fn transfer_source(
-        &self,
-        result: &DurableStoppedResult,
-        transfer: &TransferClient,
-    ) -> Result<()> {
-        let (pipeline, id) = (&self.pipeline, self.host.attempt_id());
-        if pipeline.push_result_source(result).await? {
-            return Ok(());
-        }
-        pipeline.capture_result_source(result).await?;
-        // Original source limits also bound the number of chunks. Each
-        // finite request preserves the exact original operation on error.
-        let snapshot = pipeline.snapshot().await?;
-        let max_steps = crate::native::result::transfer_bound(
-            snapshot.attempts[&id]
-                .result
-                .as_ref()
-                .context("result history absent")?,
-        )?;
-        for _ in 0..max_steps {
-            if pipeline
-                .transfer_result_source_step(result, transfer)
-                .await?
-            {
-                return Ok::<(), anyhow::Error>(());
-            }
-        }
-        anyhow::bail!("native result source transfer step bound exhausted")
     }
 }
 
