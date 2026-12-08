@@ -25,6 +25,14 @@ pub struct PinnedFile {
     pub path: PathBuf,
     pub artifact: ArtifactRef,
 }
+impl PinnedFile {
+    pub(crate) fn checkpoint_worker(&self) -> crate::backend::docker_local::CheckpointWorker {
+        crate::backend::docker_local::CheckpointWorker {
+            source: self.path.clone(),
+            digest: self.artifact.digest.as_str().to_owned(),
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaudeDockerHostConfig {
@@ -55,7 +63,7 @@ pub enum ChannelMode {
     Disabled,
 }
 impl ChannelMode {
-    fn is_required(&self) -> bool {
+    pub(crate) fn is_required(&self) -> bool {
         *self == Self::Required
     }
 }

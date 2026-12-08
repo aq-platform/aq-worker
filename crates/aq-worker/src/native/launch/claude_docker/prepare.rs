@@ -210,6 +210,9 @@ impl Launch<'_> {
             codex_runtime_bundle: launch.codex_runtime_bundle,
             build_cache: (self.profile.config.build_cache.as_ref())
                 .and_then(|c| c.slot(m.bindings.project_id, m.bindings.task_id, template.as_str())),
+            checkpoint_worker: (admission.agent_channel
+                && launch.harness != crate::sandbox_driver::DriverHarness::OpenCode)
+                .then(|| self.profile.driver.checkpoint_worker()),
         };
         #[cfg(feature = "project_environments")]
         if let (Some(cache), Some(held)) = (
@@ -263,10 +266,10 @@ impl Launch<'_> {
         } = *self;
         let mut docker_local = profile.config.docker_local.clone();
         docker_local.workspace_bind_paths = docker_local.project_bind_paths();
-        let template = profile.config.template.clone();
-        #[cfg(feature = "project_environments")]
-        let template = docker_local
-            .offered_template(&offer.offered.offer.manifest.harness.environment, &template)?;
+        let template = docker_local.offered_template(
+            &offer.offered.offer.manifest.harness.environment,
+            &profile.config.template,
+        )?;
         let agent_channel = profile.config.agent_channel.is_required();
         if agent_channel {
             let channel = profile.open_channel(&i.binding.session, deadline_ms)?;

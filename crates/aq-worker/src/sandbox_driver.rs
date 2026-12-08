@@ -108,6 +108,8 @@ pub struct DriverConfig {
     /// This task's warm build cache, when the node keeps one for the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_cache: Option<aq_sandbox_archive::build_cache::SlotCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_worker: Option<crate::backend::docker_local::CheckpointWorker>,
 }
 
 impl DriverConfig {
@@ -454,11 +456,15 @@ impl DriverConfig {
         if self.harness == DriverHarness::Antigravity {
             docker.loopback_only = true;
         }
-        let harness = runner(self.harness);
+        let mut harness = runner(self.harness).to_owned();
+        if let Some(worker) = &self.checkpoint_worker {
+            harness = worker.guard(&harness)?;
+            docker.checkpoint_worker = Some(worker.clone());
+        }
         docker.runner_command = Some(if self.postgres {
-            postgres::command(harness)
+            postgres::command(&harness)
         } else {
-            vec!["/bin/bash".into(), "-c".into(), harness.into()]
+            vec!["/bin/bash".into(), "-c".into(), harness]
         });
         let mut request = CreateRequest::new(
             self.owner.clone(),
