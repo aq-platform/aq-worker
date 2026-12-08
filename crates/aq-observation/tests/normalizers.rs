@@ -1,3 +1,5 @@
+#[path = "normalizers/antigravity.rs"]
+mod antigravity;
 #[path = "normalizers/framing.rs"]
 mod frame_tests;
 use aq_observation::{framing::*, lifecycle::*, *};
