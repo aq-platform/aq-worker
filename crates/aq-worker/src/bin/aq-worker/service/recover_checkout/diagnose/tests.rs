@@ -74,6 +74,7 @@ impl Fixture {
                 slot,
                 expected_attempt_id: binding.attempt_id,
                 expected_generation: Some(generation),
+                expected_boot_id: Some(boot_id),
             },
             offer,
             identity: WorkerIdentity { node_id, boot_id },
@@ -186,7 +187,7 @@ async fn slot_hold_diagnosis_checks_current_identity_without_using_the_historica
 #[tokio::test]
 async fn slot_hold_diagnosis_contains_only_allowlisted_data_for_bad_journals_and_unknown_codes() {
     let f = Fixture::new(1);
-    assert_eq!(f.sample().missing_evidence, Some("hold_absent"));
+    assert_eq!(f.sample().missing_evidence, Some("journal_missing"));
     f.hold("journal_inconsistent");
     assert_eq!(f.sample().missing_evidence, Some("journal_missing"));
     f.reserve();
@@ -266,4 +267,78 @@ async fn slot_hold_diagnosis_enforces_enrollment_and_journal_node_identity() {
     assert!(shown.journal_attempt.is_none());
     f.query.node = 2;
     assert!(f.query.enrolled_layout(&f.machine).is_err());
+}
+
+#[tokio::test]
+async fn slot_hold_diagnosis_available_checks_scope_without_changing_journals() {
+    let mut f = Fixture::new(8);
+    f.reserve();
+    let published = fs::read(f.journal().join("journal.json")).unwrap();
+    // A running recovery owner does not make a read-only inspection mutate state.
+    let held = lock_state_root(&f.layout.current(8)).unwrap();
+    let shown = f.sample();
+    let evidence = shown.available_slot.unwrap();
+    assert_eq!(evidence.state, "unknown");
+    assert_eq!(evidence.reason, Some("physical_stop_missing"));
+    assert_eq!(evidence.launched, None);
+    assert_eq!(evidence.inventory_stale, Some(true));
+    assert_eq!(evidence.boot_id, Some(f.identity.boot_id));
+    assert_eq!(evidence.generation, Some(f.generation));
+    assert_eq!(evidence.stop_proof_digest, None);
+    f.query.expected_boot_id = Some(Uuid::new_v4());
+    assert_eq!(f.sample().missing_evidence, Some("expected_boot_mismatch"));
+    f.query.expected_boot_id = None;
+    assert_eq!(f.sample().missing_evidence, Some("expected_boot_mismatch"));
+    f.query.expected_boot_id = Some(f.identity.boot_id);
+    f.query.expected_generation = Some(f.generation + 1);
+    assert_eq!(
+        f.sample().missing_evidence,
+        Some("expected_generation_mismatch")
+    );
+    assert_eq!(
+        fs::read(f.journal().join("journal.json")).unwrap(),
+        published
+    );
+    assert!(!f.layout.slot_held(8).exists());
+    drop(held);
+}
+
+#[tokio::test]
+async fn slot_hold_diagnosis_available_reports_reuse_without_claiming_old_stop() {
+    let mut f = Fixture::new(8);
+    f.reserve();
+    let original_attempt = f.query.expected_attempt_id;
+    let archive = f.layout.archive_current(8, false).unwrap().unwrap();
+    f.layout.fresh_current(8).unwrap();
+    let reused = Uuid::new_v4();
+    let offer = &mut f.offer.offered.offer;
+    offer.binding.attempt_id = reused;
+    if let SessionIdentity::Remote { attempt_id, .. } = &mut offer.binding.session {
+        *attempt_id = reused;
+    }
+    offer.manifest.bindings.attempt_id = reused;
+    offer.manifest.bindings.session = offer.binding.session.clone();
+    offer.binding.launch_manifest_digest =
+        aq_session_protocol::canonical_digest(&offer.manifest).unwrap();
+    f.offer.offered.lifecycle_binding = aq_admission::transport::lifecycle_binding(offer).unwrap();
+    f.reserve();
+    let current = fs::read(f.journal().join("journal.json")).unwrap();
+    let archived = fs::read(archive.join("journal/journal.json")).unwrap();
+    let evidence = f.sample().available_slot.unwrap();
+    assert_eq!(evidence.state, "unknown");
+    assert_eq!(evidence.reused_by_attempt_id, Some(reused));
+    assert_eq!(evidence.generation, Some(f.generation));
+    assert_eq!(f.query.expected_attempt_id, original_attempt);
+    assert_eq!(evidence.stop_proof_digest, None);
+    assert_eq!(fs::read(f.journal().join("journal.json")).unwrap(), current);
+    assert_eq!(
+        fs::read(archive.join("journal/journal.json")).unwrap(),
+        archived
+    );
+    // If the old history disappears, the new occupant still cannot prove a stop.
+    fs::remove_dir_all(&archive).unwrap();
+    let evidence = f.sample().available_slot.unwrap();
+    assert_eq!(evidence.state, "unknown");
+    assert_eq!(evidence.reused_by_attempt_id, Some(reused));
+    assert_eq!(evidence.stop_proof_digest, None);
 }
