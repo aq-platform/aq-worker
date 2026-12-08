@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Configure worker installations and run their service-owner control receivers."""
 import hashlib
+import fcntl
 import shutil
 import tarfile
 import http.client
@@ -24,20 +25,33 @@ NETWORK_TOOLS_SHA256 = "bc4e3950d651996e0aa9579577b96b3d76e1b51431a4fe109a3ebba2
 DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
 RECEIVER_VERSION = "2"
 HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
+RECEIPT_RECOVERY = "receipt_recovery_v1"
+RECEIPT_INVENTORY_CONTRACT = "receipt-inventory-v2"
 LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS,)
 HOSTED_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
 MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
 
 
-def atomic_text(path, contents):
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
-        staging = Path(stream.name)
-        stream.write(contents)
+def atomic_text(path, contents, *, durable=False):
+    staging = None
     try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+            staging = Path(stream.name)
+            stream.write(contents)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
         staging.replace(path)
+        if durable:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
-        staging.unlink(missing_ok=True)
+        if staging is not None:
+            staging.unlink(missing_ok=True)
 
 
 def node_count(config):
@@ -300,16 +314,18 @@ def enrollment_headers(enrollment):
     return headers
 
 
-def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=12, *, announce_receiver=False):
+def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=12, *, announce_receiver=False, receipt_recovery=False):
     marker = json.loads((config / "hosted-install.json").read_text())
     origin = marker["origin"]
     enrollment = read_toml(config / f"slots/{slot}/worker.toml")
     if enrollment["server_url"] != origin:
         raise ValueError("The worker endpoint changed. Reinstall from Add or update machine.")
-    return enrolled_request(enrollment, origin, body, endpoint, timeout, announce_receiver=announce_receiver)
+    return enrolled_request(enrollment, origin, body, endpoint, timeout,
+                            announce_receiver=announce_receiver, receipt_recovery=receipt_recovery)
 
 
-def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce_receiver=False, local_diagnostics=False):
+def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce_receiver=False,
+                     local_diagnostics=False, receipt_recovery=False):
     # A locally installed worker may already be enrolled on the loopback listener.
     # Never let environment proxy settings forward its credentials off-host.
     local = (local_diagnostics and endpoint == DIAGNOSTICS_ENDPOINT and
@@ -323,7 +339,10 @@ def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce
         # Keep the v1 poll body compatible with servers that don't know this feature.
         headers["X-AQ-Receiver-Version"] = RECEIVER_VERSION
         headers["X-AQ-Receiver-ID"] = "local_diagnosis" if local_diagnostics else "hosted"
-        headers["X-AQ-Receiver-Features"] = ",".join(LOCAL_RECEIVER_KINDS if local_diagnostics else HOSTED_RECEIVER_KINDS)
+        kinds = LOCAL_RECEIVER_KINDS if local_diagnostics else HOSTED_RECEIVER_KINDS
+        if receipt_recovery:
+            kinds += (RECEIPT_RECOVERY,)
+        headers["X-AQ-Receiver-Features"] = ",".join(kinds)
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + endpoint, data=data, headers=headers)
     handlers = [NoRedirect(), urllib.request.ProxyHandler({})] if local else [NoRedirect()]
@@ -378,8 +397,16 @@ def login_request(config, body, slot=1):
     return worker_request(config, body, slot)
 
 
-def diagnostic_request(config, body, slot=1, *, advertise=True):
-    return worker_request(config, body, slot, DIAGNOSTICS_ENDPOINT, announce_receiver=advertise and body == {})
+def diagnostic_request(config, body, slot=1, *, advertise=True, receipt_recovery=False):
+    return worker_request(config, body, slot, DIAGNOSTICS_ENDPOINT,
+                          announce_receiver=advertise and advertise_diagnostics(body, receipt_recovery),
+                          receipt_recovery=receipt_recovery)
+
+
+def advertise_diagnostics(body, recovery):
+    # Recovery receipts carry the same receiver identity as the claim. Existing
+    # diagnosis and legacy acknowledgments retain their original headers.
+    return body == {} or (recovery and body["report"]["phase"] == "receipt_recovery")
 
 
 def fetch_installer(origin, digest):
@@ -1301,14 +1328,13 @@ def report_available_evidence(value, diagnosis, scope):
 
 
 def run_hold_command(config, args, worker_fd):
-    worker = Path.home() / ".local/share/agent-q/runtime/aq-worker"
     if worker_fd is not None:
-        worker = Path(f"/proc/self/fd/{worker_fd}")
+        return pinned_service_command(config, worker_fd, ["diagnose-hold", *args], 10)
+    worker = Path.home() / ".local/share/agent-q/runtime/aq-worker"
     return subprocess.run(
         [str(worker), "service", "diagnose-hold", *args],
         env={**os.environ, "XDG_CONFIG_HOME": str(config.parents[2])},
         stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
-        pass_fds=() if worker_fd is None else (worker_fd,),
     )
 
 
@@ -1340,11 +1366,205 @@ def diagnose_held_slot(config, scope, node, worker_fd=None):
     return held_slot_report("unavailable")
 
 
+RECOVERY_REFUSALS = {
+    "unknown_attempt": "inventory_refused",
+    "generation_mismatch": "wrong_generation",
+    "boot_mismatch": "stale_boot",
+    "slot_reassigned": "slot_occupied",
+    "node_scope_mismatch": "stale_node",
+    "digest_mismatch": "conflict",
+    "outbox_entry_unknown": "inventory_refused",
+    "ambiguous_match": "conflict",
+}
+RECOVERY_STATUSES = {
+    "handoff_pending": "handoff_pending",
+    "compute_release_held": "release_held",
+    "compute_release_unverified": "unavailable",
+    "started_lineage_unverified": "started_unverified",
+    "started_ack_missing": "started_unverified",
+    "receipt_inventory_auth": "inventory_refused",
+    "receipt_inventory_invalid_request": "inventory_refused",
+    "receipt_inventory_invalid_response": "inventory_refused",
+    "central_receipt_missing_after_replay": "inventory_refused",
+    "server_evidence_missing": "inventory_refused",
+    "receipt_inventory_unsupported": "unsupported",
+    "receipt_inventory_backoff": "transport_error",
+    "receipt_inventory_transport": "transport_error",
+    "recovery_transport_unknown": "transport_error",
+    "archived_attempt_missing": "stale_attempt",
+    "local_boot_mismatch": "stale_boot",
+    "local_generation_mismatch": "wrong_generation",
+    "node_identity_conflict": "stale_node",
+    "node_not_enrolled": "stale_node",
+    "machine_identity_conflict": "invalid_scope",
+    "invalid_recovery_binding": "invalid_scope",
+    "started_lineage_mismatch": "conflict",
+    "history_changed": "conflict",
+    "ambiguous_attempt_history": "conflict",
+    "server_evidence_ambiguous": "conflict",
+    "outbox_changed": "conflict",
+    "result_outbox_changed": "conflict",
+}
+
+
+def recovery_report(status, *, refusal=None, replayed=(), release=None, handoff=None):
+    return {
+        "ok": status in ("recovered", "already_complete"),
+        "phase": "receipt_recovery",
+        "details": {
+            "status": status,
+            "refusal": refusal,
+            "replayed": {"stopped": "stopped" in replayed, "result": "result" in replayed,
+                         "outbox_kinds": list(replayed)},
+            "release": release or {"state": "none", "at_ms": None},
+            "handoff": handoff or {"state": "none", "report_id": None},
+            "inventory_contract": RECEIPT_INVENTORY_CONTRACT,
+        },
+    }
+
+
+def project_recovery_report(result, binding):
+    if not result.stdout and result.returncode != 0:
+        # Some enrollment checks fail before the CLI reaches archived history.
+        first_line = result.stderr.partition(b"\n")[0].removeprefix(b"Error: ")
+        return recovery_report(RECOVERY_STATUSES.get(first_line.decode(errors="replace"), "unavailable"))
+    if len(result.stdout) > 4096:
+        return recovery_report("unavailable")
+    value = json.loads(result.stdout)
+    actual = value["binding"]
+    if any(actual[key] != expected or type(actual[key]) is not type(expected)
+           for key, expected in binding.items()):
+        return recovery_report("invalid_scope")
+    replayed, refusal, reason = value["replayed"], value["refusal"], value["reason"]
+    if replayed not in ([], ["stopped"], ["result"], ["stopped", "result"]):
+        return recovery_report("unavailable")
+    release = value["release"]
+    if release is not None:
+        release = {key: release[key] for key in ("state", "at_ms")}
+        if release["state"] not in ("released", "held", "none") or (
+            release["at_ms"] is not None and not diagnostic_uint(release["at_ms"], minimum=0)
+        ):
+            return recovery_report("unavailable")
+    handoff = value["handoff"]
+    if handoff is not None:
+        handoff = {key: handoff[key] for key in ("state", "report_id")}
+        if handoff["state"] not in ("delivered", "pending", "none") or (
+            (handoff["state"] != "none" or handoff["report_id"] is not None)
+            and not diagnostic_uuid(handoff["report_id"])
+        ):
+            return recovery_report("unavailable")
+    if result.returncode == 0:
+        if (reason != "verified" or refusal is not None or value["receipts_verified"] is not True
+                or not release or release["state"] != "released"
+                or not handoff or handoff["state"] != "delivered"):
+            return recovery_report("unavailable")
+        status = "recovered" if replayed else "already_complete"
+    elif refusal is not None:
+        status = RECOVERY_REFUSALS[refusal]
+    else:
+        status = RECOVERY_STATUSES.get(reason, "unavailable")
+        if status == "unavailable" and isinstance(reason, str) and reason.endswith("_conflict"):
+            status = "conflict"
+    return recovery_report(status, refusal=refusal, replayed=replayed, release=release, handoff=handoff)
+
+
+def pinned_service_command(config, worker_fd, args, timeout):
+    return subprocess.run(
+        [f"/proc/self/fd/{worker_fd}", "service", *args],
+        env={**os.environ, "XDG_CONFIG_HOME": str(config.parents[2])},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, pass_fds=(worker_fd,),
+    )
+
+
+def recovery_capable(config, worker_fd):
+    try:
+        result = pinned_service_command(config, worker_fd, ["receipt-recovery-contract"], 5)
+        return result.returncode == 0 and result.stdout == (RECEIPT_INVENTORY_CONTRACT + "\n").encode()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def run_receipt_recovery(config, profile, machine_key, node, worker_fd, scope):
+    binding = {
+        "machine_key": machine_key, "node_id": scope["node_id"], "boot_id": scope["boot_id"],
+        "slot": scope["slot"], "generation": scope["expected_generation"],
+        "attempt_id": scope["expected_attempt_id"],
+    }
+    result = pinned_service_command(config, worker_fd, [
+        "recover-receipts", "--profile", profile, "--node", str(node), "--machine-key", machine_key,
+        "--node-id", binding["node_id"], "--boot-id", binding["boot_id"], "--slot", str(binding["slot"]),
+        "--generation", str(binding["generation"]), "--attempt-id", binding["attempt_id"],
+    ], 100)
+    if result.returncode < 0:
+        # An interrupted invocation has no terminal report. On redelivery the
+        # CLI checks central receipts again before replaying either outbox.
+        raise ValueError("Receipt recovery was interrupted.")
+    try:
+        return project_recovery_report(result, binding)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return recovery_report("unavailable")
+
+
+def receipt_recovery_report(config, job, operation, node, worker_fd):
+    scope = held_slot_scope(job)
+    if scope is None:
+        return recovery_report("invalid_scope")
+    service = read_toml(config / "service.toml")
+    profile = checked_profile(service["profile"])
+    machine_key = service.get("machine_key")
+    if config.parts[-3:] != ("agent-q", "service", profile) or not (
+        isinstance(machine_key, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", machine_key)
+    ):
+        return recovery_report("unavailable")
+    scope = {**scope, "machine_key": machine_key}
+    directory = config / "receipt-recovery-operations"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    # Both receiver entry points share the same receipt store and lock. Hold the
+    # lock through execution and persistence so overlapping polls cannot replay.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        receipt = directory / f"{operation}.json"
+        prior = json.loads(receipt.read_text()) if receipt.exists() else None
+        if prior is not None and prior["scope"] != scope:
+            return recovery_report("invalid_scope")
+        node_id = diagnostic_node_id(config, node)
+        if node_id != scope["node_id"]:
+            return recovery_report("stale_node" if node_id else "unavailable")
+        if prior is not None:
+            return prior["report"]
+        report = run_receipt_recovery(config, profile, machine_key, node, worker_fd, scope)
+        atomic_text(receipt, json.dumps({"scope": scope, "report": report}), durable=True)
+        parent_fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        return report
+    finally:
+        os.close(fd)
+
+
 def sync_diagnostics_slot(package, config, slot):
-    sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot))
+    try:
+        profile = checked_profile(read_toml(config / "service.toml")["profile"])
+        if not config.is_absolute() or config.parts[-3:] != ("agent-q", "service", profile):
+            raise ValueError("Use the enrolled profile's configuration directory.")
+        worker_fd = open_service_worker(config, profile)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        worker_fd = None
+    try:
+        if worker_fd is not None and recovery_capable(config, worker_fd):
+            sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot, receipt_recovery=True),
+                            recovery_worker_fd=worker_fd)
+        else:
+            sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot))
+    finally:
+        if worker_fd is not None:
+            os.close(worker_fd)
 
 
-def sync_diagnostic(config, slot, request, worker_fd=None):
+def sync_diagnostic(config, slot, request, worker_fd=None, *, recovery_worker_fd=None):
     job = request({})
     if not isinstance(job, dict):
         raise ValueError("Invalid diagnostic job.")
@@ -1353,6 +1573,8 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
         return
     local = worker_fd is not None
     kinds = LOCAL_RECEIVER_KINDS if local else HOSTED_RECEIVER_KINDS
+    if recovery_worker_fd is not None:
+        kinds += (RECEIPT_RECOVERY,)
     if job.get("kind") not in kinds:
         # Legacy servers claim during the poll, before exposing the kind. Never
         # acknowledge or cache an unsupported delivery, including an old receipt.
@@ -1361,6 +1583,10 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
     if not isinstance(operation, str):
         raise ValueError("Invalid diagnostic operation ID.")
     operation = str(uuid.UUID(operation))
+    if job["kind"] == RECEIPT_RECOVERY:
+        report = receipt_recovery_report(config, job, operation, slot, recovery_worker_fd)
+        request({"operation_id": operation, "report": report})
+        return
     receipt_prefix = "hold-diagnostic" if local else "diagnostic"
     receipt = config / f"{receipt_prefix}-receipt-{slot}.json"
     prior = json.loads(receipt.read_text()) if receipt.exists() else {}
@@ -1654,7 +1880,7 @@ def sync_slot(package, config, slot):
 def report_upgrade_failure(config, message):
     try:
         job = diagnostic_request(config, {}, advertise=False)
-        if job.get("operation_id") and job.get("kind") != HELD_SLOT_DIAGNOSIS:
+        if job.get("operation_id") and job.get("kind") not in (HELD_SLOT_DIAGNOSIS, RECEIPT_RECOVERY):
             diagnostic_request(config, {"operation_id": job["operation_id"], "report": {"ok": False, "phase": "controls_upgrade", "error": message}})
     except (ValueError, OSError, KeyError):
         pass
@@ -1737,6 +1963,7 @@ def sync_hold_receiver(config):
     worker_fd = supported_service_worker(config, profile)
     failed = False
     try:
+        recovery = recovery_capable(config, worker_fd)
         for slot in slots:
             try:
                 enrollment = read_toml(config / f"slots/{slot}/worker.toml")
@@ -1745,9 +1972,13 @@ def sync_hold_receiver(config):
                     origin = origin.removesuffix("/")
 
                 def request(body):
-                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT, announce_receiver=body == {}, local_diagnostics=True)
+                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT,
+                                            announce_receiver=advertise_diagnostics(body, recovery),
+                                            local_diagnostics=True,
+                                            receipt_recovery=recovery)
 
-                sync_diagnostic(config, slot, request, worker_fd)
+                sync_diagnostic(config, slot, request, worker_fd,
+                                recovery_worker_fd=worker_fd if recovery else None)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):
                 failed = True
     finally:

@@ -70,7 +70,8 @@ def held_slot_receiver(tmp_path, monkeypatch, request):
     state = tmp_path / "custom state"
     runtime = tmp_path / "custom runtime"
     service_config = config / "service.toml"
-    service_config.write_text(f'profile = "{profile}"\nnodes = 2\nstate_root = "{state}"\nruntime_root = "{runtime}"\n')
+    service_config.write_text(f'profile = "{profile}"\nmachine_key = "fixture-machine"\n'
+                              f'nodes = 2\nstate_root = "{state}"\nruntime_root = "{runtime}"\n')
     if not local:
         (config / "hosted-install.json").write_text(json.dumps({"origin": origin}))
     node, boot, attempt, task, operation = (str(uuid.uuid4()) for _ in range(5))
@@ -104,9 +105,21 @@ import json, os, pathlib, sys
 root = pathlib.Path(__file__).parent
 if sys.argv[2:] == ["diagnose-hold", "--help"]:
     sys.exit(2 if (root / "unsupported").exists() else 0)
+if sys.argv[2:] == ["receipt-recovery-contract"]:
+    if not (root / "recovery-supported").exists():
+        sys.exit(2)
+    print("receipt-inventory-v2")
+    sys.exit(0)
 with (root / "calls").open("a") as calls:
     calls.write(json.dumps([os.environ["XDG_CONFIG_HOME"], sys.argv[1:]]) + "\\n")
 assert sys.stdin.read() == ""
+if sys.argv[2] == "recover-receipts":
+    if (root / "interrupt-recovery").exists():
+        (root / "interrupt-recovery").unlink()
+        os.kill(os.getpid(), 15)
+    answer = json.loads((root / "answer.json").read_text())
+    print(json.dumps(answer))
+    sys.exit(0 if answer["reason"] == "verified" else 1)
 if (root / "unsupported").exists():
     print("error: unrecognized subcommand 'diagnose-hold'", file=sys.stderr)
     sys.exit(2)
@@ -127,7 +140,7 @@ print((root / "answer.json").read_text())
         return {p: (p.read_bytes(), p.stat().st_mode) for p in paths
                 if p.is_file()}
 
-    server = {"job": job, "reports": [], "polls": [], "lose_ack": False, "config": config}
+    server = {"job": job, "reports": [], "polls": [], "claims": [], "lose_ack": False, "config": config}
     class Opener:
         def open(self, request, timeout):
             endpoint = request.full_url.removeprefix(origin)
@@ -141,10 +154,23 @@ print((root / "answer.json").read_text())
             elif endpoint == "/v1/worker/diagnostics" and body == {}:
                 server["polls"].append(headers)
                 reply = server["job"] if headers["authorization"] == "Bearer node-2" else {}
+                if reply.get("kind") == "receipt_recovery_v1" and server.get("filter_recovery", True):
+                    features = headers.get("x-aq-receiver-features", "").split(",")
+                    if (headers.get("x-aq-receiver-version") != "2"
+                            or headers.get("x-aq-receiver-id") not in ("hosted", "local_diagnosis")
+                            or reply["kind"] not in features):
+                        reply = {}
+                if reply:
+                    server["claims"].append(reply["operation_id"])
             else:
                 assert endpoint == "/v1/worker/diagnostics" and headers["authorization"] == "Bearer node-2"
                 assert set(body) == {"operation_id", "report"}
-                assert "x-aq-receiver-features" not in headers and "x-aq-receiver-version" not in headers
+                if body["report"]["phase"] == "receipt_recovery":
+                    for header in ("x-aq-receiver-id", "x-aq-receiver-version", "x-aq-receiver-features"):
+                        assert headers[header] == server["polls"][-1][header]
+                    assert "receipt_recovery_v1" in headers["x-aq-receiver-features"].split(",")
+                else:
+                    assert "x-aq-receiver-features" not in headers and "x-aq-receiver-version" not in headers
                 server["reports"].append(body)
                 if server["lose_ack"]:
                     server["lose_ack"] = False
@@ -152,47 +178,55 @@ print((root / "answer.json").read_text())
                 reply = {}
             return io.BytesIO(json.dumps(reply).encode())
 
-    process = None
-    if local:
-        # Exercise the real /proc executable lookup. Bash stands in for the worker, using one
-        # fixture script for its long-running `run` command and another for diagnostic calls.
-        runtime.mkdir()
-        live_worker = runtime / "aq-worker"
+    # Exercise the real /proc executable lookup for both installed receivers.
+    runtime.mkdir()
+    live_worker = runtime / "aq-worker"
+    monkeypatch.chdir(runtime)
+    (runtime / "run").write_text("printf 'ready\\n'\nIFS= read -r\n")
+    (runtime / "service").write_text('exec "$AQ_DIAGNOSTIC_FIXTURE" service "$@"\n')
+    monkeypatch.setenv("AQ_DIAGNOSTIC_FIXTURE", str(worker))
+
+    def start_process():
+        live_worker.unlink(missing_ok=True)
         shutil.copy2(shutil.which("bash"), live_worker)
-        monkeypatch.chdir(runtime)
-        (runtime / "run").write_text("printf 'ready\\n'\nIFS= read -r\n")
-        (runtime / "service").write_text('exec "$AQ_DIAGNOSTIC_FIXTURE" service "$@"\n')
-        monkeypatch.setenv("AQ_DIAGNOSTIC_FIXTURE", str(worker))
         process = subprocess.Popen(
-            [str(live_worker), "run", "--service-config", str(service_config)],
+            [str(live_worker), "run", "--service-config", str(server.get("service_config", service_config))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
-
-        def stop_process():
-            process.stdin.close()
-            process.stdout.close()
-            process.wait()
-
-        request.addfinalizer(stop_process)
         assert process.stdout.readline().strip() == "ready"
-        live_worker.rename(runtime / "previous-worker")
+        live_worker.unlink()
         live_worker.write_text("a replacement file which cannot execute")
-        (runtime / "previous-worker").unlink()
+        return process
 
-        commands = []
-        server["commands"] = commands
-        real_run = subprocess.run
+    process = start_process()
 
-        def run(args, **kwargs):
-            if args[:2] != ["systemctl", "--user"]:
-                return real_run(args, **kwargs)
-            commands.append(args[2:])
-            if args[2] == "show":
-                assert args[3] == "aq-node@ms1.service"
-                return SimpleNamespace(stdout=f"ActiveState=active\nMainPID={process.pid}\n")
-            return SimpleNamespace(returncode=0)
+    def stop_process():
+        process.stdin.close()
+        process.stdout.close()
+        process.wait()
 
-        monkeypatch.setattr(subprocess, "run", run)
+    def restart_process():
+        nonlocal process
+        stop_process()
+        process = start_process()
+
+    request.addfinalizer(stop_process)
+    server["restart_worker"] = restart_process
+    commands = []
+    server["commands"] = commands
+    real_run = subprocess.run
+
+    def run(args, **kwargs):
+        if args[:2] != ["systemctl", "--user"]:
+            return real_run(args, **kwargs)
+        commands.append(args[2:])
+        if args[2] == "show":
+            assert args[3] == f"aq-node@{profile}.service"
+            return SimpleNamespace(stdout=f"ActiveState=active\nMainPID={process.pid}\n")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if local:
         monkeypatch.setattr(sys, "argv", [str(SCRIPT), "install-hold-receiver", str(config)])
         before = state_snapshot()
         helper.main()
@@ -215,6 +249,9 @@ print((root / "answer.json").read_text())
 
         monkeypatch.setattr(receiver.urllib.request, "build_opener", opener)
         try:
+            if server.get("legacy_receiver"):
+                enrollment = receiver.read_toml(config / "slots/2/worker.toml")
+                return receiver.enrolled_request(enrollment, origin, {}, receiver.DIAGNOSTICS_ENDPOINT)
             if local:
                 monkeypatch.setattr(sys, "argv", [str(target), "sync-hold-receiver", str(config)])
                 receiver.main()
@@ -225,7 +262,7 @@ print((root / "answer.json").read_text())
                     monkeypatch.setattr(receiver, "worker_service_report", lambda _config: {"umask": None})
                 receiver.sync_logins(package, config)
         finally:
-            assert not local or process.poll() is None
+            assert process.poll() is None
             assert state_snapshot() == before
         return server["reports"][-1] if server["reports"] else None
 
@@ -234,6 +271,145 @@ print((root / "answer.json").read_text())
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     return server, job, diagnosis, worker, poll, calls
+
+
+def recovery_fixture(job, worker, *, enable=True):
+    if enable:
+        (worker.parent / "recovery-supported").touch()
+    job["kind"] = "receipt_recovery_v1"
+    return {
+        "binding": {
+            "machine_key": "fixture-machine", "node_id": job["node_id"], "boot_id": job["boot_id"],
+            "slot": job["slot"], "attempt_id": job["expected_attempt_id"], "generation": job["expected_generation"],
+        },
+        "reason": "verified", "refusal": None, "receipts_verified": True, "replayed": ["stopped", "result"],
+        "release": {"state": "released", "at_ms": 531},
+        "handoff": {"state": "delivered", "report_id": str(uuid.uuid4())},
+        "journal_digest": "b" * 64, "local_path": str(worker),
+    }
+
+
+def test_receipt_recovery_enrolled_receiver_replays_ack_after_worker_restart(held_slot_receiver, tmp_path):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    server["lose_ack"] = True
+    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
+        poll(answer)
+    receipt_dir = server["config"] / "receipt-recovery-operations"
+    receipt = receipt_dir / f'{job["operation_id"]}.json'
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    assert receipt_dir.stat().st_mode & 0o777 == 0o700
+    first = server["reports"][0]
+    assert first == {
+        "operation_id": job["operation_id"],
+        "report": {"ok": True, "phase": "receipt_recovery", "details": {
+            "status": "recovered", "refusal": None,
+            "replayed": {"stopped": True, "result": True, "outbox_kinds": ["stopped", "result"]},
+            "release": answer["release"], "handoff": answer["handoff"],
+            "inventory_contract": "receipt-inventory-v2",
+        }},
+    }
+    assert calls() == [[str(tmp_path / "config"), [
+        "service", "recover-receipts", "--profile", server["config"].name, "--node", "2",
+        "--machine-key", "fixture-machine", "--node-id", job["node_id"], "--boot-id", job["boot_id"],
+        "--slot", "4", "--generation", "3", "--attempt-id", job["expected_attempt_id"],
+    ]]]
+    server["restart_worker"]()
+    another_operation = str(uuid.uuid4())
+    server["job"] = {**job, "operation_id": another_operation}
+    assert poll({**answer, "replayed": []})["report"]["details"]["status"] == "already_complete"
+    server["job"] = job
+    assert poll({"invalid": "a duplicate must use the durable report"}) == first
+    server["job"] = {**job, "slot": 5}
+    assert poll(answer)["report"]["details"]["status"] == "invalid_scope"
+    assert len(calls()) == 2
+
+
+def test_receipt_recovery_claim_requires_enrolled_receiver_capability(held_slot_receiver):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    recovery_fixture(job, worker, enable=False)
+    assert poll(diagnosis) is None
+    assert not server["claims"] and not calls()
+    server["filter_recovery"] = False
+    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
+        poll(diagnosis)
+    assert not server["reports"] and not calls()
+    assert not (server["config"] / "receipt-recovery-operations").exists()
+    server["claims"].clear()
+    (worker.parent / "recovery-supported").touch()
+    server.update(filter_recovery=True, legacy_receiver=True)
+    assert poll(diagnosis) == {}
+    assert not server["claims"] and not calls()
+    (worker.parent / "recovery-supported").unlink()
+    server["legacy_receiver"] = False
+    job["kind"] = "held_slot_diagnosis_v1"
+    assert poll(diagnosis)["report"]["details"]["status"] == "observed"
+    assert "receipt_recovery_v1" not in server["polls"][-1]["x-aq-receiver-features"]
+
+
+def test_receipt_recovery_cannot_use_a_worker_from_another_profile(held_slot_receiver):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    recovery_fixture(job, worker)
+    server["service_config"] = server["config"].with_name("other") / "service.toml"
+    server["restart_worker"]()
+    if server["config"].name == "ms1":
+        with pytest.raises(ValueError, match="different service configuration"):
+            poll(diagnosis)
+        assert not server["polls"]
+    else:
+        assert poll(diagnosis) is None
+        assert "receipt_recovery_v1" not in server["polls"][-1]["x-aq-receiver-features"]
+    assert not server["claims"] and not server["reports"] and not calls()
+
+
+@pytest.mark.parametrize(("case", "status"), [
+    ("wrong_node", "stale_node"),
+    ("wrong_boot", "stale_boot"),
+    ("wrong_generation", "wrong_generation"),
+    ("wrong_attempt", "stale_attempt"),
+    ("reused_slot", "slot_occupied"),
+    ("unknown_fields", "invalid_scope"),
+    ("wrong_output_scope", "invalid_scope"),
+])
+def test_receipt_recovery_typed_refusals(held_slot_receiver, case, status):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    refusal = None
+    if case == "wrong_node":
+        job["node_id"] = str(uuid.uuid4())
+    elif case == "wrong_boot":
+        answer["reason"] = "local_boot_mismatch"
+    elif case == "wrong_generation":
+        answer["reason"] = "local_generation_mismatch"
+    elif case == "wrong_attempt":
+        answer["reason"] = "archived_attempt_missing"
+    elif case == "reused_slot":
+        answer.update(reason="server_slot_reassigned", refusal="slot_reassigned")
+        refusal = "slot_reassigned"
+    elif case == "unknown_fields":
+        job["machine_id"] = "another-machine"
+    else:
+        answer["binding"]["attempt_id"] = str(uuid.uuid4())
+    answer.update(replayed=[], release=None, handoff=None, receipts_verified=False)
+    report = poll(answer)["report"]
+    assert report["phase"] == "receipt_recovery" and report["ok"] is False
+    assert report["details"]["status"] == status
+    assert report["details"]["refusal"] == refusal
+    assert report["details"]["replayed"]["outbox_kinds"] == []
+    assert len(calls()) == (0 if case in ("unknown_fields", "wrong_node") else 1)
+
+
+def test_receipt_recovery_redelivers_an_interrupted_invocation(held_slot_receiver):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    (worker.parent / "interrupt-recovery").touch()
+    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
+        poll(answer)
+    assert not server["reports"]
+    assert not list((server["config"] / "receipt-recovery-operations").glob("*.json"))
+    outcome = poll({**answer, "replayed": []})
+    assert outcome["report"]["details"]["status"] == "already_complete"
+    assert len(calls()) == 2
 
 
 def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path):
