@@ -192,7 +192,10 @@ class PushPolicyTests(unittest.TestCase):
         for job, name in [("packaging", "worker installer"),
                           ("lint", "fmt, clippy and contracts"), ("test", "tests")]:
             with self.subTest(job=job):
-                self.assertIn(f"    name: {name}\n", jobs[job])
+                suffix = ("${{ github.event_name == 'push' && github.ref_type == 'branch' "
+                          "&& !github.ref_protected && github.ref_name != github.event.repository.default_branch "
+                          "&& ' (branch push)' || '' }}")
+                self.assertIn(f"    name: {name}{suffix}\n", jobs[job])
                 self.assertIn("    needs: ci-policy\n", jobs[job])
                 output = "run-heavy" if job == "packaging" else "run-rust"
                 self.assertIn("if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}".replace('run-heavy', output), jobs[job])
