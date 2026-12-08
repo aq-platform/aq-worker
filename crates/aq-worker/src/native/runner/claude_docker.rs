@@ -113,10 +113,12 @@ pub fn launch_pins(
     claude: Option<&ResultInstallationPins>,
     codex: Option<&ResultInstallationPins>,
 ) -> Result<(DockerHarness, ResultInstallationPins)> {
-    let selected = select_harness(harness, codex.is_some())?;
+    // No OpenCode docker-local result adapter exists yet, so no OpenCode offer is taken.
+    let selected = select_harness(harness, codex.is_some(), false)?;
     let pins = match selected {
         DockerHarness::Claude => claude.context("Claude result pins absent")?,
         DockerHarness::Codex => codex.context("Codex result pins absent")?,
+        DockerHarness::OpenCode => anyhow::bail!("OpenCode result pins absent"),
     };
     Ok((selected, pins.clone()))
 }

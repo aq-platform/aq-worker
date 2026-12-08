@@ -20,6 +20,7 @@ aq-finite-responses = { path = "../aq-finite-responses", version = "=0.1.0" }
 aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol", version = "=0.1.0" }
 aq-agent-result-local = { path = "../aq-agent-result-local", version = "=0.1.0" }
 aq-responses-transport.workspace = true
+aq-opencode-mapper = { path = "../aq-opencode-mapper" }
 aq-codex-mapper = { path = "../aq-codex-mapper", version = "=0.1.1" }
 aq-terminal-relay = { path = "../../vendor/aq-terminal-relay-0.1.0", version = "=0.1.0" }
 aq-terminal-renderer = { path = "../aq-terminal-renderer", version = "=0.1.0" }
