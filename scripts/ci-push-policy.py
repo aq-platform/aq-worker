@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Suppress branch-push builds only when an open PR has its own check run.
+"""Select worker CI jobs for branch pushes and installer-only PRs.
 
 This selects work, never transfers a successful check to another commit/tree.
 API uncertainty deliberately costs a duplicate build rather than lost coverage.
@@ -7,6 +7,7 @@ API uncertainty deliberately costs a duplicate build rather than lost coverage.
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -64,19 +65,49 @@ def select(event_name, event, ref, sha, protected, get=api):
     return True, "no confirmed open PR integration run for this exact head"
 
 
+# These existing files are exercised by the installer and deployment Python jobs.
+INSTALLER_FILES = {
+    b"docs/operations/install-service.md",
+    b"packaging/service/tests/test_install.py",
+    b"packaging/service/worker-install-config.py",
+    b"scripts/ms1-worker-deploy.py",
+    b"scripts/tests/test_ms1_worker_deploy.py",
+}
+
+
+def installer_only(event, sha):
+    # Compare the integration tree to its actual base. An outdated event, an
+    # unmerged checkout or a different parent must keep the Rust checks.
+    pull = event["pull_request"]
+    parents = subprocess.check_output(["git", "rev-list", "--parents", "-1", "HEAD"])
+    if parents.decode().split() != [sha, pull["base"]["sha"], pull["head"]["sha"]]:
+        return False
+    changes = subprocess.check_output([
+        "git", "diff", "--no-renames", "--name-status", "-z", "HEAD^1", "HEAD",
+    ]).split(b"\0")
+    return (len(changes) >= 3 and len(changes) % 2 == 1 and changes[-1] == b""
+            and all(status == b"M" and path in INSTALLER_FILES
+                    for status, path in zip(changes[:-1:2], changes[1:-1:2])))
+
+
 def main():
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         run, reason = select(os.environ["GITHUB_EVENT_NAME"], event,
                              os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"],
                              os.environ.get("GITHUB_REF_PROTECTED") == "true")
+        rust = run
+        if (run and os.environ["GITHUB_EVENT_NAME"] == "pull_request"
+                and installer_only(event, os.environ["GITHUB_SHA"])):
+            rust = False
+            reason = "only installer, deployer or operations guide edits in this PR"
     except Exception:
         # Do not log API responses, tokens or branch-controlled exception text.
-        run, reason = True, "policy lookup unavailable: keep full coverage"
+        run, rust, reason = True, True, "policy lookup unavailable: keep full coverage"
     decision = f"run-heavy={str(run).lower()}"
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(decision + "\n")
-    print(f"{decision}: {reason}")
+        output.write(decision + f"\nrun-rust={str(rust).lower()}\n")
+    print(f"{decision}, run-rust={rust}: {reason}")
 
 
 if __name__ == "__main__":
