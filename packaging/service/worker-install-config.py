@@ -24,6 +24,8 @@ NETWORK_TOOLS_SHA256 = "bc4e3950d651996e0aa9579577b96b3d76e1b51431a4fe109a3ebba2
 DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
 RECEIVER_VERSION = "2"
 HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
+LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS,)
+HOSTED_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
 MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
 
@@ -320,7 +322,8 @@ def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce
     if announce_receiver:
         # Keep the v1 poll body compatible with servers that don't know this feature.
         headers["X-AQ-Receiver-Version"] = RECEIVER_VERSION
-        headers["X-AQ-Receiver-Features"] = HELD_SLOT_DIAGNOSIS
+        headers["X-AQ-Receiver-ID"] = "local_diagnosis" if local_diagnostics else "hosted"
+        headers["X-AQ-Receiver-Features"] = ",".join(LOCAL_RECEIVER_KINDS if local_diagnostics else HOSTED_RECEIVER_KINDS)
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + endpoint, data=data, headers=headers)
     handlers = [NoRedirect(), urllib.request.ProxyHandler({})] if local else [NoRedirect()]
@@ -1348,10 +1351,16 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
     operation = job.get("operation_id")
     if not operation:
         return
+    local = worker_fd is not None
+    kinds = LOCAL_RECEIVER_KINDS if local else HOSTED_RECEIVER_KINDS
+    if job.get("kind") not in kinds:
+        # Legacy servers claim during the poll, before exposing the kind. Never
+        # acknowledge or cache an unsupported delivery, including an old receipt.
+        # The server must filter by this receiver's advertised kinds before claiming.
+        raise ValueError("Unsupported diagnostic delivery; receiver capability filtering is required on the server.")
     if not isinstance(operation, str):
         raise ValueError("Invalid diagnostic operation ID.")
     operation = str(uuid.UUID(operation))
-    local = worker_fd is not None
     receipt_prefix = "hold-diagnostic" if local else "diagnostic"
     receipt = config / f"{receipt_prefix}-receipt-{slot}.json"
     prior = json.loads(receipt.read_text()) if receipt.exists() else {}
@@ -1370,8 +1379,6 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
     else:
         if held_slot:
             report = diagnose_held_slot(config, scope, slot, worker_fd)
-        elif local:
-            report = {"ok": False, "phase": "receiver", "error": "This receiver does not support the requested check."}
         else:
             report = run_diagnostic(config, job, slot)
         record = {"operation_id": operation, "report": report}
