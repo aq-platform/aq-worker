@@ -69,24 +69,36 @@ pub struct CodexDockerHost {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_bundle: Option<PathBuf>,
 }
+/// Headless OpenCode in the same docker-local sandbox template (I3 recipe).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenCodeDockerHost {
+    /// OpenCode CLI inside the template image.
+    pub executable: PathBuf,
+}
 /// The harness an offer selects on a docker-local node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockerHarness {
     Claude,
     Codex,
+    OpenCode,
 }
 /// The offered manifest's `harness.harness` to the harness this node launches.
-/// Codex needs the node's Codex configuration; anything else is refused.
-pub fn select_harness(harness: &str, codex_configured: bool) -> Result<DockerHarness> {
+/// Codex and OpenCode need the node's configuration of them; anything else is refused.
+pub fn select_harness(harness: &str, codex: bool, opencode: bool) -> Result<DockerHarness> {
     match harness {
         "claude" => Ok(DockerHarness::Claude),
-        "codex" if codex_configured => Ok(DockerHarness::Codex),
+        "codex" if codex => Ok(DockerHarness::Codex),
         "codex" => anyhow::bail!("this docker-local node has no Codex harness configured"),
+        "opencode" if opencode => Ok(DockerHarness::OpenCode),
+        "opencode" => anyhow::bail!("this docker-local node has no OpenCode harness configured"),
         other => anyhow::bail!("docker-local harness {other:?} is not supported"),
     }
 }
 /// In-sandbox private home of a Codex attempt (`CODEX_HOME`).
 pub const CODEX_HOME: &str = "/aq/home/codex";
+/// In-sandbox private home of an OpenCode attempt (`HOME`, every `XDG_*` beneath).
+pub const OPENCODE_HOME: &str = "/aq/home/opencode";
 pub struct ClaudeDockerHostProfile {
     pub(super) config: ClaudeDockerHostConfig,
     pub(super) root: RootGuard,
@@ -98,6 +110,7 @@ pub struct ClaudeDockerHostProfile {
     conversation_outbox: Option<PathBuf>,
     /// Codex beside Claude; None runs Claude only.
     codex: Option<CodexDockerHost>,
+    opencode: Option<OpenCodeDockerHost>,
     /// The node's observation store; None leaves attempts unobserved.
     pub(crate) observations: Option<aq_observation_store::node::Observations>,
     pub(crate) transcript_bound: Option<aq_handoff_note::TranscriptBound>,
@@ -161,6 +174,7 @@ impl ClaudeDockerHostProfile {
             issuance: None,
             conversation_outbox: None,
             codex: None,
+            opencode: None,
             observations: None,
             transcript_bound: None,
         };
@@ -201,12 +215,26 @@ impl ClaudeDockerHostProfile {
                 && codex.executable != self.config.claude_executable,
             "closed Codex docker-local host profile"
         );
-        self.digest = crate::native::journal::canonical_digest(&(&self.config, &codex))?;
         self.codex = Some(codex);
+        self.digest = profile_digest(&self.config, self.codex.as_ref(), self.opencode.as_ref())?;
         Ok(self)
     }
     pub fn codex(&self) -> Option<&CodexDockerHost> {
         self.codex.as_ref()
+    }
+    /// Lets offers select OpenCode as well; the digest covers it only when it is set.
+    pub fn with_opencode(mut self, opencode: OpenCodeDockerHost) -> Result<Self> {
+        let path = &opencode.executable;
+        ensure!(
+            path.is_absolute()
+                && path.to_str().is_some()
+                && *path != self.config.claude_executable
+                && self.codex.as_ref().is_none_or(|c| c.executable != *path),
+            "closed OpenCode docker-local host profile"
+        );
+        self.opencode = Some(opencode);
+        self.digest = profile_digest(&self.config, self.codex.as_ref(), self.opencode.as_ref())?;
+        Ok(self)
     }
     fn channel_root(&self) -> PathBuf {
         self.config.root.join("channels")
@@ -250,6 +278,20 @@ impl ClaudeDockerHostProfile {
             directory,
             not_after_ms,
         ))
+    }
+}
+/// The host profile's digest: each optional harness is covered only when set, so a
+/// Claude-only or Claude and Codex profile keeps its digest.
+pub fn profile_digest(
+    config: &ClaudeDockerHostConfig,
+    codex: Option<&CodexDockerHost>,
+    opencode: Option<&OpenCodeDockerHost>,
+) -> Result<Digest> {
+    use crate::native::journal::canonical_digest;
+    match (codex, opencode) {
+        (None, None) => canonical_digest(config),
+        (Some(codex), None) => canonical_digest(&(config, codex)),
+        (codex, Some(opencode)) => canonical_digest(&(config, codex, opencode)),
     }
 }
 /// `aq environment try` (aq-server spec 0017 §6.2): the running sandbox's
@@ -481,20 +523,7 @@ fn codex_launch(
     );
     let auth = logins[0].read_private()?;
     aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&auth)?;
-    // C5b: without the stored version there is no base for a write-back.
-    let record = logins[0].metadata();
-    let lease = &record.delivery.lease;
-    let login_lease = (record.login_version)
-        .map(|version| {
-            aq_agent_channel::login::LoginLease::of(
-                &auth,
-                serde_json::to_value(&record.worker)?,
-                serde_json::to_value(&lease.binding)?,
-                lease.lease_id,
-                version,
-            )
-        })
-        .transpose()?;
+    let login_lease = login_lease(logins[0], &auth)?;
     let mode = ConfinementMode::declared(m)?;
     ensure!(
         mode == ConfinementMode::Container,
@@ -534,6 +563,84 @@ fn codex_launch(
         login_lease,
     })
 }
+/// C5b: the public half of a leased login that the harness refreshes in place;
+/// without the stored version there is no base for a write-back.
+fn login_lease(
+    material: &crate::native::materials::InstalledMaterial,
+    auth: &[u8],
+) -> Result<Option<aq_agent_channel::login::LoginLease>> {
+    let record = material.metadata();
+    let lease = &record.delivery.lease;
+    let of = |version| {
+        let (worker, binding) = (&record.worker, &lease.binding);
+        let (worker, binding) = (
+            serde_json::to_value(worker)?,
+            serde_json::to_value(binding)?,
+        );
+        aq_agent_channel::login::LoginLease::of(auth, worker, binding, lease.lease_id, version)
+    };
+    record.login_version.map(of).transpose()
+}
+/// Headless OpenCode in the same template: the ChatGPT login (`auth.json`) is this
+/// attempt's private material, which `OPENCODE_RUNNER` installs 0600 at
+/// `data/opencode/auth.json` of the private home. OpenCode refreshes it in place
+/// (I3), so it is leased for the C5b write-back like Codex's.
+fn opencode_launch(
+    scope: &LaunchExecutionScope,
+    m: &aq_session_protocol::LaunchManifest,
+    profile: &ClaudeDockerHostProfile,
+) -> Result<HarnessLaunch> {
+    use crate::native::runner::sandbox::confinement::ConfinementMode;
+    let opencode = (profile.opencode.as_ref()).context("OpenCode docker-local settings absent")?;
+    let materials = provider_material(scope, m, "openai");
+    let logins =
+        (materials.iter().map(|login| login.read_private())).collect::<Result<Vec<_>>>()?;
+    let mode = ConfinementMode::declared(m)?;
+    let recipe = opencode_recipe(&logins, &m.harness, &m.model, mode, &opencode.executable)?;
+    let login_lease = login_lease(materials[0], &logins[0])?;
+    Ok(HarnessLaunch {
+        token: logins.into_iter().next().context("OpenCode login")?,
+        executable: recipe.executable.to_str().context("OpenCode UTF-8")?.into(),
+        arguments: recipe.arguments,
+        environment: recipe.environment,
+        settings_json: String::from_utf8(recipe.config_json)?,
+        harness: crate::sandbox_driver::DriverHarness::OpenCode,
+        codex_runtime_bundle: None,
+        login_lease,
+    })
+}
+/// The OpenCode recipe of an attempt from its OpenAI login materials: exactly one,
+/// a ChatGPT subscription login, in container confinement, the stock endpoint
+/// (`OpenCodeRoute::Subscription`) and a private home disjoint from the workspace.
+pub fn opencode_recipe(
+    logins: &[zeroize::Zeroizing<Vec<u8>>],
+    harness: &aq_session_protocol::HarnessSettings,
+    model: &aq_session_protocol::ModelSettings,
+    mode: crate::native::runner::sandbox::confinement::ConfinementMode,
+    executable: &Path,
+) -> Result<crate::native::adapter::opencode::OpenCodeRecipe> {
+    use crate::native::adapter::opencode::{self, FORBIDDEN_ENVIRONMENT, OpenCodeRoute};
+    use crate::native::runner::sandbox::confinement::ConfinementMode;
+    let [auth] = logins else {
+        anyhow::bail!("OpenCode docker-local requires one exact OpenAI ChatGPT login material");
+    };
+    opencode::validate_chatgpt_auth_json(auth)?;
+    ensure!(
+        mode == ConfinementMode::Container,
+        "OpenCode docker-local runs in container confinement only"
+    );
+    let paths = opencode::OpenCodePaths {
+        executable,
+        workspace: Path::new(crate::backend::docker_local::config::WORK_TARGET),
+        private_home: Path::new(OPENCODE_HOME),
+    };
+    let recipe = opencode::map(harness, model, paths, mode, OpenCodeRoute::Subscription)?;
+    ensure!(
+        !(recipe.environment.keys()).any(|k| FORBIDDEN_ENVIRONMENT.contains(&k.as_str())),
+        "OpenCode environment refused"
+    );
+    Ok(recipe)
+}
 /// Registers the launched attempt's transcript with the node's observation store;
 /// `account` is the account reference of the launch's login lease of a provider.
 /// Nothing here can fail the launch: an attempt without a source runs unobserved.
@@ -546,7 +653,14 @@ pub fn observe(
     use aq_observation_store::node::SourceSpec;
     let (m, attempt_id) = (&offer.manifest, offer.binding.attempt_id);
     let harness = m.harness.harness.as_str();
-    let provider = ["anthropic", "openai"][usize::from(harness == "codex")];
+    let provider = match harness {
+        "claude" => "anthropic",
+        "codex" | "opencode" => "openai",
+        other => {
+            tracing::warn!(%attempt_id, "transcript not observed: no provider for harness {other:?}");
+            return None;
+        }
+    };
     let registered = (|| {
         let account = account(provider).context("login lease absent")?;
         let binding = aq_admission::transport::lifecycle_binding(offer)?;
