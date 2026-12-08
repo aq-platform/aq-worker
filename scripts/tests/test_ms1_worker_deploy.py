@@ -1836,8 +1836,7 @@ def test_completed_legacy_unsupported_recovery_is_scoped_and_never_replayed(cfg,
         rollout = state["deployments"]["laptop"]
         assert rollout["update_unsupported"] and not rollout.get("rolled_back")
         assert not state["requests"] and not state["held"]
-        assert "unsupported" in state["failed"][NEW]
-        assert "rolled back" not in state["failed"][NEW]
+        assert NEW not in state["failed"]
         assert rollout["window"]["status"] == ("superseded" if evidence == "new_operator" else "released")
         assert [s[2] for s in starts(host)] == ([] if evidence == "new_operator" else ["6"])
         host.jobs.clear()  # no completed feed entry: durable state must still prevent replay
@@ -1863,7 +1862,7 @@ def test_reservation_unsupported_update_closes_its_drain_without_rollback(fleet)
 
     host.request_update = unsupported
     defer_rollout(d, wd.RESERVATION_DEFERRALS - 1)
-    with pytest.raises(wd.Failure, match="unsupported"):
+    with pytest.raises(wd.Deferred):
         d.apply()
     rollout = d.load()["deployments"]["desktop"]
     assert rollout["update_unsupported"] and not rollout.get("rolled_back")
@@ -1872,3 +1871,37 @@ def test_reservation_unsupported_update_closes_its_drain_without_rollback(fleet)
     assert not d.load()["requests"] and not d.load()["held"]
     d.reconcile()
     assert len(sent) == 1
+
+def test_unsupported_receiver_does_not_block_other_machine_or_repeat_install(cfg):
+    host = FakeHost(cfg)
+    deployer = wd.Deployer(cfg, host)
+    installed = host.request_update
+    refusals = []
+
+    def update(node, operation, installer):
+        if node != "n1":
+            return installed(node, operation, installer)
+        refusals.append(operation)
+        host.jobs.append({"id": operation, "node_id": node, "kind": "receiver_update_v1",
+                          "status": "completed", "result": {"ok": False, "phase": "receiver",
+                          "error": "This receiver does not support the requested check."}})
+
+    host.request_update = update
+    with pytest.raises(wd.Deferred, match="laptop"):
+        deployer.apply()
+    state = deployer.load()
+    assert NEW not in state["failed"]
+    assert versions(host, "desktop") == {"0.5.1+" + NEW}
+    assert versions(host, "laptop") == {"0.5.1+" + OLD}
+    rollout = state["deployments"]["laptop"]
+    assert rollout["window"]["status"] == "released" and rollout["update_unsupported"]
+    # An existing installation may be upgrading from a journal written by #217.
+    state["failed"][NEW] = "laptop: " + rollout["update_error"]
+    deployer.save(state)
+    host.jobs.clear()
+    with pytest.raises(wd.Deferred, match="laptop"):
+        wd.Deployer(cfg, host).apply()
+    assert len(refusals) == 1 and NEW not in deployer.load()["failed"]
+    host.request_update = installed
+    deployer.apply(retry_failed=True)
+    assert versions(host, "laptop") == {"0.5.1+" + NEW}
