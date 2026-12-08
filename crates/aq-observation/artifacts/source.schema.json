@@ -43,7 +43,8 @@
         "codex_rollout67f0994",
         "claude_v1_jsonl9a9b8e8",
         "gemini_recording6814e00",
-        "open_code_session_dto6c24ec9"
+        "open_code_session_dto6c24ec9",
+        "antigravity_stream_json1525"
       ],
       "type": "string"
     },

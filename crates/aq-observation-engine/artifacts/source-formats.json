@@ -160,6 +160,37 @@
       ],
       "semantics": "message.id usage identity; duplicated assistant chunks do not multiply usage; changed facts correct prior event; historical facts retain native identity",
       "boundaries": "unsupported fields/categories explicit unknown; v1 fallback path scanning and missing=>zero are not preserved"
+    },
+    {
+      "harness": "antigravity",
+      "format_id": "antigravity-stream-json-1.5.25",
+      "source_repository": "aq-worker",
+      "source_revision": "7e86da13fee504747de61fa7ca7cc2fd885e052f",
+      "source_files": [
+        {
+          "path": "docs/implementation/antigravity-cli-qualification.md",
+          "sha256": "ae70cbc5551db8b6ce28bc1d7badc8c65445077ecb63adf4509fef345b1ed9b3"
+        },
+        {
+          "path": "docs/implementation/evidence/antigravity-cli-1.5.25/streams/index.json",
+          "sha256": "650c83a9724f3e8dcbc736b628fc4b5febc6f386cd54c20dcef4ed1e2b92c6d4"
+        }
+      ],
+      "selected_released_cli_qualification": "pending; Antigravity CLI 1.5.25 stream-json recorded against a scripted model stub only, no live provider run",
+      "fixture_provenance": "docs/implementation/evidence/antigravity-cli-1.5.25/streams (released agy 1.5.25, scripted stub upstream; no user transcripts)",
+      "native_usage": [
+        "input",
+        "output",
+        "cache_read",
+        "reasoning"
+      ],
+      "unavailable": [
+        "cache_write; not reported by the stream",
+        "invoice cost; no provider charge receipt"
+      ],
+      "semantics": "per-step agent_response usage is one model call attributed to init.model; thinking_tokens is contained in output_tokens (may overlap); cumulative result.usage only cross-checks the per-step sum and is never counted again",
+      "boundaries": "source is the attempt stdout; the native brain/ transcript is never read; streamed text is kept only as a digest chain; source fields absent => unknown",
+      "input_boundary": "exact runner-named stdout capture bound to the init conversation_id; stderr AGY_ERROR status/retryable supplied by the reader"
     }
   ],
   "v1_reference_inventory": {

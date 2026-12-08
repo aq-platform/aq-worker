@@ -1,3 +1,5 @@
+#[path = "../../aq-observation/tests/normalizers/antigravity.rs"]
+mod antigravity;
 #[path = "normalizers/framing.rs"]
 mod frame_tests;
 mod support;

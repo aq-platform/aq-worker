@@ -4,6 +4,7 @@ pub use aq_lifecycle_protocol as lifecycle;
 mod capabilities;
 mod formats;
 pub use capabilities::*;
+pub use formats::antigravity::{AgyError, AntigravityExit};
 pub mod framing;
 mod json;
 mod normalize;

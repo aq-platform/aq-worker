@@ -7,6 +7,7 @@ pub use boot::*;
 pub mod discovery;
 mod formats;
 pub use capabilities::*;
+pub use formats::antigravity::{AgyError, AntigravityExit};
 pub mod framing;
 mod json;
 mod normalize;
