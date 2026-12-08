@@ -26,6 +26,7 @@ DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
 RECEIVER_VERSION = "2"
 HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
 RECEIPT_RECOVERY = "receipt_recovery_v1"
+CACHED_RECOVERY = "receipt_recovery_cached_v1"
 RECEIPT_INVENTORY_CONTRACT = "receipt-inventory-v2"
 LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS,)
 HOSTED_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
@@ -341,7 +342,7 @@ def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce
         headers["X-AQ-Receiver-ID"] = "local_diagnosis" if local_diagnostics else "hosted"
         kinds = LOCAL_RECEIVER_KINDS if local_diagnostics else HOSTED_RECEIVER_KINDS
         if receipt_recovery:
-            kinds += (RECEIPT_RECOVERY,)
+            kinds += (RECEIPT_RECOVERY, CACHED_RECOVERY)
         headers["X-AQ-Receiver-Features"] = ",".join(kinds)
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + endpoint, data=data, headers=headers)
@@ -1533,6 +1534,8 @@ def receipt_recovery_report(config, job, operation, node, worker_fd):
             return recovery_report("stale_node" if node_id else "unavailable")
         if prior is not None:
             return prior["report"]
+        if job["kind"] == CACHED_RECOVERY:
+            return recovery_report("unavailable")
         report = run_receipt_recovery(config, profile, machine_key, node, worker_fd, scope)
         atomic_text(receipt, json.dumps({"scope": scope, "report": report}), durable=True)
         parent_fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
@@ -1574,7 +1577,7 @@ def sync_diagnostic(config, slot, request, worker_fd=None, *, recovery_worker_fd
     local = worker_fd is not None
     kinds = LOCAL_RECEIVER_KINDS if local else HOSTED_RECEIVER_KINDS
     if recovery_worker_fd is not None:
-        kinds += (RECEIPT_RECOVERY,)
+        kinds += (RECEIPT_RECOVERY, CACHED_RECOVERY)
     if job.get("kind") not in kinds:
         # Legacy servers claim during the poll, before exposing the kind. Never
         # acknowledge or cache an unsupported delivery, including an old receipt.
@@ -1583,7 +1586,7 @@ def sync_diagnostic(config, slot, request, worker_fd=None, *, recovery_worker_fd
     if not isinstance(operation, str):
         raise ValueError("Invalid diagnostic operation ID.")
     operation = str(uuid.UUID(operation))
-    if job["kind"] == RECEIPT_RECOVERY:
+    if job["kind"] in (RECEIPT_RECOVERY, CACHED_RECOVERY):
         report = receipt_recovery_report(config, job, operation, slot, recovery_worker_fd)
         request({"operation_id": operation, "report": report})
         return
@@ -1880,7 +1883,7 @@ def sync_slot(package, config, slot):
 def report_upgrade_failure(config, message):
     try:
         job = diagnostic_request(config, {}, advertise=False)
-        if job.get("operation_id") and job.get("kind") not in (HELD_SLOT_DIAGNOSIS, RECEIPT_RECOVERY):
+        if job.get("operation_id") and job.get("kind") not in (HELD_SLOT_DIAGNOSIS, RECEIPT_RECOVERY, CACHED_RECOVERY):
             diagnostic_request(config, {"operation_id": job["operation_id"], "report": {"ok": False, "phase": "controls_upgrade", "error": message}})
     except (ValueError, OSError, KeyError):
         pass

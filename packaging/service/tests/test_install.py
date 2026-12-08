@@ -154,7 +154,7 @@ print((root / "answer.json").read_text())
             elif endpoint == "/v1/worker/diagnostics" and body == {}:
                 server["polls"].append(headers)
                 reply = server["job"] if headers["authorization"] == "Bearer node-2" else {}
-                if reply.get("kind") == "receipt_recovery_v1" and server.get("filter_recovery", True):
+                if reply.get("kind") in ("receipt_recovery_v1", "receipt_recovery_cached_v1") and server.get("filter_recovery", True):
                     features = headers.get("x-aq-receiver-features", "").split(",")
                     if (headers.get("x-aq-receiver-version") != "2"
                             or headers.get("x-aq-receiver-id") not in ("hosted", "local_diagnosis")
@@ -315,6 +315,11 @@ def test_receipt_recovery_enrolled_receiver_replays_ack_after_worker_restart(hel
         "--slot", "4", "--generation", "3", "--attempt-id", job["expected_attempt_id"],
     ]]]
     server["restart_worker"]()
+    server["job"] = {**job, "kind": "receipt_recovery_cached_v1"}
+    assert poll({"invalid": "hold already cleared"}) == first
+    server["job"] = {**server["job"], "operation_id": str(uuid.uuid4())}
+    assert poll(answer)["report"]["details"]["status"] == "unavailable"
+    assert len(calls()) == 1
     another_operation = str(uuid.uuid4())
     server["job"] = {**job, "operation_id": another_operation}
     assert poll({**answer, "replayed": []})["report"]["details"]["status"] == "already_complete"

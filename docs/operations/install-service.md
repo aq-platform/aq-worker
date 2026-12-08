@@ -362,7 +362,9 @@ and the inventory's release and handoff facts. `recovered` and
 release and delivery handoff. The receiver persists the report by operation
 ID before sending the acknowledgment. Redelivery returns that report for the
 same scope, including after a service restart. Changing the scope of a
-recorded operation yields `invalid_scope`.
+recorded operation yields `invalid_scope`. If the hold clears before acknowledgment,
+the server can request `receipt_recovery_cached_v1`. The receiver returns its
+saved report or `unavailable` if the report is missing. This request never runs recovery.
 
 ### Stopped output uploads
 
