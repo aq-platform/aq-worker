@@ -1,9 +1,8 @@
 # Recover acknowledged worker receipts
 
-`aq-worker service recover-receipts` is the worker-side recovery entry point for
-an enrolled machine whose archived journal acknowledges Stopped and a result but
-whose server inventory is missing one or both receipts. It uses the service's
-saved enrollment; the caller supplies no credential, journal path or result file.
+`aq-worker service recover-receipts` recovers missing server receipts for an
+attempt whose sealed worker history acknowledges Started, Stopped and a result.
+It uses the service's saved enrollment.
 
 ```sh
 aq-worker service recover-receipts --profile desktop --node 1 \
@@ -12,69 +11,79 @@ aq-worker service recover-receipts --profile desktop --node 1 \
   --generation 2 --attempt-id <held-attempt-uuid>
 ```
 
-The command requires all six identity fields. The profile and node number locate
-the enrollment; the machine key and node UUID must match it. The original boot,
-generation and attempt must match the sealed history in that slot. `current` is
-never inspected or locked: another attempt's live process, journal or hold does
-not prevent archive lookup. At most 256 archive entries and the exact terminal
-custody directory are searched. Missing, unreadable, changed or duplicate histories
-refuse recovery. The selected root stays locked and its sealed snapshot is
-revalidated before effects and after verification.
+The profile and node number locate the enrollment. The machine key and node UUID
+must match it. The original boot, generation and attempt must match the sealed
+history for the slot. The command searches the exact terminal custody directory
+and up to 256 archive entries. It locks the selected historical root and checks
+its sealed journal digest throughout recovery. The slot's current occupant and
+hold are left alone, including when a different attempt now owns `current`.
 
-Before replay, the receipt client compares central identity and the complete
-preceding Started request and acknowledgment, including operation, launch binding,
-grant, guardian, reservation and phase lineage. Existing central terminal receipts
-must match local sequences, request digests and acknowledgments. A result without
-its Stopped predecessor is a contradiction. Only missing Stopped/result outboxes
-are replayed, in that order. Frozen and registry-refresh profiles use the existing
-typed enrolled worker client. Result serialization must equal the saved bytes;
-the original pushed Git headers come from sealed source history. No new operation
-or report ID is allocated. Each effect is followed by an inventory read, and a
-retry checks inventory again rather than trusting local acknowledgments.
+## Enrolled server contract
 
-Success requires matching central terminal receipts, compute release and delivery
-handoff for this binding. The action never changes owner settlement gates, deletes
-history, clears a slot hold, destroys a sandbox or admits a new attempt. JSON
-output and `receipt-recovery-<attempt-id>.json` beside the slot's archives record a
-fixed reason code, the binding and verified facts. The audit contains no outbox
-bytes or credentials. Unknown network outcomes require retrying the same command;
-a central receipt mismatch requires owner investigation.
+The worker first sends the enrolled `POST /v1/worker/probe` request. The reply
+must echo its nonce and advertise `receipt_inventory_v2` in `capabilities`. The
+worker then reads inventory at `POST /v1/worker/profiled-v2/receipt-inventory`
+with `contract: "receipt-inventory-v2"`. The server contract permits up to 32
+items. The CLI offers one archived attempt per invocation.
 
-## Server integration still required
+- The request names the enrolled machine key as `machine_id`, the `node_id`
+  and the original `boot_id`. The item carries `attempt_id`, `generation`,
+  `slot`, `stopped_digest` and `result` with `report_id`, `body_digest`,
+  `pushed_ref` and `pushed_head`. The two push fields are null if absent from
+  the original request.
+- The `outbox` entries carry `local_seq`, `kind` and `digest`. The worker sends
+  its archived Started, Stopped and result entries. Each digest is bare lowercase
+  hex SHA-256 of the typed JSON encoding used for the original HTTP body. The
+  server reconstructs that encoding from retained documents, matches attempt,
+  generation, kind and digest, then echoes the worker's sequence numbers for
+  missing records.
+- The response echoes `contract`, `attempt_id` and `generation`. `status` is
+  `complete`, `missing` or `refused`. For a usable item, `missing.stopped` and
+  `missing.result` must agree with `missing.outbox_local_seqs`. The `started`
+  evidence has `request_digest`, `ack_digest` and `ack_body_b64` (standard
+  base64). All three must match the archived Started request and acknowledgment.
+  Null acknowledgment fields yield `started_lineage_unverified`. Started is used
+  only for verification.
+- `release` has `state` (`held`, `released`, `none`) and `at_ms`. `handoff` has
+  `state` (`pending`, `delivered`, `none`) and `report_id`. Success requires
+  matching terminal inventory, `released` compute and a `delivered` handoff for
+  the original result's report ID.
 
-Per the supervisor brief, server calls are isolated behind `ReceiptClient` and
-exercised with a fake. The production inventory adapter currently returns
-`server_receipt_inventory_contract_pending` **without replaying anything**. The
-CLI and recovery engine are implemented, but production recovery and machine
-upgrade convergence cannot be qualified until this adapter is connected.
+The worker rechecks inventory before publishing each missing receipt and after
+each publication. It sends the original bodies to
+`POST /v1/worker/profiled-v2/stopped` and `POST /v1/worker/profiled/results` with
+the saved `AQ-Pushed-Ref` and `AQ-Pushed-Head` headers on the result. An exact retry
+is a server no-op. Stopped must be present before the result can be published.
+The worker validates the replay response against the archived acknowledgment and
+reads inventory again to verify final state. A retry after a lost response uses
+the same command and original binding.
 
-The server companion is aq-server task
-`feed834b-3690-4322-99d4-c976e5cc4ec5`. The supervisor owns coordination with the
-available-slot diagnosis task `6d0bf7d0-4b12-434a-b284-9de3cb264841` and slot identity
-recording task `5d1e2f30`. This change does not change those commands or contracts.
-No new HTTP method or path is assumed here. The pending wire contract must map:
+## Recovery outcomes
 
-- An inventory query scoped to machine, node, original boot, slot, generation and
-  attempt. The worker retains the sealed journal digest, original Started
-  sequence/request/acknowledgment, and terminal sequences/bytes/digests/headers.
-- An inventory response that correlates that scope and Started lineage, identifies
-  missing terminal sequences, and supplies existing terminal receipts with their
-  sequence and request digest. It must also attest compute release and delivery
-  handoff for this attempt, independently of another occupant of the slot.
-- Typed refusals for missing, changed or ambiguous evidence; identity, Started
-  lineage or receipt conflicts; seal mismatch; and an owner settlement gate.
-  `ServerRefusal` maps these to distinct worker audit reasons. Unknown transport
-  failures remain `recovery_transport_unknown`, never evidence of absence.
+The command writes JSON to stdout and to `receipt-recovery-<attempt-id>.json`
+beside the slot's archives. The audit records the binding, sealed journal digest
+when available, verified facts, confirmed replays and a fixed reason code.
 
-Replay already uses the existing normal Stopped and result POST implementations.
-If the companion requires a recovery envelope for seal verification, its adapter
-must carry the original sealed records and saved headers without replacing the
-normal client's publication behavior. The exact method/path and wire DTOs remain
-pending publication by the companion; the internal trait is not a wire schema.
+| Reason | Meaning |
+| --- | --- |
+| `verified` | Started and terminal receipts match, compute is released, and delivery was handed off for the original report. |
+| `receipt_inventory_unsupported` | The probe lacks the capability, the endpoint returns 404, or the returned contract differs. |
+| `receipt_inventory_invalid_request`, `receipt_inventory_auth`, `receipt_inventory_backoff` | The server returned 400, 401/403, or 503. Back off before retrying a 503. |
+| `receipt_inventory_transport`, `receipt_inventory_invalid_response`, `recovery_transport_unknown` | Inventory could not be read, its response was invalid, or a replay's disposition could not be verified. |
+| `server_evidence_missing`, `server_evidence_ambiguous` | The server has no matching attempt or reports an ambiguous match. |
+| `server_identity_conflict`, `server_slot_reassigned` | The server rejected the original binding or fenced the slot. |
+| `server_receipt_conflict`, `server_outbox_entry_unknown` | The server reported a digest conflict or could not identify a submitted outbox entry. A delivered handoff for another result is a digest conflict. |
+| `started_lineage_unverified`, `started_lineage_mismatch` | The server lacks exact Started evidence or its Started request/acknowledgment differs from the archive. |
+| `archived_attempt_missing`, `ambiguous_attempt_history`, `history_changed` | The worker lacks a unique archive or the locked journal failed its seal recheck. |
+| `central_terminal_lineage_conflict`, `central_stopped_receipt_missing_before_result` | Server inventory has a result without its Stopped predecessor, or Stopped disappeared before result replay. |
+| `replayed_receipt_conflict`, `central_receipt_missing_after_replay` | The replay acknowledgment differs from the archive or final inventory still lacks a receipt. |
+| `compute_release_held`, `compute_release_unverified` | Receipts match and compute release is held or unverified. |
+| `handoff_pending`, `delivery_handoff_unverified`, `handoff_report_conflict` | Delivery is pending, missing, or bound to a different report. |
 
-Focused checks use the existing `aq-worker` binary test target. They cover missing
-acknowledged terminal receipts, a partially recovered retry, independent archive
-lookup with a locked reused slot, byte/header preservation through loopback native
-HTTP, identity/receipt/sequence/lineage conflicts, unavailable evidence, settlement
-verification, and repeat recovery as a new worker invocation. These are synthetic
-histories and fake server responses, not live server or upgrade qualification.
+Recovery publishes acknowledged terminal receipts and preserves owner settlement
+gates. Inspect conflicts and holds with the owner before retrying.
+
+Deploy the aq-server companion for `receipt-inventory-v2` before enabling this
+workflow on enrolled machines. Server implementation and deployment are tracked
+in aq-server task `feed834b-3690-4322-99d4-c976e5cc4ec5`. The worker checks exercise
+the enrolled adapter against an isolated loopback peer with synthetic history.
