@@ -100,9 +100,11 @@ impl Launch<'_> {
             ..
         } = *self;
         let m = &offer.offered.offer.manifest;
-        let launch = match select_harness(m.harness.harness.as_str(), profile.codex.is_some())? {
+        let (codex, opencode) = (profile.codex.is_some(), profile.opencode.is_some());
+        let launch = match select_harness(m.harness.harness.as_str(), codex, opencode)? {
             DockerHarness::Claude => claude_launch(scope, m, profile)?,
             DockerHarness::Codex => codex_launch(scope, m, profile)?,
+            DockerHarness::OpenCode => opencode_launch(scope, m, profile)?,
         };
         let (node_id, boot_id) = match &i.binding.session {
             aq_session_protocol::SessionIdentity::Remote {
@@ -140,11 +142,7 @@ impl Launch<'_> {
         let m = &self.offer.offered.offer.manifest;
         let (private, transcript) = self.transcript_directory(&mut docker_local, &launch)?;
         if admission.agent_channel {
-            let logins = if launch.harness.is_claude() {
-                vec![launch.token.clone()]
-            } else {
-                aq_handoff_note::harness::codex_login_tokens(&launch.token)?
-            };
+            let logins = launch.harness.login_secrets(&launch.token)?;
             let checkpoint = crate::hibernation::HarnessCheckpoint::open(
                 &private.join("suspension"),
                 self.offer.offered.lifecycle_binding.clone(),
