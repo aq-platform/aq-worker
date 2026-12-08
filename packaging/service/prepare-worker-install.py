@@ -265,7 +265,7 @@ def serve_template_image(args, native, config=None):
 
     `config` is a full build's new nginx.conf; a restage replaces only the image routes of the one
     in `--output`. If `--output` has no nginx.conf the gateway is configured elsewhere and is only
-    checked. A configuration nginx refuses is put back as it was.
+    checked. If nginx refuses a change or the check fails, keep the existing gateway routes.
     """
     entry, = native["executor"]["settings"]["host"]["docker_local"]["templates"]
     registry, paths = registry_paths(entry["image"], entry["digest"])
@@ -273,14 +273,22 @@ def serve_template_image(args, native, config=None):
     current = path.read_text() if path.is_file() else None
     if config is None and current is not None:
         config = with_image_routes(current, registry, paths)
-    if config is not None and config != current:
-        path.write_text(config)
-        try:
+    if config is None or config == current:
+        verify_gateway(args.gateway_url, paths)
+        return
+    path.write_text(config)
+    try:
+        reload_gateway(args)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        path.write_text(current) if current is not None else path.unlink()
+        raise
+    try:
+        verify_gateway(args.gateway_url, paths)
+    except ValueError:
+        if current is not None:
+            path.write_text(current)
             reload_gateway(args)
-        except (ValueError, OSError, subprocess.SubprocessError):
-            path.write_text(current) if current is not None else path.unlink()
-            raise
-    verify_gateway(args.gateway_url, paths)
+        raise
 
 
 def installation_metadata(service):
@@ -455,57 +463,56 @@ def replacement_template(args, native):
     return {"image": image, "digest": digest}
 
 
-def restaged_native(args, native):
-    """`native` with the restage's changes, or None when it keeps the base bundle's bytes."""
-    changed = False
+def update_restaged_native(args, native, timeout):
     if getattr(args, "template", None) is not None:
         entry = replacement_template(args, native)
         host = native["executor"]["settings"]["host"]
         host["docker_local"]["templates"] = [entry]
         host["template"] = entry["digest"]  # the template the node launches
-        changed = True
     if getattr(args, "max_workspace_bytes", None) is not None:
         native["executor"]["settings"]["host"]["max_workspace_bytes"] = args.max_workspace_bytes
-        changed = True
-    timeout = getattr(args, "git_command_timeout_ms", None)
     if timeout is not None and "node_git" in native:
         native["node_git"]["command_timeout_ms"] = timeout
-        changed = True
-    return native if changed else None
 
 
 def restage(args):
     """Republish `--base-bundle` with this checkout's worker installer files and `--worker`.
 
     The base's host-pinned contents (session host, aq-agent, aq-git, tmux, Podman, Codex helpers,
-    native template and definitions, repositories) are kept byte for byte, so a worker built in CI
-    ships with the runtime the operator qualified. With `--template NAME@VERSION`,
-    `--template-allowlist` and `--template-image` the native template's docker_local template is
-    replaced by that allowlisted build (see replacement_template). With `--gateway-url` the gateway
-    is made to serve the template image the restaged native template names before anything is
-    published (see serve_template_image). `--max-workspace-bytes` and `--git-command-timeout-ms`
-    set those native template limits for every machine that installs the bundle.
+    native template and definitions, repositories) are kept byte for byte by default. The
+    `--template NAME@VERSION`, `--template-allowlist` and `--template-image` options replace the
+    docker_local template with an allowlisted build. `--gateway-url` is required for replacements
+    and checks that the gateway serves the new template's manifest and blobs before publication.
+    `--max-workspace-bytes` and `--git-command-timeout-ms` set the native template limits.
     """
     given = [getattr(args, key, None) is not None for key in ("template", "template_allowlist", "template_image")]
     if any(given) and not all(given):
         raise ValueError("Give --template, --template-allowlist and --template-image together.")
+    gateway_url = getattr(args, "gateway_url", None)
+    if all(given) and not gateway_url:
+        raise ValueError("A replacement template requires --gateway-url.")
+    timeout = getattr(args, "git_command_timeout_ms", None)
+    update_native = all(given) or getattr(args, "max_workspace_bytes", None) is not None or timeout is not None
     download = args.output / "install"
     download.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as temp:
         stage = Path(temp) / "bundle"
         with tarfile.open(args.base_bundle) as base:
             base.extractall(stage, filter="data")
-        native = restaged_native(args, json.loads((stage / "native.json").read_text()))
-        if getattr(args, "gateway_url", None):
-            serve_template_image(args, native or json.loads((stage / "native.json").read_text()))
         for name in CHECKOUT_FILES:
             path = stage / name
             shutil.rmtree(path) if path.is_dir() else path.unlink()
         stage_scripts(stage)
         shutil.copyfile(args.worker, stage / "aq-worker")
         (stage / "aq-worker").chmod(0o755)
-        if native is not None:
-            (stage / "native.json").write_text(safe_json(native))
+        if update_native or gateway_url:
+            template_path = stage / "native.json"
+            native = json.loads(template_path.read_text())
+            if update_native:
+                update_restaged_native(args, native, timeout)
+                template_path.write_text(safe_json(native))
+            if gateway_url:
+                serve_template_image(args, native)
         digest, installer_digest = publish_bundle(stage, download)
     return finish(args, digest, installer_digest)
 
@@ -538,8 +545,8 @@ if __name__ == "__main__":
     parsed = parser.parse_args()
     if parsed.base_bundle:
         restage(parsed)
-    elif parsed.template:
-        parser.error("--template replaces the template of a --base-bundle restage")
+    elif any(option is not None for option in (parsed.template, parsed.template_allowlist, parsed.template_image)):
+        parser.error("Replacement template options require --base-bundle")
     elif parsed.runtime and parsed.service and parsed.podman:
         build(parsed)
     else:

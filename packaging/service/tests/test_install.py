@@ -1435,6 +1435,11 @@ def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(ho
         else:
             assert (restaged / rel).read_bytes() == (original / rel).read_bytes(), rel
 
+    plain = prepare.restage(argparse.Namespace(
+        base_bundle=base, worker=worker, output=output, manifest=manifest, max_workspace_bytes=None))
+    with tarfile.open(output / "install" / (plain["bundle_sha256"] + ".tar.gz")) as archive:
+        assert archive.extractfile("native.json").read() == (original / "native.json").read_bytes()
+
 
 
 class ImageRegistry:
@@ -1445,6 +1450,7 @@ class ImageRegistry:
         import http.server
         import threading
         self.content = {"/v2/": b"{}"}
+        self.unserved_at_gateway = set()
         self.calls = tmp_path / "nginx-calls"
         self.calls.write_text("")
         self.conf = tmp_path / "gateway/nginx.conf"
@@ -1481,7 +1487,8 @@ class ImageRegistry:
                     if registry.reloads != seen:
                         registry.reloads = seen
                         registry.allowed = set(re.findall(r"location = (/v2/\S*) \{", registry.conf.read_text()))
-                body = registry.content.get(self.path) if not gateway or self.path in registry.allowed else None
+                served = self.path in registry.allowed and self.path not in registry.unserved_at_gateway
+                body = registry.content.get(self.path) if not gateway or served else None
                 self.send_response(200 if body is not None else 404)
                 if body is not None and "/blobs/" in self.path:
                     self.send_header("Docker-Content-Digest", self.path.rsplit("/", 1)[1])
@@ -1520,7 +1527,7 @@ def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tm
     gateway.mkdir()
     source = ImageRegistry(tmp_path)
     try:
-        _, _, old_paths = source.add_image("owner/claude-rust", [b"old config", b"shared layer"])
+        old_image, old_digest, old_paths = source.add_image("owner/claude-rust", [b"old config", b"shared layer"])
         image, digest, paths = source.add_image("owner/rust-node", [b"new config", b"shared layer", b"node layer"])
         # The running gateway was configured for the older template.
         listener = argparse.Namespace(listen="127.0.0.1:28443", worker_port=28081, tls_cert=None, tls_key=None, output=gateway)
@@ -1558,12 +1565,15 @@ def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tm
         manifest.write_text("kept")
         with pytest.raises(ValueError, match="does not serve 2 of the 4 paths"):
             restage(missing, missing_digest)
+        assert (gateway / "nginx.conf").read_text() == conf
+        with urllib.request.urlopen(source.gateway_url + paths[-1], timeout=5) as response:
+            assert response.read() == source.content[paths[-1]]
         assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
         # A configuration nginx refuses is put back, and nothing is published.
         monkeypatch.setenv("FAKE_NGINX_T", "1")
         with pytest.raises(ValueError, match="did not take its new image routes"):
-            restage(image, digest)
-        assert "owner/rust-gpu" in (gateway / "nginx.conf").read_text() and "owner/rust-node" not in (gateway / "nginx.conf").read_text()
+            restage(old_image, old_digest)
+        assert (gateway / "nginx.conf").read_text() == conf
         assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
     finally:
         for server in source.servers:
@@ -1588,7 +1598,8 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         new, new_digest, new_paths = source.add_image("aq/template", [b"new config", b"shared layer", b"harness layer"])
         no_blob, no_blob_digest, _ = source.add_image("aq/template", [b"unserved config", b"unserved layer"], served=False)
         no_manifest, no_manifest_digest, _ = source.add_image("aq/template", [b"orphan config", b"orphan layer"])
-        del source.content[f"/v2/aq/template/manifests/{no_manifest_digest}"]
+        manifest_path = f"/v2/aq/template/manifests/{no_manifest_digest}"
+        source.unserved_at_gateway.add(manifest_path)
         listener = argparse.Namespace(listen="127.0.0.1:28443", worker_port=28081, tls_cert=None, tls_key=None, output=gateway)
         (gateway / "nginx.conf").write_text(prepare.nginx_config(listener, source.registry, old_paths))
         nginx = tmp_path / "nginx"
@@ -1610,11 +1621,15 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         manifest = tmp_path / "install-manifest.json"
         base = gateway_base_bundle(tmp_path, old, old_digest)
 
-        def restage(template, image):
+        def restage(template, image, gateway_url=source.gateway_url):
             return prepare.restage(argparse.Namespace(
                 base_bundle=base, worker=worker, output=gateway, manifest=manifest, max_workspace_bytes=None,
-                gateway_url=source.gateway_url, nginx=nginx, template=template, template_allowlist=allowlist,
+                gateway_url=gateway_url, nginx=nginx, template=template, template_allowlist=allowlist,
                 template_image=image))
+
+        with pytest.raises(ValueError, match="requires --gateway-url"):
+            restage("aq-tools@2", new, gateway_url=None)
+        assert not (gateway / "install").exists() and not manifest.exists()
 
         published = restage("aq-tools@2", new)
         with tarfile.open(gateway / "install" / (published["bundle_sha256"] + ".tar.gz")) as archive:
@@ -1622,7 +1637,8 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         host = native["executor"]["settings"]["host"]
         assert host["docker_local"]["templates"] == [{"image": new, "digest": new_digest}]
         assert host["template"] == new_digest and new.endswith("@" + new_digest)
-        assert re.findall(r"location = (/v2/\S*) \{ limit_except GET", (gateway / "nginx.conf").read_text()) == new_paths
+        conf = (gateway / "nginx.conf").read_text()
+        assert re.findall(r"location = (/v2/\S*) \{ limit_except GET", conf) == new_paths
 
         before = sorted((gateway / "install").iterdir())
         manifest.write_text("kept")
@@ -1633,12 +1649,16 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
             ("aq-tools@2", old, "by its allowlisted digest"),
             ("aq-tools@9", new, "no single entry aq-tools@9"),
             ("aq-tools@4", no_blob, "does not serve 2 of the 4 paths"),  # its blobs are missing
-            ("aq-tools@5", no_manifest, "does not serve the image manifest"),
+            ("aq-tools@5", no_manifest, "does not serve 1 of the 4 paths"),
         ]
         for template, image, refusal in refusals:
             with pytest.raises(ValueError, match=refusal):
                 restage(template, image)
             assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
+            assert (gateway / "nginx.conf").read_text() == conf
+        del source.content[manifest_path]
+        with pytest.raises(ValueError, match="does not serve the image manifest"):
+            restage("aq-tools@5", no_manifest)
         with pytest.raises(ValueError, match="together"):
             restage("aq-tools@2", None)
     finally:
