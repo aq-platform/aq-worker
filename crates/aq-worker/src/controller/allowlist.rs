@@ -10,6 +10,7 @@
 use crate::native::adapter::opencode::OPENCODE_CLI_VERSION;
 use anyhow::{Context, Result, bail, ensure};
 use aq_admission_sandbox::sandbox::{HarnessVersion, Money, TemplateAdvertisement};
+use aq_antigravity_mapper::ANTIGRAVITY_CLI_VERSION;
 use aq_session_protocol::Digest;
 use serde::Deserialize;
 use std::{
@@ -29,6 +30,8 @@ pub struct TemplateAllowlistConfig {
     /// The node runs OpenCode: only then is an allowlisted (pinned) `opencode` advertised.
     #[serde(default)]
     pub opencode: bool,
+    #[serde(default)]
+    pub antigravity: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -84,6 +87,7 @@ pub fn advertisements(
     allowlist: &[u8],
     advertise: &[AdvertisedEnvironment],
     opencode: bool,
+    antigravity: bool,
 ) -> Result<Vec<TemplateAdvertisement>> {
     let file: AllowlistFile =
         serde_json::from_slice(allowlist).context("invalid template allowlist")?;
@@ -96,7 +100,11 @@ pub fn advertisements(
         .map(|selection| {
             let entry = resolve(&file.entries, &selection.environment)?;
             let mut harnesses = entry.harness_versions.clone();
-            harnesses.retain(|harness, _| opencode || harness != "opencode");
+            harnesses.retain(|harness, _| match harness.as_str() {
+                "opencode" => opencode,
+                "antigravity" => antigravity,
+                _ => true,
+            });
             ensure!(
                 !harnesses.is_empty(),
                 "allowlisted environment {:?} lists no harness versions",
@@ -105,6 +113,7 @@ pub fn advertisements(
             for (harness, version) in &harnesses {
                 ensure!(
                     (harness != "opencode" || version == OPENCODE_CLI_VERSION)
+                        && (harness != "antigravity" || version == ANTIGRAVITY_CLI_VERSION)
                         && !version.is_empty()
                         && version != "latest"
                         && !version.contains(['*', '^', '~', '>', '<', '='])
@@ -147,7 +156,12 @@ pub(super) fn load(
         bytes.len() as u64 <= MAX_ALLOWLIST_BYTES,
         "template allowlist too large"
     );
-    advertisements(&bytes, &config.advertise, config.opencode)
+    advertisements(
+        &bytes,
+        &config.advertise,
+        config.opencode,
+        config.antigravity,
+    )
 }
 
 #[cfg(test)]
@@ -191,13 +205,13 @@ mod tests {
     }
 
     fn refused(allowlist: &[u8], environment: &str) -> bool {
-        advertisements(allowlist, &[select(environment)], false).is_err()
+        advertisements(allowlist, &[select(environment)], false, false).is_err()
     }
 
     #[test]
     fn advertises_bare_hex_digest_and_exact_harness_versions() {
         let selected = [select("codex-tools"), select("multi@1")];
-        let ads = advertisements(&allowlist(), &selected, false).unwrap();
+        let ads = advertisements(&allowlist(), &selected, false, false).unwrap();
         assert_eq!(ads[0].digest.as_str(), CODEX_DIGEST);
         assert!(!ads[0].digest.as_str().starts_with("sha256:"));
         let versions = |a: &TemplateAdvertisement| {
@@ -220,7 +234,7 @@ mod tests {
 
     #[test]
     fn exact_name_at_version_and_unique_bare_name_only() {
-        let ads = advertisements(&allowlist(), &[select("multi@2")], false).unwrap();
+        let ads = advertisements(&allowlist(), &[select("multi@2")], false, false).unwrap();
         assert_eq!(ads[0].harnesses[0].version, "0.167.0");
         for bad in ["multi", "missing", "codex-tools@2", "multi@"] {
             assert!(refused(&allowlist(), bad), "{bad}");
@@ -241,7 +255,7 @@ mod tests {
             assert!(refused(&serde_json::to_vec(&doc).unwrap(), "t"), "{digest}");
         }
         let doc = serde_json::json!({"schema_version": 2, "entries": []});
-        assert!(advertisements(&serde_json::to_vec(&doc).unwrap(), &[], false).is_err());
+        assert!(advertisements(&serde_json::to_vec(&doc).unwrap(), &[], false, false).is_err());
         let doc = serde_json::json!({"schema_version": 1, "entries": [
             {"name": "t", "version": "1", "image_digest": format!("sha256:{CODEX_DIGEST}"),
              "harness_versions": {}}]});

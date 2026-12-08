@@ -101,10 +101,16 @@ impl Launch<'_> {
         } = *self;
         let m = &offer.offered.offer.manifest;
         let (codex, opencode) = (profile.codex.is_some(), profile.opencode.is_some());
-        let launch = match select_harness(m.harness.harness.as_str(), codex, opencode)? {
+        let launch = match select_harness(
+            m.harness.harness.as_str(),
+            codex,
+            opencode,
+            profile.antigravity.is_some(),
+        )? {
             DockerHarness::Claude => claude_launch(scope, m, profile)?,
             DockerHarness::Codex => codex_launch(scope, m, profile)?,
             DockerHarness::OpenCode => opencode_launch(scope, m, profile)?,
+            DockerHarness::Antigravity => antigravity_launch(scope, m, profile)?,
         };
         let (node_id, boot_id) = match &i.binding.session {
             aq_session_protocol::SessionIdentity::Remote {

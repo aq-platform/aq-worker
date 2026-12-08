@@ -1,4 +1,8 @@
 //! Antigravity CLI invocation metadata for the container-confined Gemini API proxy route.
+pub mod docker_local;
+pub mod gemini_proxy;
+pub mod home;
+
 use anyhow::{Context, Result, ensure};
 use aq_session_protocol::{
     CONTAINER_CONFINEMENT_CAPABILITY, HarnessSettings, ModelSettings, NATIVE_CONFINEMENT_CAPABILITY,
@@ -9,6 +13,7 @@ use std::{
 };
 
 pub const ANTIGRAVITY_CLI_VERSION: &str = "1.5.25";
+pub const EXECUTABLE: &str = "/opt/aq/harnesses/antigravity/agy";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const SETTINGS_JSON: &[u8] = br#"{"modelProvider":"gemini","permissions":{"allow":["command(*)"],"deny":["write_file(/tmp)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
 
@@ -72,7 +77,7 @@ impl AntigravityPaths<'_> {
         self.settings_dir.join(SETTINGS_FILE)
     }
 
-    fn validate(self) -> Result<()> {
+    pub fn validate(self) -> Result<()> {
         let Self {
             workspace,
             private_home,
@@ -139,6 +144,32 @@ pub fn map(
     validate_settings(harness, model, container)?;
     paths.validate()?;
     route.validate()?;
+    Ok(AntigravityRecipe {
+        executable: EXECUTABLE.into(),
+        arguments: arguments(model, paths)?,
+        environment: environment(paths.private_home, route.origin, route.capability)?,
+        working_directory: paths.workspace.to_owned(),
+    })
+}
+
+fn environment(home: &Path, origin: &str, capability: &str) -> Result<BTreeMap<String, String>> {
+    let environment = [
+        (
+            "HOME",
+            home.to_str().context("Antigravity home path UTF-8")?,
+        ),
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
+        ("GOOGLE_GEMINI_BASE_URL", origin),
+        ("GEMINI_API_KEY", capability),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .collect();
+    Ok(environment)
+}
+
+fn arguments(model: &ModelSettings, paths: AntigravityPaths<'_>) -> Result<Vec<String>> {
     let settings_file = paths.settings_file();
     let arguments = [
         "--input-format",
@@ -157,28 +188,7 @@ pub fn map(
     ]
     .map(str::to_owned)
     .into();
-    let environment = [
-        (
-            "HOME",
-            paths
-                .private_home
-                .to_str()
-                .context("Antigravity home path UTF-8")?,
-        ),
-        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
-        ("GOOGLE_GEMINI_BASE_URL", route.origin),
-        ("GEMINI_API_KEY", route.capability),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name.to_owned(), value.to_owned()))
-    .collect();
-    Ok(AntigravityRecipe {
-        executable: "/opt/aq/harnesses/antigravity/agy".into(),
-        arguments,
-        environment,
-        working_directory: paths.workspace.to_owned(),
-    })
+    Ok(arguments)
 }
 
 fn validate_settings(
@@ -236,17 +246,7 @@ impl AntigravityRoute<'_> {
             is_capability(self.capability),
             "Antigravity accepts only the Gemini proxy's local capability"
         );
-        for name in self.caller_environment {
-            ensure!(
-                !FORBIDDEN_ENVIRONMENT
-                    .iter()
-                    .any(|entry| match entry.strip_suffix('*') {
-                        Some(prefix) => name.starts_with(prefix),
-                        None => name == entry,
-                    }),
-                "forbidden Antigravity environment variable {name}"
-            );
-        }
+        docker_local::validate_environment(self.caller_environment.iter().copied())?;
         Ok(())
     }
 }

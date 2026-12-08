@@ -5,6 +5,7 @@ mod capabilities;
 mod formats;
 pub use capabilities::*;
 pub use formats::antigravity::{AgyError, AntigravityExit};
+pub const ANTIGRAVITY_TRANSCRIPT_FILE: &str = "run.jsonl";
 pub mod framing;
 mod json;
 mod normalize;

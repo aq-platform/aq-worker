@@ -2,7 +2,7 @@ use super::*;
 use policy::{allowed_target, dropped_header};
 pub(super) async fn read(
     state: &State,
-    socket: &mut TcpStream,
+    socket: &mut (impl AsyncReadExt + Unpin),
 ) -> Result<(String, HeaderMap, usize)> {
     let mut head = Zeroizing::new(Vec::new());
     while !head.ends_with(b"\r\n\r\n") {

@@ -127,7 +127,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "09924fdfc7085b938f711453171a17c26171d19effcae23ffd4bcd43a30c8d4b",
+        "digest": "ea4446c69a4479c38c3573eeae5cf0c73bdb707a9adae03675ad19f3f049bbea",
         "id": "antigravity-stream-json-1.5.25",
         "version": "0.0.1-engine"
       },

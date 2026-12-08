@@ -4,13 +4,15 @@
 #   docker build -f packaging/worker/Dockerfile -t aq-worker:dev .
 # It talks only to the dedicated rootless sandbox daemon socket mounted at
 # /run/aq-sandbox; it never needs or accepts the host Docker socket.
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS opencode
+FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS harnesses
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY packaging/sandbox/pins.json /inputs/pins.json
-COPY packaging/worker/install-opencode.py /inputs/install-opencode.py
+COPY packaging/worker/install-harness.py /inputs/install-harness.py
 RUN test "$(uname -m)" = x86_64 \
-    && python3 /inputs/install-opencode.py /inputs/pins.json /opt/aq/bin/opencode
+    && python3 /inputs/install-harness.py /inputs/pins.json opencode /opt/aq/bin/opencode \
+    && python3 /inputs/install-harness.py /inputs/pins.json antigravity /opt/aq/harnesses/antigravity/agy \
+    && python3 -c 'import json; print(json.load(open("/inputs/pins.json"))["inputs"]["antigravity"]["version"])' > /inputs/antigravity.version
 
 FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS build
 WORKDIR /src
@@ -33,10 +35,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /config /state /run/aq-sandbox
 COPY --from=build /out/aq-worker /usr/local/bin/aq-worker
-COPY --from=opencode /opt/aq/bin/opencode /opt/aq/bin/opencode
+COPY --from=harnesses /opt/aq/ /opt/aq/
+COPY --from=harnesses /inputs/antigravity.version /tmp/antigravity.version
 # Exercise the native dependency closure without npm or network access.
 RUN --network=none HOME=/tmp OPENCODE_DISABLE_AUTOUPDATE=1 npm_config_offline=true \
-    /opt/aq/bin/opencode --version
+    /opt/aq/bin/opencode --version \
+    && test "$(HOME=/tmp AGY_CLI_DISABLE_AUTO_UPDATE=true /opt/aq/harnesses/antigravity/agy --version)" = "$(cat /tmp/antigravity.version)" \
+    && rm /tmp/antigravity.version
 # Runs as the WSL user (--user 1000:1000) so the sandbox socket owner check passes.
 ENV XDG_CONFIG_HOME=/config HOME=/state LANG=C.UTF-8
 VOLUME ["/config", "/state"]

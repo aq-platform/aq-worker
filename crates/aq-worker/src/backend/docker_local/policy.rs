@@ -95,7 +95,7 @@ pub fn create_body(
             "Memory": resources.memory_bytes,
             "MemorySwap": resources.memory_bytes,
             "PidsLimit": resources.pids,
-            "NetworkMode": "bridge",
+            "NetworkMode": if config.loopback_only { "none" } else { "bridge" },
             "PortBindings": {},
             "PublishAllPorts": false,
             "Binds": config.cache_binds,

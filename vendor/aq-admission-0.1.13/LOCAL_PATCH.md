@@ -72,3 +72,9 @@ because the long schema and the manifest label changed. No earlier digest is acc
 Recompute with
 `cargo test -p aq-worker --locked --all-features --test native_phase_terminal e0_qual -- --nocapture`.
 A node's `negotiation.contract` in `native.json` must carry the first row.
+
+## 0.1.13, Antigravity docker-local launch
+
+The worker's long-phase admission table admits the pinned Antigravity 1.5.25
+result adapter with terminal input disabled and container confinement declared.
+The wire schema and transport contracts keep their existing digests.

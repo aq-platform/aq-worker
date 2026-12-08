@@ -84,22 +84,34 @@ pub struct OpenCodeDockerHost {
     /// OpenCode CLI inside the template image.
     pub executable: PathBuf,
 }
+pub use aq_antigravity_mapper::docker_local::AntigravityDockerHost;
+
 /// The harness an offer selects on a docker-local node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockerHarness {
     Claude,
     Codex,
     OpenCode,
+    Antigravity,
 }
 /// The offered manifest's `harness.harness` to the harness this node launches.
 /// Codex and OpenCode need the node's configuration of them; anything else is refused.
-pub fn select_harness(harness: &str, codex: bool, opencode: bool) -> Result<DockerHarness> {
+pub fn select_harness(
+    harness: &str,
+    codex: bool,
+    opencode: bool,
+    antigravity: bool,
+) -> Result<DockerHarness> {
     match harness {
         "claude" => Ok(DockerHarness::Claude),
         "codex" if codex => Ok(DockerHarness::Codex),
         "codex" => anyhow::bail!("this docker-local node has no Codex harness configured"),
         "opencode" if opencode => Ok(DockerHarness::OpenCode),
         "opencode" => anyhow::bail!("this docker-local node has no OpenCode harness configured"),
+        "antigravity" if antigravity => Ok(DockerHarness::Antigravity),
+        "antigravity" => {
+            anyhow::bail!("this docker-local node has no Antigravity harness configured")
+        }
         other => anyhow::bail!("docker-local harness {other:?} is not supported"),
     }
 }
@@ -119,6 +131,7 @@ pub struct ClaudeDockerHostProfile {
     /// Codex beside Claude; None runs Claude only.
     codex: Option<CodexDockerHost>,
     opencode: Option<OpenCodeDockerHost>,
+    antigravity: Option<AntigravityDockerHost>,
     /// The node's observation store; None leaves attempts unobserved.
     pub(crate) observations: Option<aq_observation_store::node::Observations>,
     pub(crate) transcript_bound: Option<aq_handoff_note::TranscriptBound>,
@@ -183,6 +196,7 @@ impl ClaudeDockerHostProfile {
             conversation_outbox: None,
             codex: None,
             opencode: None,
+            antigravity: None,
             observations: None,
             transcript_bound: None,
         };
@@ -224,7 +238,7 @@ impl ClaudeDockerHostProfile {
             "closed Codex docker-local host profile"
         );
         self.codex = Some(codex);
-        self.digest = profile_digest(&self.config, self.codex.as_ref(), self.opencode.as_ref())?;
+        self.refresh_digest()?;
         Ok(self)
     }
     pub fn codex(&self) -> Option<&CodexDockerHost> {
@@ -241,8 +255,23 @@ impl ClaudeDockerHostProfile {
             "closed OpenCode docker-local host profile"
         );
         self.opencode = Some(opencode);
-        self.digest = profile_digest(&self.config, self.codex.as_ref(), self.opencode.as_ref())?;
+        self.refresh_digest()?;
         Ok(self)
+    }
+    pub fn with_antigravity(mut self, antigravity: AntigravityDockerHost) -> Result<Self> {
+        antigravity.validate()?;
+        self.antigravity = Some(antigravity);
+        self.refresh_digest()?;
+        Ok(self)
+    }
+    fn refresh_digest(&mut self) -> Result<()> {
+        self.digest = profile_digest(
+            &self.config,
+            self.codex.as_ref(),
+            self.opencode.as_ref(),
+            self.antigravity.as_ref(),
+        )?;
+        Ok(())
     }
     fn channel_root(&self) -> PathBuf {
         self.config.root.join("channels")
@@ -294,8 +323,12 @@ pub fn profile_digest(
     config: &ClaudeDockerHostConfig,
     codex: Option<&CodexDockerHost>,
     opencode: Option<&OpenCodeDockerHost>,
+    antigravity: Option<&AntigravityDockerHost>,
 ) -> Result<Digest> {
     use crate::native::journal::canonical_digest;
+    if let Some(antigravity) = antigravity {
+        return canonical_digest(&(config, codex, opencode, antigravity));
+    }
     match (codex, opencode) {
         (None, None) => canonical_digest(config),
         (Some(codex), None) => canonical_digest(&(config, codex)),
@@ -649,6 +682,37 @@ pub fn opencode_recipe(
     );
     Ok(recipe)
 }
+fn antigravity_launch(
+    scope: &LaunchExecutionScope,
+    m: &aq_session_protocol::LaunchManifest,
+    profile: &ClaudeDockerHostProfile,
+) -> Result<HarnessLaunch> {
+    use aq_antigravity_mapper::{docker_local, gemini_proxy};
+    let host = profile
+        .antigravity
+        .as_ref()
+        .context("Antigravity docker-local settings absent")?;
+    let materials = provider_material(scope, m, "google");
+    let key = docker_local::material(&materials)?.read_private()?;
+    let key = gemini_proxy::parse_key(&key)?;
+    let container = crate::native::runner::sandbox::confinement::ConfinementMode::declared(m)?
+        == crate::native::runner::sandbox::confinement::ConfinementMode::Container;
+    Ok(HarnessLaunch {
+        token: zeroize::Zeroizing::new(key.as_bytes().to_vec()),
+        executable: host
+            .executable
+            .to_str()
+            .context("Antigravity executable UTF-8")?
+            .into(),
+        arguments: docker_local::arguments(&m.harness, &m.model, container)?,
+        environment: [("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into())].into(),
+        settings_json: String::new(),
+        harness: crate::sandbox_driver::DriverHarness::Antigravity,
+        codex_runtime_bundle: None,
+        login_lease: None,
+    })
+}
+
 /// Registers the launched attempt's transcript with the node's observation store;
 /// `account` is the account reference of the launch's login lease of a provider.
 /// Nothing here can fail the launch: an attempt without a source runs unobserved.
@@ -664,6 +728,7 @@ pub fn observe(
     let provider = match harness {
         "claude" => "anthropic",
         "codex" | "opencode" => "openai",
+        "antigravity" => "google",
         other => {
             tracing::warn!(%attempt_id, "transcript not observed: no provider for harness {other:?}");
             return None;
