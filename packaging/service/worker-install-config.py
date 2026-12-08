@@ -307,8 +307,14 @@ def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=1
     return enrolled_request(enrollment, origin, body, endpoint, timeout, announce_receiver=announce_receiver)
 
 
-def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce_receiver=False):
-    if not isinstance(origin, str) or not re.fullmatch(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?", origin):
+def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce_receiver=False, local_diagnostics=False):
+    # A locally installed worker may already be enrolled on the loopback listener.
+    # Never let environment proxy settings forward its credentials off-host.
+    local = (local_diagnostics and endpoint == DIAGNOSTICS_ENDPOINT and
+             isinstance(origin, str) and
+             re.fullmatch(r"http://(?:127\.0\.0\.1|\[::1\]):[0-9]{1,5}", origin) and
+             0 < urlsplit(origin).port <= 65535)
+    if not local and (not isinstance(origin, str) or not re.fullmatch(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?", origin)):
         raise ValueError("Use the trusted HTTPS worker endpoint.")
     headers = enrollment_headers(enrollment)
     if announce_receiver:
@@ -317,7 +323,8 @@ def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce
         headers["X-AQ-Receiver-Features"] = HELD_SLOT_DIAGNOSIS
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + endpoint, data=data, headers=headers)
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+    handlers = [NoRedirect(), urllib.request.ProxyHandler({})] if local else [NoRedirect()]
+    with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as response:
         payload = response.read(262145)
         if len(payload) > 262144:
             raise ValueError("Login delivery exceeded its size limit.")
@@ -1690,7 +1697,7 @@ def sync_hold_receiver(config):
                     origin = origin.removesuffix("/")
 
                 def request(body):
-                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT, announce_receiver=body == {})
+                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT, announce_receiver=body == {}, local_diagnostics=True)
 
                 sync_diagnostic(config, slot, request, worker_fd)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):
