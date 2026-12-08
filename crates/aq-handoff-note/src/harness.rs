@@ -16,6 +16,28 @@ pub enum DriverHarness {
     OpenCode,
     Antigravity,
 }
+/// The offered manifest's `harness.harness` to the harness this node launches.
+/// Codex and OpenCode need the node's configuration of them; anything else is refused.
+pub fn select_harness(
+    harness: &str,
+    codex: bool,
+    opencode: bool,
+    antigravity: bool,
+) -> Result<DriverHarness> {
+    match harness {
+        "claude" => Ok(DriverHarness::Claude),
+        "codex" if codex => Ok(DriverHarness::Codex),
+        "codex" => anyhow::bail!("this docker-local node has no Codex harness configured"),
+        "opencode" if opencode => Ok(DriverHarness::OpenCode),
+        "opencode" => anyhow::bail!("this docker-local node has no OpenCode harness configured"),
+        "antigravity" if antigravity => Ok(DriverHarness::Antigravity),
+        "antigravity" => {
+            anyhow::bail!("this docker-local node has no Antigravity harness configured")
+        }
+        other => anyhow::bail!("docker-local harness {other:?} is not supported"),
+    }
+}
+
 impl DriverHarness {
     pub fn is_claude(&self) -> bool {
         *self == Self::Claude

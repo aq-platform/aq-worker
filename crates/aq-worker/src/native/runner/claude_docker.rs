@@ -40,44 +40,9 @@ pub struct ClaudeDockerSettings {
     pub antigravity: Option<AntigravityDockerSettings>,
 }
 
-/// The node's Codex harness beside Claude: the same docker-local host, sandbox
-/// template and driver, with Codex's own result adapter selection.
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodexDockerSettings {
-    /// The selected Codex docker-local result adapter
-    /// (`aq.codex-docker-result-local-adapter`) that Codex offers name.
-    pub adapter: ArtifactRef,
-    /// The template environment that Codex offers name (`harness.environment`).
-    pub environment: ArtifactRef,
-    /// Its exact canonical result adapter Definition bytes (0600 file).
-    pub composite_definition: PathBuf,
-    /// Codex CLI inside the template image (`/opt/aq/bin/codex`).
-    pub executable: PathBuf,
-    /// The pinned Codex helper bundle (`packaging/native-runtime`, the directory
-    /// `[manual.codex] runtime_bundle` names). Codex's shell tool needs it.
-    #[serde(default)]
-    pub runtime_bundle: Option<PathBuf>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AntigravityDockerSettings {
-    pub adapter: ArtifactRef,
-    pub environment: ArtifactRef,
-    pub composite_definition: PathBuf,
-    pub executable: PathBuf,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenCodeDockerSettings {
-    pub adapter: ArtifactRef,
-    pub environment: ArtifactRef,
-    /// The adapter's canonical Definition bytes in a private file.
-    pub composite_definition: PathBuf,
-    pub executable: PathBuf,
-}
+pub use aq_antigravity_mapper::docker_local::AntigravityDockerSettings;
+pub use aq_codex_mapper::docker_local::CodexDockerSettings;
+pub use aq_opencode_mapper::docker_local::OpenCodeDockerSettings;
 
 /// The result pins of one selected docker-local result adapter definition.
 fn result_pins(
@@ -99,20 +64,35 @@ fn codex_result_pins(
         codex.adapter != config.adapter && codex.executable.is_absolute(),
         "Codex docker-local settings must select their own result adapter"
     );
-    let definition = ResultAdapterDefinition::decode(&config::private_file(
+    installed_pins(
+        config,
         &codex.composite_definition,
-        16384,
-    )?)?;
+        &codex.adapter,
+        &codex.environment,
+        ResultAdapterDefinition::is_codex_docker,
+        "Codex",
+    )
+}
+
+fn installed_pins(
+    config: &NativeConfig,
+    file: &std::path::Path,
+    adapter: &ArtifactRef,
+    environment: &ArtifactRef,
+    matches_profile: fn(&ResultAdapterDefinition) -> bool,
+    name: &str,
+) -> Result<ResultInstallationPins> {
+    let definition = ResultAdapterDefinition::decode(&config::private_file(file, 16384)?)?;
     ensure!(
-        definition.is_codex_docker(),
-        "selected Codex result adapter is not the Codex docker-local profile"
+        matches_profile(&definition),
+        "selected result adapter is not the {name} docker-local profile"
     );
     definition.validate_selected(ExpectedResultAdapter {
-        adapter: &codex.adapter,
+        adapter,
         runtime: &config.runtime,
-        environment: &codex.environment,
+        environment,
     })?;
-    result_pins(&codex.adapter, &definition)
+    result_pins(adapter, &definition)
 }
 /// Spec 0017: an offer in an admitted environment names that environment's result
 /// adapter Definition (`harness.adapter`) and definition (`harness.environment`). The
@@ -250,41 +230,19 @@ impl NativeExecutor for ClaudeDockerExecutor {
         else {
             anyhow::bail!("Claude docker-local executor settings absent");
         };
-        let definition =
-            ResultAdapterDefinition::decode(&config::private_file(composite_definition, 16384)?)?;
-        ensure!(
-            definition.is_claude_docker(),
-            "selected result adapter is not the Claude docker-local profile"
-        );
-        definition.validate_selected(ExpectedResultAdapter {
-            adapter: &config.adapter,
-            runtime: &config.runtime,
-            environment: &settings.environment,
-        })?;
-        let pins = result_pins(&config.adapter, &definition)?;
+        let pins = installed_pins(
+            config,
+            composite_definition,
+            &config.adapter,
+            &settings.environment,
+            ResultAdapterDefinition::is_claude_docker,
+            "Claude",
+        )?;
         let codex_pins = settings
             .codex
             .as_ref()
             .map(|codex| codex_result_pins(config, codex))
             .transpose()?;
-        let opencode_pins = if let Some(opencode) = &settings.opencode {
-            let definition = ResultAdapterDefinition::decode(&config::private_file(
-                &opencode.composite_definition,
-                16384,
-            )?)?;
-            ensure!(
-                definition.is_opencode_docker(),
-                "selected result adapter is not the OpenCode docker-local profile"
-            );
-            definition.validate_selected(ExpectedResultAdapter {
-                adapter: &opencode.adapter,
-                runtime: &config.runtime,
-                environment: &opencode.environment,
-            })?;
-            Some(result_pins(&opencode.adapter, &definition)?)
-        } else {
-            None
-        };
         // The service keeps it outside the state, in a short runtime dir (socket paths).
         ensure!(
             settings.host.renderer == config.renderer
@@ -301,36 +259,45 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 runtime_bundle: codex.runtime_bundle.clone(),
             })?;
         }
-        if let Some(opencode) = &settings.opencode {
+        let opencode_pins = if let Some(opencode) = &settings.opencode {
+            let pins = installed_pins(
+                config,
+                &opencode.composite_definition,
+                &opencode.adapter,
+                &opencode.environment,
+                ResultAdapterDefinition::is_opencode_docker,
+                "OpenCode",
+            )?;
             profile = profile.with_opencode(OpenCodeDockerHost {
                 executable: opencode.executable.clone(),
             })?;
-        }
-        if let Some(antigravity) = &settings.antigravity {
-            let definition = ResultAdapterDefinition::decode(&config::private_file(
+            Some(pins)
+        } else {
+            None
+        };
+        let antigravity_pins = if let Some(antigravity) = &settings.antigravity {
+            let pins = installed_pins(
+                config,
                 &antigravity.composite_definition,
-                16384,
-            )?)?;
-            ensure!(
-                definition.is_antigravity_docker(),
-                "selected result adapter is not the Antigravity docker-local profile"
-            );
-            definition.validate_selected(ExpectedResultAdapter {
-                adapter: &antigravity.adapter,
-                runtime: &config.runtime,
-                environment: &antigravity.environment,
-            })?;
+                &antigravity.adapter,
+                &antigravity.environment,
+                ResultAdapterDefinition::is_antigravity_docker,
+                "Antigravity",
+            )?;
             profile = profile.with_antigravity(AntigravityDockerHost {
                 executable: antigravity.executable.clone(),
             })?;
-            self.antigravity_pins = Some(result_pins(&antigravity.adapter, &definition)?);
-        }
+            Some(pins)
+        } else {
+            None
+        };
         profile.observations = self.observations.clone();
         profile.transcript_bound = self.transcript_bound;
         self.profile = Some(Arc::new(profile));
         self.pins = Some(pins);
         self.codex_pins = codex_pins;
         self.opencode_pins = opencode_pins;
+        self.antigravity_pins = antigravity_pins;
         self.result_root = Some(config.state_dir.join("result"));
         Ok(())
     }

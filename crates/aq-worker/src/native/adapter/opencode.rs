@@ -1,8 +1,8 @@
 //! Worker adapter for the OpenCode invocation mapper.
-use super::recipe;
 use crate::native::runner::sandbox::confinement::ConfinementMode;
 use anyhow::{Result, ensure};
-use aq_admission::OPENCODE_DOCKER_LOCAL_PROFILE;
+use aq_admission::OPENCODE_DOCKER_LOCAL_PROFILE as PROFILE;
+use aq_opencode_mapper::docker_local;
 pub use aq_opencode_mapper::{
     AUTH_FILE, CONFIG_FILE, FORBIDDEN_ENVIRONMENT, MAX_AUTH_BYTES, OPENCODE_CLI_VERSION,
     OpenCodePaths, OpenCodeRecipe, OpenCodeRoute, validate_chatgpt_auth_json,
@@ -13,24 +13,12 @@ use aq_session_protocol::{
 
 /// Canonical public Definition emitted by `aq-worker ms1-definitions`.
 pub fn docker_local_recipe_body() -> String {
-    let mut value = serde_json::json!({
-        "schema_version": 1,
-        "profile": OPENCODE_DOCKER_LOCAL_PROFILE.profile,
-        "cli_version": OPENCODE_CLI_VERSION,
-        "confinement": "container",
-        "runner_digest": Digest::of(crate::sandbox_driver::OPENCODE_RUNNER.as_bytes()),
-        "login_delivery": "opencode_chatgpt_auth_v1",
-        "result_claim": "node_driver_stream_json_final_message_v1",
-        "terminal": "headless_stream_json_v1",
-        "workspace": "copy_in_copy_out_v1",
-    });
-    value.sort_all_objects();
-    value.to_string()
+    docker_local::recipe_body(PROFILE.profile, crate::sandbox_driver::OPENCODE_RUNNER)
 }
 
 pub fn docker_local_recipe_artifact() -> ArtifactRef {
     ArtifactRef {
-        id: Text::new(OPENCODE_DOCKER_LOCAL_PROFILE.recipe_id).expect("static id"),
+        id: Text::new(PROFILE.recipe_id).expect("static id"),
         version: Text::new("1").expect("static version"),
         digest: Digest::of(docker_local_recipe_body().as_bytes()),
     }
@@ -59,26 +47,11 @@ pub fn map(
     mode: ConfinementMode,
     route: OpenCodeRoute,
 ) -> Result<OpenCodeRecipe> {
-    let effort = aq_opencode_mapper::validate_settings(
+    docker_local::map(
         harness,
         model,
+        paths,
         mode == ConfinementMode::Container,
         route,
-    )?;
-    let OpenCodePaths {
-        executable,
-        workspace,
-        private_home,
-    } = paths;
-    for path in [executable, workspace, private_home] {
-        ensure!(
-            recipe::normalized(path),
-            "OpenCode recipe requires absolute normalized paths"
-        );
-    }
-    ensure!(
-        recipe::disjoint(private_home, workspace),
-        "OpenCode private home must be disjoint from the workspace"
-    );
-    aq_opencode_mapper::render(model, paths, route, effort)
+    )
 }
