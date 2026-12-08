@@ -20,6 +20,7 @@ pub(super) struct Peer {
     status: StatusCode,
     outboxes: Vec<Outbox>,
     replayed: Mutex<Vec<Kind>>,
+    lose_stopped_reply: bool,
     reads: AtomicUsize,
     probes: AtomicUsize,
 }
@@ -106,6 +107,7 @@ impl Peer {
             status: StatusCode::OK,
             outboxes: plan.outboxes.clone(),
             replayed: Mutex::new(vec![]),
+            lose_stopped_reply: false,
             reads: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
         }
@@ -127,7 +129,7 @@ impl Peer {
         match outbox.kind {
             Kind::Stopped => {
                 missing["stopped"] = json!(false);
-                item["release"] = json!({"state": "released", "at_ms": null});
+                item["release"] = json!({"state": "released", "at_ms": 531});
             }
             Kind::Result => {
                 assert_eq!(missing["stopped"], false);
@@ -241,13 +243,22 @@ async fn stopped(
 ) -> impl IntoResponse {
     state.check_auth(&headers);
     assert_eq!(headers["aq-phase-terminal-api-version"], "1");
+    let receipt = state.peer.accept(0, body);
+    let body = if state.peer.lose_stopped_reply {
+        axum::body::Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+            std::io::Error::other("simulated lost Stopped reply"),
+        )]))
+    } else {
+        axum::body::Body::from(receipt)
+    };
     (
         [
             ("aq-phase-terminal-api-version", "1"),
             ("content-type", "application/json"),
         ],
-        state.peer.accept(0, body),
+        body,
     )
+        .into_response()
 }
 
 async fn result(
@@ -272,6 +283,14 @@ async fn enrolled_inventory_replays_only_missing_receipts_and_rechecks_settlemen
             assert_eq!(report.replayed, missing);
             assert_eq!(report.journal_digest, Some(plan.journal_digest.clone()));
             assert!(report.receipts_verified && report.compute_released && report.delivery_handoff);
+            let exported = serde_json::to_value(&report).unwrap();
+            assert_eq!(
+                exported["handoff"]["report_id"],
+                server.peer.expected_query["items"][0]["result"]["report_id"]
+            );
+            if missing.contains(&Kind::Stopped) {
+                assert_eq!(exported["release"]["at_ms"], 531);
+            }
             let reads = 2 + 2 * missing.len();
             assert_eq!(server.peer.reads.load(Ordering::Relaxed), reads);
             assert_eq!(server.peer.probes.load(Ordering::Relaxed), 1);
@@ -284,6 +303,27 @@ async fn enrolled_inventory_replays_only_missing_receipts_and_rechecks_settlemen
             assert_eq!(*server.peer.replayed.lock().unwrap(), missing);
         }
     }
+}
+
+#[tokio::test]
+async fn enrolled_inventory_retry_skips_stopped_retained_after_a_lost_reply() {
+    let plan = plan_fixture(false);
+    let mut peer = Peer::new(&plan, &[Kind::Stopped, Kind::Result]);
+    peer.lose_stopped_reply = true;
+    let server = Server::start(&plan, peer, true).await;
+    let failure = recover(&server.client(), &plan, || Ok(()))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&failure), "recovery_transport_unknown");
+    assert_eq!(*server.peer.replayed.lock().unwrap(), [Kind::Stopped]);
+
+    let report = recover(&server.client(), &plan, || Ok(())).await.unwrap();
+    assert_eq!(report.replayed, [Kind::Result]);
+    assert!(report.compute_released && report.delivery_handoff);
+    assert_eq!(
+        *server.peer.replayed.lock().unwrap(),
+        [Kind::Stopped, Kind::Result]
+    );
 }
 
 #[tokio::test]
@@ -380,6 +420,8 @@ async fn enrolled_inventory_refusals_stop_recovery() {
         assert_eq!(reason(&failure), expected);
         assert_eq!(server.peer.reads.load(Ordering::Relaxed), 1);
         assert!(server.peer.replayed.lock().unwrap().is_empty());
+        let report = &failure.downcast_ref::<RecoveryFailure>().unwrap().0;
+        assert_eq!(serde_json::to_value(report).unwrap()["refusal"], wire);
     }
 }
 
