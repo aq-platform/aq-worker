@@ -141,6 +141,7 @@ fn native_config_lists_one_docker_local_executor_with_claude_and_codex() {
 fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
     use aq_worker::backend::TemplateDigest;
     let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let dir = dir.path().canonicalize().unwrap();
     let mut executor = executor(Some(codex()));
     executor["settings"]["antigravity"] = json!({
