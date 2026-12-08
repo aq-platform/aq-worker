@@ -3,7 +3,7 @@
 //! separately verify authenticated scope, grant and installed runtime qualification.
 use super::{result_client::*, *};
 use crate::native::{VerifiedArtifact, journal::RuntimeIdentity};
-use aq_admission::{ArtifactKind, RetainedArtifact};
+use aq_admission::{ArtifactKind, OPENCODE_DOCKER_LOCAL_PROFILE, RetainedArtifact};
 use aq_session_protocol::LaunchManifest;
 
 pub use aq_agent_result_local::ResultAdapterKind;
@@ -52,6 +52,8 @@ impl ResultAdapterDefinition {
                 "aq.claude-result-local-adapter"
             } else if self.is_antigravity_docker() {
                 "aq.antigravity-docker-result-local-adapter"
+            } else if self.is_opencode_docker() {
+                OPENCODE_DOCKER_LOCAL_PROFILE.adapter
             } else if self.is_codex_docker() {
                 "aq.codex-docker-result-local-adapter"
             } else {
@@ -93,11 +95,16 @@ impl ResultAdapterDefinition {
             ResultAdapterKind::Antigravity1525DockerLocalV1
         )
     }
+    pub fn is_opencode_docker(&self) -> bool {
+        matches!(self.profile, ResultAdapterKind::OpenCode11835DockerLocalV1)
+    }
     pub fn recipe_artifact(&self) -> ArtifactRef {
         if self.is_claude_docker() {
             super::claude::docker_local_recipe_artifact()
         } else if self.is_antigravity_docker() {
             aq_antigravity_mapper::docker_local::recipe_artifact()
+        } else if self.is_opencode_docker() {
+            super::opencode::docker_local_recipe_artifact()
         } else if self.is_codex_docker() {
             aq_codex_mapper::docker_local::recipe_artifact()
         } else if self.interactive() {
@@ -182,6 +189,9 @@ impl ResultAdapterDefinition {
         }
         if self.is_antigravity_docker() {
             return aq_antigravity_mapper::docker_local::validate_manifest(manifest);
+        }
+        if self.is_opencode_docker() {
+            return super::opencode::validate_docker_local_manifest(manifest);
         }
         let settings = aq_codex_mapper::Settings {
             harness: &manifest.harness,

@@ -7,11 +7,11 @@ use crate::native::{
     adapter::result_profile::{ExpectedResultAdapter, ResultAdapterDefinition},
     launch::claude_docker::{
         AntigravityDockerHost, ClaudeDockerHostConfig, ClaudeDockerHostProfile, CodexDockerHost,
-        DockerHarness, select_harness,
+        DockerHarness, OpenCodeDockerHost, select_harness,
     },
     result::ResultInstallationPins,
 };
-use aq_session_protocol::{ArtifactRef, Digest};
+use aq_session_protocol::{ArtifactRef, Digest, HarnessSettings};
 use aq_terminal_bridge::http::{NodeCredential, RelayHttp};
 pub(crate) use sandbox::stop_attempt_sandbox;
 pub use sandbox::{
@@ -31,9 +31,11 @@ pub struct ClaudeDockerSettings {
     #[serde(default)]
     pub permissions_digest: Option<Digest>,
     /// Codex in the same sandbox template, for offers that select the `codex`
-    /// harness. Absent: this node launches Claude only.
+    /// harness.
     #[serde(default)]
     pub codex: Option<CodexDockerSettings>,
+    #[serde(default)]
+    pub opencode: Option<OpenCodeDockerSettings>,
     #[serde(default)]
     pub antigravity: Option<AntigravityDockerSettings>,
 }
@@ -63,6 +65,16 @@ pub struct CodexDockerSettings {
 pub struct AntigravityDockerSettings {
     pub adapter: ArtifactRef,
     pub environment: ArtifactRef,
+    pub composite_definition: PathBuf,
+    pub executable: PathBuf,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenCodeDockerSettings {
+    pub adapter: ArtifactRef,
+    pub environment: ArtifactRef,
+    /// The adapter's canonical Definition bytes in a private file.
     pub composite_definition: PathBuf,
     pub executable: PathBuf,
 }
@@ -123,14 +135,19 @@ pub fn launch_pins(
     harness: &str,
     claude: Option<&ResultInstallationPins>,
     codex: Option<&ResultInstallationPins>,
+    opencode: Option<&ResultInstallationPins>,
     antigravity: Option<&ResultInstallationPins>,
 ) -> Result<(DockerHarness, ResultInstallationPins)> {
-    // No OpenCode docker-local result adapter exists yet, so no OpenCode offer is taken.
-    let selected = select_harness(harness, codex.is_some(), false, antigravity.is_some())?;
+    let selected = select_harness(
+        harness,
+        codex.is_some(),
+        opencode.is_some(),
+        antigravity.is_some(),
+    )?;
     let pins = match selected {
         DockerHarness::Claude => claude.context("Claude result pins absent")?,
         DockerHarness::Codex => codex.context("Codex result pins absent")?,
-        DockerHarness::OpenCode => anyhow::bail!("OpenCode result pins absent"),
+        DockerHarness::OpenCode => opencode.context("OpenCode result pins absent")?,
         DockerHarness::Antigravity => antigravity.context("Antigravity result pins absent")?,
     };
     Ok((selected, pins.clone()))
@@ -144,6 +161,7 @@ pub struct ClaudeDockerExecutor {
     pins: Option<ResultInstallationPins>,
     /// Set when the node also runs Codex (`ClaudeDockerSettings::codex`).
     codex_pins: Option<ResultInstallationPins>,
+    opencode_pins: Option<ResultInstallationPins>,
     antigravity_pins: Option<ResultInstallationPins>,
     result_root: Option<PathBuf>,
     conversation_outbox: Option<PathBuf>,
@@ -177,6 +195,7 @@ impl ClaudeDockerExecutor {
             profile: None,
             pins: None,
             codex_pins: None,
+            opencode_pins: None,
             antigravity_pins: None,
             result_root: None,
             conversation_outbox: None,
@@ -192,6 +211,27 @@ impl ClaudeDockerExecutor {
     }
 }
 impl ClaudeDockerExecutor {
+    /// Select installed result pins for an offered harness.
+    pub fn select_launch_pins(
+        &self,
+        harness: &HarnessSettings,
+    ) -> Result<(DockerHarness, ResultInstallationPins)> {
+        let (selected, pins) = launch_pins(
+            harness.harness.as_str(),
+            self.pins.as_ref(),
+            self.codex_pins.as_ref(),
+            self.opencode_pins.as_ref(),
+            self.antigravity_pins.as_ref(),
+        )?;
+        if selected == DockerHarness::OpenCode {
+            ensure!(
+                harness.adapter == pins.adapter && harness.environment == pins.environment,
+                "OpenCode offer differs from the installed result adapter or environment"
+            );
+        }
+        Ok((selected, pins))
+    }
+
     pub fn with_conversation_outbox(mut self, directory: Option<PathBuf>) -> Self {
         self.conversation_outbox = directory;
         self
@@ -227,6 +267,24 @@ impl NativeExecutor for ClaudeDockerExecutor {
             .as_ref()
             .map(|codex| codex_result_pins(config, codex))
             .transpose()?;
+        let opencode_pins = if let Some(opencode) = &settings.opencode {
+            let definition = ResultAdapterDefinition::decode(&config::private_file(
+                &opencode.composite_definition,
+                16384,
+            )?)?;
+            ensure!(
+                definition.is_opencode_docker(),
+                "selected result adapter is not the OpenCode docker-local profile"
+            );
+            definition.validate_selected(ExpectedResultAdapter {
+                adapter: &opencode.adapter,
+                runtime: &config.runtime,
+                environment: &opencode.environment,
+            })?;
+            Some(result_pins(&opencode.adapter, &definition)?)
+        } else {
+            None
+        };
         // The service keeps it outside the state, in a short runtime dir (socket paths).
         ensure!(
             settings.host.renderer == config.renderer
@@ -241,6 +299,11 @@ impl NativeExecutor for ClaudeDockerExecutor {
             profile = profile.with_codex(CodexDockerHost {
                 executable: codex.executable.clone(),
                 runtime_bundle: codex.runtime_bundle.clone(),
+            })?;
+        }
+        if let Some(opencode) = &settings.opencode {
+            profile = profile.with_opencode(OpenCodeDockerHost {
+                executable: opencode.executable.clone(),
             })?;
         }
         if let Some(antigravity) = &settings.antigravity {
@@ -267,6 +330,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
         self.profile = Some(Arc::new(profile));
         self.pins = Some(pins);
         self.codex_pins = codex_pins;
+        self.opencode_pins = opencode_pins;
         self.result_root = Some(config.state_dir.join("result"));
         Ok(())
     }
@@ -290,12 +354,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 let m = &attempt.reservation.offer.offered.offer.manifest;
                 m.harness.clone()
             };
-            let (_, mut pins) = launch_pins(
-                harness.harness.as_str(),
-                self.pins.as_ref(),
-                self.codex_pins.as_ref(),
-                self.antigravity_pins.as_ref(),
-            )?;
+            let (_, mut pins) = self.select_launch_pins(&harness)?;
             // Spec 0017: held for the whole attempt; an unheld environment is refused here.
             #[cfg(feature = "project_environments")]
             let _lease = {

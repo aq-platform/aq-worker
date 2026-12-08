@@ -16,7 +16,16 @@ pub struct DockerLocalProfile {
     pub recipe_digest: Option<&'static str>,
 }
 
-pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 3] = [
+pub const OPENCODE_DOCKER_LOCAL_PROFILE: DockerLocalProfile = DockerLocalProfile {
+    harness: "opencode",
+    cli_version: "1.18.35",
+    adapter: "aq.opencode-result-local-adapter",
+    profile: "opencode-1.18.35-docker-local-result-local-v1",
+    recipe_id: "aq.opencode-docker-local-result-local-recipe",
+    recipe_digest: Some("e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93"),
+};
+
+pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [
     // MS1: aq-worker `docker_local_recipe_artifact()` (`aq-worker ms1-definitions`).
     DockerLocalProfile {
         harness: "claude",
@@ -45,4 +54,5 @@ pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 3] = [
         recipe_id: "aq.antigravity-docker-local-result-local-recipe",
         recipe_digest: Some("0acc4454c29ef147888de8f57b85f435cb2525d3bb7655df39f5ecb9b9710453"),
     },
+    OPENCODE_DOCKER_LOCAL_PROFILE,
 ];

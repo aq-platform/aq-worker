@@ -248,7 +248,7 @@ impl ClaudeDockerHostProfile {
     pub fn with_opencode(mut self, opencode: OpenCodeDockerHost) -> Result<Self> {
         let path = &opencode.executable;
         ensure!(
-            path.is_absolute()
+            crate::native::adapter::recipe::normalized(path)
                 && path.to_str().is_some()
                 && *path != self.config.claude_executable
                 && self.codex.as_ref().is_none_or(|c| c.executable != *path),
@@ -638,7 +638,8 @@ fn opencode_launch(
         (materials.iter().map(|login| login.read_private())).collect::<Result<Vec<_>>>()?;
     let mode = ConfinementMode::declared(m)?;
     let recipe = opencode_recipe(&logins, &m.harness, &m.model, mode, &opencode.executable)?;
-    let login_lease = login_lease(materials[0], &logins[0])?;
+    let login_lease = login_lease(materials[0], &logins[0])?
+        .context("OpenCode docker-local requires a versioned OpenAI ChatGPT login lease")?;
     Ok(HarnessLaunch {
         token: logins.into_iter().next().context("OpenCode login")?,
         executable: recipe.executable.to_str().context("OpenCode UTF-8")?.into(),
@@ -647,7 +648,7 @@ fn opencode_launch(
         settings_json: String::from_utf8(recipe.config_json)?,
         harness: crate::sandbox_driver::DriverHarness::OpenCode,
         codex_runtime_bundle: None,
-        login_lease,
+        login_lease: Some(login_lease),
     })
 }
 /// The OpenCode recipe of an attempt from its OpenAI login materials: exactly one,
