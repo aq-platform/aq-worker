@@ -825,7 +825,10 @@ node and update kind match, and any installer digest present matches the request
 It records `receiver_update_unsupported` durably and closes only this rollout's
 own drain using the existing generation fence. It sends no rollback or repeat
 update, even if the completed job later disappears from the feed. A newer
-operator generation remains in control. Other errors and mismatched receipts
+operator generation remains in control. Other machines continue updating to the same
+release. If the affected receiver still advertises installer capability, the
+deployer reports that machine deferred. After repairing the receiver, use
+`apply --retry-failed` to retry that revision. Other errors and mismatched receipts
 retain the existing uncertain-outcome handling.
 
 In the simulated outage test, laptop's generation 6 window expired at
