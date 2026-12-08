@@ -171,15 +171,21 @@ impl ReceiptClient for Fake {
                 .map(|o| o.kind)
                 .filter(|kind| !present.contains(kind))
                 .collect(),
-            release: if self.release && present.contains(&Kind::Stopped) {
-                ReleaseState::Released
-            } else {
-                ReleaseState::None
+            release: Release {
+                state: if self.release && present.contains(&Kind::Stopped) {
+                    ReleaseState::Released
+                } else {
+                    ReleaseState::None
+                },
+                at_ms: None,
             },
-            handoff: if self.handoff && present.contains(&Kind::Result) {
-                HandoffState::Delivered
-            } else {
-                HandoffState::None
+            handoff: Handoff {
+                state: if self.handoff && present.contains(&Kind::Result) {
+                    HandoffState::Delivered
+                } else {
+                    HandoffState::None
+                },
+                report_id: None,
             },
         })
     }
@@ -479,7 +485,13 @@ fn archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history()
     wrong_boot.boot_id = Uuid::new_v4();
     assert_eq!(
         reason(&history::plan(&found.state, wrong_boot).err().unwrap()),
-        "local_identity_conflict"
+        "local_boot_mismatch"
+    );
+    let mut wrong_generation = binding.clone();
+    wrong_generation.generation += 1;
+    assert_eq!(
+        reason(&history::plan(&found.state, wrong_generation).err().unwrap()),
+        "local_generation_mismatch"
     );
     write_private(
         &archive.join("journal/journal.json"),

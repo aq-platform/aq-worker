@@ -1,5 +1,8 @@
 # Recover acknowledged worker receipts
 
+For supervisor dispatch through an enrolled installation, see
+[the receiver protocol](install-service.md#dispatch-receipt-recovery).
+
 `aq-worker service recover-receipts` recovers missing server receipts for an
 attempt whose sealed worker history acknowledges Started, Stopped and a result.
 It uses the service's saved enrollment.
