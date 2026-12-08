@@ -1570,6 +1570,82 @@ def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tm
             server.shutdown()
 
 
+def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_serves(tmp_path, monkeypatch):
+    """A release ships a template built from a runtime bundle that pins OpenCode and Antigravity:
+    the restaged native template names it, and the gateway must serve its manifest and blobs."""
+    import re
+    spec = importlib.util.spec_from_file_location("prepare_template", SCRIPT.with_name("prepare-worker-install.py"))
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    monkeypatch.setattr(prepare, "GATEWAY_RETRY_SECS", 0)
+    pins = json.loads((ROOT / "packaging/sandbox/pins.json").read_text())["inputs"]
+    assert (pins["opencode"]["version"], pins["antigravity"]["version"]) == ("1.18.35", "1.5.25")
+    gateway = tmp_path / "gateway"
+    gateway.mkdir()
+    source = ImageRegistry(tmp_path)
+    try:
+        old, old_digest, old_paths = source.add_image("aq/template", [b"old config", b"shared layer"])
+        new, new_digest, new_paths = source.add_image("aq/template", [b"new config", b"shared layer", b"harness layer"])
+        no_blob, no_blob_digest, _ = source.add_image("aq/template", [b"unserved config", b"unserved layer"], served=False)
+        no_manifest, no_manifest_digest, _ = source.add_image("aq/template", [b"orphan config", b"orphan layer"])
+        del source.content[f"/v2/aq/template/manifests/{no_manifest_digest}"]
+        listener = argparse.Namespace(listen="127.0.0.1:28443", worker_port=28081, tls_cert=None, tls_key=None, output=gateway)
+        (gateway / "nginx.conf").write_text(prepare.nginx_config(listener, source.registry, old_paths))
+        nginx = tmp_path / "nginx"
+        nginx.write_text(f'#!/bin/sh\necho "$@" >> {source.calls}\n')
+        nginx.chmod(0o755)
+        harnesses = {"codex": "0.166.0", "claude": "2.1.318", "opencode": "1.18.35", "antigravity": "1.5.25"}
+        allowlist = tmp_path / "allowlist.json"
+        allowlist.write_text(json.dumps({"schema_version": 1, "entries": [
+            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": "0.166.0"}},
+            {"name": "aq-tools", "version": "2", "image_digest": new_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "1.5.24"}},
+            {"name": "aq-tools", "version": "4", "image_digest": no_blob_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "5", "image_digest": no_manifest_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "6", "image_digest": old_digest, "harness_versions": harnesses},
+        ]}))
+        worker = tmp_path / "aq-worker"
+        worker.write_text("#!/bin/sh\necho 'aq-worker 0.6.0+" + "e" * 40 + "'\n")
+        worker.chmod(0o755)
+        manifest = tmp_path / "install-manifest.json"
+        base = gateway_base_bundle(tmp_path, old, old_digest)
+
+        def restage(template, image):
+            return prepare.restage(argparse.Namespace(
+                base_bundle=base, worker=worker, output=gateway, manifest=manifest, max_workspace_bytes=None,
+                gateway_url=source.gateway_url, nginx=nginx, template=template, template_allowlist=allowlist,
+                template_image=image))
+
+        published = restage("aq-tools@2", new)
+        with tarfile.open(gateway / "install" / (published["bundle_sha256"] + ".tar.gz")) as archive:
+            native = json.load(archive.extractfile("native.json"))
+        host = native["executor"]["settings"]["host"]
+        assert host["docker_local"]["templates"] == [{"image": new, "digest": new_digest}]
+        assert host["template"] == new_digest and new.endswith("@" + new_digest)
+        assert re.findall(r"location = (/v2/\S*) \{ limit_except GET", (gateway / "nginx.conf").read_text()) == new_paths
+
+        before = sorted((gateway / "install").iterdir())
+        manifest.write_text("kept")
+        refusals = [
+            ("aq-tools@3", new, "does not carry antigravity 1.5.25"),
+            ("aq-tools@1", old, "does not carry opencode 1.18.35"),
+            ("aq-tools@6", old, "already names"),
+            ("aq-tools@2", old, "by its allowlisted digest"),
+            ("aq-tools@9", new, "no single entry aq-tools@9"),
+            ("aq-tools@4", no_blob, "does not serve 2 of the 4 paths"),  # its blobs are missing
+            ("aq-tools@5", no_manifest, "does not serve the image manifest"),
+        ]
+        for template, image, refusal in refusals:
+            with pytest.raises(ValueError, match=refusal):
+                restage(template, image)
+            assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
+        with pytest.raises(ValueError, match="together"):
+            restage("aq-tools@2", None)
+    finally:
+        for server in source.servers:
+            server.shutdown()
+
+
 @pytest.mark.parametrize("state", ["stopped", "running", "unknown"])
 @pytest.mark.parametrize("reused", [False, True])
 def test_available_slot_diagnosis_preserves_scoped_evidence(held_slot_receiver, state, reused):

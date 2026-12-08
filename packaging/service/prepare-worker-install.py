@@ -80,8 +80,11 @@ def registry_reference(image, pinned):
 
 def manifest_blobs(registry, manifest_path, pinned):
     request = Request(f"http://{registry}{manifest_path}", headers={"Accept": MANIFEST_ACCEPT})
-    with urlopen(request, timeout=10) as response:
-        raw = response.read(65537)
+    try:
+        with urlopen(request, timeout=10) as response:
+            raw = response.read(65537)
+    except (urllib.error.URLError, OSError) as error:
+        raise ValueError(f"The source registry {registry} does not serve the image manifest {pinned}: {error}") from None
     if len(raw) > 65536 or "sha256:" + hashlib.sha256(raw).hexdigest() != pinned:
         raise ValueError("The source registry did not return the pinned image manifest.")
     manifest = json.loads(raw)
@@ -413,37 +416,95 @@ def finish(args, digest, installer_digest):
     return published
 
 
+# The harness versions a replacement template must carry, as the runtime bundle pins them.
+SANDBOX_PINS = ROOT / "packaging/sandbox/pins.json"
+REPLACEMENT_HARNESSES = ("opencode", "antigravity")
+
+
+def replacement_template(args, native):
+    """The docker_local template entry for `--template NAME@VERSION`, an entry of the C3b allowlist
+    `--template-allowlist` that `aq-worker template build` admitted, published to the loopback
+    source registry as `--template-image`. Refused unless its harness_versions include the
+    OpenCode and Antigravity versions of pins.json and it is not the template `native` names."""
+    name, at, version = args.template.partition("@")
+    if not (name and at and version):
+        raise ValueError("Name the replacement template exactly, as name@version.")
+    allowlist = json.loads(Path(args.template_allowlist).read_text())
+    if allowlist.get("schema_version") != 1:
+        raise ValueError("The template allowlist is not schema 1.")
+    found = [entry for entry in allowlist["entries"] if (entry.get("name"), entry.get("version")) == (name, version)]
+    if len(found) != 1:
+        raise ValueError(f"The template allowlist has no single entry {args.template}.")
+    entry, = found
+    digest = entry.get("image_digest")
+    if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+        raise ValueError(f"The allowlist entry {args.template} has no sha256 image digest.")
+    pins = json.loads(SANDBOX_PINS.read_text())["inputs"]
+    harnesses = entry.get("harness_versions") or {}
+    for harness in REPLACEMENT_HARNESSES:
+        if harnesses.get(harness) != pins[harness]["version"]:
+            raise ValueError(f"The template {args.template} does not carry {harness} {pins[harness]['version']} "
+                             "(build it from a runtime bundle at a main revision that pins it).")
+    image = args.template_image
+    if not isinstance(image, str) or not image.endswith("@" + digest):
+        raise ValueError(f"--template-image must name the template by its allowlisted digest {digest}.")
+    registry_reference(image, digest)
+    current, = native["executor"]["settings"]["host"]["docker_local"]["templates"]
+    if current["digest"] == digest:
+        raise ValueError(f"The base bundle already names {digest}: build and allowlist a new name@version.")
+    return {"image": image, "digest": digest}
+
+
+def restaged_native(args, native):
+    """`native` with the restage's changes, or None when it keeps the base bundle's bytes."""
+    changed = False
+    if getattr(args, "template", None) is not None:
+        entry = replacement_template(args, native)
+        host = native["executor"]["settings"]["host"]
+        host["docker_local"]["templates"] = [entry]
+        host["template"] = entry["digest"]  # the template the node launches
+        changed = True
+    if getattr(args, "max_workspace_bytes", None) is not None:
+        native["executor"]["settings"]["host"]["max_workspace_bytes"] = args.max_workspace_bytes
+        changed = True
+    timeout = getattr(args, "git_command_timeout_ms", None)
+    if timeout is not None and "node_git" in native:
+        native["node_git"]["command_timeout_ms"] = timeout
+        changed = True
+    return native if changed else None
+
+
 def restage(args):
     """Republish `--base-bundle` with this checkout's worker installer files and `--worker`.
 
     The base's host-pinned contents (session host, aq-agent, aq-git, tmux, Podman, Codex helpers,
     native template and definitions, repositories) are kept byte for byte, so a worker built in CI
-    ships with the runtime the operator qualified. With `--gateway-url` the gateway is made to serve
-    the template image the base's native template names before anything is published (see
-    serve_template_image). `--max-workspace-bytes` and `--git-command-timeout-ms` set those native
-    template limits for every machine that installs the bundle.
+    ships with the runtime the operator qualified. With `--template NAME@VERSION`,
+    `--template-allowlist` and `--template-image` the native template's docker_local template is
+    replaced by that allowlisted build (see replacement_template). With `--gateway-url` the gateway
+    is made to serve the template image the restaged native template names before anything is
+    published (see serve_template_image). `--max-workspace-bytes` and `--git-command-timeout-ms`
+    set those native template limits for every machine that installs the bundle.
     """
+    given = [getattr(args, key, None) is not None for key in ("template", "template_allowlist", "template_image")]
+    if any(given) and not all(given):
+        raise ValueError("Give --template, --template-allowlist and --template-image together.")
     download = args.output / "install"
     download.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as temp:
         stage = Path(temp) / "bundle"
         with tarfile.open(args.base_bundle) as base:
             base.extractall(stage, filter="data")
+        native = restaged_native(args, json.loads((stage / "native.json").read_text()))
         if getattr(args, "gateway_url", None):
-            serve_template_image(args, json.loads((stage / "native.json").read_text()))
+            serve_template_image(args, native or json.loads((stage / "native.json").read_text()))
         for name in CHECKOUT_FILES:
             path = stage / name
             shutil.rmtree(path) if path.is_dir() else path.unlink()
         stage_scripts(stage)
         shutil.copyfile(args.worker, stage / "aq-worker")
         (stage / "aq-worker").chmod(0o755)
-        timeout = getattr(args, "git_command_timeout_ms", None)
-        if args.max_workspace_bytes is not None or timeout is not None:
-            native = json.loads((stage / "native.json").read_text())
-            if args.max_workspace_bytes is not None:
-                native["executor"]["settings"]["host"]["max_workspace_bytes"] = args.max_workspace_bytes
-            if timeout is not None and "node_git" in native:
-                native["node_git"]["command_timeout_ms"] = timeout
+        if native is not None:
             (stage / "native.json").write_text(safe_json(native))
         digest, installer_digest = publish_bundle(stage, download)
     return finish(args, digest, installer_digest)
@@ -471,9 +532,14 @@ if __name__ == "__main__":
     parser.add_argument("--gateway-url", help="the running install gateway (as http://127.0.0.1:28443): publish only "
                         "once it serves the manifest and blobs of the bundle's template image")
     parser.add_argument("--nginx", default="nginx", help="the nginx that runs the gateway from --output")
+    parser.add_argument("--template", help="restage only: make this allowlisted name@version the bundle's docker_local template")
+    parser.add_argument("--template-allowlist", type=Path, help="the C3b allowlist `aq-worker template build` admitted --template to")
+    parser.add_argument("--template-image", help="--template as published to the loopback source registry: 127.0.0.1:PORT/REPO@sha256:...")
     parsed = parser.parse_args()
     if parsed.base_bundle:
         restage(parsed)
+    elif parsed.template:
+        parser.error("--template replaces the template of a --base-bundle restage")
     elif parsed.runtime and parsed.service and parsed.podman:
         build(parsed)
     else:
