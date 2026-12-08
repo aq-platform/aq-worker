@@ -75,7 +75,7 @@ fn attempts_where(
     if std::fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(vec![]);
     }
-    let _held = lock_recovery_scope(config)?;
+    let _held = aq_node_service::session::own_state_root(&config.state_dir)?;
     let journal = Journal::open(&root, node, config.capacity.clone())?;
     let attempts = &journal.state().attempts;
     Ok(attempts
@@ -94,7 +94,7 @@ pub async fn reconcile_native(
     attempt_id: Uuid,
 ) -> Result<ReconcileDisposition> {
     config.validate()?;
-    let held = lock_recovery_scope(config)?;
+    let held = aq_node_service::session::own_state_root(&config.state_dir)?;
     // Unlike run_once, never create a journal or a new boot/attempt identity.
     let mut journal = Journal::open(
         &config.state_dir.join("journal"),
@@ -206,7 +206,7 @@ pub async fn salvage_interrupted(
     else {
         return Ok(Unsalvageable("no_sandbox_executor", None));
     };
-    let held = lock_recovery_scope(config)?;
+    let held = aq_node_service::session::own_state_root(&config.state_dir)?;
     let root = config.state_dir.join("journal");
     let journal = Journal::open(&root, worker.node_id, config.capacity.clone())?;
     let a = journal
