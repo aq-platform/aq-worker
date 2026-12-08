@@ -305,7 +305,7 @@ one runtime `slot`, `expected_attempt_id` and `expected_generation`. The
 receiver selects the profile and local node number from its installation.
 
 For a profile installed locally with `aq-worker service install`, activate the
-diagnosis-only receiver as the same service owner. Use the profile directory
+diagnostics receiver as the same service owner. Use the profile directory
 that contains the running service's `service.toml`.
 
 ```sh
@@ -323,8 +323,8 @@ This enables a separate user timer using the profile's existing HTTPS
 enrollment. The receiver finds the active `aq-node@PROFILE.service` process,
 checks its service configuration and runs the diagnostic from that process's
 executable. The timer starts independently of the worker and polls every ten
-seconds after a pass finishes. It handles only held-slot diagnosis. Use the
-existing control receiver for hosted profiles.
+seconds after a pass finishes. Use the existing control receiver for hosted
+profiles.
 
 After the server's supervisor capability is deployed, confirm a fresh version
 2 advertisement with `held_slot_diagnosis_v1`, request diagnosis for the held
@@ -345,6 +345,26 @@ custody, and server disposition for that exact generation. Preserve the source,
 journal, result and grant records. Confirm recovery using a later Started
 receipt with a distinct attempt on the same node and slot. Check subsequent
 Started receipts on sibling slots for continued work.
+
+### Dispatch receipt recovery
+
+Release the receipt-recovery receiver only after the server can dispatch
+`receipt_recovery_v1` by receiver feature. A recovery job uses the same
+operation, node, original boot, slot, attempt and generation fields as a
+held-slot diagnosis. The receiver resolves the enrolled machine key and node
+ordinal locally. It invokes `service recover-receipts` using the pinned
+executable. A slot reassigned to another attempt yields `slot_occupied`.
+
+The `receipt_recovery` acknowledgment carries the same receiver identity as the
+claim. It reports typed status, any inventory refusal, replayed receipt kinds,
+and the inventory's release and handoff facts. `recovered` and
+`already_complete` require verified receipts, compute
+release and delivery handoff. The receiver persists the report by operation
+ID before sending the acknowledgment. Redelivery returns that report for the
+same scope, including after a service restart. Changing the scope of a
+recorded operation yields `invalid_scope`. If the hold clears before acknowledgment,
+the server can request `receipt_recovery_cached_v1`. The receiver returns its
+saved report or `unavailable` if the report is missing. This request never runs recovery.
 
 ### Stopped output uploads
 
@@ -670,11 +690,13 @@ operator before any drain. That operator owns the existing service update
 procedure; the deployer does not replace a locally installed worker binary.
 
 The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
-On polls, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
+On job polls and receipt submissions, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
 the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
-supported job kinds: local receivers announce only `held_slot_diagnosis_v1`;
-hosted receivers additionally announce `sandbox_startup_v1`,
-`receiver_update_v1` and `service_restart_v1`.
+supported job kinds. Both receivers announce `held_slot_diagnosis_v1`.
+Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and
+`service_restart_v1`. Either receiver can also announce `receipt_recovery_v1`
+when the running executable for its enrolled profile reports
+`receipt-inventory-v2` through `service receipt-recovery-contract`.
 
 Server integration is pending in aq-server task
 `c4b1d7e2-9a3f-4e6b-8d15-fb8b7dd90a01`: persist freshness and features separately
@@ -803,7 +825,10 @@ node and update kind match, and any installer digest present matches the request
 It records `receiver_update_unsupported` durably and closes only this rollout's
 own drain using the existing generation fence. It sends no rollback or repeat
 update, even if the completed job later disappears from the feed. A newer
-operator generation remains in control. Other errors and mismatched receipts
+operator generation remains in control. Other machines continue updating to the same
+release. If the affected receiver still advertises installer capability, the
+deployer reports that machine deferred. After repairing the receiver, use
+`apply --retry-failed` to retry that revision. Other errors and mismatched receipts
 retain the existing uncertain-outcome handling.
 
 In the simulated outage test, laptop's generation 6 window expired at
