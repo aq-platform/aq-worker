@@ -1,6 +1,8 @@
 use super::*;
-use client::{CentralReceipt, ServerRefusal};
+use client::ServerReceipts;
 use std::sync::Mutex;
+
+mod http;
 
 fn terminal_fixture(refresh: bool) -> serde_json::Value {
     serde_json::from_slice(if refresh {
@@ -127,41 +129,24 @@ fn plan_fixture(refresh: bool) -> Plan {
         ],
     }
 }
-fn recorded(outbox: &Outbox) -> CentralReceipt {
-    CentralReceipt {
-        sequence: outbox.sequence,
-        digest: outbox.digest.clone(),
-        receipt: outbox.receipt.clone(),
-    }
-}
 struct Fake {
-    state: Mutex<ServerReceipts>,
+    present: Mutex<Vec<Kind>>,
     calls: Mutex<Vec<(Kind, Vec<u8>, Vec<(&'static str, String)>)>>,
     fail_result_once: Mutex<bool>,
     inventory_reads: Mutex<usize>,
     lose_stop_at: Option<usize>,
-    refusal: Option<ServerRefusal>,
     corrupt_reply: bool,
     release: bool,
     handoff: bool,
 }
 impl Fake {
-    fn new(plan: &Plan) -> Self {
+    fn new() -> Self {
         Self {
-            state: Mutex::new(ServerReceipts {
-                binding: plan.binding.clone(),
-                started_sequence: plan.started_sequence,
-                started_request: plan.started_request.clone(),
-                started_receipt: plan.started_receipt.clone(),
-                receipts: BTreeMap::new(),
-                compute_released: false,
-                delivery_handoff: false,
-            }),
+            present: Mutex::new(vec![]),
             calls: Mutex::new(vec![]),
             fail_result_once: Mutex::new(false),
             inventory_reads: Mutex::new(0),
             lose_stop_at: None,
-            refusal: None,
             corrupt_reply: false,
             release: true,
             handoff: true,
@@ -170,17 +155,31 @@ impl Fake {
 }
 #[async_trait::async_trait]
 impl ReceiptClient for Fake {
-    async fn inventory(&self, _: &Plan) -> Result<ServerReceipts> {
-        if let Some(refusal) = self.refusal {
-            return Err(refusal.into());
-        }
+    async fn inventory(&self, plan: &Plan) -> Result<ServerReceipts> {
         let mut reads = self.inventory_reads.lock().unwrap();
         *reads += 1;
-        let mut state = self.state.lock().unwrap();
+        let mut present = self.present.lock().unwrap();
         if self.lose_stop_at == Some(*reads) {
-            state.receipts.remove(&Kind::Stopped);
+            present.retain(|kind| *kind != Kind::Stopped);
         }
-        Ok(state.clone())
+        Ok(ServerReceipts {
+            missing: plan
+                .outboxes
+                .iter()
+                .map(|o| o.kind)
+                .filter(|kind| !present.contains(kind))
+                .collect(),
+            release: if self.release && present.contains(&Kind::Stopped) {
+                ReleaseState::Released
+            } else {
+                ReleaseState::None
+            },
+            handoff: if self.handoff && present.contains(&Kind::Result) {
+                HandoffState::Delivered
+            } else {
+                HandoffState::None
+            },
+        })
     }
     async fn replay(&self, _: &Plan, outbox: &Outbox) -> Result<Vec<u8>> {
         self.calls.lock().unwrap().push((
@@ -192,10 +191,7 @@ impl ReceiptClient for Fake {
         if outbox.kind == Kind::Result && std::mem::take(&mut *fail) {
             return Err(refuse("injected_response_loss"));
         }
-        let mut state = self.state.lock().unwrap();
-        state.receipts.insert(outbox.kind, recorded(outbox));
-        state.compute_released = self.release;
-        state.delivery_handoff = outbox.kind == Kind::Result && self.handoff;
+        self.present.lock().unwrap().push(outbox.kind);
         if self.corrupt_reply {
             return Ok(b"changed receipt".to_vec());
         }
@@ -207,7 +203,7 @@ impl ReceiptClient for Fake {
 async fn acknowledged_outboxes_recover_missing_server_copies_and_allow_upgrade_convergence() {
     for refresh in [false, true] {
         let plan = plan_fixture(refresh);
-        let fake = Fake::new(&plan);
+        let fake = Fake::new();
         let report = recover(&fake, &plan, || Ok(())).await.unwrap();
         assert_eq!(report.replayed, [Kind::Stopped, Kind::Result]);
         assert!(report.receipts_verified && report.compute_released && report.delivery_handoff);
@@ -234,7 +230,7 @@ async fn acknowledged_outboxes_recover_missing_server_copies_and_allow_upgrade_c
 #[tokio::test]
 async fn partially_recovered_retry_sends_only_the_missing_result() {
     let plan = plan_fixture(false);
-    let fake = Fake::new(&plan);
+    let fake = Fake::new();
     *fake.fail_result_once.lock().unwrap() = true;
     let failed = recover(&fake, &plan, || Ok(())).await.err().unwrap();
     assert_eq!(reason(&failed), "injected_response_loss");
@@ -253,75 +249,9 @@ async fn partially_recovered_retry_sends_only_the_missing_result() {
 }
 
 #[tokio::test]
-async fn identities_started_lineage_sequences_and_receipts_fail_closed() {
-    let plan = plan_fixture(false);
-    for case in 0..11 {
-        let fake = Fake::new(&plan);
-        let expected = {
-            let mut state = fake.state.lock().unwrap();
-            match case {
-                0 => {
-                    state.binding.machine_key.push('x');
-                    "central_identity_conflict"
-                }
-                1 => {
-                    state.binding.node_id = Uuid::new_v4();
-                    "central_identity_conflict"
-                }
-                2 => {
-                    state.binding.boot_id = Uuid::new_v4();
-                    "central_identity_conflict"
-                }
-                3 => {
-                    state.binding.slot += 1;
-                    "central_identity_conflict"
-                }
-                4 => {
-                    state.binding.generation += 1;
-                    "central_identity_conflict"
-                }
-                5 => {
-                    state.binding.attempt_id = Uuid::new_v4();
-                    "central_identity_conflict"
-                }
-                6 => {
-                    state.started_request.push(b' ');
-                    "central_started_lineage_conflict"
-                }
-                7 => {
-                    state.started_receipt.push(b' ');
-                    "central_started_lineage_conflict"
-                }
-                8 => {
-                    state.started_sequence += 1;
-                    "central_started_lineage_conflict"
-                }
-                9 => {
-                    let mut receipt = recorded(&plan.outboxes[0]);
-                    receipt.receipt.push(b' ');
-                    state.receipts.insert(Kind::Stopped, receipt);
-                    "central_receipt_conflict"
-                }
-                _ => {
-                    state
-                        .receipts
-                        .insert(Kind::Result, recorded(&plan.outboxes[1]));
-                    "central_terminal_lineage_conflict"
-                }
-            }
-        };
-        assert_eq!(
-            reason(&recover(&fake, &plan, || Ok(())).await.err().unwrap()),
-            expected
-        );
-        assert!(fake.calls.lock().unwrap().is_empty());
-    }
-}
-
-#[tokio::test]
 async fn refuses_changed_local_evidence_changed_replay_receipts_and_unverified_settlement() {
     let plan = plan_fixture(false);
-    let fake = Fake::new(&plan);
+    let fake = Fake::new();
     assert_eq!(
         reason(
             &recover(&fake, &plan, || Err(refuse("history_changed")))
@@ -337,7 +267,7 @@ async fn refuses_changed_local_evidence_changed_replay_receipts_and_unverified_s
         (true, false, false, "delivery_handoff_unverified"),
         (true, true, true, "replayed_receipt_conflict"),
     ] {
-        let mut fake = Fake::new(&plan);
+        let mut fake = Fake::new();
         fake.release = release;
         fake.handoff = handoff;
         fake.corrupt_reply = corrupt;
@@ -345,29 +275,6 @@ async fn refuses_changed_local_evidence_changed_replay_receipts_and_unverified_s
             reason(&recover(&fake, &plan, || Ok(())).await.err().unwrap()),
             expected
         );
-    }
-}
-
-#[tokio::test]
-async fn server_refusals_have_specific_safe_reasons() {
-    let plan = plan_fixture(false);
-    for refusal in [
-        ServerRefusal::EvidenceMissing,
-        ServerRefusal::EvidenceChanged,
-        ServerRefusal::EvidenceAmbiguous,
-        ServerRefusal::IdentityConflict,
-        ServerRefusal::StartedLineageConflict,
-        ServerRefusal::ReceiptConflict,
-        ServerRefusal::SealMismatch,
-        ServerRefusal::OwnerGate,
-    ] {
-        let mut fake = Fake::new(&plan);
-        fake.refusal = Some(refusal);
-        assert_eq!(
-            reason(&recover(&fake, &plan, || Ok(())).await.err().unwrap()),
-            refusal.reason()
-        );
-        assert!(fake.calls.lock().unwrap().is_empty());
     }
 }
 
@@ -508,8 +415,12 @@ async fn archived_lookup_ignores_locked_reused_current_and_preserves_its_hold() 
     // The same core action works when a different attempt occupies current.
     let mut plan = plan_fixture(false);
     plan.binding = binding;
-    let fake = Fake::new(&plan);
-    recover(&fake, &plan, || found.check()).await.unwrap();
+    let peer = http::Peer::new(&plan, &[Kind::Result]);
+    let server = http::Server::start(&plan, peer, true).await;
+    let report = recover(&server.client(), &plan, || found.check())
+        .await
+        .unwrap();
+    assert_eq!(report.replayed, [Kind::Result]);
     assert_eq!(std::fs::read(current).unwrap(), other_attempt.as_bytes());
     assert_eq!(std::fs::read(layout.slot_held(3)).unwrap(), hold.as_bytes());
     assert_eq!(
@@ -578,77 +489,6 @@ fn archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history()
         reason(&history::locate(&layout, &binding, limits).err().unwrap()),
         "history_unreadable"
     );
-}
-
-#[tokio::test]
-async fn enrolled_client_replays_exact_stopped_and_result_bytes_with_saved_git_headers() {
-    use axum::{Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
-    use std::sync::Arc;
-    struct Peer {
-        outboxes: Vec<Outbox>,
-        received: Mutex<Vec<Kind>>,
-    }
-    async fn stopped(
-        State(peer): State<Arc<Peer>>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> impl axum::response::IntoResponse {
-        assert_eq!(headers["aq-phase-terminal-api-version"], "1");
-        assert_eq!(&body[..], peer.outboxes[0].bytes);
-        peer.received.lock().unwrap().push(Kind::Stopped);
-        (
-            [
-                ("aq-phase-terminal-api-version", "1"),
-                ("content-type", "application/json"),
-            ],
-            peer.outboxes[0].receipt.clone(),
-        )
-    }
-    async fn result(State(peer): State<Arc<Peer>>, headers: HeaderMap, body: Bytes) -> Vec<u8> {
-        assert_eq!(&body[..], peer.outboxes[1].bytes);
-        for (name, value) in &peer.outboxes[1].headers {
-            assert_eq!(&headers[*name], value);
-        }
-        peer.received.lock().unwrap().push(Kind::Result);
-        peer.outboxes[1].receipt.clone()
-    }
-    for refresh in [false, true] {
-        let plan = plan_fixture(refresh);
-        let peer = Arc::new(Peer {
-            outboxes: plan.outboxes.clone(),
-            received: Mutex::new(vec![]),
-        });
-        let app = Router::new()
-            .route("/v1/worker/profiled-v2/stopped", post(stopped))
-            .route("/v1/worker/profiled/results", post(result))
-            .with_state(peer.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let worker = WorkerConfig {
-            server_url: format!("http://{}", listener.local_addr().unwrap()),
-            node_id: plan.binding.node_id,
-            credential: Uuid::new_v4().to_string(),
-            cf_client_id: None,
-            cf_client_secret: None,
-        };
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = client::EnrolledClient(
-            aq_worker::native::http::NativeClient::from_config(&worker).unwrap(),
-        );
-        // Until the inventory contract lands, production refuses without effects.
-        assert_eq!(
-            reason(&client.inventory(&plan).await.err().unwrap()),
-            "server_receipt_inventory_contract_pending"
-        );
-        assert!(peer.received.lock().unwrap().is_empty());
-        for outbox in &plan.outboxes {
-            assert_eq!(client.replay(&plan, outbox).await.unwrap(), outbox.receipt);
-        }
-        assert_eq!(
-            *peer.received.lock().unwrap(),
-            [Kind::Stopped, Kind::Result]
-        );
-        server.abort();
-    }
 }
 
 mod result_fixture {
@@ -814,7 +654,7 @@ fn plan_joins_original_started_launch_stop_and_exact_acknowledged_result() {
 #[tokio::test]
 async fn result_waits_for_stopped_even_if_central_inventory_changes_during_recovery() {
     let plan = plan_fixture(false);
-    let mut fake = Fake::new(&plan);
+    let mut fake = Fake::new();
     fake.lose_stop_at = Some(4); // after Stopped verification, before result publication
     let failure = recover(&fake, &plan, || Ok(())).await.err().unwrap();
     assert_eq!(
