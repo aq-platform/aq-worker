@@ -50,6 +50,16 @@ fn assert_harness_pins(pins: &Value) {
     );
     assert_eq!(opencode_pin["archive_member"], "package/bin/opencode");
     assert_digests(opencode_pin, "opencode", &["archive_sha256", "sha256"]);
+    // Verified against the 1.18.35 npm archive and its native executable.
+    // Checking exact bytes also rejects a different, well-formed digest.
+    assert_eq!(
+        opencode_pin["archive_sha256"],
+        "e5c8997d5d0024d9686a849f20d462766d83646e74d9751dfb172715f2216133"
+    );
+    assert_eq!(
+        opencode_pin["sha256"],
+        "77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa"
+    );
     let gemini_pin = &pins["inputs"]["gemini.tgz"];
     assert_eq!(gemini_pin["version"], GEMINI_CLI_VERSION);
     assert_eq!(
