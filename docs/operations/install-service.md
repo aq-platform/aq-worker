@@ -662,6 +662,33 @@ receiver must still be fresh after the drain, and successful installation still
 requires the expected worker revision and a fresh capability inventory from all
 nodes. No journal, sandbox or quarantine cleanup is part of this tool.
 
+Installer delivery also requires an explicit `receiver_update_v1` feature in
+the diagnostics feed's receiver `features` array. A fresh local diagnosis timer
+is insufficient. Machines with only that timer, or legacy receivers without
+explicit installer capability, are listed as belonging to their enrolled service
+operator before any drain. That operator owns the existing service update
+procedure; the deployer does not replace a locally installed worker binary.
+
+The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
+On polls, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
+the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
+supported job kinds: local receivers announce only `held_slot_diagnosis_v1`;
+hosted receivers additionally announce `sandbox_startup_v1`,
+`receiver_update_v1` and `service_restart_v1`.
+
+Server integration is pending in aq-server task
+`c4b1d7e2-9a3f-4e6b-8d15-fb8b7dd90a01`: persist freshness and features separately
+by `(node_id, receiver_id)`, expose each receiver's `features` array and
+`receiver_id` in the diagnostics feed, and filter queued jobs by that receiver's
+supported kind before claiming. Do not merge capabilities across receivers or
+infer installer support from version, freshness or missing features. The helper's
+HTTP request function is the protocol boundary; there is no Rust receiver wire
+type for these polls. Older servers already claim inside the poll before returning
+the kind. The earliest worker refusal is therefore immediately after delivery:
+raise a local unsupported-delivery error, with no completion acknowledgement,
+execution or cached receipt. There is no new wire refusal message. Preventing
+the old server's claim requires the server change above.
+
 For hosted machines that can take the same workloads, enable automatic update
 reservations in the supervisor's TOML configuration. Use machine IDs from
 `/api/v1/swarm`.
@@ -769,6 +796,15 @@ is rolled back once, and a verified rollback failure holds the machine. Under a
 newer operator generation, the window is superseded and no rollback is sent.
 A mismatched node or installer reports `receiver_update_identity_mismatch` and
 waits for review.
+
+The exact legacy terminal refusal `This receiver does not support the requested
+check.` (`ok: false`, phase `receiver`) is handled separately when its operation,
+node and update kind match, and any installer digest present matches the request.
+It records `receiver_update_unsupported` durably and closes only this rollout's
+own drain using the existing generation fence. It sends no rollback or repeat
+update, even if the completed job later disappears from the feed. A newer
+operator generation remains in control. Other errors and mismatched receipts
+retain the existing uncertain-outcome handling.
 
 In the simulated outage test, laptop's generation 6 window expired at
 10:22:00 UTC. The cleanup and the first restarted run both recorded

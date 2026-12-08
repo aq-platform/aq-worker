@@ -86,7 +86,7 @@ class FakeHost(wd.Host):
     def diagnostics(self):
         self.reset("/api/worker-diagnostics")
         return {"server_time_ms": 10 ** 6, "jobs": self.jobs,
-                "receivers": [{"node_id": n, "seen_at_ms": 10 ** 6 - age * 1000} for n, age in self.receivers.items()]}
+                "receivers": [{"node_id": n, "features": ["receiver_update_v1"], "seen_at_ms": 10 ** 6 - age * 1000} for n, age in self.receivers.items()]}
 
     def sessions(self):
         return self.sessions_list
@@ -101,7 +101,7 @@ class FakeHost(wd.Host):
         revision = self.installers[installer]
         ok = installer not in self.broken
         self.installs.append((node, operation, installer))
-        self.ledger[operation] = {"id": operation, "node_id": node, "status": "completed", "result": {
+        self.ledger[operation] = {"id": operation, "node_id": node, "kind": "receiver_update_v1", "status": "completed", "result": {
             "ok": True, "details": {"installer_sha256": installer,
                                     "worker": {"version": "aq-worker 0.5.1+" + (revision if ok else "x")}}}}
         self.jobs.append(self.ledger[operation])
@@ -1771,3 +1771,104 @@ def test_transport_loss_is_unavailable_not_a_verdict(cfg, monkeypatch, failure):
         host.diagnostics()
     with pytest.raises(wd.Unavailable):
         host.request_update("n1", "op", NEW_INSTALLER)
+
+
+@pytest.mark.parametrize("features", [None, [], ["held_slot_diagnosis_v1"]])
+def test_local_or_legacy_receiver_is_left_to_operator_before_drain(cfg, features, capsys):
+    d, host = laptop_only(cfg)
+    diagnostics = host.diagnostics
+
+    def local_only():
+        data = diagnostics()
+        for receiver in data["receivers"]:
+            if features is None:
+                receiver.pop("features")
+            else:
+                receiver["features"] = features
+        return data
+
+    host.diagnostics = local_only
+    d.apply()
+    assert not any(c[0] in ("drain", "update", "start") for c in host.calls)
+    assert "enrolled service operator" in capsys.readouterr().out
+
+
+def test_local_and_hosted_receivers_on_same_node_can_update(cfg):
+    d, host = laptop_only(cfg)
+    diagnostics = host.diagnostics
+
+    def both():
+        data = diagnostics()
+        data["receivers"].insert(0, {"node_id": "n1", "seen_at_ms": data["server_time_ms"],
+                                     "features": ["held_slot_diagnosis_v1"], "receiver_id": "local_diagnosis"})
+        return data
+
+    host.diagnostics = both
+    d.apply()
+    assert versions(host, "laptop") == {"0.5.1+" + NEW}
+    assert [s[2] for s in starts(host)] == ["6"]
+
+
+@pytest.mark.parametrize("evidence", ["unsupported", "new_operator", "wrong_node", "wrong_installer", "wrong_kind", "different_error"])
+def test_completed_legacy_unsupported_recovery_is_scoped_and_never_replayed(cfg, evidence):
+    d, host = laptop_only(cfg)
+    sent = []
+    disconnect(host, "polling", sent)
+    with pytest.raises(wd.Deferred):
+        d.apply()
+    job = host.ledger[sent[0][1]]
+    job["result"] = {"ok": False, "phase": "receiver",
+                     "error": "This receiver does not support the requested check."}
+    if evidence == "wrong_node":
+        job["node_id"] = "n2"
+    elif evidence == "wrong_installer":
+        job["result"]["details"] = {"installer_sha256": OLD_INSTALLER}
+    elif evidence == "wrong_kind":
+        job["kind"] = "sandbox_startup_v1"
+    elif evidence == "different_error":
+        job["result"]["error"] = "An uncertain failure"
+    elif evidence == "new_operator":
+        host.machines["laptop"]["control"] = {"desired": "draining", "generation": "8"}
+    host.down.clear()
+    if evidence in ("unsupported", "new_operator"):
+        wd.Deployer(cfg, host).reconcile()
+        state = d.load()
+        rollout = state["deployments"]["laptop"]
+        assert rollout["update_unsupported"] and not rollout.get("rolled_back")
+        assert not state["requests"] and not state["held"]
+        assert "unsupported" in state["failed"][NEW]
+        assert "rolled back" not in state["failed"][NEW]
+        assert rollout["window"]["status"] == ("superseded" if evidence == "new_operator" else "released")
+        assert [s[2] for s in starts(host)] == ([] if evidence == "new_operator" else ["6"])
+        host.jobs.clear()  # no completed feed entry: durable state must still prevent replay
+        wd.Deployer(cfg, host).apply()
+        wd.Deployer(cfg, host).reconcile()
+        assert len(sent) == 1
+    else:
+        with pytest.raises(wd.Deferred, match="identity_mismatch"):
+            wd.Deployer(cfg, host).reconcile()
+        assert not starts(host) and d.load()["requests"]
+    assert len(sent) == 1
+
+
+def test_reservation_unsupported_update_closes_its_drain_without_rollback(fleet):
+    d, host = fleet
+    sent = []
+
+    def unsupported(node, operation, installer):
+        sent.append(operation)
+        host.jobs.append({"id": operation, "node_id": node, "kind": "receiver_update_v1",
+                          "status": "completed", "result": {"ok": False, "phase": "receiver",
+                          "error": "This receiver does not support the requested check."}})
+
+    host.request_update = unsupported
+    defer_rollout(d, wd.RESERVATION_DEFERRALS - 1)
+    with pytest.raises(wd.Failure, match="unsupported"):
+        d.apply()
+    rollout = d.load()["deployments"]["desktop"]
+    assert rollout["update_unsupported"] and not rollout.get("rolled_back")
+    assert rollout["window"]["status"] == "released"
+    assert host.machines["desktop"]["control"] == {"desired": "running", "generation": "7"}
+    assert not d.load()["requests"] and not d.load()["held"]
+    d.reconcile()
+    assert len(sent) == 1
