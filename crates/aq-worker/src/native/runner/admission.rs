@@ -124,7 +124,11 @@ impl Admission {
                 .await?;
         }
         let producer = pipeline
-            .scoped_presence(profile, config.harness_qualifications.clone(), 0)
+            .scoped_presence(
+                profile,
+                config.inventory_qualifications(template.as_ref()),
+                0,
+            )
             .await?;
         Ok(Self {
             config,
