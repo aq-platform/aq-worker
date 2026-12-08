@@ -8,6 +8,7 @@ API uncertainty deliberately costs a duplicate build rather than lost coverage.
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -26,7 +27,7 @@ def api(path, query=None):
         return json.load(response)
 
 
-def select(event_name, event, ref, sha, protected, get=api):
+def select(event_name, event, ref, sha, protected, get=api, wait=time.sleep):
     if event_name != "push" or not ref.startswith("refs/heads/"):
         return True, "PR, tag or manual run: keep full coverage"
     branch = ref.removeprefix("refs/heads/")
@@ -34,6 +35,18 @@ def select(event_name, event, ref, sha, protected, get=api):
     if protected or branch == repo["default_branch"] or event.get("deleted"):
         return True, "default/protected branch or deleted ref"
 
+    reason = confirmed_pr_run(repo, branch, sha, get)
+    if reason is None:
+        # The push can reach Actions before the PR is opened or synchronized.
+        # Recheck its branch, head and run together after event propagation.
+        wait(10)
+        reason = confirmed_pr_run(repo, branch, sha, get)
+    if reason is not None:
+        return False, reason
+    return True, "no confirmed open PR integration run for this exact head"
+
+
+def confirmed_pr_run(repo, branch, sha, get):
     # An exact repository AND branch match excludes forks with the same name.
     pulls = get("pulls", {"state": "open", "head": f"{repo['owner']['login']}:{branch}",
                           "per_page": 100})
@@ -60,9 +73,8 @@ def select(event_name, event, ref, sha, protected, get=api):
             if (associated and available and run["event"] == "pull_request"
                     and run["head_sha"] == sha
                     and run["path"] == ".github/workflows/check.yml"):
-                return False, f"PR #{pull['number']} has integration run {run['id']} for this head"
-    # A bounded first page may miss a PR/run; that only causes extra coverage.
-    return True, "no confirmed open PR integration run for this exact head"
+                return f"PR #{pull['number']} has integration run {run['id']} for this head"
+    return None
 
 
 # These existing files are exercised by the installer and deployment Python jobs.
