@@ -1,4 +1,6 @@
 //! Read only the current slot's bounded hold marker and sealed native journal.
+mod available;
+
 use super::*;
 use aq_admission::Digest;
 use aq_machine_load::{now_ms, slot_availability::public_code};
@@ -21,6 +23,9 @@ pub struct DiagnoseHold {
     expected_attempt_id: Uuid,
     #[arg(long)]
     expected_generation: Option<u64>,
+    /// Historical worker boot; required for available-slot stop evidence.
+    #[arg(long)]
+    expected_boot_id: Option<Uuid>,
 }
 
 impl DiagnoseHold {
@@ -29,7 +34,8 @@ impl DiagnoseHold {
             (1..=aq_protocol::MAX_NODE_SLOTS).contains(&self.slot)
                 && !self.node_id.is_nil()
                 && !self.expected_attempt_id.is_nil()
-                && self.expected_generation != Some(0),
+                && self.expected_generation != Some(0)
+                && !self.expected_boot_id.is_some_and(|id| id.is_nil()),
             "invalid diagnostic scope"
         );
         let defaults = Layout::for_profile(&self.profile)
@@ -72,11 +78,17 @@ impl DiagnoseHold {
             hold_code: None,
             hold_attempt_id: None,
             journal_attempt: None,
+            available_slot: None,
             missing_evidence: None,
             recovery_owner: "aq_owner",
             observed_at_ms: 0,
         };
-        diagnosis.missing_evidence = self.observe(layout, limits, &mut diagnosis).err();
+        diagnosis.missing_evidence = self.observe(layout, limits.clone(), &mut diagnosis).err();
+        if diagnosis.missing_evidence == Some("hold_absent") {
+            let evidence = available::observe(self, layout, limits);
+            diagnosis.missing_evidence = evidence.reason;
+            diagnosis.available_slot = Some(evidence);
+        }
         diagnosis.observed_at_ms = now_ms();
         if diagnosis.missing_evidence.is_none() {
             diagnosis.recovery_owner = "enrolled_worker_owner";
@@ -259,6 +271,8 @@ struct Diagnosis {
     hold_code: Option<&'static str>,
     hold_attempt_id: Option<Uuid>,
     journal_attempt: Option<AttemptEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available_slot: Option<available::Evidence>,
     missing_evidence: Option<&'static str>,
     recovery_owner: &'static str,
 }

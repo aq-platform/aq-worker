@@ -255,6 +255,7 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
         "service", "diagnose-hold", "--profile", config.name, "--node", "2",
         "--node-id", job["node_id"], "--slot", "4", "--expected-attempt-id",
         job["expected_attempt_id"], "--expected-generation", "3",
+        "--expected-boot-id", job["boot_id"],
     ]]]
     assert len(server["polls"]) == 4
     assert all(headers["x-aq-receiver-version"] == "2" and
@@ -1381,3 +1382,45 @@ def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tm
     finally:
         for server in source.servers:
             server.shutdown()
+
+
+@pytest.mark.parametrize("state", ["stopped", "running", "unknown"])
+@pytest.mark.parametrize("reused", [False, True])
+def test_available_slot_diagnosis_preserves_scoped_evidence(held_slot_receiver, state, reused):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    evidence = {
+        "state": state, "reason": "physical_stop_missing" if state == "unknown" else None,
+        "launched": True, "boot_id": job["boot_id"], "generation": job["expected_generation"],
+        "journal_revision": 18, "stop_proof_digest": "b" * 64 if state == "stopped" else None,
+        "reused_by_attempt_id": str(uuid.uuid4()) if reused else None,
+        "inventory_stale": True if state == "running" else None,
+    }
+    diagnosis.update(hold_code=None, hold_attempt_id=None, journal_attempt=None,
+                     available_slot=evidence, missing_evidence=evidence["reason"])
+    result = poll(diagnosis)["report"]["details"]
+    assert result == {"status": "observed", "diagnosis": diagnosis}
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize("case", ["boot", "generation", "no_proof", "unknown_with_proof", "historical_start"])
+def test_available_slot_diagnosis_refuses_unproven_stop(held_slot_receiver, case):
+    _, job, diagnosis, _, poll, _ = held_slot_receiver
+    evidence = {
+        "state": "stopped", "reason": None, "launched": True,
+        "boot_id": job["boot_id"], "generation": job["expected_generation"],
+        "journal_revision": 18, "stop_proof_digest": "b" * 64,
+        "reused_by_attempt_id": None, "inventory_stale": None,
+    }
+    if case == "boot":
+        evidence["boot_id"] = str(uuid.uuid4())
+    elif case == "generation":
+        evidence["generation"] += 1
+    elif case == "no_proof":
+        evidence["stop_proof_digest"] = None
+    elif case == "unknown_with_proof":
+        evidence.update(state="unknown", reason="physical_stop_missing")
+    else:
+        evidence.update(state="running", stop_proof_digest=None, inventory_stale=None)
+    diagnosis.update(hold_code=None, hold_attempt_id=None, journal_attempt=None,
+                     available_slot=evidence, missing_evidence=evidence["reason"])
+    assert poll(diagnosis)["report"]["details"] == {"status": "unavailable"}

@@ -512,6 +512,18 @@ mod tests {
         assert!(content.len() <= 65536);
         content
     }
+    /// Wait for the program's output to be drawn before taking a watch-start snapshot.
+    async fn await_content(root: &Path, expected: &str) {
+        let mut content = String::new();
+        for _ in 0..100 {
+            content = query(root, &["capture-pane", "-p", "-t", "aq"]).await;
+            if content.contains(expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("pane never showed {expected:?}: {content:?}");
+    }
     /// Polls until tmux reports the pane's alternate screen state.
     async fn await_alternate(root: &Path, on: bool) {
         let expected = if on { "1\n" } else { "0\n" };
@@ -538,6 +550,7 @@ mod tests {
             driver: root.path().join("driver"),
         }));
         start_pane_running(root.path(), "printf 'primary'; exec cat").await;
+        await_content(root.path(), "primary").await;
         as_session_host(root.path()).await;
         let tmux = Path::new(TMUX);
         let mut server = serve(move || Attachment::Attempt { attempt, tmux }).await;
@@ -563,6 +576,7 @@ mod tests {
         query(root.path(), &enter).await;
         query(root.path(), &["send-keys", "-t", "aq", "Enter"]).await;
         await_alternate(root.path(), true).await;
+        await_content(root.path(), "alt screen").await;
         server
             .send(frame("attach", controller, 2, attach))
             .await
@@ -582,6 +596,7 @@ mod tests {
         let program = r"printf '\033[?1049hon alt\033[2;5H'; exec cat";
         start_pane_running(root.path(), program).await;
         await_alternate(root.path(), true).await;
+        await_content(root.path(), "on alt").await;
         let tmux = aq_manual_session::Tmux::local(Path::new(TMUX), &root.path().join("tmux.sock"));
         let mut server = serve(move || Attachment::Manual { tmux }).await;
         let viewer = Uuid::from_u128(12);

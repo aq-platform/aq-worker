@@ -1150,7 +1150,8 @@ HOLD_EVIDENCE_GAPS = {
     "result_scope_missing", "consistent_recovery_history_missing", "sandbox_executor_missing",
     "unique_sandbox_identity_missing", "sandbox_staging_proof_missing", "journal_format",
     "journal_checksum", "journal_node_mismatch", "journal_inconsistent", "journal_missing",
-    "journal_unreadable",
+    "journal_unreadable", "expected_boot_mismatch", "history_scan_limit",
+    "ambiguous_attempt_history",
 }
 HOLD_SCOPE_FIELDS = ("node_id", "boot_id", "slot", "expected_attempt_id", "expected_generation")
 HOLD_DIAGNOSIS_FIELDS = (
@@ -1240,6 +1241,8 @@ def report_hold_evidence(output, scope):
     ):
         return held_slot_report("unavailable")
 
+    if "available_slot" in value:
+        return report_available_evidence(value["available_slot"], diagnosis, scope)
     journal = diagnosis["journal_attempt"]
     if journal is not None:
         journal = project_hold_journal(journal)
@@ -1254,6 +1257,43 @@ def report_hold_evidence(output, scope):
     if journal["generation"] != scope["expected_generation"]:
         return held_slot_report("wrong_generation")
     diagnosis["journal_attempt"] = journal
+    return held_slot_report("observed", diagnosis)
+
+
+def report_available_evidence(value, diagnosis, scope):
+    fields = ("state", "reason", "launched", "boot_id", "generation", "journal_revision",
+              "stop_proof_digest", "reused_by_attempt_id", "inventory_stale")
+    evidence = {key: value[key] for key in fields}
+    state, reason = evidence["state"], evidence["reason"]
+    digest = evidence["stop_proof_digest"]
+    if (
+        state not in ("stopped", "running", "unknown")
+        or (reason is not None and reason not in HOLD_EVIDENCE_GAPS)
+        or any(evidence[key] is not None and type(evidence[key]) is not bool
+               for key in ("launched", "inventory_stale"))
+        or any(evidence[key] is not None and not diagnostic_uuid(evidence[key])
+               for key in ("boot_id", "reused_by_attempt_id"))
+        or (evidence["generation"] is not None and not diagnostic_uint(evidence["generation"]))
+        or (evidence["journal_revision"] is not None and not diagnostic_uint(evidence["journal_revision"], minimum=0))
+        or (digest is not None and not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)))
+        or diagnosis["hold_code"] is not None or diagnosis["hold_attempt_id"] is not None
+        or diagnosis["journal_attempt"] is not None
+        or diagnosis["missing_evidence"] != reason
+        or evidence["reused_by_attempt_id"] == scope["expected_attempt_id"]
+    ):
+        return held_slot_report("unavailable")
+    if state != "unknown" and (
+        evidence["boot_id"] != scope["boot_id"]
+        or evidence["generation"] != scope["expected_generation"]
+        or evidence["journal_revision"] is None or evidence["launched"] is not True
+        or reason is not None
+        or (state == "stopped" and digest is None)
+        or (state == "running" and (digest is not None or evidence["inventory_stale"] is not True))
+    ):
+        return held_slot_report("unavailable")
+    if state == "unknown" and (digest is not None or reason is None):
+        return held_slot_report("unavailable")
+    diagnosis["available_slot"] = evidence
     return held_slot_report("observed", diagnosis)
 
 
@@ -1278,7 +1318,8 @@ def diagnose_held_slot(config, scope, node, worker_fd=None):
         result = run_hold_command(
             config, ["--profile", profile, "--node", str(node), "--node-id", scope["node_id"],
                      "--slot", str(scope["slot"]), "--expected-attempt-id", scope["expected_attempt_id"],
-                     "--expected-generation", str(scope["expected_generation"])], worker_fd,
+                     "--expected-generation", str(scope["expected_generation"]),
+                     "--expected-boot-id", scope["boot_id"]], worker_fd,
         )
         if result.returncode != 0:
             first_line = result.stderr.partition(b"\n")[0]

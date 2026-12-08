@@ -269,6 +269,10 @@ again keeps the hold without another round of retries.
 
 ### Diagnose a held slot
 
+Available slots also support scoped [positive stop evidence](available-slot-evidence.md).
+Pass `--expected-boot-id` and `--expected-generation` to match the historical
+attempt; absence or slot reuse alone produces unknown, never stopped.
+
 Run the diagnostic on the enrolled host as the service owner. Use the local
 enrollment number for `--node` and the server's node UUID for `--node-id`.
 
