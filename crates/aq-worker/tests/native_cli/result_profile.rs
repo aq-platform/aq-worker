@@ -437,3 +437,43 @@ fn long_phase_admits_docker_local_codex_without_terminal_input() {
     claude["harness"]["adapter"]["id"] = "aq.claude-result-local-adapter".into();
     assert!(admit(&claude).is_err());
 }
+
+#[test]
+fn antigravity_result_profile_and_long_phase_admit_the_same_headless_manifest() {
+    use aq_admission::{DOCKER_LOCAL_PROFILES, preparation_refresh_v1::PhasePolicy};
+    use aq_antigravity_mapper::{ANTIGRAVITY_CLI_VERSION, docker_local};
+
+    let mut adapter = definition();
+    adapter.profile = ResultAdapterKind::Antigravity1525DockerLocalV1;
+    adapter.recipe = adapter.recipe_artifact();
+    let mut offered = manifest(true);
+    adapter.environment = offered.harness.environment.clone();
+    let selected = adapter.artifact().unwrap();
+    offered.harness.adapter = selected.clone();
+    offered.harness.harness = Text::new("antigravity").unwrap();
+    offered.harness.cli_version = Text::new(ANTIGRAVITY_CLI_VERSION).unwrap();
+    offered.model.provider = Text::new("google").unwrap();
+    offered.model.model = Text::new("gemini-3.8-flash-medium").unwrap();
+    let row = DOCKER_LOCAL_PROFILES
+        .iter()
+        .find(|row| row.harness == "antigravity")
+        .unwrap();
+    assert_eq!(row.cli_version, ANTIGRAVITY_CLI_VERSION);
+    assert_eq!(row.adapter, selected.id.as_str());
+    assert_eq!(row.profile, docker_local::PROFILE);
+    assert_eq!(row.recipe_id, adapter.recipe.id.as_str());
+    assert_eq!(row.recipe_digest, Some(adapter.recipe.digest.as_str()));
+    let loaded = ResultAdapterDefinition::decode(&adapter.encode().unwrap()).unwrap();
+    assert!(loaded.is_antigravity_docker());
+    let policy = PhasePolicy {
+        schema_version: 3,
+        maximum_preparation_ms: 30000,
+        maximum_execution_lease_ms: 3600000,
+        maximum_observation_ms: 2000,
+    };
+    loaded.validate_manifest(&offered).unwrap();
+    policy.validate_for_manifest(&offered).unwrap();
+    offered.terminal.input_enabled = true;
+    assert!(loaded.validate_manifest(&offered).is_err());
+    assert!(policy.validate_for_manifest(&offered).is_err());
+}

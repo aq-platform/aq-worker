@@ -109,7 +109,7 @@ pub struct SourceSpec {
     pub binding: Binding,
     /// `aq_admission::observation_source::entry(&manifest.modules)`.
     pub catalog_entry: ArtifactRef,
-    /// `ClaudeV1Jsonl9a9b8e8` or `CodexRollout67f0994`.
+    /// The format of the harness transcript admitted by the node.
     pub format: engine::Format,
     /// Absolute path on the node of the transcript file, or of the directory
     /// that will hold it (the file is then found by `native_session_key`).
@@ -117,8 +117,8 @@ pub struct SourceSpec {
     /// Directory the transcript must stay inside (the attempt's transcript mount).
     pub authorized_root: PathBuf,
     /// The harness's own session ID (Claude `sessionId`, Codex rollout ID). Empty
-    /// for Codex, which chooses its rollout ID itself: `transcript` is then its
-    /// `sessions` directory and the ID is read from the first rollout's file name.
+    /// for Codex and Antigravity. Codex's key comes from its first rollout
+    /// filename. Antigravity's key comes from the init record in captured stdout.
     pub native_session_key: String,
     /// Provider and account reference of the launch's credential lease.
     pub provider: String,
@@ -148,6 +148,7 @@ impl SourceSpec {
                 binding.attempt_id.to_string(),
             ),
             "codex" => (engine::Format::CodexRollout67f0994, String::new()),
+            "antigravity" => (engine::Format::AntigravityStreamJson1525, String::new()),
             other => anyhow::bail!("no transcript format for harness {other:?}"),
         };
         Ok(Some(Self {
@@ -168,7 +169,9 @@ impl SourceSpec {
         ensure!(
             matches!(
                 self.format,
-                engine::Format::ClaudeV1Jsonl9a9b8e8 | engine::Format::CodexRollout67f0994
+                engine::Format::ClaudeV1Jsonl9a9b8e8
+                    | engine::Format::CodexRollout67f0994
+                    | engine::Format::AntigravityStreamJson1525
             ),
             "unsupported transcript format"
         );
@@ -189,9 +192,15 @@ impl SourceSpec {
         );
         let attempt = self.binding.attempt_id;
         let registered = observation_source::session_key(attempt, GENERATION)?;
-        // Until the rollout is found (`codex_rollout`) the registered key stands in.
+        // The registered key stands in while the driver discovers the native key.
         let native_session_key = match self.native_session_key.as_str() {
-            "" if self.format == engine::Format::CodexRollout67f0994 => registered.clone(),
+            "" if matches!(
+                self.format,
+                engine::Format::CodexRollout67f0994 | engine::Format::AntigravityStreamJson1525
+            ) =>
+            {
+                registered.clone()
+            }
             key => Text::new(key)?,
         };
         let source = engine::Source {

@@ -33,6 +33,7 @@ use crate::backend::{
     RunnerExit, SandboxIdentity, SandboxState, TemplateDigest,
 };
 use anyhow::{Context, Result, bail, ensure};
+use aq_antigravity_mapper::{docker_local as antigravity, gemini_proxy::GeminiApiProxy};
 use aq_handoff_note::Secrets;
 pub use aq_handoff_note::harness::{CHANNEL_NOTE, CLAUDE_RUNNER as RUNNER, RUNNER_NOTE};
 use aq_handoff_note::harness::{STOP_MARKER, stop_stream};
@@ -61,6 +62,7 @@ fn runner(harness: DriverHarness) -> &'static str {
         DriverHarness::Claude => RUNNER,
         DriverHarness::Codex => CODEX_RUNNER,
         DriverHarness::OpenCode => OPENCODE_RUNNER,
+        DriverHarness::Antigravity => antigravity::RUNNER,
     }
 }
 
@@ -136,6 +138,9 @@ pub(crate) use aq_sandbox_archive::{projects, staging};
 
 pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEntry>> {
     use aq_sandbox_archive::inputs::{LaunchInputs, entries};
+    if config.harness == DriverHarness::Antigravity {
+        antigravity::validate_environment(config.environment.keys().map(String::as_str))?;
+    }
     entries(
         &LaunchInputs {
             arguments: &config.arguments,
@@ -190,7 +195,7 @@ where
     AF: std::future::Future<Output = Result<(S, Pane)>>,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
-    let (config, login) = read_launch(config_path)?;
+    let (config, mut login) = read_launch(config_path)?;
     let prompt = read_prompt(session)?;
     println!(
         "aq-sandbox-harness: attempt {} template {}",
@@ -201,6 +206,25 @@ where
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut signals = drive::Signals { term, hup };
     let (docker, request, cache, workspace_budget) = config.sandbox_request()?;
+    let _proxy = if config.harness == DriverHarness::Antigravity {
+        let (directory, target) = docker
+            .transcript
+            .as_ref()
+            .context("Antigravity transcript mount absent")?;
+        ensure!(
+            target == antigravity::TRANSCRIPT_DIR
+                && docker.material_path == "/aq/private/material"
+                && docker.material_uid == 0,
+            "Antigravity requires the fixed transcript mount and private material path"
+        );
+        let proxy = GeminiApiProxy::unix(&login.token, directory, antigravity::AUTHORITY)?;
+        login.token = Zeroizing::new(proxy.local_capability().as_bytes().to_vec());
+        login.redact.push(login.token.clone());
+        Some(proxy)
+    } else {
+        None
+    };
+
     let mut backend = connect(docker).await.context("connect sandbox daemon")?;
     let sandbox = match backend.create(&request).await {
         Ok(s) => s,
@@ -384,6 +408,12 @@ fn read_launch(config_path: &Path) -> Result<(DriverConfig, Login)> {
             let secrets = vec![token.clone()];
             (token, secrets)
         }
+        DriverHarness::Antigravity => {
+            let key = aq_antigravity_mapper::gemini_proxy::parse_key(&raw?)?;
+            let token = Zeroizing::new(key.as_bytes().to_vec());
+            let secrets = vec![token.clone()];
+            (token, secrets)
+        }
         harness => {
             let raw = raw?;
             if harness == DriverHarness::OpenCode {
@@ -421,6 +451,9 @@ impl DriverConfig {
             &mut docker.readonly_projects,
         )?;
         docker.runner_tty = true;
+        if self.harness == DriverHarness::Antigravity {
+            docker.loopback_only = true;
+        }
         let harness = runner(self.harness);
         docker.runner_command = Some(if self.postgres {
             postgres::command(harness)

@@ -279,3 +279,15 @@ entry's exact `harness_versions`. Each resolved digest must also be a
 An allowlisted `opencode` version is advertised only when the block also sets
 `"opencode": true`, and then only as the pinned 1.18.35; see
 [enabling OpenCode on a node](../../docs/operations/opencode-node.md).
+
+An allowlisted `antigravity` version is advertised when the block sets
+`"antigravity": true` and the version is 1.5.25. Configure the docker-local
+executor's `antigravity` settings with `executable` set to
+`/opt/aq/harnesses/antigravity/agy` and its `adapter`, `environment` and
+`composite_definition` pins for the `antigravity-1.5.25-docker-local-result-local-v1`
+profile. Each attempt needs one leased Google API key. The node driver reads
+the key from its private 0600 file and serves the Gemini API proxy over the
+attempt's Unix socket. The container runs with loopback networking and the CLI
+gets an attempt-local capability in its environment. The CLI home starts empty.
+The API key lease requires no login write-back. See the
+[Antigravity qualification](../../docs/implementation/antigravity-cli-qualification.md).

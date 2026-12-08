@@ -51,6 +51,10 @@ pub struct DockerLocalConfig {
     /// The runner gets a terminal (the node driver attaches its pane to it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner_tty: bool,
+    /// Only loopback is available in the container. The Antigravity driver
+    /// reaches its runner-held proxy over the per-attempt Unix socket.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loopback_only: bool,
     #[serde(default = "default_material_path")]
     pub material_path: String,
     #[serde(default)]
@@ -135,6 +139,7 @@ impl DockerLocalConfig {
             mount_aliases: BTreeMap::new(),
             runner_command: None,
             runner_tty: false,
+            loopback_only: false,
             material_path: default_material_path(),
             material_uid: 0,
             material_gid: 0,
@@ -185,10 +190,10 @@ impl DockerLocalConfig {
             self.check_channel_root(root)?;
         }
         if let Some((host, target)) = &self.transcript {
-            use aq_handoff_note::harness::DriverHarness::{Claude, Codex, OpenCode};
+            use aq_handoff_note::harness::DriverHarness::{Antigravity, Claude, Codex, OpenCode};
             let clear = |path: &str| !under(path, target) && !under(target, path);
             if self.check_channel_root(host).is_err()
-                || ![Claude, Codex, OpenCode]
+                || ![Claude, Codex, OpenCode, Antigravity]
                     .iter()
                     .any(|h| h.transcript_dir() == target)
                 || !self.mount_aliases.values().all(|a| clear(&a.target))

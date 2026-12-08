@@ -60,7 +60,8 @@ impl ResultInstallationPins {
             self.recipe == aq_codex_mapper::result_local_recipe_artifact()
                 || self.recipe == aq_codex_mapper::interactive_result_local_recipe_artifact()
                 || self.recipe == crate::native::adapter::claude::docker_local_recipe_artifact()
-                || self.recipe == aq_codex_mapper::docker_local::recipe_artifact(),
+                || self.recipe == aq_codex_mapper::docker_local::recipe_artifact()
+                || self.recipe == aq_antigravity_mapper::docker_local::recipe_artifact(),
             "result recipe identity"
         );
         Ok(())

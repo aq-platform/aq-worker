@@ -12,10 +12,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class OpenCodeInstallation(unittest.TestCase):
+class NativeHarnessInstallation(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location(
-            'install_opencode', ROOT / 'packaging/worker/install-opencode.py')
+            'install_harness', ROOT / 'packaging/worker/install-harness.py')
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
         self.tmp = tempfile.TemporaryDirectory()
@@ -35,19 +35,19 @@ class OpenCodeInstallation(unittest.TestCase):
         }
 
     def test_installs_verified_executable(self):
-        self.module.install(self.pin, self.archive, self.destination)
+        self.module.install(self.pin, io.BytesIO(self.archive), self.destination)
         self.assertEqual(self.destination.read_bytes(), self.executable)
         self.assertEqual(self.destination.stat().st_mode & 0o777, 0o755)
 
     def test_archive_mismatch_refuses_installation(self):
         with self.assertRaisesRegex(ValueError, 'archive checksum mismatch'):
-            self.module.install(self.pin, self.archive + b'corrupt', self.destination)
+            self.module.install(self.pin, io.BytesIO(self.archive + b'corrupt'), self.destination)
         self.assertFalse(self.destination.exists())
 
     def test_executable_mismatch_refuses_installation(self):
         self.pin['sha256'] = '0' * 64
         with self.assertRaisesRegex(ValueError, 'executable checksum mismatch'):
-            self.module.install(self.pin, self.archive, self.destination)
+            self.module.install(self.pin, io.BytesIO(self.archive), self.destination)
         self.assertFalse(self.destination.exists())
 
 
@@ -131,6 +131,12 @@ class SandboxPackaging(unittest.TestCase):
 
     def test_opencode_input_is_pinned_and_checked(self):
         self.assert_pinned_input('opencode')
+
+    def test_antigravity_input_is_pinned_and_checked(self):
+        self.assert_pinned_input('antigravity')
+        dockerfile = (self.root / 'out/runtime/Dockerfile').read_text()
+        self.assertIn('install -o root -g root -m 0755 antigravity /opt/aq/harnesses/antigravity/agy', dockerfile)
+        self.assertIn('AGY_CLI_DISABLE_AUTO_UPDATE=true /opt/aq/bin/agy --version', dockerfile)
 
     def test_gemini_input_is_pinned_and_checked(self):
         self.assert_pinned_input('gemini.tgz')

@@ -50,6 +50,8 @@ impl ResultAdapterDefinition {
         Ok(ArtifactRef {
             id: aq_session_protocol::Text::new(if self.is_claude_docker() {
                 "aq.claude-result-local-adapter"
+            } else if self.is_antigravity_docker() {
+                "aq.antigravity-docker-result-local-adapter"
             } else if self.is_codex_docker() {
                 "aq.codex-docker-result-local-adapter"
             } else {
@@ -85,9 +87,17 @@ impl ResultAdapterDefinition {
     pub fn is_codex_docker(&self) -> bool {
         matches!(self.profile, ResultAdapterKind::Codex0166DockerLocalV1)
     }
+    pub fn is_antigravity_docker(&self) -> bool {
+        matches!(
+            self.profile,
+            ResultAdapterKind::Antigravity1525DockerLocalV1
+        )
+    }
     pub fn recipe_artifact(&self) -> ArtifactRef {
         if self.is_claude_docker() {
             super::claude::docker_local_recipe_artifact()
+        } else if self.is_antigravity_docker() {
+            aq_antigravity_mapper::docker_local::recipe_artifact()
         } else if self.is_codex_docker() {
             aq_codex_mapper::docker_local::recipe_artifact()
         } else if self.interactive() {
@@ -169,6 +179,9 @@ impl ResultAdapterDefinition {
         }
         if self.is_codex_docker() {
             return aq_codex_mapper::docker_local::validate_manifest(manifest);
+        }
+        if self.is_antigravity_docker() {
+            return aq_antigravity_mapper::docker_local::validate_manifest(manifest);
         }
         let settings = aq_codex_mapper::Settings {
             harness: &manifest.harness,

@@ -14,6 +14,7 @@ pub enum DriverHarness {
     Codex,
     #[serde(rename = "opencode")]
     OpenCode,
+    Antigravity,
 }
 impl DriverHarness {
     pub fn is_claude(&self) -> bool {
@@ -25,6 +26,7 @@ impl DriverHarness {
             Self::Claude => "claude.jsonl",
             Self::Codex => "codex.jsonl",
             Self::OpenCode => "opencode.jsonl",
+            Self::Antigravity => "antigravity.jsonl",
         }
     }
     /// Where the harness writes its session transcripts inside the sandbox: Claude's
@@ -37,13 +39,14 @@ impl DriverHarness {
             Self::Claude => "/aq/home/projects/-aq-work",
             Self::Codex => "/aq/home/codex/sessions",
             Self::OpenCode => "/aq/home/opencode/events",
+            Self::Antigravity => "/aq/events/antigravity",
         }
     }
     /// The leased login file inside the sandbox, which the harness refreshes in place:
     /// Codex's `$CODEX_HOME/auth.json`, OpenCode's `$XDG_DATA_HOME/opencode/auth.json`.
     pub fn login_file(&self) -> Option<&'static str> {
         match self {
-            Self::Claude => None,
+            Self::Claude | Self::Antigravity => None,
             Self::Codex => Some("/aq/home/codex/auth.json"),
             Self::OpenCode => Some("/aq/home/opencode/data/opencode/auth.json"),
         }
@@ -52,7 +55,7 @@ impl DriverHarness {
     /// shape-checked `auth.json`) that must never leave the sandbox.
     pub fn login_secrets(&self, login: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>> {
         match self {
-            Self::Claude => Ok(vec![Zeroizing::new(login.to_vec())]),
+            Self::Claude | Self::Antigravity => Ok(vec![Zeroizing::new(login.to_vec())]),
             Self::Codex => codex_login_tokens(login),
             Self::OpenCode => opencode_login_tokens(login),
         }
@@ -63,6 +66,7 @@ impl DriverHarness {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
         }
     }
 }

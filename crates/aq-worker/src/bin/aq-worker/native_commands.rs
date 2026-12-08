@@ -33,6 +33,7 @@ pub(super) fn sandbox(
 pub(super) fn definitions() -> ExitCode {
     let recipe = aq_worker::native::adapter::claude::docker_local_recipe_artifact();
     let codex = aq_codex_mapper::docker_local::recipe_artifact();
+    let antigravity = aq_antigravity_mapper::docker_local::recipe_artifact();
     println!(
         "{}",
         serde_json::json!({
@@ -48,6 +49,12 @@ pub(super) fn definitions() -> ExitCode {
                 "version": codex.version.as_str(),
                 "digest": codex.digest.as_str(),
                 "body": aq_codex_mapper::docker_local::recipe_body(),
+            },
+            "antigravity_recipe": {
+                "id": antigravity.id.as_str(),
+                "version": antigravity.version.as_str(),
+                "digest": antigravity.digest.as_str(),
+                "body": aq_antigravity_mapper::docker_local::recipe_body(),
             },
             "contract": aq_agent_result_local::artifact(),
             "startup": aq_agent_result_local::startup_artifact(),

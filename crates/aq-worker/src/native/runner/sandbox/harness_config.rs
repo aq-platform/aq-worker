@@ -33,26 +33,16 @@ use anyhow::{Context, Result, ensure};
 use aq_codex_mapper::{LoopbackResponsesEndpoint, Paths, Recipe, Settings};
 use aq_session_protocol::{HarnessSettings, ModelSettings};
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    fs::OpenOptions,
     io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
-/// Create a fresh owner-only directory; an existing path is refused.
-pub(super) fn create_private_home(path: &Path) -> Result<PathBuf> {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .with_context(|| format!("create private harness home {}", path.display()))?;
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_dir() && meta.mode() & 0o777 == 0o700 && meta.uid() == unsafe { libc::geteuid() },
-        "private harness home is not an owner-only directory"
-    );
-    Ok(path.to_owned())
-}
+pub(super) use aq_antigravity_mapper::home::create_private_home;
+pub(crate) use aq_antigravity_mapper::home::ensure_root_secure;
+use aq_antigravity_mapper::home::write_root_settings;
 
 pub(super) fn write_private(home: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
@@ -236,110 +226,9 @@ impl AntigravityAgentHome {
         route: AntigravityRoute<'_>,
     ) -> Result<AntigravityRecipe> {
         let recipe = antigravity::map(harness, model, paths, confinement.mode(), route)?;
-        let home_parent = paths
-            .private_home
-            .parent()
-            .context("Antigravity home has no parent")?;
-        for path in [paths.workspace, home_parent] {
-            ensure!(
-                path.canonicalize()? == path,
-                "Antigravity paths must resolve without symlinks"
-            );
-        }
-        let dir = paths.settings_dir;
-        ensure_root_secure(
-            dir.parent()
-                .context("Antigravity settings directory has no parent")?,
-        )?;
-        let home = create_private_home(paths.private_home)?;
-        if let Err(error) =
-            write_root_settings(dir, &paths.settings_file(), antigravity::SETTINGS_JSON)
-        {
-            fs::remove_dir(home).context("remove empty Antigravity home after settings failure")?;
-            return Err(error);
-        }
+        aq_antigravity_mapper::home::install(paths)?;
         Ok(recipe)
     }
-}
-
-fn write_root_settings(dir: &Path, settings: &Path, bytes: &[u8]) -> Result<()> {
-    as_root(|| {
-        DirBuilder::new()
-            .mode(0o755)
-            .create(dir)
-            .with_context(|| format!("create system settings {}", dir.display()))?;
-        let write = || {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(settings)?;
-            file.set_permissions(fs::Permissions::from_mode(0o644))?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            ensure_root_secure(settings)
-        };
-        let result = write();
-        if result.is_err() {
-            fs::remove_dir_all(dir).context("remove incomplete system settings")?;
-        }
-        result
-    })
-}
-
-/// Require root ownership and disallow symlinks and group/other write access.
-/// Directories must be traversable and the file readable by the agent uid.
-pub(crate) fn ensure_root_secure(path: &Path) -> Result<()> {
-    ensure!(path.is_absolute(), "system settings path must be absolute");
-    for (depth, at) in path.ancestors().enumerate() {
-        let meta = fs::symlink_metadata(at)
-            .with_context(|| format!("inspect root-owned system settings {}", at.display()))?;
-        let mode = meta.mode();
-        let reachable = if meta.is_dir() {
-            mode & 0o001 != 0
-        } else {
-            depth == 0 && meta.is_file() && mode & 0o004 != 0
-        };
-        ensure!(
-            meta.uid() == 0 && mode & 0o022 == 0 && reachable,
-            "system settings require root-owned paths without group/other write access: {} (uid {}, mode {:o})",
-            at.display(),
-            meta.uid(),
-            mode & 0o7777
-        );
-    }
-    Ok(())
-}
-
-/// Run `op` with effective uid and gid 0. A root runner runs it inline; the
-/// separated non-root runner switches one scoped thread through its retained
-/// `CAP_SETUID`/`CAP_SETGID` (raw syscalls change only that thread).
-fn as_root<T: Send>(op: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    if unsafe { libc::geteuid() } == 0 && unsafe { libc::getegid() } == 0 {
-        return op();
-    }
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let keep = libc::c_long::from(-1i32);
-                ensure!(
-                    unsafe { libc::syscall(libc::SYS_setresgid, keep, 0 as libc::c_long, keep) }
-                        == 0
-                        && unsafe {
-                            libc::syscall(libc::SYS_setresuid, keep, 0 as libc::c_long, keep)
-                        } == 0
-                        && unsafe { libc::geteuid() } == 0
-                        && unsafe { libc::getegid() } == 0,
-                    "root identity for system settings refused: {}",
-                    std::io::Error::last_os_error()
-                );
-                op()
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("system settings operation panicked"))?
-    })
 }
 
 #[cfg(test)]

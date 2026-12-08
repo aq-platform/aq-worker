@@ -17,13 +17,18 @@ pub(super) fn admit(
     boot: Uuid,
 ) -> Result<Admission> {
     if tracked.spec.native_session_key.is_empty() {
-        let Some((day, key)) = codex_rollout(&tracked.spec.transcript, limits.discovery_entries)?
-        else {
+        let found = match tracked.spec.format {
+            engine::Format::AntigravityStreamJson1525 => {
+                antigravity_init(&tracked.spec, &tracked.source)?
+            }
+            _ => codex_rollout(&tracked.spec.transcript, limits.discovery_entries)?,
+        };
+        let Some((path, key)) = found else {
             return Ok(Admission::Wait);
         };
         tracked.source.native_session_key = Text::new(key.as_str())?;
         tracked.spec.native_session_key = key;
-        tracked.spec.transcript = day;
+        tracked.spec.transcript = path;
     }
     let (spec, source) = (&tracked.spec, &tracked.source);
     if let Some(row) = store.source_optional(source.source_id)? {
@@ -107,4 +112,55 @@ fn discover(
         other => return Ok(Admission::Refused(format!("transcript refused: {other:?}"))),
     };
     Ok(Admission::Ready(permit))
+}
+
+/// Read only the first complete record of the fixed stdout member. Discovery
+/// then reopens that exact file and verifies the discovered native identity.
+fn antigravity_init(
+    spec: &SourceSpec,
+    source: &engine::Source,
+) -> Result<Option<(PathBuf, String)>> {
+    use aq_observation::{
+        framing::MAX_READ_BYTES,
+        source::{Cursor, ReadOutcome},
+    };
+    let name = engine::ANTIGRAVITY_TRANSCRIPT_FILE;
+    let path = spec.transcript.join(name);
+    let mut permit = match SourceFile::inspect(
+        source.source_id,
+        &spec.transcript,
+        name,
+        source.native_session_key.clone(),
+    ) {
+        Ok(permit) => permit,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    permit.owner_uid = spec.owner_uid;
+    let ReadOutcome::Ready(chunk) =
+        SourceFile::open(permit)?.read(&Cursor::default(), MAX_READ_BYTES)?
+    else {
+        return Ok(None);
+    };
+    let Some(end) = chunk.bytes.iter().position(|&byte| byte == b'\n') else {
+        return Ok(None);
+    };
+    let event: serde_json::Value = serde_json::from_slice(&chunk.bytes[..end])?;
+    ensure!(
+        event["event"] == "init",
+        "Antigravity stdout must begin with init"
+    );
+    Ok(Some((
+        path,
+        event["conversation_id"]
+            .as_str()
+            .context("Antigravity conversation id")?
+            .to_owned(),
+    )))
 }

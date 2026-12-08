@@ -158,6 +158,7 @@ fn installation_pins_accept_each_known_recipe_only() {
         aq_codex_mapper::interactive_result_local_recipe_artifact(),
         aq_worker::native::adapter::claude::docker_local_recipe_artifact(),
         aq_codex_mapper::docker_local::recipe_artifact(),
+        aq_antigravity_mapper::docker_local::recipe_artifact(),
     ] {
         let mut known = pins("adapter");
         known.recipe = recipe;
@@ -171,27 +172,36 @@ fn installation_pins_accept_each_known_recipe_only() {
 fn launch_selection_follows_the_offered_harness() {
     let claude = pins("aq.claude-result-local-adapter");
     let codex = pins("aq.codex-docker-result-local-adapter");
-    let selected = launch_pins("claude", Some(&claude), Some(&codex)).unwrap();
+    let selected = launch_pins("claude", Some(&claude), Some(&codex), None).unwrap();
     assert_eq!(selected, (DockerHarness::Claude, claude.clone()));
-    let selected = launch_pins("codex", Some(&claude), Some(&codex)).unwrap();
+    let selected = launch_pins("codex", Some(&claude), Some(&codex), None).unwrap();
     assert_eq!(selected, (DockerHarness::Codex, codex.clone()));
     // A Claude-only node: Claude as before, Codex refused.
     assert_eq!(
-        launch_pins("claude", Some(&claude), None).unwrap().1,
+        launch_pins("claude", Some(&claude), None, None).unwrap().1,
         claude
     );
-    let refused = launch_pins("codex", Some(&claude), None).unwrap_err();
+    let refused = launch_pins("codex", Some(&claude), None, None).unwrap_err();
     assert!(
         refused.to_string().contains("no Codex harness"),
         "{refused:#}"
     );
     for other in ["gemini", "opencode", "", "Claude"] {
         assert!(
-            launch_pins(other, Some(&claude), Some(&codex)).is_err(),
+            launch_pins(other, Some(&claude), Some(&codex), None).is_err(),
             "{other}"
         );
     }
-    assert!(launch_pins("claude", None, Some(&codex)).is_err());
+    assert!(launch_pins("claude", None, Some(&codex), None).is_err());
+    let antigravity = pins("aq.antigravity-docker-result-local-adapter");
+    let selected = launch_pins(
+        "antigravity",
+        Some(&claude),
+        Some(&codex),
+        Some(&antigravity),
+    )
+    .unwrap();
+    assert_eq!(selected, (DockerHarness::Antigravity, antigravity));
 }
 
 /// Gate 1 (2026-11-18): the driver is the worker's own executable, so the two cannot be

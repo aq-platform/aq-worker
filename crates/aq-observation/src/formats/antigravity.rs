@@ -37,6 +37,10 @@ impl AgyError {
             .find(|line| line.starts_with(b"AGY_ERROR:"))?;
         let body = line.strip_prefix(b"AGY_ERROR:")?.trim_ascii();
         let value = crate::json::parse(body).ok()?;
+        Self::from_status_record(&value)
+    }
+
+    fn from_status_record(value: &Value) -> Option<Self> {
         let status = value["status"].as_str().filter(|s| {
             !s.is_empty()
                 && s.len() <= 64
@@ -113,7 +117,12 @@ pub(crate) fn normalize(state: &mut Normalizer, value: &Value) -> Result<Vec<Dra
     match text(&value["event"])? {
         "init" => init(state, value),
         "step_update" => step(state, &value["step_update"]),
-        "result" => result(state, &value["result"]),
+        "result" => {
+            if let Some(error) = AgyError::from_status_record(&value["aq_agy_error"]) {
+                state.agy_error = Some(error);
+            }
+            result(state, &value["result"])
+        }
         _ => {
             identity(state.observed_native_identity)?;
             Ok(vec![gap(
