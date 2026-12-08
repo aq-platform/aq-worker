@@ -28,6 +28,7 @@
 use super::recipe::{self, RecipeSettings};
 use crate::native::runner::sandbox::confinement::ConfinementMode;
 use anyhow::{Context, Result, ensure};
+pub use aq_antigravity_mapper::{CAPABILITY_PREFIX, is_capability};
 use aq_session_protocol::{
     CONTAINER_CONFINEMENT_CAPABILITY, HarnessSettings, ModelSettings, NATIVE_CONFINEMENT_CAPABILITY,
 };
@@ -45,8 +46,6 @@ pub const SYSTEM_SETTINGS_FILE: &str = "system-settings.json";
 pub const STATE_DIR: &str = ".gemini";
 /// The file-stored Google login inside [`STATE_DIR`].
 pub const OAUTH_FILE: &str = "oauth_creds.json";
-/// Prefix of the proxy's attempt-local capability.
-pub const CAPABILITY_PREFIX: &str = "aq-gemini-";
 /// Variables that would select another credential, endpoint or settings
 /// source. Only `GEMINI_API_KEY` (the proxy capability) and
 /// `GOOGLE_GEMINI_BASE_URL` (the loopback proxy) are ever set, and only in
@@ -272,15 +271,6 @@ fn apply_auth(
         }
         GeminiAuth::Subscription => "oauth-personal",
     })
-}
-
-/// `aq-gemini-` followed by 64 lowercase hex digits.
-pub fn is_capability(value: &str) -> bool {
-    value.len() == CAPABILITY_PREFIX.len() + 64
-        && value.starts_with(CAPABILITY_PREFIX)
-        && value[CAPABILITY_PREFIX.len()..]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn system_settings_json(auth_type: &str) -> serde_json::Value {
