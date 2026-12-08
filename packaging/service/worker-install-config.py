@@ -379,7 +379,7 @@ def login_request(config, body, slot=1):
 
 
 def diagnostic_request(config, body, slot=1, *, advertise=True):
-    return worker_request(config, body, slot, DIAGNOSTICS_ENDPOINT, announce_receiver=advertise and body == {})
+    return worker_request(config, body, slot, DIAGNOSTICS_ENDPOINT, announce_receiver=advertise)
 
 
 def fetch_installer(origin, digest):
@@ -1655,7 +1655,7 @@ def report_upgrade_failure(config, message):
     try:
         job = diagnostic_request(config, {}, advertise=False)
         if job.get("operation_id") and job.get("kind") != HELD_SLOT_DIAGNOSIS:
-            diagnostic_request(config, {"operation_id": job["operation_id"], "report": {"ok": False, "phase": "controls_upgrade", "error": message}})
+            diagnostic_request(config, {"operation_id": job["operation_id"], "report": {"ok": False, "phase": "controls_upgrade", "error": message}}, advertise=False)
     except (ValueError, OSError, KeyError):
         pass
 
@@ -1745,7 +1745,7 @@ def sync_hold_receiver(config):
                     origin = origin.removesuffix("/")
 
                 def request(body):
-                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT, announce_receiver=body == {}, local_diagnostics=True)
+                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT, announce_receiver=True, local_diagnostics=True)
 
                 sync_diagnostic(config, slot, request, worker_fd)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):

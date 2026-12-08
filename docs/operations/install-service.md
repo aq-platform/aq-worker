@@ -670,7 +670,7 @@ operator before any drain. That operator owns the existing service update
 procedure; the deployer does not replace a locally installed worker binary.
 
 The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
-On polls, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
+On job polls and receipt submissions, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
 the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
 supported job kinds: local receivers announce only `held_slot_diagnosis_v1`;
 hosted receivers additionally announce `sandbox_startup_v1`,

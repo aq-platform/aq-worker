@@ -144,7 +144,9 @@ print((root / "answer.json").read_text())
             else:
                 assert endpoint == "/v1/worker/diagnostics" and headers["authorization"] == "Bearer node-2"
                 assert set(body) == {"operation_id", "report"}
-                assert "x-aq-receiver-features" not in headers and "x-aq-receiver-version" not in headers
+                assert headers["x-aq-receiver-version"] == "2"
+                assert headers["x-aq-receiver-id"] == ("local_diagnosis" if local else "hosted")
+                assert helper.HELD_SLOT_DIAGNOSIS in headers["x-aq-receiver-features"].split(",")
                 server["reports"].append(body)
                 if server["lose_ack"]:
                     server["lose_ack"] = False
@@ -1454,6 +1456,34 @@ def test_receiver_capabilities_are_distinct_for_the_same_enrollment(tmp_path, mo
     assert headers[0]["x-aq-receiver-features"] == helper.HELD_SLOT_DIAGNOSIS
     assert set(headers[1]["x-aq-receiver-features"].split(",")) == set(helper.HOSTED_RECEIVER_KINDS)
     assert all(json.loads(r.data) == {} for r in requests)  # v1 poll compatibility
+
+
+def test_receipt_identifies_the_receiver_that_polled(tmp_path, monkeypatch):
+    helper = login_helper()
+    origin = "https://worker.example"
+    (tmp_path / "hosted-install.json").write_text(json.dumps({"origin": origin}))
+    monkeypatch.setattr(helper, "read_toml", lambda _: {"server_url": origin})
+    sent = []
+
+    def send(enrollment, url, body, endpoint, timeout=12, *, announce_receiver, local_diagnostics=False):
+        sent.append((body, announce_receiver, local_diagnostics))
+        return {}
+
+    monkeypatch.setattr(helper, "enrolled_request", send)
+    receipt = {"operation_id": str(uuid.uuid4()), "report": {"ok": True}}
+    for body in ({}, receipt):
+        helper.diagnostic_request(tmp_path, body)
+    monkeypatch.setattr(helper, "local_hold_profile", lambda _: ("local", [1]))
+    monkeypatch.setattr(helper, "supported_service_worker", lambda *_: os.open(os.devnull, os.O_RDONLY))
+
+    def sync(config, slot, request, worker_fd):
+        request({})
+        request(receipt)
+
+    monkeypatch.setattr(helper, "sync_diagnostic", sync)
+    helper.sync_hold_receiver(tmp_path)
+    assert sent == [({}, True, False), (receipt, True, False),
+                    ({}, True, True), (receipt, True, True)]
 
 
 def test_unknown_hosted_delivery_is_not_acknowledged_or_cached(tmp_path):
