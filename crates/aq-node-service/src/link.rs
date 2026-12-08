@@ -197,15 +197,57 @@ impl ServerLink {
     }
     /// Sends the exact stored terminal retention request under the node credential.
     pub async fn confirm_terminal_retention(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        const LIMIT: usize = 8192;
-        ensure!(bytes.len() <= LIMIT, "terminal retention request size");
-        let response = self
-            .send(
-                "/v1/worker/profiled/terminal-retention",
-                "application/json",
-                bytes,
-            )
-            .await?;
+        self.bounded_json(
+            "/v1/worker/profiled/terminal-retention",
+            bytes,
+            8192,
+            "terminal retention",
+        )
+        .await
+    }
+    /// Read recovery receipt inventory under the original node's enrollment.
+    pub async fn receipt_inventory(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        // The CLI offers one attempt. Allow for a 64 KiB Started ACK in base64.
+        self.bounded_json(
+            "/v1/worker/profiled-v2/receipt-inventory",
+            bytes,
+            128 * 1024,
+            "receipt inventory",
+        )
+        .await
+    }
+    /// Probe the worker listener without registering or changing the node's boot.
+    pub async fn receipt_inventory_supported(&self) -> Result<bool> {
+        #[derive(serde::Deserialize)]
+        struct ProbeReply {
+            nonce: String,
+            #[serde(default)]
+            capabilities: Vec<String>,
+        }
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let bytes = serde_json::to_vec(&aq_protocol::ProbeRequest {
+            nonce: nonce.clone(),
+        })?;
+        let reply: ProbeReply = serde_json::from_slice(
+            &self
+                .bounded_json("/v1/worker/probe", bytes, 8192, "worker probe")
+                .await?,
+        )?;
+        ensure!(reply.nonce == nonce, "worker probe nonce mismatch");
+        Ok(reply
+            .capabilities
+            .iter()
+            .any(|v| v == "receipt_inventory_v2"))
+    }
+    async fn bounded_json(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        limit: usize,
+        operation: &str,
+    ) -> Result<Vec<u8>> {
+        ensure!(bytes.len() <= limit, "{operation} request size");
+        let response = self.send(path, "application/json", bytes).await?;
         let status = response.status();
         if status != reqwest::StatusCode::OK {
             return Err(LinkError {
@@ -220,9 +262,9 @@ impl ServerLink {
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.split(';').next() == Some("application/json")),
-            "terminal retention response must be JSON"
+            "{operation} response must be JSON"
         );
-        Ok(crate::native_transport::body(response, LIMIT)
+        Ok(crate::native_transport::body(response, limit)
             .await?
             .to_vec())
     }
