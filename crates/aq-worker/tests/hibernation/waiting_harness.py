@@ -15,10 +15,14 @@ from pathlib import Path
 launch = Path(sys.argv[2])
 
 
+def publish_marker(name, content):
+    pending = launch / (name + ".tmp")
+    pending.write_text(content)
+    pending.replace(launch / name)
+
+
 def report_error(kind, error, stack):
-    error_file = launch / "harness-error.tmp"
-    error_file.write_text("".join(traceback.format_exception(kind, error, stack)))
-    error_file.rename(launch / "harness-error")
+    publish_marker("harness-error", "".join(traceback.format_exception(kind, error, stack)))
 
 
 sys.excepthook = report_error
@@ -48,7 +52,7 @@ def exchange(method, route, body=None):
 
 status, question = exchange("POST", questions, {"question": "Keep the current approval?"})
 assert status == 200 and question["state"] == "pending", (status, question)
-(launch / "waiting").write_text(question["id"])
+publish_marker("waiting", question["id"])
 while True:
     status, challenge = exchange("GET", checkpoint)
     assert status == 200
@@ -85,7 +89,7 @@ assert message.startswith("Checkpoint accepted"), (message, tool.stderr.read())
 assert tool.poll() is None
 assert exchange("POST", checkpoint, body) == (200, {"accepted": True})
 assert exchange("POST", questions, {"question": "must be refused"})[0] == 403
-(launch / "fenced").write_text(json.dumps(fresh))
+publish_marker("fenced", json.dumps(fresh))
 
 # The worker guardian, not the checkpoint producer, owns the stop.
 while True:
