@@ -95,6 +95,10 @@ class UpdateRejected(Failure):
     """A verified terminal failure of one receiver update; its journal entry is cleared."""
 
 
+class UpdateUnsupported(UpdateRejected):
+    """The selected receiver did not execute the installer; no rollback is needed."""
+
+
 class Unavailable(Failure):
     """The server did not answer, or not readably: evidence of nothing either way."""
 
@@ -410,11 +414,12 @@ class Deployer:
             if receivers:
                 hosted.append((machine, receivers[0]))
             elif machine.get("state") == "online":
-                log(f"{machine['id']}: no hosted receiver; left to its operator")
+                log(f"{machine['id']}: no installer-capable hosted receiver; left to its enrolled service operator")
         return hosted
 
     def fresh_receivers(self, diagnostics):
         return {r["node_id"] for r in diagnostics["receivers"]
+                if isinstance(r.get("features"), list) and "receiver_update_v1" in r["features"]
                 if 0 <= diagnostics["server_time_ms"] - r["seen_at_ms"] <= self.cfg.receiver_fresh_secs * 1000}
 
     def machine(self, machine_id):
@@ -532,6 +537,19 @@ class Deployer:
         result = found.get("result") or {}
         details = result.get("details") or {}
         worker = details.get("worker") or {}
+        # Legacy diagnostic-only receivers completed these jobs without an
+        # installer digest. Recognize only their exact terminal refusal, tied to
+        # the requested node and job kind. Wrong-node/digest evidence stays pending.
+        if (found.get("node_id") == node and found.get("kind") == "receiver_update_v1"
+                and found.get("installer_sha256", installer) == installer
+                and details.get("installer_sha256") in (None, installer)
+                and result.get("ok") is False and result.get("phase") == "receiver"
+                and result.get("error") == "This receiver does not support the requested check."):
+            if rollout is not None:
+                rollout["update_unsupported"] = True
+                rollout["update_error"] = "receiver_update_unsupported; update belongs to the enrolled service operator"
+            self.forget_request(state, key)
+            raise UpdateUnsupported(f"{machine_id}: receiver_update_unsupported; update belongs to the enrolled service operator")
         if found.get("node_id") != node or details.get("installer_sha256") != installer:
             raise Unconfirmed(f"{machine_id}: receiver_update_identity_mismatch ({operation} reports node "
                               f"{found.get('node_id')} installer {details.get('installer_sha256')}; expected {node} {installer})")
@@ -709,7 +727,7 @@ class Deployer:
                 raise Deferred(f"{mid}: rollout window expired before installation")
             self.install(state, mid, rollout)
             if rollout.get("update_error"):
-                raise Failure(f"{mid}: update failed and was rolled back: {rollout['update_error']}")
+                raise Failure(f"{mid}: {self.update_failure(rollout)}")
             log(f"{mid}: runs {entry['revision'][:12]} with a fresh inventory")
         finally:
             failing = sys.exc_info()[1]
@@ -736,6 +754,12 @@ class Deployer:
             rollout["final_control"] = rollout["final_machine"]["control"]
             self.save(state)
 
+    @staticmethod
+    def update_failure(rollout):
+        if rollout.get("update_unsupported"):
+            return rollout["update_error"]
+        return f"update failed and was rolled back: {rollout['update_error']}"
+
     def install(self, state, mid, rollout, ready=None):
         """Drive this rollout's receiver operations to a verified outcome.
 
@@ -757,7 +781,7 @@ class Deployer:
                 rollout["updated"] = True
             rollout.pop("pending", None)
             self.save(state)
-        if rollout.get("update_error") and not rollout.get("rolled_back"):
+        if rollout.get("update_error") and not rollout.get("rolled_back") and not rollout.get("update_unsupported"):
             log(f"{mid}: update failed ({rollout['update_error']}); rolling back to {rollout['before']}")
             try:
                 self.receiver_update(state, mid, node, entry["previous"]["installer_sha256"], rollout["before"], ready)
@@ -1023,6 +1047,8 @@ class Deployer:
 
     def reserved_rollback(self, state, mid, rollout):
         error = rollout["update_error"]
+        if rollout.get("update_unsupported"):
+            return error
         entry, node = rollout["entry"], rollout["node"]
         owned = {"desired": "draining", "generation": rollout["window"]["generation"]}
 
@@ -1209,9 +1235,9 @@ class Deployer:
                 return f"deployer_hold ({state['held'][mid]}); run `release {mid}` after review"
             return f"evidence_unavailable ({error})"
         if rollout.get("update_error"):
-            state["failed"][rollout["revision"]] = f"{mid}: update failed and was rolled back: {rollout['update_error']}"[:400]
+            state["failed"][rollout["revision"]] = f"{mid}: {self.update_failure(rollout)}"[:400]
             self.save(state)
-            log(f"{mid}: update to {rollout['revision'][:12]} failed and was rolled back")
+            log(f"{mid}: {self.update_failure(rollout)}")
         else:
             log(f"{mid}: runs {rollout['revision'][:12]} with a fresh inventory (recovered {operation})")
         return None

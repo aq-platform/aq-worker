@@ -227,7 +227,7 @@ print((root / "answer.json").read_text())
         finally:
             assert not local or process.poll() is None
             assert state_snapshot() == before
-        return server["reports"][-1]
+        return server["reports"][-1] if server["reports"] else None
 
     def calls():
         path = worker.parent / "calls"
@@ -258,8 +258,11 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
         "--expected-boot-id", job["boot_id"],
     ]]]
     assert len(server["polls"]) == 4
+    features = ("held_slot_diagnosis_v1" if config.name == "ms1" else
+                                  "held_slot_diagnosis_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
     assert all(headers["x-aq-receiver-version"] == "2" and
-               headers["x-aq-receiver-features"] == "held_slot_diagnosis_v1"
+               headers["x-aq-receiver-features"] == features and
+               headers["x-aq-receiver-id"] == ("local_diagnosis" if config.name == "ms1" else "hosted")
                for headers in server["polls"])
     server["job"] = {**job, "slot": 5}
     assert poll(answer)["report"]["details"] == {"status": "invalid_scope"}
@@ -325,12 +328,13 @@ def test_receiver_handles_v1_diagnostic_poll(held_slot_receiver):
     server, job, diagnosis, _, poll, calls = held_slot_receiver
     server["job"] = {"kind": "sandbox_startup_v1", "operation_id": job["operation_id"]}
     server["startup"] = lambda _config: {"ok": True, "phase": "complete"}
-    report = poll(diagnosis)
-    assert report["operation_id"] == job["operation_id"]
     if server["config"].name == "ms1":
-        assert report["report"] == {"ok": False, "phase": "receiver",
-                                   "error": "This receiver does not support the requested check."}
+        with pytest.raises(ValueError, match="diagnostic delivery failed"):
+            poll(diagnosis)
+        assert server["reports"] == []
     else:
+        report = poll(diagnosis)
+        assert report["operation_id"] == job["operation_id"]
         assert report["report"] == {"ok": True, "phase": "complete", "details": {"worker": {"umask": None}}}
     assert calls() == []
 
@@ -341,10 +345,13 @@ def test_local_hold_receiver_refuses_mutating_diagnostics(held_slot_receiver, ki
     server, job, diagnosis, _, poll, calls = held_slot_receiver
     server["job"] = {"kind": kind, "operation_id": job["operation_id"]}
     command_count = len(server["commands"])
-    assert poll(diagnosis) == {
-        "operation_id": job["operation_id"],
-        "report": {"ok": False, "phase": "receiver", "error": "This receiver does not support the requested check."},
-    }
+    # Even a receipt written by an older receiver must not acknowledge this kind.
+    receipt = server["config"] / "hold-diagnostic-receipt-2.json"
+    receipt.write_text(json.dumps({"operation_id": job["operation_id"], "report": {"ok": False}}))
+    before = receipt.read_bytes()
+    with pytest.raises(ValueError, match="diagnostic delivery failed"):
+        poll(diagnosis)
+    assert server["reports"] == [] and receipt.read_bytes() == before
     assert [args[0] for args in server["commands"][command_count:]] == ["show"]
     assert calls() == []
 
@@ -1424,3 +1431,39 @@ def test_available_slot_diagnosis_refuses_unproven_stop(held_slot_receiver, case
     diagnosis.update(hold_code=None, hold_attempt_id=None, journal_attempt=None,
                      available_slot=evidence, missing_evidence=evidence["reason"])
     assert poll(diagnosis)["report"]["details"] == {"status": "unavailable"}
+
+
+def test_receiver_capabilities_are_distinct_for_the_same_enrollment(tmp_path, monkeypatch):
+    helper = login_helper()
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request)
+            return io.BytesIO(b'{}')
+
+    monkeypatch.setattr(helper.urllib.request, "build_opener", lambda *_args: Opener())
+    enrollment = {"credential": "node-1"}
+    for local in (True, False, True):
+        helper.enrolled_request(enrollment, "https://worker.example", {}, helper.DIAGNOSTICS_ENDPOINT,
+                                announce_receiver=True, local_diagnostics=local)
+    headers = [{k.lower(): v for k, v in r.header_items()} for r in requests]
+    assert headers[0] == headers[2]
+    assert headers[0]["authorization"] == headers[1]["authorization"]
+    assert headers[0]["x-aq-receiver-id"] != headers[1]["x-aq-receiver-id"]
+    assert headers[0]["x-aq-receiver-features"] == helper.HELD_SLOT_DIAGNOSIS
+    assert set(headers[1]["x-aq-receiver-features"].split(",")) == set(helper.HOSTED_RECEIVER_KINDS)
+    assert all(json.loads(r.data) == {} for r in requests)  # v1 poll compatibility
+
+
+def test_unknown_hosted_delivery_is_not_acknowledged_or_cached(tmp_path):
+    helper = login_helper()
+    bodies = []
+
+    def request(body):
+        bodies.append(body)
+        return {"operation_id": str(uuid.uuid4()), "kind": "future_check_v9"}
+
+    with pytest.raises(ValueError, match="Unsupported diagnostic delivery"):
+        helper.sync_diagnostic(tmp_path, 1, request)
+    assert bodies == [{}] and not list(tmp_path.iterdir())
