@@ -726,9 +726,12 @@ class Deployer:
             if drained and not rollout["updates"] and self.host.wall() >= window["deadline"]:
                 raise Deferred(f"{mid}: rollout window expired before installation")
             self.install(state, mid, rollout)
-            if rollout.get("update_error"):
+            if rollout.get("update_unsupported"):
+                log(f"{mid}: {rollout['update_error']}")
+            elif rollout.get("update_error"):
                 raise Failure(f"{mid}: {self.update_failure(rollout)}")
-            log(f"{mid}: runs {entry['revision'][:12]} with a fresh inventory")
+            else:
+                log(f"{mid}: runs {entry['revision'][:12]} with a fresh inventory")
         finally:
             failing = sys.exc_info()[1]
             if drained and mid not in state["held"] and (failing is None or isinstance(failing, (Failure, Deferred))):
@@ -1098,13 +1101,14 @@ class Deployer:
                         raise Deferred(f"{mid}: reservation update outcome pending ({reason})") from None
             if not restoring and rollout.get("update_error"):
                 reason = self.reserved_rollback(state, mid, rollout)
-                state["failed"][rollout["revision"]] = reason
+                if not rollout.get("update_unsupported"):
+                    state["failed"][rollout["revision"]] = reason
             self.close_reservation(state, mid, rollout, reason)
         except (Failure, subprocess.SubprocessError, ValueError) as error:
             if mid in state["held"]:
                 raise
             raise Deferred(f"{mid}: reservation cleanup pending ({error})") from None
-        if rollout.get("update_error"):
+        if rollout.get("update_error") and not rollout.get("update_unsupported"):
             raise Failure(f"{mid}: {rollout['window']['reason']}")
 
     # ------------------------------------------------------------ rollout windows
@@ -1220,7 +1224,7 @@ class Deployer:
         try:
             self.install(state, mid, rollout, ready)
         except AdmissionChanged:
-            if rollout.get("update_error"):
+            if rollout.get("update_error") and not rollout.get("update_unsupported"):
                 state["failed"][rollout["revision"]] = (f"{mid}: update failed ({rollout['update_error']}); "
                                                         "rollback not sent under a newer operator generation")[:400]
             try:
@@ -1235,7 +1239,8 @@ class Deployer:
                 return f"deployer_hold ({state['held'][mid]}); run `release {mid}` after review"
             return f"evidence_unavailable ({error})"
         if rollout.get("update_error"):
-            state["failed"][rollout["revision"]] = f"{mid}: {self.update_failure(rollout)}"[:400]
+            if not rollout.get("update_unsupported"):
+                state["failed"][rollout["revision"]] = f"{mid}: {self.update_failure(rollout)}"[:400]
             self.save(state)
             log(f"{mid}: {self.update_failure(rollout)}")
         else:
@@ -1310,6 +1315,14 @@ class Deployer:
         revision = (info["Config"]["Labels"] or {}).get(REVISION, "")
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise Failure(f"{ref} has no source revision label")
+        # Older deployers recorded a verified refusal from one receiver against
+        # the image. Only undo that exact failure when its rollout still proves it.
+        for mid, rollout in state.get("deployments", {}).items():
+            error = rollout.get("update_error")
+            if (rollout.get("revision") == revision and rollout.get("update_unsupported") and error
+                    and state["failed"].get(revision) in (error, f"{mid}: {error}"[:400])):
+                del state["failed"][revision]
+                self.save(state)
         if revision in state["failed"] and not retry_failed:
             log(f"skipping {revision[:12]}: it failed here before ({state['failed'][revision]})")
             if windows:
@@ -1327,6 +1340,11 @@ class Deployer:
                 continue  # reconciliation already tried this window before image resolution
             resuming = rollout and rollout.get("status") not in FINISHED
             if self.runs(machine, "+" + revision) and not resuming:
+                continue
+            if (not resuming and not retry_failed and rollout.get("update_unsupported")
+                    and rollout.get("revision") == revision and rollout.get("node") == node):
+                log(f"{mid}: {rollout['update_error']}")
+                deferred.append(mid)
                 continue
             if (machine.get("control") or {}).get("desired") not in ("running", "draining"):
                 continue
@@ -1347,6 +1365,8 @@ class Deployer:
                 continue
             try:
                 self.update_machine(state, machine, node, entry)
+                if state["deployments"][mid].get("update_unsupported"):
+                    deferred.append(mid)
             except Deferred as error:
                 log(str(error))
                 deferred.append(machine["id"])
