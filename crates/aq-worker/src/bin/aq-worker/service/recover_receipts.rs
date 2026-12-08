@@ -6,9 +6,8 @@ mod tests;
 
 use super::*;
 use aq_session_protocol::Digest;
-use client::{ReceiptClient, ServerReceipts};
+use client::{HandoffState, ReceiptClient, ReleaseState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,7 +61,8 @@ impl RecoverReceipts {
             "node_not_enrolled"
         );
         ensure!(
-            (1..=aq_protocol::MAX_NODE_SLOTS).contains(&binding.slot)
+            aq_protocol::valid_machine_key(&binding.machine_key)
+                && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&binding.slot)
                 && binding.generation > 0
                 && !binding.attempt_id.is_nil()
                 && !binding.node_id.is_nil()
@@ -74,8 +74,7 @@ impl RecoverReceipts {
         ensure!(worker.node_id == binding.node_id, "node_identity_conflict");
         let mut limits = NativeConfig::load(&config.native_template)?.capacity;
         limits.slots = 1;
-        let client =
-            client::EnrolledClient(aq_worker::native::http::NativeClient::from_config(&worker)?);
+        let client = client::EnrolledClient::new(&worker)?;
         let outcome = async {
             let retained = history::locate(&layout, &binding, limits)?;
             let plan = history::plan(&retained.state, binding.clone())?;
@@ -169,53 +168,8 @@ fn reason(e: &anyhow::Error) -> &'static str {
     if let Some(failure) = e.downcast_ref::<RecoveryFailure>() {
         return failure.0.reason;
     }
-    e.downcast_ref::<Refusal>().map_or_else(
-        || {
-            e.downcast_ref::<client::ServerRefusal>()
-                .map_or("recovery_transport_unknown", |e| e.reason())
-        },
-        |e| e.0,
-    )
-}
-
-fn compare(plan: &Plan, inventory: &ServerReceipts) -> Result<Vec<Kind>> {
-    if inventory.binding != plan.binding {
-        return Err(refuse("central_identity_conflict"));
-    }
-    // Exact Started bytes include operation, full launch binding, grant, guardian,
-    // reservation and phase lineage. A matching attempt ID alone is insufficient.
-    if inventory.started_sequence != plan.started_sequence
-        || inventory.started_request != plan.started_request
-        || inventory.started_receipt != plan.started_receipt
-    {
-        return Err(refuse("central_started_lineage_conflict"));
-    }
-    if inventory
-        .receipts
-        .keys()
-        .any(|kind| !plan.outboxes.iter().any(|o| &o.kind == kind))
-    {
-        return Err(refuse("central_unexpected_receipt"));
-    }
-    let mut missing = vec![];
-    for outbox in &plan.outboxes {
-        match inventory.receipts.get(&outbox.kind) {
-            Some(receipt)
-                if receipt.receipt != outbox.receipt
-                    || receipt.sequence != outbox.sequence
-                    || receipt.digest != outbox.digest =>
-            {
-                return Err(refuse("central_receipt_conflict"));
-            }
-            None => missing.push(outbox.kind),
-            _ => {}
-        }
-    }
-    // A retained result with a missing predecessor contradicts terminal lineage.
-    if missing.contains(&Kind::Stopped) && inventory.receipts.contains_key(&Kind::Result) {
-        return Err(refuse("central_terminal_lineage_conflict"));
-    }
-    Ok(missing)
+    e.downcast_ref::<Refusal>()
+        .map_or("recovery_transport_unknown", |e| e.0)
 }
 
 async fn recover(
@@ -235,11 +189,10 @@ async fn recover(
     let outcome: Result<()> = async {
         check()?;
         let inventory = client.inventory(plan).await?;
-        let missing = compare(plan, &inventory)?;
-        for kind in missing {
+        for kind in inventory.missing {
             check()?;
             let current = client.inventory(plan).await?;
-            let current_missing = compare(plan, &current)?;
+            let current_missing = current.missing;
             if !current_missing.contains(&kind) {
                 continue;
             }
@@ -257,26 +210,29 @@ async fn recover(
             }
             // Re-read central inventory after every effect, including partially recovered retries.
             let observed = client.inventory(plan).await?;
-            let remaining = compare(plan, &observed)?;
-            if remaining.contains(&kind) {
+            if observed.missing.contains(&kind) {
                 return Err(refuse("central_receipt_missing_after_replay"));
             }
             report.replayed.push(kind);
         }
         check()?;
         let final_state = client.inventory(plan).await?;
-        if !compare(plan, &final_state)?.is_empty() {
+        if !final_state.missing.is_empty() {
             return Err(refuse("central_receipt_missing_after_replay"));
         }
         check()?;
         report.receipts_verified = true;
-        report.compute_released = final_state.compute_released;
-        report.delivery_handoff = final_state.delivery_handoff;
-        if !report.compute_released {
-            return Err(refuse("compute_release_unverified"));
+        report.compute_released = final_state.release == ReleaseState::Released;
+        report.delivery_handoff = final_state.handoff == HandoffState::Delivered;
+        match final_state.release {
+            ReleaseState::Held => return Err(refuse("compute_release_held")),
+            ReleaseState::None => return Err(refuse("compute_release_unverified")),
+            ReleaseState::Released => {}
         }
-        if !report.delivery_handoff {
-            return Err(refuse("delivery_handoff_unverified"));
+        match final_state.handoff {
+            HandoffState::Pending => return Err(refuse("handoff_pending")),
+            HandoffState::None => return Err(refuse("delivery_handoff_unverified")),
+            HandoffState::Delivered => {}
         }
         Ok(())
     }
