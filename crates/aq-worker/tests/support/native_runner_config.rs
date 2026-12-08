@@ -76,6 +76,8 @@ pub(crate) fn config() -> (tempfile::TempDir, NativeConfig) {
         inventory_adapter: artifact("inventory-adapter"),
         inventory_evidence: artifact("inventory-evidence"),
         harness_qualifications: vec![artifact("harness-qualification")],
+        template_allowlist: None,
+        template_harness_qualifications: Default::default(),
         inventory_ttl_ms: 1000,
         executor: None,
         node_git: None,

@@ -388,7 +388,13 @@ def publish_bundle(stage, download):
 def build(args):
     service = tomllib.loads(args.service.read_text())
     native = json.loads(Path(service["native_template"]).read_text())
-    host = native["executor"]["settings"]["host"]
+    settings = native["executor"]["settings"]
+    # A hosted source machine may have opted in. Its installed selections are local to it.
+    if "template_harness_qualifications" in native:
+        for harness in native.pop("template_harness_qualifications"):
+            settings.pop(harness, None)
+        native.pop("template_allowlist", None)
+    host = settings["host"]
     entry, = host["docker_local"]["templates"]
     registry, routes = registry_paths(entry["image"], entry["digest"])
     metadata = installation_metadata(service)
@@ -460,15 +466,24 @@ def replacement_template(args, native):
     current, = native["executor"]["settings"]["host"]["docker_local"]["templates"]
     if current["digest"] == digest:
         raise ValueError(f"The base bundle already names {digest}: build and allowlist a new name@version.")
-    return {"image": image, "digest": digest}
+    return {"image": image, "digest": digest}, {
+        "schema_version": 1,
+        "entries": [{key: entry[key] for key in ("name", "version", "image_digest", "harness_versions")}],
+    }
 
 
-def update_restaged_native(args, native, timeout):
+def update_restaged_native(args, stage, native, timeout):
     if getattr(args, "template", None) is not None:
-        entry = replacement_template(args, native)
+        entry, allowlist = replacement_template(args, native)
+        path = stage / "template-allowlist.json"
+        if path.exists():
+            previous, = json.loads(path.read_text())["entries"]
+            if args.template == previous["name"] + "@" + previous["version"]:
+                raise ValueError("The base bundle already uses this name@version: bump the template version.")
         host = native["executor"]["settings"]["host"]
         host["docker_local"]["templates"] = [entry]
         host["template"] = entry["digest"]  # the template the node launches
+        path.write_text(safe_json(allowlist))
     if getattr(args, "max_workspace_bytes", None) is not None:
         native["executor"]["settings"]["host"]["max_workspace_bytes"] = args.max_workspace_bytes
     if timeout is not None and "node_git" in native:
@@ -509,7 +524,7 @@ def restage(args):
             template_path = stage / "native.json"
             native = json.loads(template_path.read_text())
             if update_native:
-                update_restaged_native(args, native, timeout)
+                update_restaged_native(args, stage, native, timeout)
                 template_path.write_text(safe_json(native))
             if gateway_url:
                 serve_template_image(args, native)

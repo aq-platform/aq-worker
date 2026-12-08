@@ -122,33 +122,93 @@ The restage refuses, and publishes nothing, when any of these holds:
 - `--template-image` does not end in the entry's `image_digest`, or its registry
   is not a numeric loopback address;
 - the base bundle already names that digest (bump `name@version` and build
-  again);
+  again), or its bundled allowlist already uses the selected `name@version`;
 - `--gateway-url` is missing, or the gateway fails to serve the image's
   manifest or any blob. The restage updates the image routes, reloads nginx
   and GETs each path. If verification fails, it restores the previous routes.
 
 The bundle's `native.json` names the new image in
 `executor.settings.host.docker_local.templates` and selects its digest in
-`executor.settings.host.template`. The command prints `installer_sha256`,
+`executor.settings.host.template`. The bundle includes a
+`template-allowlist.json` with the selected entry's name, version, digest and
+`harness_versions`. Subsequent worker-only restages carry that file forward.
+The command prints `installer_sha256`,
 `bundle_sha256` and `worker_revision`. Set `--manifest` to the install manifest
 path read by the dashboard so it offers the new installer.
 
-Select **Update controls** for the target machine. The receiver pulls the
-template image by digest before it replaces the worker and the native template.
+## 6. Opt in a hosted profile
 
-## 6. Hosted opt-in prerequisite
+Use a worker revision that includes the OpenCode executor from task
+`59e4a16c` when opting in to OpenCode. The two harnesses can be enabled
+independently. On the gateway host, run the recipe check for each selected
+harness using the binary passed to restage.
 
-A hosted install runs `aq-worker run --service-config` with `native.json`
-and `service.toml`. Both schemas reject `template_allowlist`. Hosted opt-in
-requires support for harness advertisement in that service path and support
-for OpenCode in its native docker-local executor. Until then, the hosted
-update can ship the template and report its digest for Codex and Claude.
+```sh
+/path/to/aq-worker ms1-definitions | jq -e '
+  .opencode_recipe | select(.id == "aq.opencode-docker-local-result-local-recipe"
+    and .digest == "e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93")
+  | {id, version, digest}'
+/path/to/aq-worker ms1-definitions | jq -e '
+  .antigravity_recipe | select(.id == "aq.antigravity-docker-local-result-local-recipe"
+    and (.body | fromjson | .profile) == "antigravity-1.5.25-docker-local-result-local-v1")
+  | {id, version, digest}'
+```
 
-For a node configured with `aq-worker run --controller-config`, set
-`"opencode": true` and `"antigravity": true` in its `template_allowlist` block
-as described in
-[templates.md](../../packaging/sandbox/templates.md#advertising-allowlisted-templates-c4)
-and [opencode-node.md](opencode-node.md).
+For each selected harness, get the canonical result adapter Definition and
+the corresponding adapter and harness qualification references for this
+runtime and environment from the deployment catalog operator. Each reference
+file contains the public `{id, version, digest}` object. Use the same
+`environment` and client references that the scheduler offers. The adapter
+digest is the SHA-256 of the exact Definition bytes. The qualification
+reference identifies the scheduler's record for the exact harness and CLI
+version.
+
+On the target machine, as the service user, set `TEMPLATE_DIGEST` to the
+`sha256:…` value recorded in step 3. The example enables both harnesses for
+the `local` profile. For one harness, use its digest and Definition install
+commands, its `--slurpfile` arguments and its entry under `harnesses`.
+
+```sh
+PROFILE=local
+PROFILE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-q/service/$PROFILE"
+install -d -m 0700 "$PROFILE_DIR"
+OC_DIGEST=$(jq -er '.digest | select(test("^[a-f0-9]{64}$"))' /path/to/opencode-adapter-ref.json)
+AG_DIGEST=$(jq -er '.digest | select(test("^[a-f0-9]{64}$"))' /path/to/antigravity-adapter-ref.json)
+install -m 0600 /path/to/opencode-definition.json "$PROFILE_DIR/opencode-$OC_DIGEST.json"
+install -m 0600 /path/to/antigravity-definition.json "$PROFILE_DIR/antigravity-$AG_DIGEST.json"
+OPT_IN=$(mktemp "$PROFILE_DIR/template-harnesses.XXXXXX")
+jq -n --arg image "$TEMPLATE_DIGEST" \
+  --slurpfile oc_adapter /path/to/opencode-adapter-ref.json \
+  --slurpfile oc_qualification /path/to/opencode-qualification-ref.json \
+  --slurpfile ag_adapter /path/to/antigravity-adapter-ref.json \
+  --slurpfile ag_qualification /path/to/antigravity-qualification-ref.json \
+  '{image_digest: $image, harnesses: {
+    opencode: {adapter: $oc_adapter[0], qualification: $oc_qualification[0]},
+    antigravity: {adapter: $ag_adapter[0], qualification: $ag_qualification[0]}
+  }}' > "$OPT_IN" && mv "$OPT_IN" "$PROFILE_DIR/template-harnesses.json"
+```
+
+Capture the dashboard's `server_time` immediately before the install/update
+for the freshness check in step 7. Set `AQ_ORIGIN` to the operator's local
+dashboard origin before reading that time.
+
+```sh
+ROLLOUT_STARTED=$(curl -fsS -H 'X-AQ-Request: 1' "$AQ_ORIGIN/api/v1/swarm" | jq -er .server_time)
+```
+
+For an enrolled machine, select **Update controls** for the target and use
+the installer published in step 5. On a fresh machine, run the dashboard's
+**Add machine** command with `--profile "$PROFILE"`. Both paths read
+`template-harnesses.json` from that profile. The receiver pulls the template
+image by digest before it replaces the worker and restarts the service.
+The installer writes the selected flags and Definition pins to the
+`native.json` loaded through `service.toml`. A profile without a selection
+uses the default Codex and Claude configuration.
+
+To disable the opt-ins, remove `"$PROFILE_DIR/template-harnesses.json"` and
+run **Update controls** again. To opt in on a later template digest, set
+`image_digest` and the corresponding Definition and qualification pins
+before applying its installer.
 
 ## 7. Verify
 
@@ -158,12 +218,29 @@ For each updated machine:
   `details.worker.image` and `details.worker.image_pulled`. The image should
   name the gateway host and the template's `image_digest`. `image_pulled`
   is false if the image was already present.
-- The fresh inventory report after the restart carries the header
-  `aq-sandbox-template: sha256:<image_digest>`
-  ([install-service.md](install-service.md#remote-diagnostics)).
-- For a controller-configured node that opted in: its registered sandbox
-  template lists `<image_digest>` with `opencode` 1.18.35 and `antigravity`
-  1.5.25 among its harnesses.
+- The worker sends the daemon-resolved digest as `aq-sandbox-template` on
+  `POST /v1/worker/profiled/inventory-v2`. Its inventory includes the opted-in
+  harness qualification references after the executor preflight and successful
+  digest resolution.
+- Capture the fresh scheduler inventory on the dashboard host with
+  `MACHINE_ID` set to the selected machine's ID.
+
+```sh
+curl -fsS -H 'X-AQ-Request: 1' "$AQ_ORIGIN/api/v1/swarm" |
+  jq -e --arg machine "$MACHINE_ID" --arg since "$ROLLOUT_STARTED" '
+    .data.machines[] | select(.id == $machine) | .nodes
+    | select(length > 0 and all(.[]; .health == "online" and
+        (.capability_observed_at // "") > $since))
+    | map({node, worker_version, capability_observed_at, sandbox_templates})'
+```
+
+Require a report from each enrolled node observed after `ROLLOUT_STARTED` and
+showing the expected worker revision. In its `sandbox_templates`, look for the
+exact `TEMPLATE_DIGEST` (hex with or without the `sha256:` prefix) and record
+its advertised `harness_versions`. For both opt-ins the version evidence must
+contain OpenCode `1.18.35` and Antigravity `1.5.25` for that same template.
+An empty template list or missing version evidence leaves scheduler placement
+unverified, even if the receiver reports a successful pull.
 
 ## Evidence to record
 
@@ -173,4 +250,5 @@ For each updated machine:
 - The `template scan` output's `image_digest`.
 - The restage output (`installer_sha256`, `bundle_sha256`, `worker_revision`).
 - Per machine: the update report's `image` and `image_pulled`, and the fresh
-  inventory evidence in step 7.
+  inventory evidence in step 7 (node, worker revision, observation time,
+  template digest and advertised `harness_versions`).

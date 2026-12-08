@@ -32,6 +32,11 @@ LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS,)
 HOSTED_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
 MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
+TEMPLATE_ALLOWLIST = "template-allowlist.json"
+TEMPLATE_HARNESSES = {
+    "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+    "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
+}
 
 
 def atomic_text(path, contents, *, durable=False):
@@ -99,6 +104,79 @@ def workspace_bind_paths(config):
     return {"worker_root": str(state), "daemon_root": str(state)}
 
 
+def artifact_ref(value):
+    return (isinstance(value, dict) and set(value) == {"id", "version", "digest"}
+            and all(isinstance(value[key], str) and value[key] for key in value)
+            and re.fullmatch(r"[a-f0-9]{64}", value["digest"]))
+
+
+def template_executor_pins(config, native, definitions, harness, selection):
+    version, adapter_id, executable = TEMPLATE_HARNESSES[harness]
+    adapter = selection.get("adapter")
+    if not artifact_ref(adapter) or adapter["id"] != adapter_id:
+        raise ValueError(f"Supply the pinned result adapter reference for {harness}.")
+    path = config / f"{harness}-{adapter['digest']}.json"
+    if not owned_file(path) or path.stat().st_mode & 0o7777 != 0o600 or path.stat().st_size > 16384:
+        raise ValueError(f"The {harness} Definition must be an owner-only 0600 file of at most 16 KiB at {path}.")
+    raw = path.read_bytes()
+    definition = json.loads(raw)
+    recipe = definitions.get(harness + "_recipe")
+    environment = definition.get("environment")
+    profile = f"{harness}-{version}-docker-local-result-local-v1"
+    canonical = json.dumps(definition, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    if (not recipe or definition.get("recipe") != {key: recipe[key] for key in ("id", "version", "digest")}
+            or definition.get("profile") != profile or definition.get("runtime") != native["runtime"]["runtime"]
+            or definition.get("contract") != definitions["contract"]
+            or not artifact_ref(environment)
+            or raw != canonical or hashlib.sha256(raw).hexdigest() != adapter["digest"]):
+        raise ValueError(f"The {harness} Definition does not match the shipping worker and selected adapter pins.")
+    return {"adapter": adapter, "environment": environment, "composite_definition": str(path.resolve()),
+            "executable": executable}
+
+
+def configure_template_harnesses(package, config, native, entry):
+    """Apply the same machine-local opt-in during install and receiver update."""
+    policy = config / "template-harnesses.json"
+    if not policy.exists():
+        return
+    opt_in = json.loads(policy.read_text())
+    selected = opt_in["harnesses"]
+    if not isinstance(selected, dict) or selected.keys() - TEMPLATE_HARNESSES.keys():
+        raise ValueError("Select only opencode and antigravity in template-harnesses.json.")
+    if not selected:
+        return
+    path = package / TEMPLATE_ALLOWLIST
+    if not path.is_file():
+        raise ValueError("This bundle has no qualified template allowlist.")
+    allowlist = json.loads(path.read_text())
+    qualified, = allowlist["entries"]
+    digest = qualified["image_digest"]
+    settings = native["executor"]["settings"]
+    if (allowlist.get("schema_version") != 1 or digest != opt_in.get("image_digest")
+            or digest != entry["digest"] or digest != settings["host"]["template"]
+            or not entry["image"].endswith("@" + digest)):
+        raise ValueError("The selected harnesses must match the bundle's allowlisted launch image digest.")
+    for harness, selection in selected.items():
+        version = TEMPLATE_HARNESSES[harness][0]
+        if qualified["harness_versions"].get(harness) != version:
+            raise ValueError(f"The allowlisted {harness} version must be {version}.")
+        if not isinstance(selection, dict) or not artifact_ref(selection.get("qualification")):
+            raise ValueError(f"Supply the scheduler's harness qualification reference for {harness}.")
+    definitions = json.loads(subprocess.run([str(package / "aq-worker"), "ms1-definitions"],
+                                          check=True, timeout=20, capture_output=True).stdout)
+    qualifications = {}
+    for harness, selection in selected.items():
+        settings[harness] = template_executor_pins(config, native, definitions, harness, selection)
+        qualifications[harness] = selection["qualification"]
+    native["template_allowlist"] = {
+        "path": str(path.resolve()),
+        "advertise": [{"environment": qualified["name"] + "@" + qualified["version"],
+                       "estimated_cold_start_ms": 0, "estimated_cold_start_cost": {"currency": "USD", "micros": 0}}],
+        **{harness: True for harness in selected},
+    }
+    native["template_harness_qualifications"] = qualifications
+
+
 def prepared_template(package, config, origin, socket):
     template = json.loads((package / "native.json").read_text())
     host = template["executor"]["settings"]["host"]
@@ -124,6 +202,7 @@ def prepared_template(package, config, origin, socket):
     # One repository per project for the whole profile, shared by every slot.
     if "node_git" in template:
         template["node_git"]["repositories"] = str(config / "state/node-git")
+    configure_template_harnesses(package, config, template, entry)
     return template, entry["image"]
 
 
@@ -138,6 +217,14 @@ def prepare_definitions(template, package):
         (package / name).chmod(0o600)  # the worker reads its definitions only as private files
 
 
+def without_template_opt_in(template):
+    if "template_allowlist" in template:
+        for harness in template.pop("template_harness_qualifications", {}):
+            template["executor"]["settings"].pop(harness, None)
+        del template["template_allowlist"]
+    return template
+
+
 def check_enrollment(config, origin, native, update):
     enrolled = config / "service.toml"
     if not enrolled.exists():
@@ -147,14 +234,22 @@ def check_enrollment(config, origin, native, update):
     # An install made before the state directory fix differs only in its git root.
     migrated = stored.replace(json.dumps(str(config / "git")), json.dumps(str(config / "state/git")))
     repaired = stored != native and migrated == native
-    different_template = stored != native and not (update or repaired)
+    opt_in_changed = False
+    if stored != native and not (update or repaired):
+        old, new = json.loads(migrated), json.loads(native)
+        opt_in_changed = (("template_allowlist" in old or "template_allowlist" in new)
+                          and without_template_opt_in(old) == without_template_opt_in(new))
+    different_template = stored != native and not (update or repaired or opt_in_changed)
     if slot["server_url"] != origin or different_template:
         raise ValueError(
             "This profile is already configured for a different installation. Use a different --profile."
         )
-    if update or repaired:
+    staged = config / "native.json.update"
+    if update or repaired or opt_in_changed:
         # Taken up by `configure`, after the new binaries are in place.
-        atomic_text(config / "native.json.update", native)
+        atomic_text(staged, native)
+    else:
+        staged.unlink(missing_ok=True)
 
 
 def check_shared_runtime(package, update):
