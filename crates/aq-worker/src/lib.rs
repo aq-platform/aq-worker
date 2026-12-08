@@ -32,6 +32,6 @@ pub mod source_transfer;
 pub mod transfer_client;
 
 pub mod native;
-mod owner_lock;
+use aq_node_service::owner_lock;
 
 pub mod template;
