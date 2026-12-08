@@ -52,6 +52,7 @@ def exchange(method, route, body=None):
 
 status, question = exchange("POST", questions, {"question": "Keep the current approval?"})
 assert status == 200 and question["state"] == "pending", (status, question)
+# Readers use the presence of the file as readiness.
 publish_marker("waiting", question["id"])
 while True:
     status, challenge = exchange("GET", checkpoint)

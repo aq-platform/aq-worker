@@ -57,11 +57,7 @@ impl SnapshotSource {
         let Some(executable) = aq_node_git::managed::available(&workspace.path) else {
             return Ok(None);
         };
-        let tokens = if launch.harness.is_claude() {
-            vec![launch.token.clone()]
-        } else {
-            aq_handoff_note::harness::codex_login_tokens(&launch.token)?
-        };
+        let tokens = launch.harness.login_secrets(&launch.token)?;
         let root = RootGuard::open(&workspace.path, None)?;
         Ok(Some((
             Self::Managed(Arc::new(ManagedRecording {
