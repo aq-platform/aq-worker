@@ -44,7 +44,7 @@ fn directory(root: &Path) -> std::path::PathBuf {
             .to_string(),
     )
 }
-fn start(root: &Path, checkpoint: &str, descendants: bool) -> Child {
+fn paused_launch(root: &Path, checkpoint: &str, descendants: bool) -> Command {
     let mut c = command(root);
     c.args(["--fault-checkpoint", checkpoint, "--fault-action", "pause"])
         .env("AQ_FIXTURE_HOLD", "1");
@@ -53,7 +53,11 @@ fn start(root: &Path, checkpoint: &str, descendants: bool) -> Child {
             .env("AQ_FIXTURE_IGNORE_TERM", "1");
     }
     c.stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    c
+}
+fn start(root: &Path, checkpoint: &str, descendants: bool) -> Child {
+    paused_launch(root, checkpoint, descendants)
         .spawn()
         .unwrap()
 }
@@ -113,7 +117,13 @@ fn spawn_boundary_crashes_never_duplicate_and_recover_owned_writers() {
         "start-receipt-durable",
     ] {
         let temp = TempDir::new().unwrap();
-        let mut child = start(temp.path(), checkpoint, true);
+        // Scheduling between the host's write and shutdown can exhaust the
+        // guardian's 20 ms read budget before it sees EOF and applies Start.
+        // This test needs live writers at the two post-send crash boundaries.
+        let mut child = paused_launch(temp.path(), checkpoint, true)
+            .env("AQ_GUARDIAN_TEST_READ_MS", "500")
+            .spawn()
+            .unwrap();
         marker(temp.path(), checkpoint);
         let has_started = matches!(
             checkpoint,
