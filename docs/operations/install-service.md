@@ -300,6 +300,33 @@ The job supplies `operation_id`, `node_id`, the historical attempt's `boot_id`,
 one runtime `slot`, `expected_attempt_id` and `expected_generation`. The
 receiver selects the profile and local node number from its installation.
 
+For a profile installed locally with `aq-worker service install`, activate the
+diagnosis-only receiver as the same service owner. Use the profile directory
+that contains the running service's `service.toml`.
+
+```sh
+profile=ms1
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/agent-q/service/$profile"
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+python3 packaging/service/worker-install-config.py install-hold-receiver "$config_dir"
+systemd-analyze --user verify "$unit_dir/aq-hold-diagnostic-$profile.service" \
+  "$unit_dir/aq-hold-diagnostic-$profile.timer"
+systemctl --user status "aq-hold-diagnostic-$profile.timer"
+journalctl --user -u "aq-hold-diagnostic-$profile.service" -n 20
+```
+
+This enables a separate user timer using the profile's existing HTTPS
+enrollment. The receiver finds the active `aq-node@PROFILE.service` process,
+checks its service configuration and runs the diagnostic from that process's
+executable. The timer starts independently of the worker and polls every ten
+seconds after a pass finishes. It handles only held-slot diagnosis. Use the
+existing control receiver for hosted profiles.
+
+After the server's supervisor capability is deployed, confirm a fresh version
+2 advertisement with `held_slot_diagnosis_v1`, request diagnosis for the held
+slot and record the production operation ID and report status. Compare the
+report with the server's historical node, boot, slot, attempt and generation.
+
 The acknowledgement uses the existing `operation_id` and `report` envelope.
 The report has phase `held_slot_diagnosis` and a `details.status` of
 `observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,

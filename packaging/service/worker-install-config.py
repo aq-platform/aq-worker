@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve the bundled template and finish the newly enrolled worker's configuration."""
+"""Configure worker installations and run their service-owner control receivers."""
 import hashlib
 import shutil
 import tarfile
@@ -301,11 +301,15 @@ def enrollment_headers(enrollment):
 def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=12, *, announce_receiver=False):
     marker = json.loads((config / "hosted-install.json").read_text())
     origin = marker["origin"]
-    if not re.fullmatch(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?", origin):
-        raise ValueError("Use the trusted HTTPS worker endpoint.")
     enrollment = read_toml(config / f"slots/{slot}/worker.toml")
     if enrollment["server_url"] != origin:
         raise ValueError("The worker endpoint changed. Reinstall from Add or update machine.")
+    return enrolled_request(enrollment, origin, body, endpoint, timeout, announce_receiver=announce_receiver)
+
+
+def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce_receiver=False):
+    if not isinstance(origin, str) or not re.fullmatch(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?", origin):
+        raise ValueError("Use the trusted HTTPS worker endpoint.")
     headers = enrollment_headers(enrollment)
     if announce_receiver:
         # Keep the v1 poll body compatible with servers that don't know this feature.
@@ -1246,20 +1250,28 @@ def report_hold_evidence(output, scope):
     return held_slot_report("observed", diagnosis)
 
 
-def diagnose_held_slot(config, scope, node):
+def run_hold_command(config, args, worker_fd):
+    worker = Path.home() / ".local/share/agent-q/runtime/aq-worker"
+    if worker_fd is not None:
+        worker = Path(f"/proc/self/fd/{worker_fd}")
+    return subprocess.run(
+        [str(worker), "service", "diagnose-hold", *args],
+        env={**os.environ, "XDG_CONFIG_HOME": str(config.parents[2])},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        pass_fds=() if worker_fd is None else (worker_fd,),
+    )
+
+
+def diagnose_held_slot(config, scope, node, worker_fd=None):
     """Run the service-owner probe against the installed profile."""
     try:
         profile = checked_profile(read_toml(config / "service.toml")["profile"])
         if config.parts[-3:] != ("agent-q", "service", profile) or not config.is_absolute():
             return held_slot_report("unavailable")
-        worker = Path.home() / ".local/share/agent-q/runtime/aq-worker"
-        result = subprocess.run(
-            [str(worker), "service", "diagnose-hold", "--profile", profile, "--node", str(node),
-             "--node-id", scope["node_id"], "--slot", str(scope["slot"]),
-             "--expected-attempt-id", scope["expected_attempt_id"],
-             "--expected-generation", str(scope["expected_generation"])],
-            env={**os.environ, "XDG_CONFIG_HOME": str(config.parents[2])},
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        result = run_hold_command(
+            config, ["--profile", profile, "--node", str(node), "--node-id", scope["node_id"],
+                     "--slot", str(scope["slot"]), "--expected-attempt-id", scope["expected_attempt_id"],
+                     "--expected-generation", str(scope["expected_generation"])], worker_fd,
         )
         if result.returncode != 0:
             first_line = result.stderr.partition(b"\n")[0]
@@ -1278,14 +1290,22 @@ def diagnose_held_slot(config, scope, node):
 
 
 def sync_diagnostics_slot(package, config, slot):
-    job = diagnostic_request(config, {}, slot)
+    sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot))
+
+
+def sync_diagnostic(config, slot, request, worker_fd=None):
+    job = request({})
+    if not isinstance(job, dict):
+        raise ValueError("Invalid diagnostic job.")
     operation = job.get("operation_id")
     if not operation:
         return
     if not isinstance(operation, str):
         raise ValueError("Invalid diagnostic operation ID.")
     operation = str(uuid.UUID(operation))
-    receipt = config / f"diagnostic-receipt-{slot}.json"
+    local = worker_fd is not None
+    receipt_prefix = "hold-diagnostic" if local else "diagnostic"
+    receipt = config / f"{receipt_prefix}-receipt-{slot}.json"
     prior = json.loads(receipt.read_text()) if receipt.exists() else {}
     duplicate = prior.get("operation_id") == operation
     held_slot = job.get("kind") == HELD_SLOT_DIAGNOSIS
@@ -1300,12 +1320,17 @@ def sync_diagnostics_slot(package, config, slot):
     elif duplicate:
         report = prior["report"]
     else:
-        report = diagnose_held_slot(config, scope, slot) if held_slot else run_diagnostic(config, job, slot)
+        if held_slot:
+            report = diagnose_held_slot(config, scope, slot, worker_fd)
+        elif local:
+            report = {"ok": False, "phase": "receiver", "error": "This receiver does not support the requested check."}
+        else:
+            report = run_diagnostic(config, job, slot)
         record = {"operation_id": operation, "report": report}
         if held_slot:
             record["held_slot_scope"] = scope
         atomic_text(receipt, json.dumps(record))
-    diagnostic_request(config, {"operation_id": operation, "report": report}, slot)
+    request({"operation_id": operation, "report": report})
 
 
 def supported_login_material(material):
@@ -1602,6 +1627,101 @@ def upgrade_controls(config, origin):
         raise ValueError(message) from None
     print("Worker controls updated. AQ will collect the queued diagnostic directly.")
 
+
+def local_hold_profile(config):
+    state = read_toml(config / "service.toml")
+    profile = checked_profile(state["profile"])
+    count = node_count(state)
+    if not config.is_absolute() or config.parts[-3:] != ("agent-q", "service", profile):
+        raise ValueError("Use the enrolled profile's absolute configuration directory.")
+    if type(count) is not int or not 1 <= count <= 8:
+        raise ValueError("Invalid enrolled node count.")
+    if (config / "hosted-install.json").exists():
+        raise ValueError("Use the hosted control receiver for this profile.")
+    return profile, range(1, count + 1)
+
+
+def open_service_worker(config, profile):
+    shown = service_started(f"aq-node@{profile}.service")
+    pid = shown["main_pid"]
+    if shown["active"] != "active" or not re.fullmatch(r"[1-9][0-9]*", pid):
+        raise ValueError("The enrolled worker service must be running.")
+    process = os.open(f"/proc/{pid}", os.O_PATH | os.O_DIRECTORY)
+    try:
+        with os.fdopen(os.open("cmdline", os.O_RDONLY, dir_fd=process), "rb") as cmdline:
+            command = cmdline.read(65537)
+        argv = command.removesuffix(b"\0").split(b"\0") if command.endswith(b"\0") else []
+        if len(argv) == 4 and argv[1:3] == [b"run", b"--service-config"]:
+            service_config = argv[3]
+        elif len(argv) == 3 and argv[1] == b"run" and argv[2].startswith(b"--service-config="):
+            service_config = argv[2].split(b"=", 1)[1]
+        else:
+            raise ValueError("The running worker does not identify this service profile.")
+        path = Path(os.fsdecode(service_config))
+        if not path.is_absolute() or path.name != "service.toml" or path.parent.resolve() != config.resolve():
+            raise ValueError("The running worker uses a different service configuration.")
+        # Pin the running executable even if an on-disk update has replaced its pathname.
+        return os.open("exe", os.O_PATH, dir_fd=process)
+    finally:
+        os.close(process)
+
+
+def supported_service_worker(config, profile):
+    worker_fd = open_service_worker(config, profile)
+    try:
+        if run_hold_command(config, ["--help"], worker_fd).returncode:
+            raise ValueError("The running worker does not support held-slot diagnosis.")
+        return worker_fd
+    except (OSError, ValueError, subprocess.SubprocessError):
+        os.close(worker_fd)
+        raise
+
+
+def sync_hold_receiver(config):
+    profile, slots = local_hold_profile(config)
+    worker_fd = supported_service_worker(config, profile)
+    failed = False
+    try:
+        for slot in slots:
+            try:
+                enrollment = read_toml(config / f"slots/{slot}/worker.toml")
+                origin = enrollment["server_url"]
+                if isinstance(origin, str):
+                    origin = origin.removesuffix("/")
+
+                def request(body):
+                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT, announce_receiver=body == {})
+
+                sync_diagnostic(config, slot, request, worker_fd)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):
+                failed = True
+    finally:
+        os.close(worker_fd)
+    if failed:
+        raise ValueError("Held-slot diagnostic delivery failed for an enrolled node.")
+
+
+def install_hold_receiver(config):
+    profile, _ = local_hold_profile(config)
+    os.close(supported_service_worker(config, profile))
+    helper = config / "hold-diagnostic.py"
+    atomic_text(helper, Path(__file__).read_text())
+    unit_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
+    unit_root.mkdir(parents=True, exist_ok=True)
+    name = f"aq-hold-diagnostic-{profile}"
+    command = " ".join(systemd_argument(value) for value in (sys.executable, helper, "sync-hold-receiver", config))
+    atomic_text(unit_root / (name + ".service"),
+                "[Unit]\nDescription=AQ held-slot diagnostic receiver\n"
+                "[Service]\nType=oneshot\nUMask=0077\nExecStart=:" + command + "\nTimeoutStartSec=300\n")
+    atomic_text(unit_root / (name + ".timer"),
+                "[Unit]\nDescription=Poll AQ for held-slot diagnoses\n"
+                "[Timer]\nOnActiveSec=5s\nOnUnitInactiveSec=10s\nAccuracySec=1s\n"
+                "[Install]\nWantedBy=timers.target\n")
+    for args in (["daemon-reload"], ["enable", "--now", name + ".timer"],
+                 ["start", "--no-block", name + ".service"]):
+        subprocess.run(["systemctl", "--user", *args], check=True, timeout=15, capture_output=True)
+
+
 def install_sync(package, config):
     state = read_toml(config / "service.toml")
     profile = checked_profile(state["profile"])
@@ -1642,6 +1762,10 @@ def main():
         install_sync(package, Path(args[0]))
     elif mode == "sync":
         sync_logins(package, Path(args[0]))
+    elif mode == "install-hold-receiver":
+        install_hold_receiver(package)
+    elif mode == "sync-hold-receiver":
+        sync_hold_receiver(package)
     else:
         raise ValueError("Unknown worker install configuration step.")
 
