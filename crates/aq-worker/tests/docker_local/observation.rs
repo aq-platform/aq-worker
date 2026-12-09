@@ -254,13 +254,42 @@ fn write_transcript_fixtures(claude: &std::path::Path, codex: &std::path::Path) 
         ("10-00-00", rollout, rollout),
         ("11-00-00", "0199a213-81c0-7800-8aa1-bbab2a035a54", "other"),
     ] {
-        let meta = json!({"type":"session_meta","payload":{"id":id}});
-        let started = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}});
-        let progress = json!({"type":"event_msg","payload":{"type":"agent_message","message":"Working on the task"}});
         std::fs::write(
             day.join(format!("rollout-2026-11-18T{time}-{name}.jsonl")),
-            format!("{meta}\n{started}\n{progress}\n"),
+            codex_0166_rollout(id),
         )
         .unwrap();
     }
+}
+
+/// A rollout in the record shapes Codex 0.166.0 writes (compared with a `codex exec`
+/// rollout of codex-cli 0.166.0): a large `session_meta` first record carrying the base
+/// instructions, `ordinal` on every record, `turn_attribution`, and the auxiliary
+/// `world_state`/`thread_settings_applied`/`item_completed` records, then visible progress.
+fn codex_0166_rollout(id: &str) -> String {
+    let turn = "019b0d7e-55a1-7bd2-ac29-9eee190770d1";
+    let records = [
+        json!({"type":"session_meta","payload":{"session_id":id,"id":id,"cwd":"/aq/work",
+            "originator":"codex_tui","cli_version":"0.166.0","source":"cli","model_provider":"openai",
+            "base_instructions":{"text":"instructions ".repeat(3_000)},"history_mode":"paginated"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn,"root_turn_id":turn,
+            "turn_attribution":{"turn_id":turn,"turn_trigger":"user","parent_turn_id":null,"root_turn_id":turn},
+            "model_context_window":258_400}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"developer",
+            "content":[{"type":"input_text","text":"developer context"}]}}),
+        json!({"type":"world_state","payload":{"full":true,"state":{}}}),
+        json!({"type":"turn_context","payload":{"turn_id":turn,"cwd":"/aq/work","model":"gpt-6.1-sol"}}),
+        json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":id,
+            "thread_settings":{"model":"gpt-6.1-sol"}}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":id,"turn_id":turn,
+            "item":{"type":"UserMessage","content":[{"type":"text","text":"task"}]}}}),
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"Working on the task"}}),
+    ];
+    let mut rollout = String::new();
+    for (ordinal, mut record) in records.into_iter().enumerate() {
+        record["timestamp"] = json!("2026-11-18T10:00:00.000Z");
+        record["ordinal"] = json!(ordinal);
+        rollout.push_str(&format!("{record}\n"));
+    }
+    rollout
 }
