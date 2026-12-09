@@ -147,14 +147,9 @@ impl Launch<'_> {
         let mut docker_local = admission.docker_local;
         let m = &self.offer.offered.offer.manifest;
         let (private, transcript) = self.transcript_directory(&mut docker_local, &launch)?;
-<<<<<<< HEAD
         let workspace = self.scope.inputs.workspace().workspace().path.clone();
         if admission.agent_channel {
-            let logins = if launch.harness.is_claude() {
-                vec![launch.token.clone()]
-            } else {
-                aq_handoff_note::harness::codex_login_tokens(&launch.token)?
-            };
+            let logins = launch.harness.login_secrets(&launch.token)?;
             let binding = self.offer.offered.lifecycle_binding.clone();
             let directory =
                 crate::hibernation::suspend::checkpoint_directory(&workspace, binding.attempt_id);
@@ -169,20 +164,6 @@ impl Launch<'_> {
                 .context("attempt agent channel absent")?
                 .set_suspension(checkpoint.clone())?;
             physical.suspension = Some(checkpoint);
-=======
-        if admission.agent_channel {
-            let logins = launch.harness.login_secrets(&launch.token)?;
-            let checkpoint = crate::hibernation::HarnessCheckpoint::open(
-                &private.join("suspension"),
-                self.offer.offered.lifecycle_binding.clone(),
-                logins,
-            )?;
-            lock(&self.entry.physical)?
-                .channel
-                .as_ref()
-                .context("attempt agent channel absent")?
-                .set_suspension(Arc::new(checkpoint))?;
->>>>>>> refs/remotes/central/main
         }
         let token_file = private.join("token");
         let guard = TokenGuard(Some(token_file.clone()));

@@ -193,12 +193,10 @@ impl ClaudeDockerExecutor {
     }
 }
 impl ClaudeDockerExecutor {
-<<<<<<< HEAD
     pub fn with_lifecycle(mut self, worker: &WorkerConfig) -> Result<Self> {
         self.lifecycle = Some(super::parking::Transport::new(worker)?);
         Ok(self)
     }
-=======
     /// Select installed result pins for an offered harness.
     pub fn select_launch_pins(
         &self,
@@ -220,7 +218,6 @@ impl ClaudeDockerExecutor {
         Ok((selected, pins))
     }
 
->>>>>>> refs/remotes/central/main
     pub fn with_conversation_outbox(mut self, directory: Option<PathBuf>) -> Self {
         self.conversation_outbox = directory;
         self

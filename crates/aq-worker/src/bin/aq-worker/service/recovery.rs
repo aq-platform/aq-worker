@@ -40,27 +40,12 @@ impl NativeSlotBackend {
             link,
         };
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
-<<<<<<< HEAD
-        let mut outcome = RecoverOutcome::Clean;
-        for attempt in attempts {
-            // A failed recovery names its attempt: a bounded-out hold says which one.
-            let recovered = recovery.one(attempt).await;
-            match recovered.map_err(|e| e.context(aq_node_service::RecoveringAttempt(attempt)))? {
-                held @ RecoverOutcome::Held(_) => return Ok(held),
-                RecoverOutcome::Clean => {}
-                RecoverOutcome::Reported if outcome != RecoverOutcome::Clean => {}
-                next => outcome = next,
-            }
-        }
-        Ok(outcome)
-=======
         let recovery = &recovery;
-        recover_slot(attempts, |attempt| async move {
-            recovery.notify(attempt).await;
-            recovery.one(attempt).await
-        })
+        recover_slot(
+            attempts,
+            |attempt| async move { recovery.one(attempt).await },
+        )
         .await
->>>>>>> refs/remotes/central/main
     }
 }
 
@@ -220,6 +205,17 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
+        // A predecessor parked on an owner wait reports its retained suspension; it is
+        // not restarted, so it gets no restart handoff notice.
+        match aq_worker::native::runner::resume_owner_wait(&self.worker, &self.cfg, attempt).await {
+            Ok(true) => return Ok(RecoverOutcome::Reported),
+            Ok(false) => {}
+            Err(error) => {
+                let reason = held_attempt("owner_wait_parking", attempt);
+                return Ok(RecoverOutcome::Held(format!("{reason}: {error:#}")));
+            }
+        }
+        self.notify(attempt).await;
         let (binding, frozen_output, source_unknown) = {
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
@@ -256,23 +252,6 @@ impl Recovery<'_> {
         }
     }
 
-<<<<<<< HEAD
-    async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
-        match aq_worker::native::runner::resume_owner_wait(&self.worker, &self.cfg, attempt).await {
-            Ok(true) => return Ok(RecoverOutcome::Reported),
-            Ok(false) => {}
-            Err(error) => {
-                let reason = held_attempt("owner_wait_parking", attempt);
-                return Ok(RecoverOutcome::Held(format!("{reason}: {error:#}")));
-            }
-        }
-        self.notify(attempt).await;
-        // The worker lists no repositories: the one this attempt's offer named is registered
-        // again from the offer, as it was when the attempt began.
-        self.register_recorded_source(attempt)
-            .await
-            .with_context(|| format!("register the repository of attempt {attempt}"))?;
-=======
     async fn recover(
         &self,
         attempt: Uuid,
@@ -288,7 +267,6 @@ impl Recovery<'_> {
             ))
             .await);
         }
->>>>>>> refs/remotes/central/main
         // R4: boxed (as are the recovery futures inside): about 78 KiB inline.
         let salvaged = Box::pin(salvage_interrupted(&self.worker, &self.cfg, attempt)).await;
         if !source_unknown

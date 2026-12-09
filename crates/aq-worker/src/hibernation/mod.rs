@@ -11,11 +11,7 @@ pub mod journal;
 pub mod launcher;
 pub mod ports;
 
-<<<<<<< HEAD
-pub use aq_node_service::agent_checkpoint::{HarnessCheckpoint, HarnessLifecycle};
-=======
 pub use aq_node_service::agent_checkpoint::HarnessCheckpoint;
->>>>>>> refs/remotes/central/main
 pub use continuation::{ContinuationBootstrap, OperationsGate, SessionLauncher, Woken};
 pub use credentials::{CredentialLayout, ScrubbedSecrets};
 pub use http::{Directives, HttpLifecycleApi, LifecycleStatus};

@@ -29,7 +29,7 @@ pub(super) fn directory(root: &Path, attempt: Uuid) -> PathBuf {
 }
 
 #[derive(Clone)]
-pub(super) struct Transport {
+pub(crate) struct Transport {
     pub client: LifecycleClient,
     artifacts: ArtifactClient,
 }
@@ -50,7 +50,7 @@ impl Transport {
 }
 
 #[derive(Clone)]
-pub(super) struct Parking {
+pub(crate) struct Parking {
     pub transport: Transport,
     pub state: PathBuf,
     pub binding: Binding,
@@ -228,7 +228,7 @@ impl Source {
 
 struct Ports<F> {
     runtime: tokio::runtime::Runtime,
-    agent: HarnessLifecycle<ArtifactClient>,
+    agent: HarnessLifecycle,
     harness: Arc<HarnessCheckpoint>,
     stop_host: F,
     source: Source,

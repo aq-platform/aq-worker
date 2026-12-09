@@ -9,19 +9,13 @@ pub mod enrollment_file;
 pub mod git;
 pub mod invocation;
 pub mod layout;
-<<<<<<< HEAD
 pub mod lifecycle;
-=======
->>>>>>> refs/remotes/central/main
 pub mod lifecycle_journal;
 pub mod link;
 pub mod os_service;
 pub mod supervisor;
-<<<<<<< HEAD
 pub mod suspension;
-=======
 pub mod template_allowlist;
->>>>>>> refs/remotes/central/main
 
 pub use config::{AqGitConfig, ManualConfig, ObservationConfig, RetryConfig, ServiceConfig};
 pub use enrollment_file::{EnrollmentFile, write_private};

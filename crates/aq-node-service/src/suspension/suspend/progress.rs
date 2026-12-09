@@ -65,13 +65,8 @@ impl<'a> Suspension<'a> {
         self.collect_checkpoint(ports, retention)?;
         let checkpoint = self.record_checkpoint(aq)?;
         if let CheckpointClaim::Missing { reason } = &checkpoint.claim {
-<<<<<<< HEAD:crates/aq-node-service/src/suspension/suspend/progress.rs
-            anyhow::bail!(
-                "cannot park without the agent's checkpoint: {}",
-=======
             bail!(
                 "cannot park without the harness checkpoint: {}",
->>>>>>> refs/remotes/central/main:crates/aq-worker/src/hibernation/suspend/progress.rs
                 reason.as_str()
             );
         }
@@ -280,11 +275,7 @@ impl<'a> Suspension<'a> {
                 self.state.effects,
                 Some(EffectsObservation::Reconciled { .. })
             ),
-<<<<<<< HEAD:crates/aq-node-service/src/suspension/suspend/progress.rs
             "suspension held: reconcile the checkpoint's pending operations before releasing compute",
-=======
-            "suspension held: pending operations require authoritative reconciliation",
->>>>>>> refs/remotes/central/main:crates/aq-worker/src/hibernation/suspend/progress.rs
         )
     }
     fn release_compute(

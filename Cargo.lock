@@ -311,13 +311,9 @@ name = "aq-node-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
-<<<<<<< HEAD
- "aq-agent-channel",
-=======
  "aq-admission 0.3.2",
  "aq-agent-channel",
  "aq-antigravity-mapper",
->>>>>>> refs/remotes/central/main
  "aq-handoff-note",
  "aq-lifecycle-protocol",
  "aq-machine-load",

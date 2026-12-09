@@ -5,21 +5,12 @@
 //! reuses one message id.
 //!
 //! Agent-side mediation (design review rev-agile-falcon, Gap 4b):
-<<<<<<< HEAD:crates/aq-node-service/src/suspension/suspend.rs
-//! - `request_checkpoint` obtains the harness-authored [`SummaryClaim`] and
-//!   its central retention receipt. The Suspender verifies the retained bytes
-//!   before it accepts the claim ([`agent_checkpoint_claim`]).
-//! - `close_input` is a worker-local [`InputGate`] fence recording the last
-//!   accepted operation id. AQ observes it only through the effects report
-//!   (`POST /v1/worker/lifecycle/effects`), which `reconcile_effects` carries.
-=======
 //! - `request_checkpoint` obtains the harness's [`SummaryClaim`] and its
 //!   central artifact receipt. The Suspender fetches and verifies the retained
 //!   bytes before it trusts the claim ([`agent_checkpoint_claim`]).
 //! - `close_input` records the last accepted operation id in the worker's
 //!   [`InputGate`]. `reconcile_effects` reports the bound checkpoint and pending
 //!   operations to `POST /v1/worker/lifecycle/effects`.
->>>>>>> refs/remotes/central/main:crates/aq-worker/src/hibernation/suspend.rs
 //! - `ReportedStopped` names a retained `result` artifact whose bytes are the
 //!   canonical [`StopProof`] JSON; the Suspender retains it right after the
 //!   stop is journaled so every parking report carries its receipt.
@@ -63,7 +54,6 @@ pub const SUSPENSION_BOUNDARIES: &[&str] = &[
 
 const SOURCE_FILE: &str = "source.archive";
 
-<<<<<<< HEAD:crates/aq-node-service/src/suspension/suspend.rs
 pub use crate::agent_checkpoint::{
     AGENT_CHECKPOINT_MAX_BYTES, CheckpointRequest, InputFence, InputGate,
 };
@@ -72,11 +62,6 @@ pub use crate::agent_checkpoint::{
 pub fn checkpoint_directory(workspace: &Path, attempt: Uuid) -> PathBuf {
     workspace.with_extension(format!("owner-wait-{attempt}"))
 }
-=======
-pub use aq_node_service::agent_checkpoint::{
-    AGENT_CHECKPOINT_MAX_BYTES, CheckpointRequest, InputFence, InputGate,
-};
->>>>>>> refs/remotes/central/main:crates/aq-worker/src/hibernation/suspend.rs
 
 /// The guardian's answer to a writer stop.
 #[derive(Clone, Debug, PartialEq, Eq)]

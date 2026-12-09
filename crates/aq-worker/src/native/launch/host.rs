@@ -7,36 +7,9 @@ impl LocalPhaseHost {
     pub fn suspension_checkpoint(
         &self,
     ) -> Result<Option<Arc<crate::hibernation::HarnessCheckpoint>>> {
-<<<<<<< HEAD
         Ok(lock(&self.entry.physical)?.suspension.clone())
     }
 
-=======
-        let Some(directory) = self
-            .claude_driver_dir()
-            .map(|p| p.join("suspension"))
-            .filter(|p| p.is_dir())
-        else {
-            return Ok(None);
-        };
-        let binding = lock(&self.owner)?
-            .journal
-            .state()
-            .attempts
-            .get(&self.entry.id)
-            .context("native suspension attempt absent")?
-            .reservation
-            .offer
-            .offered
-            .lifecycle_binding
-            .clone();
-        Ok(Some(Arc::new(crate::hibernation::HarnessCheckpoint::open(
-            &directory,
-            binding,
-            vec![],
-        )?)))
-    }
->>>>>>> refs/remotes/central/main
     pub fn observe(&self) -> Result<HostObservation> {
         lock(&self.entry.physical)?
             .handle

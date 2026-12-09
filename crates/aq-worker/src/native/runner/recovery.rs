@@ -94,15 +94,11 @@ pub async fn reconcile_native(
     attempt_id: Uuid,
 ) -> Result<ReconcileDisposition> {
     config.validate()?;
-<<<<<<< HEAD
     ensure!(
         !super::resume_owner_wait(worker, config, attempt_id).await?,
         "attempt has a retained owner-wait parking receipt; AQ owns its continuation"
     );
-    let held = lock_recovery_scope(config)?;
-=======
     let held = aq_node_service::session::own_state_root(&config.state_dir)?;
->>>>>>> refs/remotes/central/main
     // Unlike run_once, never create a journal or a new boot/attempt identity.
     let mut journal = Journal::open(
         &config.state_dir.join("journal"),

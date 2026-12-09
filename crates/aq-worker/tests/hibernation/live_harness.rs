@@ -1,32 +1,19 @@
 use super::*;
 use aq_agent_channel::{AgentChannel, ChannelConfig, CredentialIssuer, IssueFuture, Issued};
 use aq_worker::{
-<<<<<<< HEAD
     artifact_client::{ArtifactClient, ArtifactTransferStatus, BeginArtifact, CommitArtifact},
     backend::{self as be, PlacementBackend},
     config::WorkerConfig,
     guardian::{self, GuardianIdentity, LaunchBinding, Operation},
     hibernation::http::HttpRetention,
-=======
-    artifact_client::{ArtifactClient, ArtifactTransferStatus, BeginArtifact},
-    backend::{self as be, PlacementBackend},
-    config::WorkerConfig,
-    guardian::{self, GuardianIdentity, LaunchBinding, Operation},
->>>>>>> refs/remotes/central/main
 };
 use axum::{
     Json, Router,
     body::Bytes,
-<<<<<<< HEAD
     extract::{Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
-=======
-    extract::{Path as RoutePath, State},
-    http::{HeaderMap, StatusCode},
-    routing::{post, put},
->>>>>>> refs/remotes/central/main
 };
 use serde_json::json;
 use std::{
@@ -68,14 +55,8 @@ struct Central {
     question: Option<Value>,
     opens: usize,
     reads: usize,
-<<<<<<< HEAD
     uploads: BTreeMap<Uuid, Upload>,
     refuse_source: bool,
-=======
-    upload: Option<BeginArtifact>,
-    bytes: Vec<u8>,
-    receipt: Option<RetentionReceipt>,
->>>>>>> refs/remotes/central/main
     begins: usize,
     commits: usize,
     reconciled: bool,
@@ -92,10 +73,7 @@ fn coordinator(store: Store) -> Router {
         .route("/v1/execution/artifacts/begin", post(begin))
         .route("/v1/execution/artifacts/{transfer}/data", put(chunk))
         .route("/v1/execution/artifacts/{transfer}/commit", post(commit))
-<<<<<<< HEAD
         .route("/v1/execution/artifacts/retained/{receipt}", get(fetch))
-=======
->>>>>>> refs/remotes/central/main
         .route("/v1/worker/lifecycle/effects", post(effects))
         .with_state(store)
 }
@@ -124,7 +102,6 @@ async fn read_question(State(state): State<Store>, headers: HeaderMap) -> Json<V
     Json(state.question.clone().unwrap())
 }
 
-<<<<<<< HEAD
 struct Upload {
     begin: BeginArtifact,
     bytes: Vec<u8>,
@@ -138,25 +115,12 @@ impl Upload {
             offset,
             bytes: self.begin.bytes,
             state: if self.committed.is_some() {
-=======
-impl Central {
-    fn status(&self) -> Json<ArtifactTransferStatus> {
-        Json(ArtifactTransferStatus {
-            transfer_id: TRANSFER,
-            offset: self.bytes.len() as u64,
-            bytes: self.upload.as_ref().unwrap().bytes,
-            state: if self.receipt.is_some() {
->>>>>>> refs/remotes/central/main
                 "retained"
             } else {
                 "uploading"
             }
             .into(),
-<<<<<<< HEAD
             receipt: self.committed.as_ref().map(|(_, receipt)| receipt.clone()),
-=======
-            receipt: self.receipt.clone(),
->>>>>>> refs/remotes/central/main
         })
     }
 }
@@ -167,7 +131,6 @@ async fn begin(
     Json(request): Json<BeginArtifact>,
 ) -> Json<ArtifactTransferStatus> {
     check_auth(&headers, "node");
-<<<<<<< HEAD
     assert_eq!(headers["x-aq-request"], "1");
     assert_eq!(request.attempt_id, predecessor().attempt_id);
     let mut state = state.lock().unwrap();
@@ -207,24 +170,10 @@ struct Chunk {
     operation_id: Uuid,
     digest: Digest,
 }
-=======
-    assert_eq!(request.attempt_id, predecessor().attempt_id);
-    assert_eq!(request.role, ArtifactRole::Checkpoint);
-    let mut state = state.lock().unwrap();
-    state.begins += 1;
-    if let Some(upload) = &state.upload {
-        assert_eq!(upload, &request);
-    }
-    state.upload = Some(request);
-    state.status()
-}
-
->>>>>>> refs/remotes/central/main
 async fn chunk(
     State(state): State<Store>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<Uuid>,
-<<<<<<< HEAD
     Query(chunk): Query<Chunk>,
     data: Bytes,
 ) -> Json<ArtifactTransferStatus> {
@@ -246,23 +195,12 @@ async fn chunk(
         upload.chunks.insert(chunk.operation_id, end);
     }
     upload.status(id, end)
-=======
-    data: Bytes,
-) -> Json<ArtifactTransferStatus> {
-    check_auth(&headers, "node");
-    assert_eq!(id, TRANSFER);
-    let mut state = state.lock().unwrap();
-    assert!(state.bytes.is_empty());
-    state.bytes = data.to_vec();
-    state.status()
->>>>>>> refs/remotes/central/main
 }
 
 async fn commit(
     State(state): State<Store>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<Uuid>,
-<<<<<<< HEAD
     Json(request): Json<CommitArtifact>,
 ) -> Result<Json<ArtifactTransferStatus>, StatusCode> {
     check_auth(&headers, "node");
@@ -335,26 +273,6 @@ async fn fetch(
         upload.bytes[query.offset..end].to_vec(),
     )
         .into_response())
-=======
-) -> Json<ArtifactTransferStatus> {
-    check_auth(&headers, "node");
-    assert_eq!(id, TRANSFER);
-    let mut state = state.lock().unwrap();
-    state.commits += 1;
-    let upload = state.upload.as_ref().unwrap();
-    assert_eq!(Digest::of(&state.bytes), upload.artifact.digest);
-    state.receipt = Some(RetentionReceipt {
-        receipt_id: RECEIPT,
-        owner: Text::new("test-central-archive").unwrap(),
-        binding_digest: canonical_digest(&predecessor()).unwrap(),
-        artifact: upload.artifact.clone(),
-        role: upload.role.clone(),
-        bytes: upload.bytes,
-        retained_at_ms: 1,
-        retained_until_ms: 2,
-    });
-    state.status()
->>>>>>> refs/remotes/central/main
 }
 
 async fn effects(
@@ -365,11 +283,7 @@ async fn effects(
     check_auth(&headers, "node");
     let mut state = state.lock().unwrap();
     state.effects_calls += 1;
-<<<<<<< HEAD
     let summary: SummaryClaim = serde_json::from_slice(&state.uploads[&TRANSFER].bytes).unwrap();
-=======
-    let summary: SummaryClaim = serde_json::from_slice(&state.bytes).unwrap();
->>>>>>> refs/remotes/central/main
     let checkpoint = Checkpoint {
         claim: CheckpointClaim::Supplied {
             summary_digest: canonical_digest(&summary).unwrap(),
@@ -404,34 +318,6 @@ async fn effects(
     Json(json!({"fence": request["fence"], "observation": observation}))
 }
 
-<<<<<<< HEAD
-=======
-struct Retention(Store, FakeRetention);
-impl CentralRetention for Retention {
-    fn upload_chunk(&mut self, id: Uuid, offset: u64, bytes: &[u8]) -> Result<u64> {
-        self.1.upload_chunk(id, offset, bytes)
-    }
-
-    fn commit(
-        &mut self,
-        id: Uuid,
-        artifact: &ArtifactRef,
-        role: ArtifactRole,
-        binding: &Binding,
-    ) -> Result<RetentionReceipt> {
-        self.1.commit(id, artifact, role, binding)
-    }
-
-    fn fetch(&self, receipt: &RetentionReceipt) -> Result<Vec<u8>> {
-        let state = self.0.lock().unwrap();
-        if state.receipt.as_ref() == Some(receipt) {
-            return Ok(state.bytes.clone());
-        }
-        self.1.fetch(receipt)
-    }
-}
-
->>>>>>> refs/remotes/central/main
 fn await_observation<T>(mut read: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
@@ -664,11 +550,7 @@ impl Scenario {
         &self,
         backend: be::FakeBackend,
         writers: Writers,
-<<<<<<< HEAD
-    ) -> NodePorts<be::FakeBackend, Writers, HarnessLifecycle<ArtifactClient>> {
-=======
     ) -> NodePorts<be::FakeBackend, Writers, HarnessLifecycle> {
->>>>>>> refs/remotes/central/main
         NodePorts::new(
             backend,
             self.sandbox.clone(),
@@ -682,18 +564,13 @@ impl Scenario {
         .unwrap()
     }
 
-<<<<<<< HEAD
     fn suspension(&self) -> (Suspender, HttpLifecycleApi, Packet, HttpRetention) {
-=======
-    fn suspension(&self) -> (Suspender, HttpLifecycleApi, Packet, Retention) {
->>>>>>> refs/remotes/central/main
         let api = HttpLifecycleApi::new(&self.worker.server_url, &self.worker.credential).unwrap();
         let packet = api
             .directives(self.owner.attempt_id)
             .unwrap()
             .suspend
             .unwrap();
-<<<<<<< HEAD
         let suspender = Suspender::new(&self.node.journal, predecessor(), self.node.layout.clone())
             .with_chunk_bytes(aq_worker::artifact_client::CHUNK_BYTES);
         let retention = HttpRetention::new(
@@ -702,15 +579,6 @@ impl Scenario {
             predecessor(),
         );
         (suspender, api, packet, retention)
-=======
-        let suspender = Suspender::new(&self.node.journal, predecessor(), self.node.layout.clone());
-        (
-            suspender,
-            api,
-            packet,
-            Retention(self.central.clone(), FakeRetention::default()),
-        )
->>>>>>> refs/remotes/central/main
     }
 
     fn sandbox_state(&self, backend: &mut be::FakeBackend) -> be::SandboxState {
@@ -793,7 +661,6 @@ fn live_harness_checkpoint_fences_restarts_and_reconciles_before_release() {
         receipt.binding_digest,
         canonical_digest(&predecessor()).unwrap()
     );
-<<<<<<< HEAD
     let (mut suspender, mut api, replay, mut retention) = s.suspension();
     assert_eq!(packet, replay);
     s.central.lock().unwrap().refuse_source = true;
@@ -820,15 +687,6 @@ fn live_harness_checkpoint_fences_restarts_and_reconciles_before_release() {
     assert!(
         err.to_string()
             .contains("reconcile the checkpoint's pending operations"),
-=======
-    let (mut suspender, mut api, replay, _) = s.suspension();
-    assert_eq!(packet, replay);
-    let err = suspender
-        .suspend(&replay, &mut ports, &mut api, &mut retention)
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("authoritative reconciliation"),
->>>>>>> refs/remotes/central/main
         "{err:#}"
     );
     assert_eq!(
@@ -842,7 +700,6 @@ fn live_harness_checkpoint_fences_restarts_and_reconciles_before_release() {
     );
     assert_eq!(s.routes.lock().unwrap()["node"].posts, 1);
     s.central.lock().unwrap().reconciled = true;
-<<<<<<< HEAD
     let err = suspender
         .with_boundaries(Boundaries::crash_after("parking_report_journaled"))
         .resume(&mut ports, &mut api, &mut retention)
@@ -853,10 +710,6 @@ fn live_harness_checkpoint_fences_restarts_and_reconciles_before_release() {
     let (mut suspender, mut api, replay, mut retention) = s.suspension();
     let parked = suspender
         .resume(&mut ports, &mut api, &mut retention)
-=======
-    let parked = suspender
-        .suspend(&replay, &mut ports, &mut api, &mut retention)
->>>>>>> refs/remotes/central/main
         .unwrap();
     assert_eq!(
         parked.report.disposition,
@@ -884,19 +737,11 @@ fn live_harness_checkpoint_fences_restarts_and_reconciles_before_release() {
             central.commits,
             central.effects_calls
         ),
-<<<<<<< HEAD
         (1, 1, 4, 4, 2)
     );
     assert_eq!(central.question.as_ref(), Some(&original_question));
     assert_eq!(original_question["approval"], "pending");
     let summary: SummaryClaim = serde_json::from_slice(&central.uploads[&TRANSFER].bytes).unwrap();
-=======
-        (1, 1, 1, 1, 2)
-    );
-    assert_eq!(central.question.as_ref(), Some(&original_question));
-    assert_eq!(original_question["approval"], "pending");
-    let summary: SummaryClaim = serde_json::from_slice(&central.bytes).unwrap();
->>>>>>> refs/remotes/central/main
     assert!(summary.text.as_str().contains(&QUESTION.to_string()));
     eprintln!(
         "attempt={} checkpoint={} receipt={} question={} effect={}",
@@ -934,11 +779,7 @@ fn live_harness_missing_and_foreign_checkpoint_hold_compute() {
         .unwrap_err();
     assert!(
         err.to_string()
-<<<<<<< HEAD
-            .contains("cannot park without the agent's checkpoint")
-=======
             .contains("cannot park without the harness checkpoint")
->>>>>>> refs/remotes/central/main
     );
     assert_eq!(
         s.sandbox_state(ports.backend_mut()),
