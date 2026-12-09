@@ -143,13 +143,11 @@ key too, unless `--name` gives another.
   `machine.json`, `native.json`, one `slots/N/worker.toml` per enrolled node).
 - Durable state: `state_root` in `service.toml`, by default
   `~/.local/state/agent-q/service/PROFILE/`: each slot's journal, Git state,
-  materials and archives. Today nothing deletes old archives or kept sandboxes;
-  release them by hand (below). Target (2026-11-13, implementation pending): both are rolling
-  sets under aq-server
-  [architecture 0006](../../../aq-server/docs/architecture/0006-records-are-rolling.md) and SBX22: the most recent 20 archives per slot, none
-  older than 14 days, and the most recent `preserve.max_count` kept sandboxes
-  (default 2 per machine), none older than `preserve.max_age` (default 3
-  days); the service deletes older ones itself.
+  materials and archives. Archives are a rolling set over the whole state root:
+  one older than `max_age_days` (default 14) is deleted, then the oldest until
+  all together take at most `max_mb` MiB (default 20000). Both are keys of
+  `[kept]` in `service.toml`; the service checks them each time a slot archives
+  an attempt. Nothing deletes kept sandboxes yet; release them by hand (below).
 - Runtime files: every Unix socket (aq-git's, tmux's, the session host's) and
   the session host's per-launch directories live under a short runtime root,
   `$XDG_RUNTIME_DIR/aq/PROFILE/` (for example `/run/user/1000/aq/local/`), or
