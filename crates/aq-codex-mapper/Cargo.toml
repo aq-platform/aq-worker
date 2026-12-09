@@ -8,5 +8,6 @@ description = "Pure closed Codex recipe metadata without worker or execution aut
 [dependencies]
 aq-session-protocol.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

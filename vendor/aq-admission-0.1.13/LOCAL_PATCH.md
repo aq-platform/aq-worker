@@ -78,3 +78,11 @@ A node's `negotiation.contract` in `native.json` must carry the first row.
 The worker's long-phase admission table admits the pinned Antigravity 1.5.25
 result adapter with terminal input disabled and container confinement declared.
 The wire schema and transport contracts keep their existing digests.
+
+## 0.1.13, OpenCode docker-local result adapter
+
+The worker's long-phase admission table admits OpenCode 1.18.35 under
+`aq.opencode-result-local-adapter` without terminal input and with container
+confinement. The row pins the public recipe from `aq-worker ms1-definitions`.
+Server result startup needs the same row for the OpenCode subscription route.
+The wire schema and transport contracts keep their existing digests.

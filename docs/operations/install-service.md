@@ -143,13 +143,11 @@ key too, unless `--name` gives another.
   `machine.json`, `native.json`, one `slots/N/worker.toml` per enrolled node).
 - Durable state: `state_root` in `service.toml`, by default
   `~/.local/state/agent-q/service/PROFILE/`: each slot's journal, Git state,
-  materials and archives. Today nothing deletes old archives or kept sandboxes;
-  release them by hand (below). Target (2026-11-13, implementation pending): both are rolling
-  sets under aq-server
-  [architecture 0006](../../../aq-server/docs/architecture/0006-records-are-rolling.md) and SBX22: the most recent 20 archives per slot, none
-  older than 14 days, and the most recent `preserve.max_count` kept sandboxes
-  (default 2 per machine), none older than `preserve.max_age` (default 3
-  days); the service deletes older ones itself.
+  materials and archives. Archives are a rolling set over the whole state root:
+  one older than `max_age_days` (default 14) is deleted, then the oldest until
+  all together take at most `max_mb` MiB (default 20000). Both are keys of
+  `[kept]` in `service.toml`; the service checks them each time a slot archives
+  an attempt. Nothing deletes kept sandboxes yet; release them by hand (below).
 - Runtime files: every Unix socket (aq-git's, tmux's, the session host's) and
   the session host's per-launch directories live under a short runtime root,
   `$XDG_RUNTIME_DIR/aq/PROFILE/` (for example `/run/user/1000/aq/local/`), or
@@ -305,7 +303,7 @@ one runtime `slot`, `expected_attempt_id` and `expected_generation`. The
 receiver selects the profile and local node number from its installation.
 
 For a profile installed locally with `aq-worker service install`, activate the
-diagnosis-only receiver as the same service owner. Use the profile directory
+diagnostics receiver as the same service owner. Use the profile directory
 that contains the running service's `service.toml`.
 
 ```sh
@@ -323,8 +321,8 @@ This enables a separate user timer using the profile's existing HTTPS
 enrollment. The receiver finds the active `aq-node@PROFILE.service` process,
 checks its service configuration and runs the diagnostic from that process's
 executable. The timer starts independently of the worker and polls every ten
-seconds after a pass finishes. It handles only held-slot diagnosis. Use the
-existing control receiver for hosted profiles.
+seconds after a pass finishes. Use the existing control receiver for hosted
+profiles.
 
 After the server's supervisor capability is deployed, confirm a fresh version
 2 advertisement with `held_slot_diagnosis_v1`, request diagnosis for the held
@@ -345,6 +343,26 @@ custody, and server disposition for that exact generation. Preserve the source,
 journal, result and grant records. Confirm recovery using a later Started
 receipt with a distinct attempt on the same node and slot. Check subsequent
 Started receipts on sibling slots for continued work.
+
+### Dispatch receipt recovery
+
+Release the receipt-recovery receiver only after the server can dispatch
+`receipt_recovery_v1` by receiver feature. A recovery job uses the same
+operation, node, original boot, slot, attempt and generation fields as a
+held-slot diagnosis. The receiver resolves the enrolled machine key and node
+ordinal locally. It invokes `service recover-receipts` using the pinned
+executable. A slot reassigned to another attempt yields `slot_occupied`.
+
+The `receipt_recovery` acknowledgment carries the same receiver identity as the
+claim. It reports typed status, any inventory refusal, replayed receipt kinds,
+and the inventory's release and handoff facts. `recovered` and
+`already_complete` require verified receipts, compute
+release and delivery handoff. The receiver persists the report by operation
+ID before sending the acknowledgment. Redelivery returns that report for the
+same scope, including after a service restart. Changing the scope of a
+recorded operation yields `invalid_scope`. If the hold clears before acknowledgment,
+the server can request `receipt_recovery_cached_v1`. The receiver returns its
+saved report or `unavailable` if the report is missing. This request never runs recovery.
 
 ### Stopped output uploads
 
@@ -597,6 +615,11 @@ and exits non-zero, so no machine is told to update to an image it cannot pull.
 `scripts/ms1-worker-deploy.py` always passes it (`gateway_url` and `nginx` in
 its configuration).
 
+A restage keeps the base bundle's template. To ship a newly built and
+allowlisted template, supply `--template NAME@VERSION`,
+`--template-allowlist ALLOWLIST`, `--template-image IMAGE@DIGEST` and
+`--gateway-url URL` together. See [template-rollout.md](template-rollout.md).
+
 - **Tailscale**. Run `tailscale serve --bg --https=8443 http://127.0.0.1:28443`
   on the server host. On Windows, use its PowerShell and the Windows Tailscale
   client. Complete the tailnet HTTPS approval if prompted. Copy the private
@@ -661,6 +684,37 @@ it ends. A busy sibling node prevents updating that whole machine. The selected
 receiver must still be fresh after the drain, and successful installation still
 requires the expected worker revision and a fresh capability inventory from all
 nodes. No journal, sandbox or quarantine cleanup is part of this tool.
+
+Installer delivery also requires an explicit `receiver_update_v1` feature in
+the diagnostics feed's receiver `features` array. A fresh local diagnosis timer
+is insufficient. Machines with only that timer, or legacy receivers without
+explicit installer capability, are listed as belonging to their enrolled service
+operator before any drain. That operator owns the existing service update
+procedure; the deployer does not replace a locally installed worker binary.
+
+The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
+On job polls and receipt submissions, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
+the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
+supported job kinds. Both receivers announce `held_slot_diagnosis_v1` and
+`slot_release_v1`, the server's order to free one held slot: the receiver writes
+`server-released` into the slot's `current` and the worker's next pass archives it.
+Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and
+`service_restart_v1`. Either receiver can also announce `receipt_recovery_v1`
+when the running executable for its enrolled profile reports
+`receipt-inventory-v2` through `service receipt-recovery-contract`.
+
+Server integration is pending in aq-server task
+`c4b1d7e2-9a3f-4e6b-8d15-fb8b7dd90a01`: persist freshness and features separately
+by `(node_id, receiver_id)`, expose each receiver's `features` array and
+`receiver_id` in the diagnostics feed, and filter queued jobs by that receiver's
+supported kind before claiming. Do not merge capabilities across receivers or
+infer installer support from version, freshness or missing features. The helper's
+HTTP request function is the protocol boundary; there is no Rust receiver wire
+type for these polls. Older servers already claim inside the poll before returning
+the kind. The earliest worker refusal is therefore immediately after delivery:
+raise a local unsupported-delivery error, with no completion acknowledgement,
+execution or cached receipt. There is no new wire refusal message. Preventing
+the old server's claim requires the server change above.
 
 For hosted machines that can take the same workloads, enable automatic update
 reservations in the supervisor's TOML configuration. Use machine IDs from
@@ -769,6 +823,18 @@ is rolled back once, and a verified rollback failure holds the machine. Under a
 newer operator generation, the window is superseded and no rollback is sent.
 A mismatched node or installer reports `receiver_update_identity_mismatch` and
 waits for review.
+
+The exact legacy terminal refusal `This receiver does not support the requested
+check.` (`ok: false`, phase `receiver`) is handled separately when its operation,
+node and update kind match, and any installer digest present matches the request.
+It records `receiver_update_unsupported` durably and closes only this rollout's
+own drain using the existing generation fence. It sends no rollback or repeat
+update, even if the completed job later disappears from the feed. A newer
+operator generation remains in control. Other machines continue updating to the same
+release. If the affected receiver still advertises installer capability, the
+deployer reports that machine deferred. After repairing the receiver, use
+`apply --retry-failed` to retry that revision. Other errors and mismatched receipts
+retain the existing uncertain-outcome handling.
 
 In the simulated outage test, laptop's generation 6 window expired at
 10:22:00 UTC. The cleanup and the first restarted run both recorded

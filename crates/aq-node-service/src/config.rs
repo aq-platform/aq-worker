@@ -32,6 +32,9 @@ pub struct ServiceConfig {
     /// `[retry]`: how long a slot pauses after a failed attempt. Optional, as is each key.
     #[serde(default, skip_serializing_if = "RetryConfig::is_default")]
     pub retry: RetryConfig,
+    /// `[kept]`: how long and how much the slots' archived attempt state is kept.
+    #[serde(default, skip_serializing_if = "KeptConfig::is_default")]
+    pub kept: KeptConfig,
     /// `[observations]`: every limit of the node's observation store. Optional, as is each key.
     #[serde(default, skip_serializing_if = "ObservationConfig::is_default")]
     pub observations: ObservationConfig,
@@ -156,6 +159,29 @@ impl Default for RetryConfig {
     }
 }
 impl RetryConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+/// Limits of what finished attempts leave in the slots' `archive` directories, over the whole
+/// state root. Past either limit the oldest archives are deleted until both hold again.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct KeptConfig {
+    /// An archive older than this many days is deleted.
+    pub max_age_days: u32,
+    /// The most all archives together may take, in MiB.
+    pub max_mb: u64,
+}
+impl Default for KeptConfig {
+    fn default() -> Self {
+        Self {
+            max_age_days: 14,
+            max_mb: 20_000,
+        }
+    }
+}
+impl KeptConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
