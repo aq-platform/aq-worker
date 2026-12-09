@@ -763,3 +763,28 @@ fn an_exhausted_hold_names_its_attempt_and_bounds_its_cause() {
     );
     assert!(!why.chars().any(char::is_control) && why.len() <= prefix.len() + 240);
 }
+
+#[tokio::test(start_paused = true)]
+async fn server_release_frees_a_held_or_failing_slot() {
+    for outcome in [true, false] {
+        let rig = rig(1);
+        journal(&rig, 1);
+        let backend = Arc::new(FakeBackend::default());
+        let unsettled = || match outcome {
+            true => Ok(RecoverOutcome::Held("journal_inconsistent".into())),
+            false => Err(()),
+        };
+        (backend.recovery.lock().unwrap()).insert(1, [unsettled(), unsettled()].into());
+        script(&backend, 1, vec![Step::Hang]);
+        let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+        sleep(Duration::from_secs(1)).await;
+        assert!(!backend.calls.lock().unwrap().contains(&"run:1".to_string()));
+        write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
+        sleep(Duration::from_secs(600)).await;
+        let calls = backend.calls.lock().unwrap().clone();
+        assert!(calls.contains(&"run:1".to_string()), "{calls:?}");
+        assert_eq!(rig.layout.held_reason(1), None);
+        assert!(!rig.layout.current(1).join("journal").exists(), "archived");
+        stop(handle, tx).await;
+    }
+}

@@ -28,8 +28,9 @@ HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
 RECEIPT_RECOVERY = "receipt_recovery_v1"
 CACHED_RECOVERY = "receipt_recovery_cached_v1"
 RECEIPT_INVENTORY_CONTRACT = "receipt-inventory-v2"
-LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS,)
-HOSTED_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
+SLOT_RELEASE = "slot_release_v1"
+LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE)
+HOSTED_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
 MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
 TEMPLATE_ALLOWLIST = "template-allowlist.json"
@@ -1233,6 +1234,29 @@ def service_restart(config, force, slot=1):
     return {"ok": True, "phase": "service_restart", "details": details}
 
 
+def slot_release(config, node, slot, operation):
+    """The server ordered one held slot of this node released. The worker owns the slot's state,
+    so this only leaves the order in the slot's `current`; the worker's next pass over the held
+    slot archives that state and takes work again (`SERVER_RELEASED` in aq-node-service)."""
+    if not diagnostic_uint(slot, 1, MAX_NODE_SLOTS):
+        raise ValueError("A slot release names a slot from 1 to " + str(MAX_NODE_SLOTS) + ".")
+    state = profile_state_root(config)
+    if state is None:
+        raise ValueError("The profile's state root is not usable.")
+    # Layout::slot_state: a node's first slot is slots/<node>, its others nodes/<node>/slots/<slot>.
+    directory = state / "slots" / str(node) if slot == 1 else state / "nodes" / str(node) / "slots" / str(slot)
+    held = directory / "held"
+    if not held.is_file():
+        return {"ok": False, "phase": "slot_release", "error": "The worker does not hold this slot.", "details": {"slot": slot}}
+    code = held.read_text(errors="replace").split(":", 1)[0][:64]
+    current = directory / "current"
+    if current.is_dir():
+        atomic_text(current / "server-released", str(operation))
+    else:
+        held.unlink()
+    return {"ok": True, "phase": "slot_release", "details": {"slot": slot, "hold_code": code}}
+
+
 def run_diagnostic(config, job, slot=1):
     try:
         if job.get("kind") == "sandbox_startup_v1":
@@ -1246,6 +1270,8 @@ def run_diagnostic(config, job, slot=1):
             report = receiver_update(config, job.get("installer_sha256"))
         elif job.get("kind") == "service_restart_v1":
             report = service_restart(config, job.get("force", False), slot)
+        elif job.get("kind") == SLOT_RELEASE:
+            report = slot_release(config, slot, job.get("slot"), job.get("operation_id"))
         else:
             raise ValueError("This receiver does not support the requested check.")
     except (ValueError, OSError, KeyError, TypeError) as error:

@@ -437,8 +437,8 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
         "--expected-boot-id", job["boot_id"],
     ]]]
     assert len(server["polls"]) == 4
-    features = ("held_slot_diagnosis_v1" if config.name == "ms1" else
-                                  "held_slot_diagnosis_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
+    features = ("held_slot_diagnosis_v1,slot_release_v1" if config.name == "ms1" else
+                                  "held_slot_diagnosis_v1,slot_release_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
     assert all(headers["x-aq-receiver-version"] == "2" and
                headers["x-aq-receiver-features"] == features and
                headers["x-aq-receiver-id"] == ("local_diagnosis" if config.name == "ms1" else "hosted")
@@ -1849,7 +1849,7 @@ def test_receiver_capabilities_are_distinct_for_the_same_enrollment(tmp_path, mo
     assert headers[0] == headers[2]
     assert headers[0]["authorization"] == headers[1]["authorization"]
     assert headers[0]["x-aq-receiver-id"] != headers[1]["x-aq-receiver-id"]
-    assert headers[0]["x-aq-receiver-features"] == helper.HELD_SLOT_DIAGNOSIS
+    assert headers[0]["x-aq-receiver-features"] .split(",") == list(helper.LOCAL_RECEIVER_KINDS)
     assert set(headers[1]["x-aq-receiver-features"].split(",")) == set(helper.HOSTED_RECEIVER_KINDS)
     assert all(json.loads(r.data) == {} for r in requests)  # v1 poll compatibility
 

@@ -504,3 +504,23 @@ def test_host_companion_extracts_only_regular_allowlisted_files(tmp_path):
     duplicate = tmp_path / 'duplicate'; duplicate.mkdir()
     with pytest.raises(ValueError, match='Invalid host terminal'):
         helper.host_bundle_files(archive, duplicate)
+
+
+def test_slot_release_leaves_the_order_for_the_worker(tmp_path, monkeypatch):
+    helper = login_helper(); package, config = login_profile(tmp_path)
+    state = tmp_path / 'state'
+    monkeypatch.setattr(helper, 'profile_state_root', lambda _: state)
+    job = {'kind': 'slot_release_v1', 'operation_id': 'op', 'slot': 3}
+    # Nothing held: refused, nothing written.
+    assert not helper.run_diagnostic(config, job, 2)['ok']
+    for directory in (state / 'nodes/2/slots/3', state / 'slots/2'):
+        (directory / 'current').mkdir(parents=True)
+        (directory / 'held').write_text('recovery_exhausted: attempt x: 404')
+    report = helper.run_diagnostic(config, job, 2)
+    assert report == {'ok': True, 'phase': 'slot_release', 'details': {'slot': 3, 'hold_code': 'recovery_exhausted'}}
+    assert (state / 'nodes/2/slots/3/current/server-released').read_text() == 'op'
+    # The node's first slot lives at slots/<node>; another slot's order never reaches it.
+    assert not (state / 'slots/2/current/server-released').exists()
+    assert helper.run_diagnostic(config, {**job, 'slot': 1}, 2)['ok']
+    assert (state / 'slots/2/current/server-released').exists()
+    assert helper.run_diagnostic(config, {**job, 'slot': 0}, 2)['phase'] == 'receiver'
