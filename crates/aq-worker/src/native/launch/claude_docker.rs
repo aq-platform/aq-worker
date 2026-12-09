@@ -67,58 +67,13 @@ impl ChannelMode {
         *self == Self::Required
     }
 }
-/// Codex in the same docker-local sandbox template, beside Claude.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodexDockerHost {
-    /// Codex CLI inside the template image (`/opt/aq/bin/codex`).
-    pub executable: PathBuf,
-    /// The pinned Codex helper bundle on the node, uploaded to each Codex sandbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_bundle: Option<PathBuf>,
-}
-/// Headless OpenCode in the same docker-local sandbox template (I3 recipe).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenCodeDockerHost {
-    /// OpenCode CLI inside the template image.
-    pub executable: PathBuf,
-}
 pub use aq_antigravity_mapper::docker_local::AntigravityDockerHost;
+pub use aq_codex_mapper::docker_local::CodexDockerHost;
+pub use aq_opencode_mapper::docker_local::{OPENCODE_HOME, OpenCodeDockerHost};
 
-/// The harness an offer selects on a docker-local node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DockerHarness {
-    Claude,
-    Codex,
-    OpenCode,
-    Antigravity,
-}
-/// The offered manifest's `harness.harness` to the harness this node launches.
-/// Codex and OpenCode need the node's configuration of them; anything else is refused.
-pub fn select_harness(
-    harness: &str,
-    codex: bool,
-    opencode: bool,
-    antigravity: bool,
-) -> Result<DockerHarness> {
-    match harness {
-        "claude" => Ok(DockerHarness::Claude),
-        "codex" if codex => Ok(DockerHarness::Codex),
-        "codex" => anyhow::bail!("this docker-local node has no Codex harness configured"),
-        "opencode" if opencode => Ok(DockerHarness::OpenCode),
-        "opencode" => anyhow::bail!("this docker-local node has no OpenCode harness configured"),
-        "antigravity" if antigravity => Ok(DockerHarness::Antigravity),
-        "antigravity" => {
-            anyhow::bail!("this docker-local node has no Antigravity harness configured")
-        }
-        other => anyhow::bail!("docker-local harness {other:?} is not supported"),
-    }
-}
+pub use aq_handoff_note::harness::{DriverHarness as DockerHarness, select_harness};
 /// In-sandbox private home of a Codex attempt (`CODEX_HOME`).
 pub const CODEX_HOME: &str = "/aq/home/codex";
-/// In-sandbox private home of an OpenCode attempt (`HOME`, every `XDG_*` beneath).
-pub const OPENCODE_HOME: &str = "/aq/home/opencode";
 pub struct ClaudeDockerHostProfile {
     pub(super) config: ClaudeDockerHostConfig,
     pub(super) root: RootGuard,
@@ -248,7 +203,7 @@ impl ClaudeDockerHostProfile {
     pub fn with_opencode(mut self, opencode: OpenCodeDockerHost) -> Result<Self> {
         let path = &opencode.executable;
         ensure!(
-            path.is_absolute()
+            crate::native::adapter::recipe::normalized(path)
                 && path.to_str().is_some()
                 && *path != self.config.claude_executable
                 && self.codex.as_ref().is_none_or(|c| c.executable != *path),
@@ -638,7 +593,8 @@ fn opencode_launch(
         (materials.iter().map(|login| login.read_private())).collect::<Result<Vec<_>>>()?;
     let mode = ConfinementMode::declared(m)?;
     let recipe = opencode_recipe(&logins, &m.harness, &m.model, mode, &opencode.executable)?;
-    let login_lease = login_lease(materials[0], &logins[0])?;
+    let login_lease = login_lease(materials[0], &logins[0])?
+        .context("OpenCode docker-local requires a versioned OpenAI ChatGPT login lease")?;
     Ok(HarnessLaunch {
         token: logins.into_iter().next().context("OpenCode login")?,
         executable: recipe.executable.to_str().context("OpenCode UTF-8")?.into(),
@@ -647,7 +603,7 @@ fn opencode_launch(
         settings_json: String::from_utf8(recipe.config_json)?,
         harness: crate::sandbox_driver::DriverHarness::OpenCode,
         codex_runtime_bundle: None,
-        login_lease,
+        login_lease: Some(login_lease),
     })
 }
 /// The OpenCode recipe of an attempt from its OpenAI login materials: exactly one,
@@ -660,27 +616,18 @@ pub fn opencode_recipe(
     mode: crate::native::runner::sandbox::confinement::ConfinementMode,
     executable: &Path,
 ) -> Result<crate::native::adapter::opencode::OpenCodeRecipe> {
-    use crate::native::adapter::opencode::{self, FORBIDDEN_ENVIRONMENT, OpenCodeRoute};
     use crate::native::runner::sandbox::confinement::ConfinementMode;
-    let [auth] = logins else {
-        anyhow::bail!("OpenCode docker-local requires one exact OpenAI ChatGPT login material");
-    };
-    opencode::validate_chatgpt_auth_json(auth)?;
-    ensure!(
+    aq_opencode_mapper::docker_local::subscription_recipe(
+        logins,
+        harness,
+        model,
         mode == ConfinementMode::Container,
-        "OpenCode docker-local runs in container confinement only"
-    );
-    let paths = opencode::OpenCodePaths {
-        executable,
-        workspace: Path::new(crate::backend::docker_local::config::WORK_TARGET),
-        private_home: Path::new(OPENCODE_HOME),
-    };
-    let recipe = opencode::map(harness, model, paths, mode, OpenCodeRoute::Subscription)?;
-    ensure!(
-        !(recipe.environment.keys()).any(|k| FORBIDDEN_ENVIRONMENT.contains(&k.as_str())),
-        "OpenCode environment refused"
-    );
-    Ok(recipe)
+        aq_opencode_mapper::OpenCodePaths {
+            executable,
+            workspace: Path::new(crate::backend::docker_local::config::WORK_TARGET),
+            private_home: Path::new(OPENCODE_HOME),
+        },
+    )
 }
 fn antigravity_launch(
     scope: &LaunchExecutionScope,

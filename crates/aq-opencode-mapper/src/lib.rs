@@ -36,6 +36,8 @@
 //!   the web tools, whose egress would bypass the proxy.
 //! - Confinement: OpenCode has no OS sandbox of its own, so only `container`
 //!   mode is qualified; `native` is refused.
+pub mod docker_local;
+
 use anyhow::{Context, Result, ensure};
 use aq_session_protocol::{
     CONTAINER_CONFINEMENT_CAPABILITY, HarnessSettings, ModelSettings, NATIVE_CONFINEMENT_CAPABILITY,

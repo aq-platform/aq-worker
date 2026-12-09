@@ -31,7 +31,55 @@ beside `codex` and `claude`.
 
 ## Turning it on for a node
 
-In the controller configuration's `template_allowlist` block set
+For a native service node, add `executor.settings.opencode` to the
+`claude-2.1.318-docker-local-result-local-v1` executor in `native.json`.
+
+| Key | Installer value |
+| --- | --- |
+| `adapter` | `ArtifactRef` with ID `aq.opencode-result-local-adapter`, the catalog revision, and the SHA-256 of the canonical adapter Definition bytes. |
+| `environment` | Exact `ArtifactRef` shared by the Definition, the installed result client, and the offer's `harness.environment`. |
+| `composite_definition` | Absolute canonical path to the owner-owned 0600 file containing the adapter Definition. |
+| `executable` | `/opt/aq/bin/opencode` in the pinned template image. |
+
+The adapter Definition uses schema version 1 and profile
+`opencode-1.18.35-docker-local-result-local-v1`. Its `runtime` must equal
+`native.json`'s `runtime.runtime`. It carries `environment`, the
+`client_manifest` ref (ID `aq.agent-result-client-installation`), the
+`client_executable` ref, a `permission_digest`, and `reserved_client_bytes`
+of 67108864. Use the `contract` and `opencode_recipe` from
+`aq-worker ms1-definitions`. The recipe has ID
+`aq.opencode-docker-local-result-local-recipe`, version `1`, and digest
+`e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93`.
+The recipe body and the composite Definition are separate artifacts. Serialize
+the composite as compact JSON with recursively sorted keys and no trailing
+newline. Omit `additional_permission_digests` when empty. Retain the composite
+under the matching adapter ref with artifact kind `Definition`.
+
+The production executor requires a headless container offer with provider
+`openai` and one ChatGPT subscription login of kind `opencode_chatgpt_auth`.
+Use the existing `MaterialDelivery` envelope with a schema-1 `MaterialLease`.
+Return the raw OpenCode `auth.json` as `application/octet-stream` with
+`aq-material-delivery` and the stored login version as a decimal integer in
+`aq-material-version`. The body is capped at 64 KiB and has one top-level
+`openai` object with `type` set to `oauth`. It carries `access`, `refresh`,
+and `accountId` as nonempty ASCII graphic strings of at most 16 KiB each.
+`expires` is a positive integer timestamp in epoch milliseconds.
+`enterpriseUrl` may be absent or null. Other fields and providers are refused.
+
+The node installs the login in the sandbox private home. After stop, it sends
+refreshed bytes for the same `accountId` and a strictly later `expires` to
+`POST /v1/worker/profiled/material/refresh`. The base64url (unpadded)
+`aq-material-refresh` header carries schema version 1, `operation_id`,
+`identity`, `binding`, `lease_id`, `base_version`, and `content_digest`.
+The server stores the next version if the leased base is current.
+
+Server main `262be12e` has the adapter in its harness catalog. It still needs
+the docker-local result startup row and versioned OpenCode subscription
+issuance and write-back in aq-server task
+`5d1e2f30-8a4b-4c6d-9e01-20261208a287`.
+
+For a node using controller configuration, the `template_allowlist` block
+controls template advertisement. Set
 `"opencode": true`:
 
 ```json
@@ -51,12 +99,6 @@ In the controller configuration's `template_allowlist` block set
 - `true`: the allowlist's `opencode` version is advertised, and it must be
   exactly `1.18.35`; any other version refuses the configuration, so the node
   never offers a version the I3 recipe does not admit.
-
-Enable it only when the node can serve an OpenCode route (I3, 0005 §8.3): the
-runner's loopback Responses proxy (API key route), a leased ChatGPT
-subscription login (`opencode_chatgpt_auth`, C6b), or a local Ollama server on
-a loopback or link-local address. OpenCode has no OS sandbox of its own, so
-only `container` confinement is qualified; the docker-local backend provides it.
 
 ## Checking a built image
 

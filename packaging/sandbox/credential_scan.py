@@ -25,7 +25,7 @@ TOKEN_PATTERN = re.compile(
     rb'(?:proj-|ant-)?[A-Za-z0-9_-]{20,}'
     rb'|gh[pousr]_[A-Za-z0-9]{20,}'
     rb'|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{30,}|AKIA[A-Z0-9]{16}'
-    rb'|https?://[^\s/:\x22\x27]+:[^\s/@\x22\x27]+@'
+    rb'|https?://[^\x00-\x20\x7f/:\x22\x27]+:[^\x00-\x20\x7f/@\x22\x27]+@'
     rb'|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}'
     rb'|(?i:authorization\s*:\s*(?:bearer|basic)\s+[A-Za-z0-9_+/=-]{4,})'
     rb'|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)')

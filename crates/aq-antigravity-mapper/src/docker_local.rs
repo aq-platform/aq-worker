@@ -33,6 +33,15 @@ pub struct AntigravityDockerHost {
     pub executable: PathBuf,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityDockerSettings {
+    pub adapter: ArtifactRef,
+    pub environment: ArtifactRef,
+    pub composite_definition: PathBuf,
+    pub executable: PathBuf,
+}
+
 impl AntigravityDockerHost {
     pub fn validate(&self) -> Result<()> {
         ensure!(
