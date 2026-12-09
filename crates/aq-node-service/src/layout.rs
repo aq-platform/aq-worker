@@ -412,6 +412,60 @@ impl Layout {
         }
         Ok(removed)
     }
+    /// Deletes archives of every slot under the state root: those older than `max_age_days`,
+    /// then the oldest until all together take at most `max_mb` MiB.
+    pub fn prune_kept(&self, max_age_days: u32, max_mb: u64) -> Result<u32> {
+        let mut slots = dirs(&self.state_root.join("slots"));
+        for node in dirs(&self.state_root.join("nodes")) {
+            slots.extend(dirs(&node.join("slots")));
+        }
+        // An archive is named <UTC stamp>-<tag>, so names order them by age across slots.
+        let mut kept: Vec<(String, PathBuf)> = slots
+            .iter()
+            .flat_map(|slot| dirs(&slot.join("archive")))
+            .filter_map(|path| Some((path.file_name()?.to_str()?.to_owned(), path)))
+            .collect();
+        kept.sort();
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(max_age_days.into()))
+            .format("%Y%m%dT%H%M%SZ")
+            .to_string();
+        let sizes: Vec<u64> = kept.iter().map(|(_, path)| dir_bytes(path)).collect();
+        let mut total: u64 = sizes.iter().sum();
+        let mut removed = 0;
+        for ((name, path), bytes) in kept.iter().zip(sizes) {
+            if *name >= cutoff && total <= max_mb.saturating_mul(1 << 20) {
+                break;
+            }
+            std::fs::remove_dir_all(path).with_context(|| format!("delete {}", path.display()))?;
+            total -= bytes;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+fn dirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+/// Bytes of the files below `dir`; symlinks are not followed.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 /// Writes {"key","label","kind":"local","host_load_file"} (0600, create-new then rename);
@@ -680,6 +734,28 @@ mod tests {
         assert!(current.join("materials/m1/material.bin").is_dir());
         assert!(l.slot_runtime(1).is_dir());
         assert!(!l.archive_dir(1).exists());
+    }
+    #[test]
+    fn kept_archives_are_deleted_oldest_first_past_the_age_or_size_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path());
+        let archive = |slot: &str, name: &str| {
+            let dir = d.path().join("state").join(slot).join("archive").join(name);
+            std::fs::create_dir_all(dir.join("git")).unwrap();
+            std::fs::write(dir.join("git/pack"), vec![0u8; 1 << 20]).unwrap();
+            dir
+        };
+        let old = archive("slots/1", "20200101T000000Z-aaaa");
+        let a = archive("nodes/1/slots/3", "29990101T000000Z-bbbb");
+        let b = archive("slots/2", "29990102T000000Z-cccc");
+        let c = archive("slots/1", "29990103T000000Z-dddd");
+        // Within the size limit only the one past the age limit goes.
+        assert_eq!(l.prune_kept(14, 100).unwrap(), 1);
+        assert!(!old.exists() && a.exists() && b.exists() && c.exists());
+        // Three of 1 MiB against 2 MiB: the oldest goes, whichever slot holds it.
+        assert_eq!(l.prune_kept(14, 2).unwrap(), 1);
+        assert!(!a.exists() && b.exists() && c.exists());
+        assert_eq!(l.prune_kept(14, 2).unwrap(), 0);
     }
     #[test]
     fn prune_deletes_only_empty_archives() {

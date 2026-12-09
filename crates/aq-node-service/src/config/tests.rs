@@ -24,6 +24,7 @@ fn valid() -> ServiceConfig {
         manual: None,
         shutdown_grace_ms: 120_000,
         retry: Default::default(),
+        kept: Default::default(),
         observations: Default::default(),
         #[cfg(feature = "project_environments")]
         environments: Default::default(),

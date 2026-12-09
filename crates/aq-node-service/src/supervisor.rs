@@ -594,6 +594,13 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         {
             tracing::warn!(slot = ctx.slot, "archive failed: {e:#}");
         }
+        // Off the slot's path: the first pass over a long-unpruned state root reads a lot.
+        let (l, kept) = (l.clone(), self.sup.config.kept.clone());
+        tokio::task::spawn_blocking(move || match l.prune_kept(kept.max_age_days, kept.max_mb) {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "old slot archives deleted"),
+            Err(e) => tracing::warn!("slot archives not pruned: {e:#}"),
+        });
     }
     /// Recovers or archives what the last attempt left in `current`. False when recovery is
     /// held for the owner (its reason is recorded for `service status`); an error is retried
