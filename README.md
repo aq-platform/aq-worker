@@ -18,6 +18,7 @@ Per-change evidence is in [docs/implementation](docs/implementation/README.md). 
 - [Worker execution recovery and agent access](docs/specs/0002-execution-and-agent-access.md)
 - [Profiled tmux sessions and outbound terminal access](docs/specs/0003-profiled-tmux-sessions.md) (partly implemented; its status line says which parts)
 - [Session observation, transcript accounting and suspension](docs/specs/0004-session-observation-and-suspension.md) (implementation design; includes cross-node continuation startup; read its status line)
+- [Read-only Git remote in task workspaces](docs/specs/0005-agent-git-read-access.md) (draft proposal for owner review; not implemented)
 - [Worker protocol ownership](protocol/README.md)
 - [Qualified opt-in Docker settings for Codex workspace tools](docs/operations/codex-docker-security.md)
 - [Installing the worker as a service](docs/operations/install-service.md)
