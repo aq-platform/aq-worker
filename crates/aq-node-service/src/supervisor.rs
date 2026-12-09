@@ -41,6 +41,9 @@ pub enum AttemptOutcome {
 }
 /// Written into a slot's `current` when its attempt ended on a refusal the server answered.
 const SERVER_REFUSED: &str = "server-refused";
+/// Written into a slot's `current` by the receiver when the server orders the slot released
+/// (`slot_release_v1`): whatever recovery cannot settle is archived, never held or retried.
+const SERVER_RELEASED: &str = "server-released";
 const PREPARE_UNKNOWN: &str = "prepare_disposition_unknown";
 /// Failed recoveries in a row after which a slot stops retrying (AQ a3e62332). Recovery
 /// errors used to be retried with back-off for as long as the service ran, so an error a
@@ -616,6 +619,25 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let layout = &self.sup.layout;
         let current = &ctx.state_dir;
         let recovered = self.recover(ctx).await;
+        // The server's order outranks the journal: a slot it released takes work again.
+        let released = current.join(SERVER_RELEASED).exists();
+        let recovered = match recovered {
+            Ok(RecoverOutcome::Held(why)) if released => {
+                tracing::warn!(
+                    slot,
+                    "the server released this slot; archived instead of held: {why}"
+                );
+                Ok(RecoverOutcome::Clean)
+            }
+            Err(e) if released => {
+                tracing::warn!(
+                    slot,
+                    "the server released this slot; archived instead of retried: {e:#}"
+                );
+                Ok(RecoverOutcome::Clean)
+            }
+            other => other,
+        };
         if recovered.is_err() {
             // Retried with backoff, so not held: `service status` shows no stale reason.
             let _ = std::fs::remove_file(layout.slot_held(slot));
@@ -668,7 +690,12 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         }
         // Which claims preserved their sandbox is read from the journal (durable), so this
         // holds after a reboot emptied the runtime dir and its driver markers.
-        self.sup.backend.release_claimed(ctx.clone()).await?;
+        match self.sup.backend.release_claimed(ctx.clone()).await {
+            Err(e) if released => {
+                tracing::warn!(slot, "released slot's sandbox not destroyed: {e:#}")
+            }
+            other => drop(other?),
+        }
         Ok(true)
     }
 

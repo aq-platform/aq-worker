@@ -697,7 +697,9 @@ procedure; the deployer does not replace a locally installed worker binary.
 The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
 On job polls and receipt submissions, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
 the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
-supported job kinds. Both receivers announce `held_slot_diagnosis_v1`.
+supported job kinds. Both receivers announce `held_slot_diagnosis_v1` and
+`slot_release_v1`, the server's order to free one held slot: the receiver writes
+`server-released` into the slot's `current` and the worker's next pass archives it.
 Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and
 `service_restart_v1`. Either receiver can also announce `receipt_recovery_v1`
 when the running executable for its enrolled profile reports
