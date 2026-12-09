@@ -444,6 +444,24 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(failure.exception.step, 'check')
             self.assertIn('initdb missing', failure.exception.log)
 
+    def test_playwright_capability_requires_an_offline_browser_test(self):
+        tool = load('template_tool')
+        env = {'provides': ['playwright'], 'checks': ['node --version'], 'install_steps': []}
+        self.assertEqual(tool.environment_checks(env), [tool.PLAYWRIGHT_CHECK, 'node --version'])
+        rendered = tool.environment_dockerfile(env, config()['os_image'], config())
+        checks = [line for line in rendered.splitlines() if line.startswith('RUN --network=none ')]
+        self.assertEqual(len(checks), 1)
+        argv = json.loads(checks[0].removeprefix('RUN --network=none '))
+        self.assertIn('npx --offline --prefix /opt/aq-browser playwright test', argv[2])
+        self.assertIn('--project chromium', argv[2])
+        with tempfile.TemporaryDirectory() as paths:
+            Path(paths, '0.exit').write_text('1')
+            Path(paths, '0.out').write_text('Chromium launch failed')
+            with self.assertRaises(tool.BuildFailed) as failure:
+                tool.check_results({**env, 'checks': []}, paths, 2048)
+            self.assertEqual(failure.exception.step, 'check')
+            self.assertIn('Chromium launch failed', failure.exception.log)
+
     def test_dockerfile_sets_single_use_cargo_environment_after_installs(self):
         tool = load('template_tool')
         cfg = config()
