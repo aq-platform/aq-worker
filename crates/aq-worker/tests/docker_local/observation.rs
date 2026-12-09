@@ -3,6 +3,7 @@
 #[derive(Clone)]
 struct ObservationServer {
     boot: Uuid,
+    events: std::sync::Arc<std::sync::Mutex<Vec<aq_lifecycle_protocol::ObservationRecord>>>,
     owner: std::sync::Arc<std::sync::Mutex<Option<aq_observation_admission::Owner>>>,
     receipts: std::sync::Arc<
         std::sync::Mutex<std::collections::BTreeMap<Uuid, aq_observation_admission::Receipt>>,
@@ -55,6 +56,8 @@ impl aq_observation_store::node::NodePeer for ObservationServer {
         let Message::Batch(batch) = &packet.body.message else {
             anyhow::bail!("packet class")
         };
+        packet.validate()?;
+        self.events.lock().unwrap().extend(batch.events.clone());
         let receipt = Receipt {
             schema_version: SCHEMA_VERSION,
             message_id: packet.body.message_id,
@@ -70,6 +73,7 @@ impl aq_observation_store::node::NodePeer for ObservationServer {
 /// store: without a catalog entry or a store nothing is registered and nothing fails;
 /// with them the source carries the server-derived ID, Claude's transcript is the
 /// attempt's `<attempt>.jsonl`, and Codex's is the earliest rollout under `sessions/`.
+/// Both must forward actual progress to the peer while the attempt is still running.
 #[test]
 fn a_launch_registers_its_transcript_with_the_node_store() {
     use aq_admission::observation_source;
@@ -84,12 +88,15 @@ fn a_launch_registers_its_transcript_with_the_node_store() {
         std::fs::create_dir(&directory).unwrap();
         directory
     };
-    let node = transcript_node(&root);
+    let events = Default::default();
+    let node = transcript_node(&root, &events);
     let store = node.observations();
     let account = |_: &str| Some("owner-account".to_owned());
 
     let unobserved = observation_offer(&entry, 7, "claude", false);
     assert!(observe(Some(&store), &unobserved, account, mount("none")).is_none());
+    let unobserved = observation_offer(&entry, 10, "codex", false);
+    assert!(observe(Some(&store), &unobserved, account, mount("codex-no-catalog")).is_none());
     assert!(
         observe(
             None,
@@ -128,6 +135,31 @@ fn a_launch_registers_its_transcript_with_the_node_store() {
                 "{harness}: {:?}",
                 handle.status()
             );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Registration/Collecting alone does not prove the server sees activity.
+        // Keep the source handle alive until the peer has received progress.
+        loop {
+            let received = events.lock().unwrap();
+            let progress = received.iter().any(|event| {
+                event.body.provenance.source_id == derived
+                    && matches!(
+                        event.body.kind,
+                        aq_lifecycle_protocol::ObservationKind::TextReference { .. }
+                    )
+            });
+            assert!(
+                !received.iter().any(|event| {
+                    event.body.provenance.source_id == derived
+                        && matches!(event.body.kind, aq_lifecycle_protocol::ObservationKind::Gap { .. })
+                }),
+                "{harness} forwarded a gap"
+            );
+            drop(received);
+            if progress {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{harness}: no forwarded progress");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -182,11 +214,15 @@ fn reference_entry() -> aq_session_protocol::ArtifactRef {
     .unwrap()
 }
 
-fn transcript_node(root: &std::path::Path) -> aq_observation_store::node::Node {
+fn transcript_node(
+    root: &std::path::Path,
+    events: &std::sync::Arc<std::sync::Mutex<Vec<aq_lifecycle_protocol::ObservationRecord>>>,
+) -> aq_observation_store::node::Node {
     use aq_observation_store::node::{Node, NodeLimits};
     let boot = Uuid::from_u128(1);
     let server = ObservationServer {
         boot,
+        events: events.clone(),
         owner: Default::default(),
         receipts: Default::default(),
     };
@@ -219,9 +255,11 @@ fn write_transcript_fixtures(claude: &std::path::Path, codex: &std::path::Path) 
         ("11-00-00", "0199a213-81c0-7800-8aa1-bbab2a035a54", "other"),
     ] {
         let meta = json!({"type":"session_meta","payload":{"id":id}});
+        let started = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}});
+        let progress = json!({"type":"event_msg","payload":{"type":"agent_message","message":"Working on the task"}});
         std::fs::write(
             day.join(format!("rollout-2026-11-18T{time}-{name}.jsonl")),
-            format!("{meta}\n"),
+            format!("{meta}\n{started}\n{progress}\n"),
         )
         .unwrap();
     }
