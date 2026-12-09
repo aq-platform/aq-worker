@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -152,10 +153,10 @@ def tail(path, limit):
         return stream.read()
 
 
-def captured(command, directory, number):
+def captured(command, directory, number, offline=False):
     """A RUN that records the output and exit status of a shell command instead of failing the build."""
     script = f'({command}\n) > {directory}/{number}.out 2>&1; echo $? > {directory}/{number}.exit'
-    return 'RUN ' + json.dumps(['sh', '-c', script])
+    return 'RUN ' + ('--network=none ' if offline else '') + json.dumps(['sh', '-c', script])
 
 
 # An admitted PostgreSQL capability must contain real server and client tools.
@@ -165,9 +166,40 @@ POSTGRES_CHECK = (
     '"$bindir/postgres" --version; "$bindir/psql" --version'
 )
 
+# Exercise the installed test runner and browser, with no npm or browser downloads.
+# Explicit paths also work in harnesses that clear the image's environment.
+PLAYWRIGHT_CONFIG = """module.exports = {
+  testDir: __dirname, workers: 1, reporter: 'line',
+  projects: [{ name: 'chromium', use: { browserName: 'chromium', headless: true } }]
+};
+"""
+PLAYWRIGHT_TEST = """const { test, expect } = require('/opt/aq-browser/node_modules/@playwright/test');
+test('offline Chromium screenshot', async ({ page }) => {
+  await page.route('**/*', route => route.abort());
+  await page.setContent('<h1>Sandbox browser ready</h1>');
+  await expect(page.locator('h1')).toHaveText('Sandbox browser ready');
+  await page.screenshot({ path: process.env.AQ_BROWSER_PROBE + '/chromium.png' });
+});
+"""
+PLAYWRIGHT_CHECK = (
+    'set -eu; export AQ_BROWSER_PROBE=$(mktemp -d); '
+    'trap \'rm -rf "$AQ_BROWSER_PROBE"\' EXIT; '
+    'export PLAYWRIGHT_BROWSERS_PATH=/opt/aq-browser/browsers; '
+    'export npm_config_cache="$AQ_BROWSER_PROBE/npm-cache"; '
+    'export PATH=/opt/aq-browser/node_modules/.bin:/usr/local/bin:/usr/bin:/bin; '
+    'printf %s ' + shlex.quote(PLAYWRIGHT_CONFIG) + ' > "$AQ_BROWSER_PROBE/playwright.config.cjs"; '
+    'printf %s ' + shlex.quote(PLAYWRIGHT_TEST) + ' > "$AQ_BROWSER_PROBE/smoke.spec.cjs"; '
+    'npx --offline --prefix /opt/aq-browser playwright test '
+    '--config "$AQ_BROWSER_PROBE/playwright.config.cjs" --project chromium '
+    '--output "$AQ_BROWSER_PROBE/results"; '
+    'test -s "$AQ_BROWSER_PROBE/chromium.png"'
+)
+
 
 def environment_checks(env):
     required = [POSTGRES_CHECK] if 'postgres' in env.get('provides', []) else []
+    if 'playwright' in env.get('provides', []):
+        required.append(PLAYWRIGHT_CHECK)
     return [*required, *env['checks']]
 
 
@@ -179,7 +211,8 @@ def environment_dockerfile(env, base, config, run=None):
     """
     lines = [dockerfile(env, base, config, stage='template').rstrip('\n'),
              'FROM template AS checks', 'RUN mkdir /aq-checks']
-    lines += [captured(command, '/aq-checks', number) for number, command in enumerate(environment_checks(env))]
+    lines += [captured(command, '/aq-checks', number, offline=command == PLAYWRIGHT_CHECK)
+              for number, command in enumerate(environment_checks(env))]
     lines += ['FROM scratch AS check-output', 'COPY --from=checks /aq-checks /']
     if run is not None:
         lines += ['FROM template AS run', 'COPY . /workspace', 'RUN mkdir /aq-run', captured(run, '/aq-run', 0),
