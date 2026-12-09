@@ -33,6 +33,7 @@ def manifest(root):
         'harnesses': [artifact(root, 'codex', inputs['codex']['version'], 'harnesses/codex/codex'),
                       artifact(root, 'claude', inputs['claude']['version'], 'harnesses/claude/claude'),
                       artifact(root, 'opencode', inputs['opencode']['version'], 'harnesses/opencode/opencode'),
+                      artifact(root, 'antigravity', inputs['antigravity']['version'], 'harnesses/antigravity/agy'),
                       # npm bundle run only by the bundle Node (/opt/aq/node).
                       artifact(root, 'gemini', inputs['gemini.tgz']['version'], 'harnesses/gemini/bundle/gemini.js')],
         'proxies': {'responses': 'in-process:aq-worker', 'gemini': 'in-process:aq-worker',

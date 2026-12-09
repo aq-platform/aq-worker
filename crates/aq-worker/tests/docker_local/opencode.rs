@@ -85,28 +85,28 @@ fn opencode_container_recipe() -> aq_worker::native::adapter::opencode::OpenCode
 fn opencode_harness_is_selected_only_when_configured() {
     use aq_worker::native::launch::claude_docker::{DockerHarness, select_harness};
     assert_eq!(
-        select_harness("opencode", false, true).unwrap(),
+        select_harness("opencode", false, true, false).unwrap(),
         DockerHarness::OpenCode
     );
     assert_eq!(
-        select_harness("opencode", true, true).unwrap(),
+        select_harness("opencode", true, true, false).unwrap(),
         DockerHarness::OpenCode
     );
     for codex in [false, true] {
-        let refused = select_harness("opencode", codex, false).unwrap_err();
+        let refused = select_harness("opencode", codex, false, false).unwrap_err();
         assert!(
             refused.to_string().contains("no OpenCode harness configured"),
             "{refused:#}"
         );
     }
     // Configuring OpenCode adds nothing else: Codex still needs its own settings.
-    assert!(select_harness("codex", false, true).is_err());
+    assert!(select_harness("codex", false, true, false).is_err());
     assert_eq!(
-        select_harness("claude", false, true).unwrap(),
+        select_harness("claude", false, true, false).unwrap(),
         DockerHarness::Claude
     );
     for other in ["OpenCode", "open-code", "gemini", ""] {
-        let refused = select_harness(other, true, true).unwrap_err();
+        let refused = select_harness(other, true, true, false).unwrap_err();
         assert!(refused.to_string().contains("is not supported"), "{other}");
     }
 }
@@ -197,9 +197,9 @@ fn opencode_spawn_environment_refuses_every_forbidden_variable() {
 }
 
 #[test]
-fn host_profile_digest_covers_opencode_only_when_configured() {
+fn host_profile_digest_covers_optional_harnesses_only_when_configured() {
     use aq_worker::native::launch::claude_docker::{
-        ClaudeDockerHostConfig, CodexDockerHost, OpenCodeDockerHost, profile_digest,
+        AntigravityDockerHost, ClaudeDockerHostConfig, CodexDockerHost, OpenCodeDockerHost, profile_digest,
     };
     // The digest main computed: canonical JSON (sorted objects) of the settings.
     let canonical = |value: Value| {
@@ -229,20 +229,30 @@ fn host_profile_digest_covers_opencode_only_when_configured() {
     let opencode = OpenCodeDockerHost {
         executable: "/opt/aq/bin/opencode".into(),
     };
-    let claude_only = profile_digest(&config, None, None).unwrap();
-    let with_codex = profile_digest(&config, Some(&codex), None).unwrap();
+    let claude_only = profile_digest(&config, None, None, None).unwrap();
+    let with_codex = profile_digest(&config, Some(&codex), None, None).unwrap();
     assert_eq!(claude_only, canonical(serde_json::to_value(&config).unwrap()));
     assert_eq!(
         with_codex,
         canonical(serde_json::to_value((&config, &codex)).unwrap())
     );
-    let all = profile_digest(&config, Some(&codex), Some(&opencode)).unwrap();
-    let claude_opencode = profile_digest(&config, None, Some(&opencode)).unwrap();
+    let all = profile_digest(&config, Some(&codex), Some(&opencode), None).unwrap();
+    let claude_opencode = profile_digest(&config, None, Some(&opencode), None).unwrap();
     let digests = [&claude_only, &with_codex, &all, &claude_opencode];
     for (i, a) in digests.iter().enumerate() {
         for b in &digests[i + 1..] {
             assert_ne!(a, b);
         }
+    }
+    let antigravity = AntigravityDockerHost { executable: aq_antigravity_mapper::EXECUTABLE.into() };
+    for (codex, opencode, original) in [
+        (None, None, claude_only),
+        (Some(&codex), None, with_codex),
+        (None, Some(&opencode), claude_opencode),
+        (Some(&codex), Some(&opencode), all),
+    ] {
+        assert_eq!(profile_digest(&config, codex, opencode, None).unwrap(), original);
+        assert_ne!(profile_digest(&config, codex, opencode, Some(&antigravity)).unwrap(), original);
     }
 }
 
@@ -259,6 +269,7 @@ fn observation_provider_follows_the_harness_and_an_unknown_one_is_skipped() {
         (23, "opencode", Some("openai")),
         (24, "gemini", None),
         (25, "Claude", None),
+        (26, "antigravity", Some("google")),
     ] {
         let asked = std::cell::RefCell::new(Vec::<String>::new());
         let account = |p: &str| {

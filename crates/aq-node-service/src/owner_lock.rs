@@ -3,18 +3,27 @@ use anyhow::{Context, Result};
 use fs2::FileExt;
 use std::fs::File;
 
-pub(crate) struct OwnerLock {
+pub struct OwnerLock {
     file: File,
     owner_pid: u32,
 }
 impl OwnerLock {
-    pub(crate) fn acquire(file: File) -> Result<Self> {
+    pub fn acquire(file: File) -> Result<Self> {
         file.try_lock_exclusive()
             .context("another runtime owns journal")?;
-        Ok(Self {
+        Ok(Self::from_locked(file))
+    }
+    pub(crate) fn from_locked(file: File) -> Self {
+        Self {
             file,
             owner_pid: std::process::id(),
-        })
+        }
+    }
+}
+impl std::ops::Deref for OwnerLock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
     }
 }
 impl Drop for OwnerLock {

@@ -163,6 +163,11 @@ fn write_private_fixture(path: &std::path::Path, data: &[u8]) {
     std::io::Write::write_all(&mut f, data).unwrap();
 }
 fn driver_recipe() -> aq_codex_mapper::Recipe {
+    driver_recipe_for(None)
+}
+fn driver_recipe_for(
+    channel: Option<aq_codex_mapper::docker_local::AgentChannel<'_>>,
+) -> aq_codex_mapper::Recipe {
     use aq_session_protocol::{Capability, HarnessSettings, ModelSettings, Text};
     let artifact = |id: &str| aq_session_protocol::ArtifactRef {
         id: Text::new(id).unwrap(),
@@ -197,7 +202,7 @@ fn driver_recipe() -> aq_codex_mapper::Recipe {
             workspace: std::path::Path::new("/aq/work"),
             private_home: std::path::Path::new("/aq/home/codex"),
         },
-        None,
+        channel,
     )
     .unwrap()
 }
@@ -233,6 +238,7 @@ fn fixture_driver_config(
         harness: DriverHarness::Codex,
         codex_runtime_bundle: None,
         build_cache: None,
+        checkpoint_worker: None,
     }
 }
 

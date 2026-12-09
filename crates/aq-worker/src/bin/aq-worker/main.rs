@@ -152,6 +152,8 @@ enum Cmd {
         #[arg(long)]
         ready_file: PathBuf,
     },
+    #[command(hide = true)]
+    AntigravitySandbox,
     /// Print the node id and server (never the credential).
     Status,
 }
@@ -520,6 +522,10 @@ async fn run(cli: Cli, sandbox_agent: Option<aq_session_host::users::AgentIdenti
         } => command_exit(gemini_proxy_cli(&key_file, &ready_file).await, |error| {
             format!("gemini proxy refused: {error:#}")
         }),
+        Cmd::AntigravitySandbox => match aq_antigravity_mapper::docker_local::run().await {
+            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            Err(error) => usage_err(error),
+        },
         Cmd::Status => worker_commands::status(path),
         Cmd::BoatVmTimeBackfill {
             controller_config,

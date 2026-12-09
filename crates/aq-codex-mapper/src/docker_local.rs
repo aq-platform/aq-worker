@@ -8,6 +8,38 @@
 //! last assistant message) in the stop marker the driver waits for. Pure: no
 //! filesystem, credential, process or authority operations.
 use super::*;
+use aq_session_protocol::ArtifactRef;
+use serde::{Deserialize, Serialize};
+/// The node's Codex harness beside Claude: the same docker-local host, sandbox
+/// template and driver, with Codex's own result adapter selection.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexDockerSettings {
+    /// The selected Codex docker-local result adapter
+    /// (`aq.codex-docker-result-local-adapter`) that Codex offers name.
+    pub adapter: ArtifactRef,
+    /// The template environment that Codex offers name (`harness.environment`).
+    pub environment: ArtifactRef,
+    /// Its exact canonical result adapter Definition bytes (0600 file).
+    pub composite_definition: PathBuf,
+    /// Codex CLI inside the template image (`/opt/aq/bin/codex`).
+    pub executable: PathBuf,
+    /// The pinned Codex helper bundle (`packaging/native-runtime`, the directory
+    /// `[manual.codex] runtime_bundle` names). Codex's shell tool needs it.
+    #[serde(default)]
+    pub runtime_bundle: Option<PathBuf>,
+}
+
+/// Codex in the same docker-local sandbox template, beside Claude.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexDockerHost {
+    /// Codex CLI inside the template image (`/opt/aq/bin/codex`).
+    pub executable: PathBuf,
+    /// The pinned Codex helper bundle on the node, uploaded to each Codex sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_bundle: Option<PathBuf>,
+}
 
 /// The fixed tool `PATH` of the closed recipe (`map_mode`).
 const RECIPE_PATH: &str = "shell_environment_policy.set.PATH=\"/usr/local/bin:/usr/bin:/bin\"";

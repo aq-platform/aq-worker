@@ -777,3 +777,66 @@ fn lose_first_boot_receipt(temp: &tempfile::TempDir, server: &Server) -> (PathBu
 
     (old, first_id)
 }
+
+#[test]
+fn antigravity_launch_observes_exact_stdout_under_google_and_uses_stderr_status() {
+    use aq_admission::observation_source;
+    use aq_observation_engine::{ANTIGRAVITY_TRANSCRIPT_FILE, AgyError};
+
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let (node, observations, _) = start(&temp, 6, &server);
+    let modules = [entry(), observation_source::module(&entry()).unwrap().0];
+    let terminal_error = AgyError::from_stderr(include_bytes!(
+        "../../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/15-error-429-retries-exhausted.stderr.txt"
+    )).unwrap();
+    let mut handles = Vec::new();
+    for (index, events) in [
+        include_str!("../../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/02-text-pinned-model.stream.jsonl"),
+        include_str!("../../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/15-error-429-retries-exhausted.stream.jsonl"),
+    ].into_iter().enumerate() {
+        let mount = transcripts(&temp, &format!("antigravity-{index}"));
+        let binding = spec(100 + index as u128, 6, &mount, "placeholder").binding;
+        let source = SourceSpec::of_launch(binding, &modules, "antigravity", mount.clone(), "google", "account").unwrap().unwrap();
+        assert_eq!(source.format, Format::AntigravityStreamJson1525);
+        assert!(source.native_session_key.is_empty());
+        let brain = mount.join("brain");
+        std::fs::create_dir(&brain).unwrap();
+        append(&brain.join(ANTIGRAVITY_TRANSCRIPT_FILE), b"unrelated transcript\n");
+        let path = mount.join(ANTIGRAVITY_TRANSCRIPT_FILE);
+        for line in events.lines() {
+            let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+            if index == 1 && event["event"] == "result" {
+                event["aq_agy_error"] = serde_json::to_value(&terminal_error).unwrap();
+            }
+            append(&path, format!("{event}\n").as_bytes());
+        }
+        handles.push(observations.register(source).unwrap());
+    }
+    wait("Antigravity text, usage and provider error", || {
+        let state = server.state();
+        ["text_reference", "usage", "provider_error"]
+            .iter()
+            .all(|expected| state.events.iter().any(|event| kind(event) == *expected))
+    });
+    let state = server.state();
+    let usage = state
+        .events
+        .iter()
+        .find(|event| kind(event) == "usage")
+        .unwrap();
+    let usage = serde_json::to_value(&usage.body.kind).unwrap();
+    assert_eq!(usage["usage"]["call"]["provider"], "google");
+    assert_eq!(usage["usage"]["call"]["account_reference"], "account");
+    let error = state
+        .events
+        .iter()
+        .find(|event| kind(event) == "provider_error")
+        .unwrap();
+    let error = serde_json::to_value(&error.body.kind).unwrap();
+    assert_eq!(error["code"], terminal_error.status.as_str());
+    assert_eq!(error["retryable"], terminal_error.retryable);
+    drop(state);
+    drop(handles);
+    node.shutdown();
+}

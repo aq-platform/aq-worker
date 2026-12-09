@@ -3,7 +3,10 @@
 //! only move bytes and never put request bodies in errors.
 
 mod api;
+mod checkpoint_worker;
+pub use checkpoint_worker::{CheckpointWorker, CheckpointWorkerError};
 mod info;
+pub mod sandbox_labels;
 mod socket;
 mod workspace_path;
 pub use workspace_path::WorkspaceBindPaths;

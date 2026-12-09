@@ -60,6 +60,24 @@ fn assert_harness_pins(pins: &Value) {
         opencode_pin["sha256"],
         "77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa"
     );
+    let antigravity = &pins["inputs"]["antigravity"];
+    assert_eq!(
+        antigravity["version"],
+        aq_antigravity_mapper::ANTIGRAVITY_CLI_VERSION
+    );
+    assert_eq!(
+        antigravity["url"],
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz"
+    );
+    assert_eq!(antigravity["archive_member"], "antigravity");
+    assert_eq!(
+        antigravity["archive_sha256"],
+        "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210"
+    );
+    assert_eq!(
+        antigravity["sha256"],
+        "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449"
+    );
     let gemini_pin = &pins["inputs"]["gemini.tgz"];
     assert_eq!(gemini_pin["version"], GEMINI_CLI_VERSION);
     assert_eq!(
@@ -97,6 +115,7 @@ fn write_bundle(root: &Path, pins: &Value) -> Value {
         ("harnesses/codex/codex", "codex"),
         ("harnesses/claude/claude", "claude"),
         ("harnesses/opencode/opencode", "opencode"),
+        ("harnesses/antigravity/agy", "antigravity"),
         ("harnesses/gemini/bundle/gemini.js", "gemini"),
         ("node/bin/node", "node"),
     ] {
@@ -129,7 +148,7 @@ fn generate_manifest(root: &Path, repo: &Path) -> Value {
 }
 
 fn assert_harness_manifest(manifest: &Value, pins: &Value) {
-    assert_eq!(manifest["harnesses"].as_array().unwrap().len(), 4);
+    assert_eq!(manifest["harnesses"].as_array().unwrap().len(), 5);
     let harnesses = manifest["harnesses"].as_array().unwrap();
     for (entry, name, version) in [
         (&harnesses[0], "codex", &pins["inputs"]["codex"]["version"]),
@@ -145,6 +164,11 @@ fn assert_harness_manifest(manifest: &Value, pins: &Value) {
         ),
         (
             &harnesses[3],
+            "antigravity",
+            &pins["inputs"]["antigravity"]["version"],
+        ),
+        (
+            &harnesses[4],
             "gemini",
             &serde_json::json!(GEMINI_CLI_VERSION),
         ),
@@ -165,6 +189,11 @@ fn assert_harness_manifest(manifest: &Value, pins: &Value) {
         ),
         (
             &harnesses[3],
+            aq_antigravity_mapper::EXECUTABLE,
+            Some("antigravity".len()),
+        ),
+        (
+            &harnesses[4],
             "/opt/aq/harnesses/gemini/bundle/gemini.js",
             None,
         ),
@@ -297,7 +326,7 @@ mod opencode_advertisement {
     }
 
     fn advertised(allowlist: &[u8], environment: &str, opencode: bool) -> Vec<(String, String)> {
-        advertisements(allowlist, &[select(environment)], opencode).unwrap()[0]
+        advertisements(allowlist, &[select(environment)], opencode, false).unwrap()[0]
             .harnesses
             .iter()
             .map(|h| (h.harness.clone(), h.version.clone()))
@@ -329,7 +358,7 @@ mod opencode_advertisement {
             assert_eq!(advertised(&list, "codex-claude", opencode), without);
         }
         // An environment offering only OpenCode is refused on a node without it.
-        assert!(advertisements(&list, &[select("opencode-only")], false).is_err());
+        assert!(advertisements(&list, &[select("opencode-only")], false, false).is_err());
         assert_eq!(
             advertised(&list, "opencode-only", true),
             pairs(&[("opencode", "1.18.35")])
@@ -341,9 +370,40 @@ mod opencode_advertisement {
     }
 
     #[test]
+    fn antigravity_is_advertised_only_when_configured_and_pinned() {
+        let config = |doc| serde_json::from_value::<TemplateAllowlistConfig>(doc).unwrap();
+        assert!(!config(json!({"path": "a.json", "advertise": []})).antigravity);
+        assert!(
+            config(json!({"path": "a.json", "advertise": [], "antigravity": true})).antigravity
+        );
+        let mut list: serde_json::Value =
+            serde_json::from_slice(&allowlist(OPENCODE_CLI_VERSION)).unwrap();
+        for version in [aq_antigravity_mapper::ANTIGRAVITY_CLI_VERSION, "1.5.24"] {
+            list["entries"][0]["harness_versions"]["antigravity"] = version.into();
+            let bytes = serde_json::to_vec(&list).unwrap();
+            let selected = [select("docker-local")];
+            assert_eq!(
+                advertised(&bytes, "docker-local", false),
+                pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")])
+            );
+            let enabled = advertisements(&bytes, &selected, false, true);
+            if version == "1.5.25" {
+                let enabled = enabled.unwrap();
+                let harness = &enabled[0].harnesses[0];
+                assert_eq!(
+                    (&*harness.harness, &*harness.version),
+                    ("antigravity", "1.5.25")
+                );
+            } else {
+                assert!(enabled.unwrap_err().to_string().contains("antigravity"));
+            }
+        }
+    }
+
+    #[test]
     fn configured_opencode_must_be_the_pinned_version() {
         let list = allowlist("1.18.34");
-        let error = advertisements(&list, &[select("docker-local")], true).unwrap_err();
+        let error = advertisements(&list, &[select("docker-local")], true, false).unwrap_err();
         assert!(error.to_string().contains("opencode"), "{error:#}");
         // Unconfigured, the mismatched pin is never advertised and the rest still is.
         assert_eq!(

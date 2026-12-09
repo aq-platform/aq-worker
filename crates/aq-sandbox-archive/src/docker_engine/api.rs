@@ -167,3 +167,12 @@ pub fn image_path(image: &str) -> String {
     });
     format!("/images/{}", encoded.collect::<String>())
 }
+
+/// One bind mount of the create body.
+pub fn bind(
+    source: impl serde::Serialize,
+    target: impl serde::Serialize,
+    read_only: bool,
+) -> Value {
+    json!({ "Type": "bind", "Source": source, "Target": target, "ReadOnly": read_only })
+}

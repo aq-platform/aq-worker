@@ -112,6 +112,23 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         &self.config
     }
 
+    pub(crate) async fn check_checkpoint_worker(
+        &mut self,
+        worker: &CheckpointWorker,
+        template: &TemplateDigest,
+    ) -> anyhow::Result<()> {
+        let image = self
+            .config
+            .template_image(template)
+            .ok_or(MISSING_TEMPLATE)?
+            .to_owned();
+        match worker.probe(&self.api, &image).await {
+            Err(CheckpointWorkerError::ImageMissing) => self.pull_template(template).await?,
+            result => return Ok(result?),
+        }
+        Ok(worker.probe(&self.api, &image).await?)
+    }
+
     /// Replaces the host statvfs used to measure the daemon's GraphRoot.
     pub fn with_statvfs(mut self, statvfs: impl Statvfs + 'static) -> Self {
         self.statvfs = Arc::new(statvfs);

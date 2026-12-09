@@ -147,7 +147,7 @@ impl PhasePolicy {
                 && manifest.harness.harness.as_str() == "codex"
                 && manifest.harness.cli_version.as_str() == "0.166.0"
                 && manifest.harness.adapter.id.as_str() == "aq.codex-result-local-adapter";
-            // Docker-local sandbox executors (MS1 Claude, W1 Codex): no
+            // Docker-local sandbox executors use no
             // terminal input, container confinement only.
             let declares = |id: &str| {
                 manifest
@@ -165,7 +165,7 @@ impl PhasePolicy {
                     && !declares(aq_session_protocol::NATIVE_CONFINEMENT_CAPABILITY)
             });
             require(codex || sandboxed,
-                "long execution requires explicit interactive Codex or docker-local Claude or Codex manifest")?;
+                "long execution requires explicit interactive Codex or a registered docker-local manifest")?;
         }
         Ok(())
     }

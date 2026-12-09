@@ -14,7 +14,7 @@ fn reference(name: &str) -> ArtifactRef {
         digest: Digest::of(name.as_bytes()),
     }
 }
-fn definition() -> ResultAdapterDefinition {
+pub(super) fn definition() -> ResultAdapterDefinition {
     ResultAdapterDefinition {
         schema_version: 1,
         profile: ResultAdapterKind::Codex0166TrustedNodeNamedReadonlyLocalV1,
@@ -197,7 +197,7 @@ fn retained_definition_requires_its_original_role_descriptor_bytes_and_selection
     );
 }
 /// The published manifest, as a Codex (`claude == false`) or Claude docker-local launch.
-fn manifest(claude: bool) -> LaunchManifest {
+pub(super) fn manifest(claude: bool) -> LaunchManifest {
     let published: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../../vendor/aq-admission-0.1.7/artifacts/control.fixture.json"
     ))
@@ -436,4 +436,82 @@ fn long_phase_admits_docker_local_codex_without_terminal_input() {
     let mut claude = value.clone();
     claude["harness"]["adapter"]["id"] = "aq.claude-result-local-adapter".into();
     assert!(admit(&claude).is_err());
+}
+
+#[test]
+fn antigravity_result_profile_and_long_phase_admit_the_same_headless_manifest() {
+    use aq_admission::{DOCKER_LOCAL_PROFILES, preparation_refresh_v1::PhasePolicy};
+    use aq_antigravity_mapper::{ANTIGRAVITY_CLI_VERSION, docker_local};
+
+    let mut adapter = definition();
+    adapter.profile = ResultAdapterKind::Antigravity1525DockerLocalV1;
+    adapter.recipe = adapter.recipe_artifact();
+    let mut offered = manifest(true);
+    adapter.environment = offered.harness.environment.clone();
+    let selected = adapter.artifact().unwrap();
+    offered.harness.adapter = selected.clone();
+    offered.harness.harness = Text::new("antigravity").unwrap();
+    offered.harness.cli_version = Text::new(ANTIGRAVITY_CLI_VERSION).unwrap();
+    offered.model.provider = Text::new("google").unwrap();
+    offered.model.model = Text::new("gemini-3.8-flash-medium").unwrap();
+    let row = DOCKER_LOCAL_PROFILES
+        .iter()
+        .find(|row| row.harness == "antigravity")
+        .unwrap();
+    assert_eq!(row.cli_version, ANTIGRAVITY_CLI_VERSION);
+    assert_eq!(row.adapter, selected.id.as_str());
+    assert_eq!(row.profile, docker_local::PROFILE);
+    assert_eq!(row.recipe_id, adapter.recipe.id.as_str());
+    assert_eq!(row.recipe_digest, Some(adapter.recipe.digest.as_str()));
+    let loaded = ResultAdapterDefinition::decode(&adapter.encode().unwrap()).unwrap();
+    assert!(loaded.is_antigravity_docker());
+    let policy = PhasePolicy {
+        schema_version: 3,
+        maximum_preparation_ms: 30000,
+        maximum_execution_lease_ms: 3600000,
+        maximum_observation_ms: 2000,
+    };
+    loaded.validate_manifest(&offered).unwrap();
+    policy.validate_for_manifest(&offered).unwrap();
+    offered.terminal.input_enabled = true;
+    assert!(loaded.validate_manifest(&offered).is_err());
+    assert!(policy.validate_for_manifest(&offered).is_err());
+}
+
+#[test]
+fn opencode_result_profile_and_long_phase_admit_the_same_headless_manifest() {
+    use aq_admission::{OPENCODE_DOCKER_LOCAL_PROFILE as row, preparation_refresh_v1::PhasePolicy};
+    use aq_worker::native::adapter::opencode::OPENCODE_CLI_VERSION;
+
+    let mut adapter = definition();
+    adapter.profile = ResultAdapterKind::OpenCode11835DockerLocalV1;
+    adapter.recipe = adapter.recipe_artifact();
+    let mut offered = manifest(true);
+    adapter.environment = offered.harness.environment.clone();
+    offered.harness.adapter = adapter.artifact().unwrap();
+    offered.harness.harness = Text::new("opencode").unwrap();
+    offered.harness.cli_version = Text::new(OPENCODE_CLI_VERSION).unwrap();
+    offered.model.provider = Text::new("openai").unwrap();
+    offered.model.model = Text::new("gpt-5.5").unwrap();
+    assert_eq!(row.cli_version, OPENCODE_CLI_VERSION);
+    assert_eq!(row.adapter, offered.harness.adapter.id.as_str());
+    assert_eq!(serde_json::to_value(&adapter.profile).unwrap(), row.profile);
+    assert_eq!(row.recipe_id, adapter.recipe.id.as_str());
+    assert_eq!(row.recipe_digest, Some(adapter.recipe.digest.as_str()));
+
+    let loaded = ResultAdapterDefinition::decode(&adapter.encode().unwrap()).unwrap();
+    let policy = PhasePolicy {
+        schema_version: 3,
+        maximum_preparation_ms: 30000,
+        maximum_execution_lease_ms: 3600000,
+        maximum_observation_ms: 2000,
+    };
+    loaded.validate_manifest(&offered).unwrap();
+    policy.validate_for_manifest(&offered).unwrap();
+    let mut ollama = offered.clone();
+    ollama.model.provider = Text::new("ollama").unwrap();
+    assert!(loaded.validate_manifest(&ollama).is_err());
+    offered.terminal.input_enabled = true;
+    assert!(loaded.validate_manifest(&offered).is_err());
+    assert!(policy.validate_for_manifest(&offered).is_err());
 }

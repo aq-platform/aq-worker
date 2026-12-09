@@ -12,6 +12,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod gemini;

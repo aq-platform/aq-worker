@@ -19,7 +19,7 @@ pub(super) fn declares(harness: &HarnessSettings, id: &str) -> bool {
         .iter()
         .any(|cap| cap.id.as_str() == id && cap.version == 1)
 }
-pub(super) fn normalized(path: &Path) -> bool {
+pub(in crate::native) fn normalized(path: &Path) -> bool {
     path.is_absolute()
         && path
             .components()

@@ -338,6 +338,7 @@ fn rig(slots: u32) -> Rig {
         manual: None,
         shutdown_grace_ms: 10_000,
         retry: Default::default(),
+        kept: Default::default(),
         observations: Default::default(),
         #[cfg(feature = "project_environments")]
         environments: Default::default(),

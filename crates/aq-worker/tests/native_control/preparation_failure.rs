@@ -220,6 +220,8 @@ pub fn native_config(state: &std::path::Path) -> NativeConfig {
         inventory_adapter: reference("inventory-adapter"),
         inventory_evidence: reference("inventory-evidence"),
         harness_qualifications: vec![reference("harness-qualification")],
+        template_allowlist: None,
+        template_harness_qualifications: Default::default(),
         inventory_ttl_ms: 1000,
         executor: None,
         node_git: None,
