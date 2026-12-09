@@ -1,0 +1,176 @@
+[
+ {
+  "fixture": "01-text-default-model",
+  "argv": "agy -p \"Say hello.\" --output-format stream-json",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"}",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "02-text-pinned-model",
+  "argv": "agy -p \"Say hello.\" --output-format stream-json --model gemini-3.8-flash-medium --mode accept-edits",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"}",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "03-tool-write-workspace",
+  "argv": "agy -p \"STUB_TOOL ws\" --output-format stream-json --mode accept-edits",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "04-tool-run-command-allowed",
+  "argv": "agy -p \"STUB_TOOL cmd\" --output-format stream-json",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "05-tool-command-soft-denied",
+  "argv": "agy -p \"STUB_TOOL run cmd\" --output-format stream-json",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"} (no rules)",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "06-tool-write-outside-soft-denied",
+  "argv": "agy -p \"STUB_TOOL out\" --output-format stream-json --mode accept-edits",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "07-tool-write-tmp-implicitly-allowed",
+  "argv": "agy -p \"STUB_TOOL write far\" --output-format stream-json",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"} (no rules)",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "08-tool-deny-rule",
+  "argv": "agy -p \"STUB_TOOL tmp\" --output-format stream-json",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "09-tool-protected-own-settings",
+  "argv": "agy -p \"STUB_TOOL home\" --output-format stream-json",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "10-tool-default-mode-workspace-write-denied",
+  "argv": "agy -p \"STUB_TOOL ws\" --output-format stream-json",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "11-ask-question-headless",
+  "argv": "agy -p \"STUB_TOOL\" --output-format stream-json --mode accept-edits",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "12-search-web",
+  "argv": "agy -p \"STUB_TOOL\" --output-format stream-json --mode accept-edits",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "13-sandbox-flag-in-container",
+  "argv": "agy -p \"STUB_TOOL\" --output-format stream-json --sandbox --mode accept-edits",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "14-error-400",
+  "argv": "agy -p \"Say hello.\" --output-format stream-json --model gemini-3.8-flash-medium --mode accept-edits",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"}; stub answers 400",
+  "exit": "rc=3"
+ },
+ {
+  "fixture": "15-error-429-retries-exhausted",
+  "argv": "agy -p \"Say hello.\" --output-format stream-json --model gemini-3.8-flash-medium --mode accept-edits",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"}; stub answers 429",
+  "exit": "rc=3"
+ },
+ {
+  "fixture": "16-error-unknown-model",
+  "argv": "agy -p \"Say hello.\" --output-format stream-json --model no-such-model",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"}",
+  "exit": "rc=1"
+ },
+ {
+  "fixture": "17-error-auth-required",
+  "argv": "agy -p \"say hi\" --output-format stream-json",
+  "settings": "none (no modelProvider, no login)",
+  "exit": "rc=1"
+ },
+ {
+  "fixture": "18-cancel-sigterm",
+  "argv": "agy -p \"STUB_TOOL\" --output-format stream-json --mode accept-edits (SIGTERM to agy pid)",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\",\"permissions\":{\"allow\":[\"command(*)\"]}}",
+  "exit": "rc=1"
+ },
+ {
+  "fixture": "19-cancel-sigint",
+  "argv": "agy -p \"STUB_TOOL\" --output-format stream-json --mode accept-edits (SIGINT to agy pid)",
+  "settings": "same as 18",
+  "exit": "rc=1"
+ },
+ {
+  "fixture": "20-cancel-sigterm-process-group",
+  "argv": "agy -p \"STUB_TOOL\" --output-format stream-json --mode accept-edits (SIGTERM to agy process group)",
+  "settings": "same as 18",
+  "exit": "rc=1"
+ },
+ {
+  "fixture": "21-print-timeout",
+  "argv": "agy -p \"Say hello.\" --output-format stream-json --mode accept-edits --settings /etc/aq-agy/settings.json --print-timeout 3s",
+  "settings": "home settings.json {}; --settings file POLICY",
+  "exit": "rc=3"
+ },
+ {
+  "fixture": "22-settings-flag-overrides-home",
+  "argv": "agy -p \"STUB_TOOL\" --output-format stream-json --mode accept-edits --settings /etc/aq-agy/settings.json",
+  "settings": "home settings.json {\"modelProvider\":\"\",\"permissions\":{\"allow\":[\"write_file(*)\"]}}; --settings file POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "23-usage-with-thoughts",
+  "argv": "agy -p \"Say hello.\" --output-format stream-json --model gemini-3.8-flash-medium --mode accept-edits",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"}; stub reports thoughtsTokenCount 50",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "24-stdin-stream-json-input",
+  "argv": "agy --input-format stream-json --output-format stream-json --mode accept-edits --settings /etc/aq-agy/settings.json  (stdin: 24-stdin-stream-json-input.stdin.jsonl, then EOF)",
+  "settings": "home settings.json {}; --settings file POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "25-empty-print-prompt-rejected",
+  "argv": "echo 'Say hello from stdin.' | agy -p \"\" --output-format stream-json --mode accept-edits --settings /etc/aq-agy/settings.json",
+  "settings": "home settings.json {}; --settings file POLICY",
+  "exit": "rc=1"
+ },
+ {
+  "fixture": "26-api-key-provider-without-key",
+  "argv": "agy -p \"hi\" --output-format stream-json --settings /etc/aq-agy/settings.json  (GEMINI_API_KEY unset; stdout empty)",
+  "settings": "--settings file POLICY (modelProvider gemini)",
+  "exit": "rc=1"
+ },
+ {
+  "fixture": "27-slash-command-in-stream-input",
+  "argv": "agy --input-format stream-json --output-format stream-json --mode accept-edits --settings /etc/aq-agy/settings.json [--disable-slash-commands]  (stdin: /model as a user event)",
+  "settings": "home settings.json {}; --settings file POLICY",
+  "exit": "rc=2 without the flag, rc=0 with it (see 27-slash-command-in-stream-input.txt)"
+ },
+ {
+  "fixture": "28-auto-mode-unavailable-in-container",
+  "argv": "agy -p \"STUB_TOOL ws\" --output-format stream-json --mode auto",
+  "settings": "home settings.json POLICY",
+  "exit": "rc=0"
+ },
+ {
+  "fixture": "29-tool-read-outside-soft-denied",
+  "argv": "agy -p \"STUB_TOOL read outside\" --output-format stream-json",
+  "settings": "home settings.json {\"modelProvider\":\"gemini\"} (no rules)",
+  "exit": "rc=0"
+ }
+]

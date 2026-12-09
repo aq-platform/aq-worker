@@ -2,6 +2,9 @@ use aq_worker::native::runner::sandbox::{private::RunnerFiles, proxy::AqApiProxy
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "sandbox_security/antigravity_home.rs"]
+mod antigravity_home;
+
 #[test]
 fn runner_private_layout_refuses_unsafe_secret_files() {
     let root = tempfile::tempdir().unwrap();
@@ -47,10 +50,10 @@ async fn aq_proxy_injects_access_header_without_exposing_token() {
     let upstream = format!("http://{}", listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {
         for response in [
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
-            "HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\nrunner-only-secret",
-            "HTTP/1.1 200 OK\r\nCf-Access-Client-Secret: runner-only-secret\r\nContent-Length: 2\r\n\r\n{}",
-            "HTTP/1.1 302 Found\r\nLocation: https://example.invalid/runner-only-secret\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 18\r\n\r\nrunner-only-secret",
+            "HTTP/1.1 200 OK\r\nCf-Access-Client-Secret: runner-only-secret\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 302 Found\r\nLocation: https://example.invalid/runner-only-secret\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
         ] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut head = Vec::new();
@@ -97,7 +100,12 @@ async fn aq_proxy_injects_access_header_without_exposing_token() {
             assert_eq!(body, "{}");
         }
     }
-    peer.await.unwrap();
+    // A locally generated 502 can satisfy the status check without reaching the
+    // mock upstream. Require the peer to have served all four responses.
+    tokio::time::timeout(std::time::Duration::from_secs(5), peer)
+        .await
+        .expect("mock upstream did not serve all four requests")
+        .unwrap();
     proxy.stop().await.unwrap();
 }
 

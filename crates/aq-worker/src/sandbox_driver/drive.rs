@@ -49,7 +49,24 @@ impl<T: DockerTransport> Drive<'_, T> {
         let (stream, pane) = terminal(self.config.docker_local.socket.clone(), attach)
             .await
             .context("sandbox terminal attach")?;
+<<<<<<< HEAD
         let relay = match self.config.parking_gate()? {
+=======
+        let gate = self
+            .config
+            .token_file
+            .parent()
+            .context("sandbox driver directory")?
+            .join("suspension");
+        let gate = self
+            .config
+            .agent_channel
+            .then_some(gate)
+            .filter(|p| p.is_dir())
+            .map(crate::hibernation::InputGate::new)
+            .transpose()?;
+        let relay = match gate {
+>>>>>>> refs/remotes/central/main
             Some(gate) => {
                 pane::Relay::start_with_admission(stream, pane, login.redact.clone(), move || {
                     gate.admit_input(uuid::Uuid::new_v4())

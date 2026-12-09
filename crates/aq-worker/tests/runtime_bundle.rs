@@ -50,6 +50,34 @@ fn assert_harness_pins(pins: &Value) {
     );
     assert_eq!(opencode_pin["archive_member"], "package/bin/opencode");
     assert_digests(opencode_pin, "opencode", &["archive_sha256", "sha256"]);
+    // Verified against the 1.18.35 npm archive and its native executable.
+    // Checking exact bytes also rejects a different, well-formed digest.
+    assert_eq!(
+        opencode_pin["archive_sha256"],
+        "e5c8997d5d0024d9686a849f20d462766d83646e74d9751dfb172715f2216133"
+    );
+    assert_eq!(
+        opencode_pin["sha256"],
+        "77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa"
+    );
+    let antigravity = &pins["inputs"]["antigravity"];
+    assert_eq!(
+        antigravity["version"],
+        aq_antigravity_mapper::ANTIGRAVITY_CLI_VERSION
+    );
+    assert_eq!(
+        antigravity["url"],
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz"
+    );
+    assert_eq!(antigravity["archive_member"], "antigravity");
+    assert_eq!(
+        antigravity["archive_sha256"],
+        "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210"
+    );
+    assert_eq!(
+        antigravity["sha256"],
+        "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449"
+    );
     let gemini_pin = &pins["inputs"]["gemini.tgz"];
     assert_eq!(gemini_pin["version"], GEMINI_CLI_VERSION);
     assert_eq!(
@@ -87,6 +115,7 @@ fn write_bundle(root: &Path, pins: &Value) -> Value {
         ("harnesses/codex/codex", "codex"),
         ("harnesses/claude/claude", "claude"),
         ("harnesses/opencode/opencode", "opencode"),
+        ("harnesses/antigravity/agy", "antigravity"),
         ("harnesses/gemini/bundle/gemini.js", "gemini"),
         ("node/bin/node", "node"),
     ] {
@@ -119,7 +148,7 @@ fn generate_manifest(root: &Path, repo: &Path) -> Value {
 }
 
 fn assert_harness_manifest(manifest: &Value, pins: &Value) {
-    assert_eq!(manifest["harnesses"].as_array().unwrap().len(), 4);
+    assert_eq!(manifest["harnesses"].as_array().unwrap().len(), 5);
     let harnesses = manifest["harnesses"].as_array().unwrap();
     for (entry, name, version) in [
         (&harnesses[0], "codex", &pins["inputs"]["codex"]["version"]),
@@ -135,6 +164,11 @@ fn assert_harness_manifest(manifest: &Value, pins: &Value) {
         ),
         (
             &harnesses[3],
+            "antigravity",
+            &pins["inputs"]["antigravity"]["version"],
+        ),
+        (
+            &harnesses[4],
             "gemini",
             &serde_json::json!(GEMINI_CLI_VERSION),
         ),
@@ -155,6 +189,11 @@ fn assert_harness_manifest(manifest: &Value, pins: &Value) {
         ),
         (
             &harnesses[3],
+            aq_antigravity_mapper::EXECUTABLE,
+            Some("antigravity".len()),
+        ),
+        (
+            &harnesses[4],
             "/opt/aq/harnesses/gemini/bundle/gemini.js",
             None,
         ),
@@ -257,4 +296,119 @@ fn runtime_bundle_lists_pinned_harness_versions() {
     assert_eq!(manifest["proxies"]["responses"], "in-process:aq-worker");
     assert_eq!(manifest["proxies"]["gemini"], "in-process:aq-worker");
     assert_eq!(manifest["proxies"]["aq_loopback"], "in-process:aq-worker");
+}
+
+mod opencode_advertisement {
+    use aq_worker::controller::allowlist::{
+        AdvertisedEnvironment, TemplateAllowlistConfig, advertisements,
+    };
+    use aq_worker::native::adapter::opencode::OPENCODE_CLI_VERSION;
+    use serde_json::json;
+
+    fn select(environment: &str) -> AdvertisedEnvironment {
+        serde_json::from_value(json!({"environment": environment,
+            "estimated_cold_start_ms": 1500,
+            "estimated_cold_start_cost": {"currency": "USD", "micros": 20}}))
+        .unwrap()
+    }
+
+    fn allowlist(opencode_version: &str) -> Vec<u8> {
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        serde_json::to_vec(&json!({"schema_version": 1, "entries": [
+            {"name": "docker-local", "version": "1", "image_digest": digest("1"),
+             "harness_versions": {"codex": "0.166.0", "claude": "2.1.318",
+                                  "opencode": opencode_version}},
+            {"name": "opencode-only", "version": "1", "image_digest": digest("2"),
+             "harness_versions": {"opencode": opencode_version}},
+            {"name": "codex-claude", "version": "1", "image_digest": digest("3"),
+             "harness_versions": {"codex": "0.166.0", "claude": "2.1.318"}}]}))
+        .unwrap()
+    }
+
+    fn advertised(allowlist: &[u8], environment: &str, opencode: bool) -> Vec<(String, String)> {
+        advertisements(allowlist, &[select(environment)], opencode, false).unwrap()[0]
+            .harnesses
+            .iter()
+            .map(|h| (h.harness.clone(), h.version.clone()))
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(h, v)| (h.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn opencode_is_advertised_only_when_the_node_configures_it() {
+        assert_eq!(OPENCODE_CLI_VERSION, "1.18.35");
+        let list = allowlist(OPENCODE_CLI_VERSION);
+        let without = pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")]);
+        assert_eq!(advertised(&list, "docker-local", false), without);
+        assert_eq!(
+            advertised(&list, "docker-local", true),
+            pairs(&[
+                ("claude", "2.1.318"),
+                ("codex", "0.166.0"),
+                ("opencode", "1.18.35")
+            ])
+        );
+        // Codex and Claude advertisement is the same with or without OpenCode.
+        for opencode in [false, true] {
+            assert_eq!(advertised(&list, "codex-claude", opencode), without);
+        }
+        // An environment offering only OpenCode is refused on a node without it.
+        assert!(advertisements(&list, &[select("opencode-only")], false, false).is_err());
+        assert_eq!(
+            advertised(&list, "opencode-only", true),
+            pairs(&[("opencode", "1.18.35")])
+        );
+        // The node opts in with `"opencode": true`; absent means not configured.
+        let config = |doc| serde_json::from_value::<TemplateAllowlistConfig>(doc).unwrap();
+        assert!(!config(json!({"path": "a.json", "advertise": []})).opencode);
+        assert!(config(json!({"path": "a.json", "advertise": [], "opencode": true})).opencode);
+    }
+
+    #[test]
+    fn antigravity_is_advertised_only_when_configured_and_pinned() {
+        let config = |doc| serde_json::from_value::<TemplateAllowlistConfig>(doc).unwrap();
+        assert!(!config(json!({"path": "a.json", "advertise": []})).antigravity);
+        assert!(
+            config(json!({"path": "a.json", "advertise": [], "antigravity": true})).antigravity
+        );
+        let mut list: serde_json::Value =
+            serde_json::from_slice(&allowlist(OPENCODE_CLI_VERSION)).unwrap();
+        for version in [aq_antigravity_mapper::ANTIGRAVITY_CLI_VERSION, "1.5.24"] {
+            list["entries"][0]["harness_versions"]["antigravity"] = version.into();
+            let bytes = serde_json::to_vec(&list).unwrap();
+            let selected = [select("docker-local")];
+            assert_eq!(
+                advertised(&bytes, "docker-local", false),
+                pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")])
+            );
+            let enabled = advertisements(&bytes, &selected, false, true);
+            if version == "1.5.25" {
+                let enabled = enabled.unwrap();
+                let harness = &enabled[0].harnesses[0];
+                assert_eq!(
+                    (&*harness.harness, &*harness.version),
+                    ("antigravity", "1.5.25")
+                );
+            } else {
+                assert!(enabled.unwrap_err().to_string().contains("antigravity"));
+            }
+        }
+    }
+
+    #[test]
+    fn configured_opencode_must_be_the_pinned_version() {
+        let list = allowlist("1.18.34");
+        let error = advertisements(&list, &[select("docker-local")], true, false).unwrap_err();
+        assert!(error.to_string().contains("opencode"), "{error:#}");
+        // Unconfigured, the mismatched pin is never advertised and the rest still is.
+        assert_eq!(
+            advertised(&list, "docker-local", false),
+            pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")])
+        );
+    }
 }

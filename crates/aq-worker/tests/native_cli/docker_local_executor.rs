@@ -97,6 +97,7 @@ fn native_config_lists_one_docker_local_executor_with_claude_and_codex() {
         panic!("Claude docker-local executor expected");
     };
     assert!(settings.codex.is_none());
+    assert!(settings.opencode.is_none());
 
     let both = [
         "aq.harness/claude-docker-local",
@@ -137,6 +138,65 @@ fn native_config_lists_one_docker_local_executor_with_claude_and_codex() {
     assert!(load(&dir, &native(&dir, executor(Some(codex())), &repeated)).is_err());
 }
 
+#[test]
+fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
+    use aq_worker::backend::TemplateDigest;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let mut executor = executor(Some(codex()));
+    executor["settings"]["antigravity"] = json!({
+        "adapter": artifact("aq.antigravity-docker-result-local-adapter"),
+        "environment": artifact("environment"),
+        "composite_definition": dir.join("antigravity-composite.json"),
+        "executable": "/opt/aq/harnesses/antigravity/agy",
+    });
+    let image = executor["settings"]["host"]["template"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let digest = TemplateDigest::parse(image.clone()).unwrap();
+    let wrong = TemplateDigest::parse(format!("sha256:{}", "6".repeat(64))).unwrap();
+    let mut config = native(&dir, executor, &["claude", "codex"]);
+    let default = load(&dir, &config).unwrap();
+    assert_eq!(
+        default.inventory_qualifications(Some(&digest)),
+        default.harness_qualifications
+    );
+    config["template_allowlist"] = json!({
+        "path": "template-allowlist.json", "antigravity": true,
+        "advertise": [{"environment": "qualified@2", "estimated_cold_start_ms": 0,
+                       "estimated_cold_start_cost": {"currency":"USD", "micros":0}}]
+    });
+    config["template_harness_qualifications"] = json!({"antigravity": artifact("antigravity")});
+    let allowlist = |version: &str| {
+        std::fs::write(dir.join("template-allowlist.json"), json!({
+            "schema_version": 1, "entries": [{"name":"qualified", "version":"2", "image_digest":image,
+               "harness_versions":{"antigravity":version, "opencode":"1.18.35"}}]
+        }).to_string()).unwrap();
+    };
+    allowlist("1.5.25");
+    let opted_in = load(&dir, &config).unwrap();
+    assert_eq!(
+        opted_in.inventory_qualifications(Some(&digest)),
+        ["claude", "codex", "antigravity"].map(reference)
+    );
+    for resolved in [None, Some(&wrong)] {
+        assert_eq!(
+            opted_in.inventory_qualifications(resolved),
+            default.harness_qualifications
+        );
+    }
+    allowlist("1.5.24");
+    assert!(load(&dir, &config).is_err());
+    allowlist("1.5.25");
+    config["executor"]["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("antigravity");
+    assert!(load(&dir, &config).is_err());
+}
+
 fn pins(adapter: &str) -> ResultInstallationPins {
     ResultInstallationPins {
         adapter: reference(adapter),
@@ -158,6 +218,8 @@ fn installation_pins_accept_each_known_recipe_only() {
         aq_codex_mapper::interactive_result_local_recipe_artifact(),
         aq_worker::native::adapter::claude::docker_local_recipe_artifact(),
         aq_codex_mapper::docker_local::recipe_artifact(),
+        aq_antigravity_mapper::docker_local::recipe_artifact(),
+        aq_worker::native::adapter::opencode::docker_local_recipe_artifact(),
     ] {
         let mut known = pins("adapter");
         known.recipe = recipe;
@@ -171,27 +233,148 @@ fn installation_pins_accept_each_known_recipe_only() {
 fn launch_selection_follows_the_offered_harness() {
     let claude = pins("aq.claude-result-local-adapter");
     let codex = pins("aq.codex-docker-result-local-adapter");
-    let selected = launch_pins("claude", Some(&claude), Some(&codex)).unwrap();
+    let selected = launch_pins("claude", Some(&claude), Some(&codex), None, None).unwrap();
     assert_eq!(selected, (DockerHarness::Claude, claude.clone()));
-    let selected = launch_pins("codex", Some(&claude), Some(&codex)).unwrap();
+    let selected = launch_pins("codex", Some(&claude), Some(&codex), None, None).unwrap();
     assert_eq!(selected, (DockerHarness::Codex, codex.clone()));
     // A Claude-only node: Claude as before, Codex refused.
     assert_eq!(
-        launch_pins("claude", Some(&claude), None).unwrap().1,
+        launch_pins("claude", Some(&claude), None, None, None)
+            .unwrap()
+            .1,
         claude
     );
-    let refused = launch_pins("codex", Some(&claude), None).unwrap_err();
+    let refused = launch_pins("codex", Some(&claude), None, None, None).unwrap_err();
     assert!(
         refused.to_string().contains("no Codex harness"),
         "{refused:#}"
     );
     for other in ["gemini", "opencode", "", "Claude"] {
         assert!(
-            launch_pins(other, Some(&claude), Some(&codex)).is_err(),
+            launch_pins(other, Some(&claude), Some(&codex), None, None).is_err(),
             "{other}"
         );
     }
-    assert!(launch_pins("claude", None, Some(&codex)).is_err());
+    assert!(launch_pins("claude", None, Some(&codex), None, None).is_err());
+    let antigravity = pins("aq.antigravity-docker-result-local-adapter");
+    let selected = launch_pins(
+        "antigravity",
+        Some(&claude),
+        Some(&codex),
+        None,
+        Some(&antigravity),
+    )
+    .unwrap();
+    assert_eq!(selected, (DockerHarness::Antigravity, antigravity));
+}
+
+#[test]
+fn opencode_offer_uses_preflighted_native_executor_pins() {
+    use aq_session_protocol::Text;
+    use aq_worker::native::{
+        adapter::result_profile::ResultAdapterKind,
+        runner::{InstalledExecutor, NativeExecutor},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host = dir.join("host");
+    std::fs::create_dir(&host).unwrap();
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let program = dir.join("pinned-program");
+    std::fs::write(&program, b"test program").unwrap();
+
+    let mut claude = super::result_profile::definition();
+    claude.profile = ResultAdapterKind::Claude2318DockerLocalV1;
+    claude.recipe = claude.recipe_artifact();
+    let claude_body = dir.join("claude.json");
+    super::write_private(&claude_body, &claude.encode().unwrap());
+    let mut config = native(&dir, executor(None), &["aq.harness/claude-docker-local"]);
+    config["adapter"] = json!(claude.artifact().unwrap());
+    config["executor"]["composite_definition"] = json!(claude_body);
+    let settings = &mut config["executor"]["settings"];
+    settings["host"]["root"] = json!(host);
+    for program_pin in ["helper", "tmux"] {
+        settings["host"][program_pin]["path"] = json!(program);
+        settings["host"][program_pin]["artifact"]["digest"] = json!(Digest::of(b"test program"));
+    }
+
+    let mut opencode = claude.clone();
+    opencode.profile = ResultAdapterKind::OpenCode11835DockerLocalV1;
+    opencode.recipe = opencode.recipe_artifact();
+    opencode.environment = reference("opencode-environment");
+    let opencode_body = dir.join("opencode.json");
+    super::write_private(&opencode_body, &opencode.encode().unwrap());
+    let adapter = opencode.artifact().unwrap();
+    let mut offered = super::result_profile::manifest(true).harness;
+    offered.harness = Text::new("opencode").unwrap();
+    offered.cli_version = Text::new("1.18.35").unwrap();
+    offered.adapter = adapter.clone();
+    offered.environment = opencode.environment.clone();
+
+    let worker = dir.join("worker.json");
+    super::write_worker_config(&worker);
+    let worker = aq_worker::config::WorkerConfig::load(&worker).unwrap();
+    let preflight = |wire: &Value| -> anyhow::Result<_> {
+        let config = load(&dir, wire)?;
+        let mut executor = InstalledExecutor::configured(&worker, &config)?.unwrap();
+        executor.preflight(&config)?;
+        let InstalledExecutor::Claude(executor) = executor else {
+            panic!("docker-local executor expected");
+        };
+        Ok(executor)
+    };
+    let legacy = preflight(&config).unwrap();
+    assert!(legacy.select_launch_pins(&offered).is_err());
+    let claude_harness = super::result_profile::manifest(true).harness;
+    let claude_selection = legacy.select_launch_pins(&claude_harness).unwrap();
+
+    let opencode_settings = json!({
+        "adapter": adapter,
+        "environment": opencode.environment,
+        "composite_definition": opencode_body,
+        "executable": "/opt/aq/bin/opencode",
+    });
+    config["executor"]["settings"]["opencode"] = opencode_settings;
+    let installed = preflight(&config).unwrap();
+    assert_eq!(
+        installed.select_launch_pins(&offered).unwrap(),
+        (
+            DockerHarness::OpenCode,
+            ResultInstallationPins::of(&adapter, &opencode, opencode.permission_digest.clone()),
+        ),
+    );
+    assert_eq!(
+        installed.select_launch_pins(&claude_harness).unwrap(),
+        claude_selection
+    );
+    for field in ["adapter", "environment"] {
+        let mut mismatch = offered.clone();
+        match field {
+            "adapter" => mismatch.adapter.digest = Digest::of(b"mismatched adapter"),
+            _ => mismatch.environment.digest = Digest::of(b"mismatched environment"),
+        }
+        assert!(installed.select_launch_pins(&mismatch).is_err(), "{field}");
+        let mut mismatch = config.clone();
+        mismatch["executor"]["settings"]["opencode"][field]["digest"] =
+            json!(Digest::of(b"mismatched setting"));
+        assert!(preflight(&mismatch).is_err(), "{field}");
+    }
+    let mut foreign = opencode.clone();
+    foreign.runtime = reference("other-runtime");
+    let foreign_body = dir.join("foreign-runtime.json");
+    super::write_private(&foreign_body, &foreign.encode().unwrap());
+    let mut wrong_runtime = config.clone();
+    wrong_runtime["executor"]["settings"]["opencode"]["adapter"] =
+        json!(foreign.artifact().unwrap());
+    wrong_runtime["executor"]["settings"]["opencode"]["composite_definition"] = json!(foreign_body);
+    assert!(preflight(&wrong_runtime).is_err());
+    for path in [dir.join("absent-definition"), claude_body] {
+        let mut wrong_definition = config.clone();
+        wrong_definition["executor"]["settings"]["opencode"]["composite_definition"] = json!(path);
+        assert!(preflight(&wrong_definition).is_err());
+    }
 }
 
 /// Gate 1 (2026-11-18): the driver is the worker's own executable, so the two cannot be

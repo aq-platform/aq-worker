@@ -162,6 +162,18 @@ impl Attempt {
             .context("attempt pane dimensions missing")?;
         Ok((columns.parse()?, rows.parse()?))
     }
+    /// The pane's visible screen for a watch-start snapshot (one tmux command list).
+    async fn screen(&self, tmux: &Path) -> Result<aq_manual_session::Screen> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.tmux(tmux)
+                .args(aq_manual_session::Screen::args("aq"))
+                .output(),
+        )
+        .await??;
+        ensure!(output.status.success(), "attempt pane screen unavailable");
+        aq_manual_session::Screen::parse(&output.stdout)
+    }
     fn attach(
         &self,
         tmux: &Path,
@@ -256,6 +268,12 @@ impl Attachment<'_> {
             Self::Manual { tmux } => tmux.resize_pane(MANUAL_SESSION, columns, rows).await,
         }
     }
+    async fn screen(&self) -> Result<aq_manual_session::Screen> {
+        match self {
+            Self::Attempt { attempt, tmux } => attempt.screen(tmux).await,
+            Self::Manual { tmux } => tmux.screen(MANUAL_SESSION).await,
+        }
+    }
     fn open(&self, size: (u16, u16), read_only: bool) -> Result<pty::Pty> {
         match self {
             Self::Attempt { attempt, tmux } => attempt.attach(tmux, read_only, size),
@@ -333,6 +351,9 @@ mod tests {
     type Server = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
     async fn start_pane(root: &Path) {
+        start_pane_running(root, "cat").await
+    }
+    async fn start_pane_running(root: &Path, command: &str) {
         // `Attempt::tmux` passes -N (never start a server), so start it directly.
         let started = tokio::process::Command::new(TMUX)
             .arg("-S")
@@ -346,7 +367,7 @@ mod tests {
                 "80",
                 "-y",
                 "24",
-                "cat",
+                command,
             ])
             .output()
             .await
@@ -404,8 +425,12 @@ mod tests {
         tokio::spawn(async move { relay(socket, Uuid::from_u128(3), target()).await });
         server
     }
-    /// The next text frame is `ready` with these dimensions.
+    /// The next text frame is an unversioned `ready` with these dimensions.
     async fn expect_ready(server: &mut Server, dimensions: (u16, u16)) {
+        let reply = next_ready(server, dimensions).await;
+        assert!(reply.get("version").is_none(), "{reply}");
+    }
+    async fn next_ready(server: &mut Server, dimensions: (u16, u16)) -> Value {
         loop {
             let next = tokio::time::timeout(Duration::from_secs(5), server.next())
                 .await
@@ -417,9 +442,217 @@ mod tests {
                     (reply["columns"].as_u64(), reply["rows"].as_u64()),
                     (Some(dimensions.0.into()), Some(dimensions.1.into()))
                 );
-                return;
+                return reply;
             }
         }
+    }
+    /// The next text frame is a protocol-1 `ready` (aq-server
+    /// `protocol/terminal-stream/v1/README.md`) with these dimensions.
+    async fn expect_v1_ready(server: &mut Server, connection: Uuid, size: (u16, u16)) -> Value {
+        let ready = next_ready(server, size).await;
+        let keys: Vec<_> = ready.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            keys,
+            ["columns", "connection_id", "kind", "rows", "version"]
+        );
+        assert_eq!(ready["version"], 1);
+        assert_eq!(ready["connection_id"], json!(connection));
+        ready
+    }
+    /// A v1 watch start: `ready`, then at once (before any binary output) a snapshot
+    /// that satisfies the v1 contract. Returns the snapshot's decoded content.
+    async fn expect_v1_watch_start(
+        server: &mut Server,
+        connection: Uuid,
+        size: (u16, u16),
+        alternate_screen: bool,
+    ) -> String {
+        let ready = expect_v1_ready(server, connection, size).await;
+        let next = tokio::time::timeout(Duration::from_secs(5), server.next()).await;
+        let Ok(Some(Ok(Message::Text(text)))) = next else {
+            panic!("snapshot must follow ready before any output: {next:?}");
+        };
+        let snapshot: Value = serde_json::from_str(&text).unwrap();
+        let content = validate_v1_snapshot(&snapshot, &ready);
+        assert_eq!(snapshot["alternate_screen"], alternate_screen);
+        String::from_utf8(content).unwrap()
+    }
+    /// Every rule of the v1 `snapshot` frame: its fields and types, the size of its
+    /// `ready`, a zero-based cursor inside it, and base64 content of at most 65536
+    /// decoded bytes. Returns the decoded content.
+    fn validate_v1_snapshot(snapshot: &Value, ready: &Value) -> Vec<u8> {
+        use base64::Engine;
+        let keys: Vec<_> = snapshot.as_object().unwrap().keys().cloned().collect();
+        let fields = [
+            "alternate_screen",
+            "columns",
+            "connection_id",
+            "content",
+            "cursor",
+            "kind",
+            "rows",
+            "truncated",
+            "version",
+        ];
+        assert_eq!(keys, fields, "{snapshot}");
+        assert_eq!(snapshot["kind"], "snapshot");
+        assert_eq!(snapshot["version"], 1);
+        assert_eq!(snapshot["connection_id"], ready["connection_id"]);
+        assert_eq!(snapshot["columns"], ready["columns"]);
+        assert_eq!(snapshot["rows"], ready["rows"]);
+        let cursor = snapshot["cursor"].as_object().unwrap();
+        assert_eq!(cursor.len(), 2);
+        assert!(cursor["column"].as_u64().unwrap() < ready["columns"].as_u64().unwrap());
+        assert!(cursor["row"].as_u64().unwrap() < ready["rows"].as_u64().unwrap());
+        assert!(snapshot["alternate_screen"].is_boolean());
+        assert!(snapshot["truncated"].is_boolean());
+        let content = base64::engine::general_purpose::STANDARD
+            .decode(snapshot["content"].as_str().unwrap())
+            .unwrap();
+        assert!(content.len() <= 65536);
+        content
+    }
+    /// Wait for the program's output to be drawn before taking a watch-start snapshot.
+    async fn await_content(root: &Path, expected: &str) {
+        let mut content = String::new();
+        for _ in 0..100 {
+            content = query(root, &["capture-pane", "-p", "-t", "aq"]).await;
+            if content.contains(expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("pane never showed {expected:?}: {content:?}");
+    }
+    /// Polls until tmux reports the pane's alternate screen state.
+    async fn await_alternate(root: &Path, on: bool) {
+        let expected = if on { "1\n" } else { "0\n" };
+        for _ in 0..100 {
+            let format = "#{alternate_on}";
+            if query(root, &["display-message", "-p", "-t", "aq", format]).await == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("alternate screen never became {on}");
+    }
+    /// Protocol 1 on an agent pane: `ready` carries the exact size the viewer draws at,
+    /// and watch start is followed by a valid snapshot with the alternate screen off and
+    /// on. A size change the viewer did not ask for (here a direct `resize-window`)
+    /// produces a new `ready` and a fresh viewer at the new size.
+    #[tokio::test]
+    async fn agent_pane_v1_watch_start_snapshot_and_ready_follows_size() {
+        let root = tempfile::tempdir().unwrap();
+        let attempt: &'static Attempt = Box::leak(Box::new(Attempt {
+            id: Uuid::from_u128(3),
+            node: Uuid::from_u128(1),
+            host: root.path().to_path_buf(),
+            driver: root.path().join("driver"),
+        }));
+        start_pane_running(root.path(), "printf 'primary'; exec cat").await;
+        await_content(root.path(), "primary").await;
+        as_session_host(root.path()).await;
+        let tmux = Path::new(TMUX);
+        let mut server = serve(move || Attachment::Attempt { attempt, tmux }).await;
+        let controller = Uuid::from_u128(10);
+        let attach = json!({"read_only": false, "protocol": 1});
+        server
+            .send(frame("attach", controller, 1, attach.clone()))
+            .await
+            .unwrap();
+        let content = expect_v1_watch_start(&mut server, controller, (80, 24), false).await;
+        assert!(content.starts_with("primary"), "{content:?}");
+        assert_viewer_matches_pane(root.path(), (80, 24)).await;
+        // The pane changes size without the viewer asking: a new v1 `ready` follows.
+        query(
+            root.path(),
+            &["resize-window", "-t", "aq", "-x", "100", "-y", "30"],
+        )
+        .await;
+        expect_v1_ready(&mut server, controller, (100, 30)).await;
+        assert_viewer_matches_pane(root.path(), (100, 30)).await;
+        // The agent switches to the alternate screen; the next watch start shows it.
+        let enter = ["send-keys", "-t", "aq", "-l", "\x1b[?1049halt screen"];
+        query(root.path(), &enter).await;
+        query(root.path(), &["send-keys", "-t", "aq", "Enter"]).await;
+        await_alternate(root.path(), true).await;
+        await_content(root.path(), "alt screen").await;
+        server
+            .send(frame("attach", controller, 2, attach))
+            .await
+            .unwrap();
+        let content = expect_v1_watch_start(&mut server, controller, (100, 30), true).await;
+        assert!(content.contains("alt screen"), "{content:?}");
+        drop(server);
+        let _ = query(root.path(), &["kill-server"]).await;
+    }
+    /// Protocol 1 on a hand-started (supervisor) pane behaves the same: watch start is
+    /// a v1 `ready` at the attach size plus a valid snapshot (alternate screen on, with
+    /// the cursor where the program left it), and a size change from outside the viewer
+    /// produces a new `ready` and redraw at the new size.
+    #[tokio::test]
+    async fn supervisor_pane_v1_watch_start_snapshot_and_ready_follows_size() {
+        let root = tempfile::tempdir().unwrap();
+        let program = r"printf '\033[?1049hon alt\033[2;5H'; exec cat";
+        start_pane_running(root.path(), program).await;
+        await_alternate(root.path(), true).await;
+        await_content(root.path(), "on alt").await;
+        let tmux = aq_manual_session::Tmux::local(Path::new(TMUX), &root.path().join("tmux.sock"));
+        let mut server = serve(move || Attachment::Manual { tmux }).await;
+        let viewer = Uuid::from_u128(12);
+        let attach = json!({"columns": 100, "rows": 30, "protocol": 1});
+        server
+            .send(frame("attach", viewer, 1, attach))
+            .await
+            .unwrap();
+        let ready = expect_v1_ready(&mut server, viewer, (100, 30)).await;
+        let Some(Ok(Message::Text(text))) = server.next().await else {
+            panic!("snapshot must follow ready");
+        };
+        let snapshot: Value = serde_json::from_str(&text).unwrap();
+        let content = validate_v1_snapshot(&snapshot, &ready);
+        assert_eq!(snapshot["alternate_screen"], true);
+        assert_eq!(snapshot["truncated"], false);
+        assert_eq!(snapshot["cursor"], json!({"column": 4, "row": 1}));
+        assert!(content.starts_with(b"on alt"));
+        assert_viewer_matches_pane(root.path(), (100, 30)).await;
+        // A resize through the command channel (`resize-window`) reaches the viewer.
+        query(
+            root.path(),
+            &["resize-window", "-t", "aq", "-x", "90", "-y", "33"],
+        )
+        .await;
+        expect_v1_ready(&mut server, viewer, (90, 33)).await;
+        assert_viewer_matches_pane(root.path(), (90, 33)).await;
+        drop(server);
+        let _ = query(root.path(), &["kill-server"]).await;
+    }
+    /// Content over 65536 decoded bytes loses whole leading rows and is marked
+    /// `truncated`; credential shapes are masked as in live output; the cursor stays
+    /// inside the reported size.
+    #[test]
+    fn v1_snapshot_truncates_leading_rows_and_redacts() {
+        let row = format!("{}\n", "x".repeat(99));
+        let secret = format!("{}{}", "sk-", "ant-abcdefghijklmnop end\n");
+        let content = format!("{}{}last", row.repeat(700), secret);
+        let screen = aq_manual_session::Screen {
+            cursor: (120, 50),
+            alternate_screen: false,
+            content: content.into_bytes(),
+        };
+        let connection = Uuid::from_u128(5);
+        let Message::Text(text) = connection::snapshot(connection, (100, 30), screen) else {
+            unreachable!()
+        };
+        let snapshot: Value = serde_json::from_str(&text).unwrap();
+        let ready = json!({"connection_id": connection, "columns": 100, "rows": 30});
+        let decoded = String::from_utf8(validate_v1_snapshot(&snapshot, &ready)).unwrap();
+        assert_eq!(snapshot["truncated"], true);
+        assert_eq!(snapshot["cursor"], json!({"column": 99, "row": 29}));
+        assert!(decoded.starts_with(&row) && decoded.ends_with("\nlast"));
+        let masked = format!("{}{}", "sk-", "ant-****");
+        assert!(decoded.contains(&masked) && !decoded.contains("abcdef"));
+        assert!(decoded.len() > 65536 - row.len());
     }
     fn resize(connection: Uuid, generation: u64, (columns, rows): (u16, u16)) -> Message {
         let size = json!({"columns": columns, "rows": rows});

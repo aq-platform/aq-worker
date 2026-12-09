@@ -277,7 +277,7 @@ def restart_receiver(tmp_path, monkeypatch, sessions=()):
         session.mkdir(parents=True)
         (session / 'state.json').write_text(json.dumps({'id': session.name, 'status': status, 'spec': {'provider': 'anthropic'}}))
     server = {'clock': 1000, 'inventory': {'recorded_at_ms': 900, 'expires_at_ms': 5000}, 'jobs': [], 'reports': [], 'slots': set()}
-    def worker_request(_config, body, slot=1, endpoint='/v1/worker/logins', timeout=12):
+    def worker_request(_config, body, slot=1, endpoint='/v1/worker/logins', timeout=12, **_kwargs):
         server['slots'].add((endpoint, slot))
         if endpoint == '/v1/worker/profiled/inventory-status':
             server['clock'] += 10
@@ -382,14 +382,23 @@ def test_control_bootstrap_failure_reports_to_queued_diagnostic(tmp_path, monkey
     (config / 'slots/1').mkdir(parents=True)
     (config / 'slots/1/worker.toml').write_text('server_url = "https://worker.example"\n')
     requests = []
-    def report(_config, body):
+    job = {'operation_id': 'fixture-operation'}
+    def report(_config, body, *, advertise=True):
+        if body == {}:
+            assert not advertise
         requests.append(body)
-        return {'operation_id': 'fixture-operation'}
+        return job
     monkeypatch.setattr(helper, 'diagnostic_request', report)
     with pytest.raises(ValueError, match='receiver was not found'):
         helper.upgrade_controls(config, 'https://worker.example')
     assert requests[1]['report']['phase'] == 'controls_upgrade'
     assert requests[1]['report']['ok'] is False
+
+    for kind in ('held_slot_diagnosis_v1', 'receipt_recovery_v1'):
+        requests.clear()
+        job['kind'] = kind
+        helper.report_upgrade_failure(config, 'fixture failure')
+        assert requests == [{}]
 
 
 def test_diagnostics_poll_survives_a_broken_service_configuration(tmp_path, monkeypatch):
@@ -495,3 +504,23 @@ def test_host_companion_extracts_only_regular_allowlisted_files(tmp_path):
     duplicate = tmp_path / 'duplicate'; duplicate.mkdir()
     with pytest.raises(ValueError, match='Invalid host terminal'):
         helper.host_bundle_files(archive, duplicate)
+
+
+def test_slot_release_leaves_the_order_for_the_worker(tmp_path, monkeypatch):
+    helper = login_helper(); package, config = login_profile(tmp_path)
+    state = tmp_path / 'state'
+    monkeypatch.setattr(helper, 'profile_state_root', lambda _: state)
+    job = {'kind': 'slot_release_v1', 'operation_id': 'op', 'slot': 3}
+    # Nothing held: refused, nothing written.
+    assert not helper.run_diagnostic(config, job, 2)['ok']
+    for directory in (state / 'nodes/2/slots/3', state / 'slots/2'):
+        (directory / 'current').mkdir(parents=True)
+        (directory / 'held').write_text('recovery_exhausted: attempt x: 404')
+    report = helper.run_diagnostic(config, job, 2)
+    assert report == {'ok': True, 'phase': 'slot_release', 'details': {'slot': 3, 'hold_code': 'recovery_exhausted'}}
+    assert (state / 'nodes/2/slots/3/current/server-released').read_text() == 'op'
+    # The node's first slot lives at slots/<node>; another slot's order never reaches it.
+    assert not (state / 'slots/2/current/server-released').exists()
+    assert helper.run_diagnostic(config, {**job, 'slot': 1}, 2)['ok']
+    assert (state / 'slots/2/current/server-released').exists()
+    assert helper.run_diagnostic(config, {**job, 'slot': 0}, 2)['phase'] == 'receiver'

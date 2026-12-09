@@ -1,4 +1,5 @@
-//! MS1: node-side driver for one Claude Code attempt in a docker-local sandbox.
+//! MS1: node-side driver for one Claude Code, Codex or OpenCode attempt in a
+//! docker-local sandbox (headless OpenCode: `OPENCODE_RUNNER`).
 //!
 //! The native pipeline owns the attempt: grant, renewal, Started/Stopped, the
 //! result channel, source capture and the report. Its session host starts this
@@ -32,6 +33,7 @@ use crate::backend::{
     RunnerExit, SandboxIdentity, SandboxState, TemplateDigest,
 };
 use anyhow::{Context, Result, bail, ensure};
+use aq_antigravity_mapper::{docker_local as antigravity, gemini_proxy::GeminiApiProxy};
 use aq_handoff_note::Secrets;
 pub use aq_handoff_note::harness::{CHANNEL_NOTE, CLAUDE_RUNNER as RUNNER, RUNNER_NOTE};
 use aq_handoff_note::harness::{STOP_MARKER, stop_stream};
@@ -53,12 +55,14 @@ use zeroize::Zeroizing;
 
 pub use aq_codex_mapper::docker_local::CODEX_RUNNER;
 
-pub use aq_handoff_note::harness::DriverHarness;
+pub use aq_handoff_note::harness::{DriverHarness, OPENCODE_RUNNER};
 /// The fixed in-sandbox runner of a harness.
 fn runner(harness: DriverHarness) -> &'static str {
     match harness {
         DriverHarness::Claude => RUNNER,
         DriverHarness::Codex => CODEX_RUNNER,
+        DriverHarness::OpenCode => OPENCODE_RUNNER,
+        DriverHarness::Antigravity => antigravity::RUNNER,
     }
 }
 
@@ -104,6 +108,8 @@ pub struct DriverConfig {
     /// This task's warm build cache, when the node keeps one for the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_cache: Option<aq_sandbox_archive::build_cache::SlotCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_worker: Option<crate::backend::docker_local::CheckpointWorker>,
 }
 
 impl DriverConfig {
@@ -157,11 +163,17 @@ pub(crate) use aq_sandbox_archive::{projects, staging};
 
 pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEntry>> {
     use aq_sandbox_archive::inputs::{LaunchInputs, entries};
+    if config.harness == DriverHarness::Antigravity {
+        antigravity::validate_environment(config.environment.keys().map(String::as_str))?;
+    }
     entries(
         &LaunchInputs {
             arguments: &config.arguments,
             environment: &config.environment,
-            forbidden_environment: crate::native::adapter::claude::FORBIDDEN_ENVIRONMENT,
+            forbidden_environment: match config.harness {
+                DriverHarness::OpenCode => crate::native::adapter::opencode::FORBIDDEN_ENVIRONMENT,
+                _ => crate::native::adapter::claude::FORBIDDEN_ENVIRONMENT,
+            },
             codex_runtime_bundle: config.codex_runtime_bundle.as_deref(),
             build_cache: config.build_cache.as_ref(),
             harness: config.harness,
@@ -208,7 +220,7 @@ where
     AF: std::future::Future<Output = Result<(S, Pane)>>,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
-    let (config, login) = read_launch(config_path)?;
+    let (config, mut login) = read_launch(config_path)?;
     let prompt = read_prompt(session)?;
     println!(
         "aq-sandbox-harness: attempt {} template {}",
@@ -219,6 +231,25 @@ where
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut signals = drive::Signals { term, hup };
     let (docker, request, cache, workspace_budget) = config.sandbox_request()?;
+    let _proxy = if config.harness == DriverHarness::Antigravity {
+        let (directory, target) = docker
+            .transcript
+            .as_ref()
+            .context("Antigravity transcript mount absent")?;
+        ensure!(
+            target == antigravity::TRANSCRIPT_DIR
+                && docker.material_path == "/aq/private/material"
+                && docker.material_uid == 0,
+            "Antigravity requires the fixed transcript mount and private material path"
+        );
+        let proxy = GeminiApiProxy::unix(&login.token, directory, antigravity::AUTHORITY)?;
+        login.token = Zeroizing::new(proxy.local_capability().as_bytes().to_vec());
+        login.redact.push(login.token.clone());
+        Some(proxy)
+    } else {
+        None
+    };
+
     let mut backend = connect(docker).await.context("connect sandbox daemon")?;
     let sandbox = match backend.create(&request).await {
         Ok(s) => s,
@@ -405,10 +436,20 @@ fn read_launch(config_path: &Path) -> Result<(DriverConfig, Login)> {
             let secrets = vec![token.clone()];
             (token, secrets)
         }
-        DriverHarness::Codex => {
+        DriverHarness::Antigravity => {
+            let key = aq_antigravity_mapper::gemini_proxy::parse_key(&raw?)?;
+            let token = Zeroizing::new(key.as_bytes().to_vec());
+            let secrets = vec![token.clone()];
+            (token, secrets)
+        }
+        harness => {
             let raw = raw?;
-            aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&raw)?;
-            let secrets = aq_handoff_note::harness::codex_login_tokens(&raw)?;
+            if harness == DriverHarness::OpenCode {
+                crate::native::adapter::opencode::validate_chatgpt_auth_json(&raw)?;
+            } else {
+                aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&raw)?;
+            }
+            let secrets = harness.login_secrets(&raw)?;
             (raw, secrets)
         }
     };
@@ -438,11 +479,18 @@ impl DriverConfig {
             &mut docker.readonly_projects,
         )?;
         docker.runner_tty = true;
-        let harness = runner(self.harness);
+        if self.harness == DriverHarness::Antigravity {
+            docker.loopback_only = true;
+        }
+        let mut harness = runner(self.harness).to_owned();
+        if let Some(worker) = &self.checkpoint_worker {
+            harness = worker.guard(&harness)?;
+            docker.checkpoint_worker = Some(worker.clone());
+        }
         docker.runner_command = Some(if self.postgres {
-            postgres::command(harness)
+            postgres::command(&harness)
         } else {
-            vec!["/bin/bash".into(), "-c".into(), harness.into()]
+            vec!["/bin/bash".into(), "-c".into(), harness]
         });
         let mut request = CreateRequest::new(
             self.owner.clone(),

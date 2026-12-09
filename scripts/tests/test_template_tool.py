@@ -264,6 +264,14 @@ class TemplateTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'credential'):
                         scanner.scan_oci(archive)
 
+    def test_url_userinfo_ends_at_binary_control_bytes(self):
+        scanner = load('credential_scan')
+        for boundary in (b'\x00', b'\x06', b'\x1f', b'\x7f'):
+            for fragment in (b'https://name' + boundary + b':value@',
+                             b'https://name:value' + boundary + b'@'):
+                self.assertFalse(scanner.secret_shaped(fragment))
+                self.assertTrue(scanner.secret_shaped(fragment + b'https://user:p%00ss@host'))
+
     def test_credential_metadata_labels_are_not_secret_assignments(self):
         scanner = load('credential_scan')
         for label in ['api_key_model_discovery=enabled', 'cli_auth_credentials_store=file',
@@ -448,6 +456,18 @@ class TemplateTests(unittest.TestCase):
         self.assertLess(rendered.index(env), rendered.index('COPY --from='))
         universal = {**cfg, 'universal_image': 'codex-universal@sha256:' + 'c' * 64}
         self.assertEqual(tool.dockerfile(recipe(), universal['universal_image'], universal).count(env), 1)
+
+    def test_universal_template_uses_the_sandbox_os_tmux(self):
+        tool = load('template_tool')
+        cfg = {**config(), 'universal_image': 'codex-universal@sha256:' + 'c' * 64}
+        text = tool.dockerfile(recipe(), cfg['universal_image'], cfg)
+        apt = next(line for line in text.splitlines() if line.startswith('RUN apt-get'))
+        self.assertNotIn(' tmux ', apt)
+        copy = 'COPY --from=' + cfg['os_image'] + ' /usr/local/bin/tmux /usr/local/bin/tmux\n'
+        self.assertEqual(text.count(copy), 1)
+        self.assertLess(text.index(copy), text.index('RUN ["/usr/local/bin/tmux", "-V"]'))
+        self.assertLess(text.index('RUN ["/usr/local/bin/tmux", "-V"]'), text.index('RUN ["sh"'))
+        self.assertNotIn('/usr/local/bin/tmux', tool.dockerfile(recipe(), cfg['os_image'], cfg))
 
     def test_dockerfile_disables_node_compile_cache_before_install_steps(self):
         tool = load('template_tool')

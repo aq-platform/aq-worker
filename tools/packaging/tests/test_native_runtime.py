@@ -111,6 +111,43 @@ def test_context_uses_committed_allowlist_and_never_walks_input_or_worktree(tmp_
     assert not (tmp_path / 'incomplete').exists()
 
 
+def test_context_carries_the_pinned_tmux_patch_from_the_revision(tmp_path, package_repo):
+    repo, inputs, names = package_repo
+    patch = repo / 'packaging/tmux/fix.patch'
+    patch.parent.mkdir(parents=True)
+    patch.write_bytes(b'committed patch')
+    pins_path = repo / packager.PACKAGE / 'pins.json'
+    pins = json.loads(pins_path.read_text())
+    pins['patches'] = {'fix.patch': {'path': 'packaging/tmux/fix.patch', 'applies_to': 'asset',
+                                     'sha256': hashlib.sha256(b'committed patch').hexdigest()}}
+    pins_path.write_text(json.dumps(pins))
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'patch'], check=True)
+    patch.write_bytes(b'dirty worktree patch')
+    output = tmp_path / 'context'
+    packager.package('HEAD', inputs, output)
+    assert (output / 'fix.patch').read_bytes() == b'committed patch'
+    assert any(line.endswith('  fix.patch') for line in (output / 'SHA256SUMS').read_text().splitlines())
+    subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=output, check=True, capture_output=True)
+    pins['patches']['fix.patch']['sha256'] = '0' * 64
+    pins_path.write_text(json.dumps(pins))
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qam', 'wrong pin'], check=True)
+    with pytest.raises(ValueError, match='checksum mismatch: fix.patch'):
+        packager.package('HEAD', inputs, tmp_path / 'refused')
+    assert not (tmp_path / 'refused').exists()
+
+
+def test_native_tmux_build_applies_the_pinned_vs16_patch():
+    packaging = ROOT / 'packaging/native-runtime'
+    pins = json.loads((packaging / 'pins.json').read_text())
+    pin = pins['patches']['tmux-3.4-vs16-padding.patch']
+    assert pin['applies_to'] in pins['inputs']
+    assert hashlib.sha256((ROOT / pin['path']).read_bytes()).hexdigest() == pin['sha256']
+    dockerfile = (packaging / 'Dockerfile').read_text()
+    assert 'patch -d /tmux -p1 --forward --fuzz=0 < /inputs/tmux-3.4-vs16-padding.patch' in dockerfile
+    assert dockerfile.index('--fuzz=0') < dockerfile.index('./configure --prefix=/opt/tmux')
+
+
 @pytest.fixture
 def codex_layout(tmp_path, monkeypatch):
     monkeypatch.setattr(smoke, 'IMAGE', tmp_path)

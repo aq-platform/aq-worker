@@ -4,6 +4,7 @@ mod enrollment;
 mod lost_attempt;
 mod machine_reporting;
 mod recover_checkout;
+mod recover_receipts;
 mod recovery;
 mod release_sandbox;
 mod slot_attempt;
@@ -70,6 +71,12 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
+    /// Recover missing central terminal receipts from one enrolled slot's sealed history.
+    RecoverReceipts(recover_receipts::RecoverReceipts),
+    #[command(hide = true)]
+    ReceiptRecoveryContract,
+    /// Read the current hold and journal identity for one slot of an enrolled node.
+    DiagnoseHold(recover_checkout::diagnose::DiagnoseHold),
     /// Destroy the stopped sandbox an attempt of this slot preserved (its work was never
     /// copied back, so the service never destroys it). The reason is recorded as the destroy
     /// evidence.
@@ -109,6 +116,12 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
+        ServiceCmd::RecoverReceipts(request) => request.run().await,
+        ServiceCmd::ReceiptRecoveryContract => {
+            println!("{}", recover_receipts::INVENTORY_CONTRACT);
+            Ok(())
+        }
+        ServiceCmd::DiagnoseHold(diagnose) => diagnose.run(),
         ServiceCmd::ReleaseSandbox(release) => release.run().await,
     }
 }
@@ -695,9 +708,10 @@ fn status(profile: &str) -> Result<()> {
         println!("machine {}: {} node(s)", config.machine_key, config.nodes);
         for node in layout.enrolled_nodes() {
             let view = layout.for_node(node);
-            let id = EnrollmentFile::load(&view.slot_enrollment(1))
-                .map(|e| e.node_id.to_string())
-                .unwrap_or_else(|_| "unenrolled".into());
+            let enrolled = EnrollmentFile::load(&view.slot_enrollment(1)).ok();
+            let id = enrolled
+                .as_ref()
+                .map_or_else(|| "unenrolled".into(), |e| e.node_id.to_string());
             println!(
                 "node {node}: {id}{}",
                 if node > config.nodes {
@@ -714,6 +728,9 @@ fn status(profile: &str) -> Result<()> {
                     .map(|why| recovery_action(profile, node, slot, &why))
                 {
                     println!("    {action}");
+                }
+                if let Some(enrolled) = &enrolled {
+                    recover_checkout::detach::print_custody(&view, slot, enrolled.node_id);
                 }
             }
             println!("  {}", usable_line(&view, &slots));
@@ -780,13 +797,26 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
         )
     };
     match hold_code(why) {
-        "sandbox_absent" => command("the retained checkout's commit", ""),
+        "sandbox_absent" => format!(
+            "{} Add `--terminal-retention --detach` to keep the stopped generation in custody and return the slot to polling after confirmation.",
+            command("the retained checkout's commit", "")
+        ),
         "credential_in_workspace" | "copy_back_refused" => command(
             "the attempt's original input checkpoint",
             " --original-checkpoint",
         ),
+<<<<<<< HEAD
         "owner_wait_parking" => format!(
             "recovery: resolve the recorded suspension cause for attempt {attempt} and let the service recheck. Escalate persistent failures to the AQ owner with the attempt and reason."
+=======
+        "terminal_retention_pending" | "terminal_detach_failed" => format!(
+            "recovery: automatic terminal retention rechecks attempt {attempt}. Run `aq-worker service diagnose-hold --profile {profile} --node {node} --node-id <node-uuid> --slot {slot} --expected-attempt-id {attempt}` and share the original output identity and recorded cause with the AQ owner."
+        ),
+        "result_source_workspace_missing"
+        | "result_source_workspace_changed"
+        | "result_source_retention_failed" => format!(
+            "recovery: source retention is held for stopped attempt {attempt}. Share this reason with the AQ owner"
+>>>>>>> refs/remotes/central/main
         ),
         aq_node_service::RECOVERY_EXHAUSTED => format!(
             "recovery: retries stopped after {} failures in a row; the attempt's sandbox and the slot's state are kept, and the slot is rechecked every minute and freed once recovery succeeds. Fix the cause in this reason, or escalate it with attempt {attempt} to the AQ owner",

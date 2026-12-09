@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod terminal;
+pub use terminal::ManagedCheckout;
+
 const ADMISSION_WAIT_FILE: &str = "admission-wait";
 
 /// Publishes a slot's temporary readiness failure for service status and the machine report
@@ -136,10 +139,13 @@ fn private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))
 }
 fn wipe_materials(current: &Path) -> Result<()> {
-    let Ok(materials) = std::fs::read_dir(current.join("materials")) else {
-        return Ok(());
+    let materials = match std::fs::read_dir(current.join("materials")) {
+        Ok(materials) => materials,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("list slot materials for wiping"),
     };
-    for entry in materials.flatten() {
+    for entry in materials {
+        let entry = entry?;
         match std::fs::remove_file(entry.path().join("material.bin")) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -306,6 +312,10 @@ impl Layout {
     pub fn archive_dir(&self, slot: u32) -> PathBuf {
         self.slot_state(slot).join("archive")
     }
+    pub fn terminal_custody(&self, slot: u32, attempt: uuid::Uuid, generation: u64) -> PathBuf {
+        self.slot_state(slot)
+            .join(format!("terminal-{attempt}-{generation}"))
+    }
     /// Present only while the slot's recovery is held for the owner: the reason, which
     /// `service status` reports for the slot.
     pub fn slot_held(&self, slot: u32) -> PathBuf {
@@ -341,7 +351,11 @@ impl Layout {
     /// 0700 (refuses if current exists). What an earlier attempt left in the runtime
     /// directory is removed: its `current` was archived.
     pub fn fresh_current(&self, slot: u32) -> Result<PathBuf> {
-        private_dir(&self.slot_state(slot))?;
+        let state = self.slot_state(slot);
+        private_dir(&state)?;
+        // If a previous process stopped just after detaching current, make
+        // that rename durable before this generation can poll.
+        std::fs::File::open(state)?.sync_all()?;
         let current = self.current(slot);
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -398,6 +412,60 @@ impl Layout {
         }
         Ok(removed)
     }
+    /// Deletes archives of every slot under the state root: those older than `max_age_days`,
+    /// then the oldest until all together take at most `max_mb` MiB.
+    pub fn prune_kept(&self, max_age_days: u32, max_mb: u64) -> Result<u32> {
+        let mut slots = dirs(&self.state_root.join("slots"));
+        for node in dirs(&self.state_root.join("nodes")) {
+            slots.extend(dirs(&node.join("slots")));
+        }
+        // An archive is named <UTC stamp>-<tag>, so names order them by age across slots.
+        let mut kept: Vec<(String, PathBuf)> = slots
+            .iter()
+            .flat_map(|slot| dirs(&slot.join("archive")))
+            .filter_map(|path| Some((path.file_name()?.to_str()?.to_owned(), path)))
+            .collect();
+        kept.sort();
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(max_age_days.into()))
+            .format("%Y%m%dT%H%M%SZ")
+            .to_string();
+        let sizes: Vec<u64> = kept.iter().map(|(_, path)| dir_bytes(path)).collect();
+        let mut total: u64 = sizes.iter().sum();
+        let mut removed = 0;
+        for ((name, path), bytes) in kept.iter().zip(sizes) {
+            if *name >= cutoff && total <= max_mb.saturating_mul(1 << 20) {
+                break;
+            }
+            std::fs::remove_dir_all(path).with_context(|| format!("delete {}", path.display()))?;
+            total -= bytes;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+fn dirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+/// Bytes of the files below `dir`; symlinks are not followed.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 /// Writes {"key","label","kind":"local","host_load_file"} (0600, create-new then rename);
@@ -610,6 +678,49 @@ mod tests {
         assert_eq!(l.archive_current(2, true).unwrap(), None);
     }
     #[test]
+    fn terminal_detach_preserves_the_generation_but_wipes_grant_material() {
+        const CUT_ROOT: &str = "AQ_TEST_TERMINAL_DETACH_ROOT";
+        const EXIT_AFTER_DETACH: i32 = 75;
+        let attempt = uuid::Uuid::from_u128(1);
+        if let Some(root) = std::env::var_os(CUT_ROOT) {
+            layout(Path::new(&root))
+                .detach_terminal(1, attempt, 1, None)
+                .unwrap();
+            // No new current was created before the process stopped.
+            std::process::exit(EXIT_AFTER_DETACH);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let layout = layout(dir.path());
+        let current = layout.fresh_current(1).unwrap();
+        let material = "materials/m1/material.bin";
+        write_private(&current.join(material), b"test material").unwrap();
+        write_private(&current.join("journal/stopped"), b"original journal").unwrap();
+        let target = layout.terminal_custody(1, attempt, 1);
+        std::fs::create_dir(&target).unwrap();
+        assert!(layout.detach_terminal(1, attempt, 1, None).is_err());
+        assert!(current.join(material).exists());
+        std::fs::remove_dir(&target).unwrap();
+        let test_name = format!(
+            "{}::terminal_detach_preserves_the_generation_but_wipes_grant_material",
+            module_path!().split_once("::").unwrap().1
+        );
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test_name])
+            .env(CUT_ROOT, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(EXIT_AFTER_DETACH), "{child:?}");
+        assert!(!current.exists());
+        assert!(!target.join(material).exists());
+        assert_eq!(
+            std::fs::read(target.join("journal/stopped")).unwrap(),
+            b"original journal"
+        );
+        assert_eq!(layout.fresh_current(1).unwrap(), current);
+        assert_eq!(layout.prune_empty(1).unwrap(), 0);
+        assert!(target.join("journal/stopped").exists());
+    }
+    #[test]
     fn archive_stops_before_rename_when_material_wipe_fails() {
         let dir = tempfile::tempdir().unwrap();
         let l = layout(dir.path());
@@ -623,6 +734,28 @@ mod tests {
         assert!(current.join("materials/m1/material.bin").is_dir());
         assert!(l.slot_runtime(1).is_dir());
         assert!(!l.archive_dir(1).exists());
+    }
+    #[test]
+    fn kept_archives_are_deleted_oldest_first_past_the_age_or_size_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path());
+        let archive = |slot: &str, name: &str| {
+            let dir = d.path().join("state").join(slot).join("archive").join(name);
+            std::fs::create_dir_all(dir.join("git")).unwrap();
+            std::fs::write(dir.join("git/pack"), vec![0u8; 1 << 20]).unwrap();
+            dir
+        };
+        let old = archive("slots/1", "20200101T000000Z-aaaa");
+        let a = archive("nodes/1/slots/3", "29990101T000000Z-bbbb");
+        let b = archive("slots/2", "29990102T000000Z-cccc");
+        let c = archive("slots/1", "29990103T000000Z-dddd");
+        // Within the size limit only the one past the age limit goes.
+        assert_eq!(l.prune_kept(14, 100).unwrap(), 1);
+        assert!(!old.exists() && a.exists() && b.exists() && c.exists());
+        // Three of 1 MiB against 2 MiB: the oldest goes, whichever slot holds it.
+        assert_eq!(l.prune_kept(14, 2).unwrap(), 1);
+        assert!(!a.exists() && b.exists() && c.exists());
+        assert_eq!(l.prune_kept(14, 2).unwrap(), 0);
     }
     #[test]
     fn prune_deletes_only_empty_archives() {

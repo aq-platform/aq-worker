@@ -8,6 +8,18 @@ on:
 permissions:
   contents: read
 
+# New heads supersede older validation for the same PR or unprotected topic branch.
+# Protected refs and manual runs retain separate qualification for each commit.
+concurrency:
+  group: >-
+    worker-check-${{ github.event_name }}-${{ github.event.pull_request.number ||
+    (github.event_name == 'push' && github.ref_type == 'branch' && !github.ref_protected &&
+    github.ref_name != github.event.repository.default_branch && github.ref) || github.run_id }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' || (github.event_name == 'push' &&
+    github.ref_type == 'branch' && !github.ref_protected &&
+    github.ref_name != github.event.repository.default_branch) }}
+
 env:
   CARGO_TERM_COLOR: always
   # CI builds are one-shot: incremental state only costs time and cache space.
@@ -25,18 +37,22 @@ jobs:
       pull-requests: read
       actions: read
     outputs:
+      run-rust: ${{ steps.policy.outputs.run-rust }}
       run-heavy: ${{ steps.policy.outputs.run-heavy }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: 2
           persist-credentials: false
       - id: policy
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-push-policy.py
 
+  # Unprotected pushes may skip when the PR workflow owns validation. Their
+  # check names must never satisfy the protected PR contexts.
   packaging:
-    name: worker installer
+    name: worker installer${{ github.event_name == 'push' && github.ref_type == 'branch' && !github.ref_protected && github.ref_name != github.event.repository.default_branch && ' (branch push)' || '' }}
     needs: ci-policy
     # A failed selector must not suppress any quality gate.
     if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}
@@ -54,9 +70,9 @@ jobs:
       - run: python -m pytest packaging/service/tests/test_install.py packaging/worker/tests/test_worker_ctl.py -q
 
   lint:
-    name: fmt, clippy and contracts
+    name: fmt, clippy and contracts${{ github.event_name == 'push' && github.ref_type == 'branch' && !github.ref_protected && github.ref_name != github.event.repository.default_branch && ' (branch push)' || '' }}
     needs: ci-policy
-    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}
+    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-rust != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -78,11 +94,13 @@ jobs:
       - run: python3 scripts/package-admission.py --check
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Check the production worker feature set
+        run: cargo check --locked -p aq-worker --bin aq-worker --features project_environments
 
   test:
-    name: tests
+    name: tests${{ github.event_name == 'push' && github.ref_type == 'branch' && !github.ref_protected && github.ref_name != github.event.repository.default_branch && ' (branch push)' || '' }}
     needs: ci-policy
-    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}
+    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-rust != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

@@ -1,11 +1,13 @@
 //! Operator-installed configuration, never received from a task.
 use super::*;
+use crate::backend::TemplateDigest;
 use crate::native::adapter::{AdapterManifest, ExpectedAdapter, InstalledAdapter};
 use aq_admission::{scoped_presence, transport::Feature};
 use aq_machine_load::AdmissionDeferral;
+use aq_node_service::template_allowlist::{self, TemplateAllowlistConfig};
 use aq_session_protocol::{ArtifactRef, Capability, Digest, Validate};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     fs::{Metadata, OpenOptions},
     io::Read,
@@ -124,6 +126,10 @@ pub struct NativeConfig {
     pub inventory_adapter: ArtifactRef,
     pub inventory_evidence: ArtifactRef,
     pub harness_qualifications: Vec<ArtifactRef>,
+    #[serde(default)]
+    pub template_allowlist: Option<TemplateAllowlistConfig>,
+    #[serde(default)]
+    pub template_harness_qualifications: BTreeMap<String, ArtifactRef>,
     pub inventory_ttl_ms: u64,
     #[serde(default)]
     pub executor: Option<super::codex::ExecutorConfig>,
@@ -177,6 +183,32 @@ pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl NativeConfig {
+    pub(super) async fn check_checkpoint_worker(
+        &self,
+        manifest: &aq_session_protocol::LaunchManifest,
+    ) -> Result<()> {
+        use crate::backend::docker_local::DockerLocalBackend as Docker;
+        use crate::native::launch::claude_docker::own_driver;
+        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &self.executor
+        else {
+            return Ok(());
+        };
+        let host = &settings.host;
+        if !host.agent_channel.is_required()
+            || !matches!(manifest.harness.harness.as_str(), "claude" | "codex")
+        {
+            return Ok(());
+        }
+        let mut docker = host.docker_local.clone();
+        let template = docker.offered_template(&manifest.harness.environment, &host.template)?;
+        let worker = own_driver()?.0.checkpoint_worker();
+        Docker::connect_unix(docker)
+            .await?
+            .check_checkpoint_worker(&worker, &template)
+            .await
+    }
+
     /// Why the node cannot admit a sandbox now, if it cannot. A disk shortfall first
     /// reclaims stale build-cache keys and checks again.
     pub(super) async fn check_backend_admission(&self) -> Result<(), AdmissionDeferral> {
@@ -237,7 +269,84 @@ impl NativeConfig {
         let config: Self =
             serde_json::from_slice(&bytes).context("invalid native configuration")?;
         config.validate()?;
+        config.validate_template_harnesses(path, &bytes)?;
         Ok(config)
+    }
+    fn validate_template_harnesses(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let Some(allowlist) = &self.template_allowlist else {
+            ensure!(
+                self.template_harness_qualifications.is_empty(),
+                "template harness qualifications require an allowlist"
+            );
+            return Ok(());
+        };
+        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &self.executor
+        else {
+            anyhow::bail!("a native template allowlist requires the docker-local executor");
+        };
+        let ads = template_allowlist::load(allowlist, path)?;
+        let [ad] = ads.as_slice() else {
+            anyhow::bail!("select exactly one docker-local launch template");
+        };
+        let digest = format!("sha256:{}", ad.digest.as_str());
+        ensure!(
+            settings.host.template.as_str() == digest
+                && settings
+                    .host
+                    .docker_local
+                    .templates
+                    .iter()
+                    .any(|t| t.digest.as_str() == digest),
+            "allowlisted digest differs from the docker-local launch template"
+        );
+        // The closed executor schema and its preflight own validation of the actual pins.
+        let wire: serde_json::Value = serde_json::from_slice(bytes)?;
+        for (harness, enabled) in [
+            ("opencode", allowlist.opencode),
+            ("antigravity", allowlist.antigravity),
+        ] {
+            ensure!(
+                self.template_harness_qualifications.contains_key(harness) == enabled
+                    && (!enabled
+                        || (wire["executor"]["settings"][harness].is_object()
+                            && ad.harnesses.iter().any(|h| h.harness == harness))),
+                "allowlisted {harness} requires matching executor settings and qualification"
+            );
+        }
+        ensure!(
+            self.template_harness_qualifications.len()
+                == usize::from(allowlist.opencode) + usize::from(allowlist.antigravity),
+            "unknown template harness qualification"
+        );
+        let mut seen = BTreeSet::new();
+        for qualification in self
+            .harness_qualifications
+            .iter()
+            .chain(self.template_harness_qualifications.values())
+        {
+            qualification.id.validate()?;
+            qualification.version.validate()?;
+            ensure!(
+                seen.insert((&qualification.id, &qualification.version)),
+                "duplicate inventory qualification"
+            );
+        }
+        ensure!(seen.len() <= 16, "too many inventory qualifications");
+        Ok(())
+    }
+
+    /// Scoped inventory gains the opt-in qualifications only after executor preflight
+    /// and resolution of the selected image on the daemon.
+    pub fn inventory_qualifications(&self, resolved: Option<&TemplateDigest>) -> Vec<ArtifactRef> {
+        let mut qualifications = self.harness_qualifications.clone();
+        if let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &self.executor
+            && resolved == Some(&settings.host.template)
+        {
+            qualifications.extend(self.template_harness_qualifications.values().cloned());
+        }
+        qualifications
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(

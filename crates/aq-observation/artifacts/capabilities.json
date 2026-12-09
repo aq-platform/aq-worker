@@ -18,7 +18,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "0cc0279e0b315ea27f45b066e0d447324ce6b18c3f66ad4f4fe7a00174586ffa",
+        "digest": "61ead4e257430a761c5a2e18b8d27674d0eb3d30193f63e93acb78c83d24da05",
         "id": "codex-rollout-67f0994",
         "version": "0.1.0"
       },
@@ -45,7 +45,7 @@
         "cache_write"
       ],
       "parser": {
-        "digest": "ead2d5f937b7638feb4a2fed17e713ada6b467f8b6ac14af34fe56c9a79a52ea",
+        "digest": "e57cf961dd608587509b2c7aa2d59a6750a8adbe76f16723f9c21c2cff5a4c9b",
         "id": "claude-v1-9a9b8e8",
         "version": "0.1.0"
       },
@@ -72,7 +72,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "932f052d0fd38366c9543fb7d46230d9146464385f6d95cf4bfff6e2e7c99c1f",
+        "digest": "a79f5715847afac411fba8155d1b5540af73fb1335556f04befc4dafded2c4de",
         "id": "gemini-recording-6814e00",
         "version": "0.1.0"
       },
@@ -100,7 +100,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "df6954767c3feaa7f1efa777de188dc78b4a74cf827b60d69378a467a5c9a14a",
+        "digest": "3370386a06d850a590d2c29e4c83f394ea10b94edc2a01c525de5af0b9a83643",
         "id": "opencode-session-dto-6c24ec9",
         "version": "0.1.0"
       },
@@ -108,6 +108,33 @@
       "schema_version": 1,
       "scoped_file_discovery": false,
       "scoped_public_dto_channel": true,
+      "selected_cli_version": null,
+      "selected_released_cli_qualified": false
+    },
+    {
+      "absent_fields": "unknown_never_zero",
+      "complete_accounting_policy_eligible": false,
+      "cost": "unknown_without_qualified_receipt_or_rate_card",
+      "counter_basis": "native_step_call",
+      "cross_source_accounting": "central_ledger_precedence_required",
+      "format_id": "antigravity-stream-json-1.5.25",
+      "format_source_revision": "7e86da13fee504747de61fa7ca7cc2fd885e052f",
+      "harness": "antigravity",
+      "native_usage_when_present": [
+        "input",
+        "output",
+        "cache_read",
+        "reasoning"
+      ],
+      "parser": {
+        "digest": "9a1e4a37f9bebe4b4506f4c3958b403e930cea85c4229378e7307952e35abacb",
+        "id": "antigravity-stream-json-1.5.25",
+        "version": "0.1.0"
+      },
+      "raw_content_export": false,
+      "schema_version": 1,
+      "scoped_file_discovery": true,
+      "scoped_public_dto_channel": false,
       "selected_cli_version": null,
       "selected_released_cli_qualified": false
     }

@@ -1,4 +1,4 @@
-//! Historical reporting only. No executor, Git custody or admission is recovered.
+//! Replays stopped lifecycle and results, including source retention from the original workspace.
 use super::codex::ExecutorConfig;
 use super::*;
 use crate::backend::{
@@ -6,6 +6,7 @@ use crate::backend::{
     docker_local::{DockerLocalBackend, tar::TreeEntry},
 };
 use crate::native::journal::{Attempt, RecoveryHold};
+use crate::native::result::{SalvageRoots, finish_salvage, salvage_roots};
 use crate::sandbox_driver as driver;
 use SalvageDisposition::Unsalvageable;
 use aq_admission::{
@@ -39,15 +40,19 @@ mod replay;
 use replay::Receipt;
 use replay::replay;
 
+/// A stopped result owed its original report after source retention failed.
+pub fn source_retention_unknown(a: &Attempt) -> bool {
+    a.result.as_ref().is_some_and(|h| {
+        h.failure == Some(local::RecoveryCode::SourceRetentionUnknown)
+            && h.report.is_none()
+            && h.stop.is_some()
+            && h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
+    })
+}
+
 /// The state-dir lock, so a running node never shares the scope with recovery.
 pub fn lock_recovery_scope(config: &NativeConfig) -> Result<std::fs::File> {
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&config.state_dir)?;
-    fs2::FileExt::try_lock_exclusive(&held).context("native state scope already owned")?;
-    check_root(config, &held)?;
-    Ok(held)
+    aq_node_service::session::lock_state_root(&config.state_dir)
 }
 /// Attempt ids in an existing state dir's journal (empty when no journal exists). Takes the
 /// state-dir lock, so it fails while a running node owns the scope.
@@ -70,7 +75,7 @@ fn attempts_where(
     if std::fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(vec![]);
     }
-    let _held = lock_recovery_scope(config)?;
+    let _held = aq_node_service::session::own_state_root(&config.state_dir)?;
     let journal = Journal::open(&root, node, config.capacity.clone())?;
     let attempts = &journal.state().attempts;
     Ok(attempts
@@ -89,11 +94,15 @@ pub async fn reconcile_native(
     attempt_id: Uuid,
 ) -> Result<ReconcileDisposition> {
     config.validate()?;
+<<<<<<< HEAD
     ensure!(
         !super::resume_owner_wait(worker, config, attempt_id).await?,
         "attempt has a retained owner-wait parking receipt; AQ owns its continuation"
     );
     let held = lock_recovery_scope(config)?;
+=======
+    let held = aq_node_service::session::own_state_root(&config.state_dir)?;
+>>>>>>> refs/remotes/central/main
     // Unlike run_once, never create a journal or a new boot/attempt identity.
     let mut journal = Journal::open(
         &config.state_dir.join("journal"),
@@ -153,11 +162,32 @@ pub async fn reconcile_native(
         );
     }
     let client = NativeClient::from_config(worker)?;
-    replay(&client, &attempt, |receipt| {
+    let replayed = replay(&client, &attempt, |receipt| {
         check_root(config, &held)?;
         receipt.retain(&mut journal, attempt_id)
     })
+    .await?;
+    if replayed != ReconcileDisposition::StopReported || !source_retention_unknown(&attempt) {
+        return Ok(replayed);
+    }
+    let roots = salvage_roots(journal.state().result_history(attempt_id)?)
+        .map_err(|e| RecoveryHold("result_source_workspace_missing", e))?;
+    check_root(config, &held)?;
+    Box::pin(finish_stopped(
+        (worker, config),
+        (journal, attempt_id),
+        None,
+        roots,
+    ))
     .await
+    .map_err(|e| {
+        if e.is::<aq_node_git::client::WorkspaceChanged>() {
+            RecoveryHold("result_source_workspace_changed", e).into()
+        } else {
+            e
+        }
+    })?;
+    Ok(ReconcileDisposition::ResultRecorded)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -184,7 +214,7 @@ pub async fn salvage_interrupted(
     else {
         return Ok(Unsalvageable("no_sandbox_executor", None));
     };
-    let held = lock_recovery_scope(config)?;
+    let held = aq_node_service::session::own_state_root(&config.state_dir)?;
     let root = config.state_dir.join("journal");
     let journal = Journal::open(&root, worker.node_id, config.capacity.clone())?;
     let a = journal
@@ -195,7 +225,7 @@ pub async fn salvage_interrupted(
     let (Some(h), Some(host)) = (a.result.clone().map(Box::new), a.native_host.as_ref()) else {
         return Ok(Unsalvageable("result_scope_absent", None));
     };
-    let roots = crate::native::result::salvage_roots(&h)?;
+    let roots = salvage_roots(&h)?;
     // A handoff the service requested before the cut keeps its reason.
     let dir =
         crate::native::launch::claude_driver_dir(&host.intent.host_root, host.intent.launch_id);
@@ -266,16 +296,36 @@ pub async fn salvage_interrupted(
             }
         }
     };
-    let git = config.git_client(worker)?;
-    let transfer = crate::transfer_client::TransferClient::from_config(worker, 1)?;
-    let client = NativeClient::from_config(worker)?;
     check_root(config, &held)?;
-    let finish = crate::native::result::finish_salvage(
-        journal, attempt, claim, roots, git, &transfer, &client,
-    );
-    Box::pin(finish).await?;
+    Box::pin(finish_stopped(
+        (worker, config),
+        (journal, attempt),
+        claim,
+        roots,
+    ))
+    .await?;
     tracing::warn!(%attempt, ?reason, "interrupted attempt salvaged as a failed handoff result");
     Ok(SalvageDisposition::Salvaged)
+}
+async fn finish_stopped(
+    (worker, config): (&WorkerConfig, &NativeConfig),
+    (journal, id): (Journal, Uuid),
+    claim: Option<local::Submission>,
+    roots: SalvageRoots,
+) -> Result<()> {
+    let git = config.git_client(worker)?;
+    if source_retention_unknown(&journal.state().attempts[&id]) {
+        let h = journal.state().result_history(id)?;
+        git.register_result(h.scope.source.clone(), h.source.checkpoint.clone())
+            .await?;
+    }
+    let transfer = crate::transfer_client::TransferClient::from_config(worker, 1)?;
+    let client = NativeClient::from_config(worker)?;
+    Box::pin(finish_salvage(
+        journal, id, claim, roots, git, &transfer, &client,
+    ))
+    .await
+    .map(drop)
 }
 /// A reconciled attempt that needs no salvage: its report is recorded, or it never started.
 fn settled(reconciled: ReconcileDisposition) -> Option<SalvageDisposition> {
@@ -306,11 +356,19 @@ async fn salvage_claim(
     (sandboxes, container_id): (&[SandboxIdentity], Option<&str>),
     archive: impl AsyncFnOnce(&SandboxIdentity) -> Result<Vec<TreeEntry>>,
 ) -> Result<Result<local::Submission, Hold>> {
+    use aq_agent_client::completion::storage::RetainedSubmissionError::{CustodyChanged, Invalid};
+
     let (sandbox, phase) =
         match driver::staging::recoverable(&h.scope.workspace.path, sandboxes, container_id) {
             Ok(proven) => proven,
             Err(reason) => return Ok(Err((reason, None))),
         };
+    let original = match crate::native::result::retained_submission(&h.scope) {
+        Ok(original) => original,
+        Err(CustodyChanged) => return Ok(Err(("result_outbox_custody_unverified", None))),
+        Err(Invalid) => return Ok(Err(("result_outbox_invalid", None))),
+        Err(error) => return Err(error.into()),
+    };
     let changed = match phase {
         driver::staging::Phase::PrepareFailed => Vec::new(),
         driver::staging::Phase::Started => {
@@ -326,7 +384,7 @@ async fn salvage_claim(
             }
         }
     };
-    if let Ok(Some(original)) = crate::native::result::retained_submission(&h.scope) {
+    if let Some(original) = original {
         return Ok(Ok(original));
     }
     let conclusion = local::Conclusion::new(salvage_note(reason, &changed, proof))?;
@@ -346,12 +404,9 @@ fn refusal<T>(sandbox: &SandboxIdentity, e: anyhow::Error) -> Result<Result<T, H
     Ok(Err(held))
 }
 
-/// Stops any still-running docker-local sandbox of a Claude docker attempt
-/// (its disk is preserved). Other executors have no sandbox.
+/// Stops any still-running docker-local sandbox while preserving its disk.
 async fn stop_claude_sandbox(config: &NativeConfig, node: Uuid, attempt: Uuid) -> Result<()> {
-    if let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-        &config.executor
-    {
+    if let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &config.executor {
         super::claude_docker::stop_attempt_sandbox(&settings.host.docker_local, node, attempt)
             .await?;
     }
@@ -360,10 +415,7 @@ async fn stop_claude_sandbox(config: &NativeConfig, node: Uuid, attempt: Uuid) -
 
 /// A boxed copy of the attempt's history, made off the async frames (about 35 KiB).
 fn attempt_of(journal: &Journal, id: Uuid) -> Result<Box<Attempt>> {
-    let a = journal.state().attempts.get(&id);
-    Ok(Box::new(
-        a.context("native recovery attempt absent")?.clone(),
-    ))
+    Ok(Box::new(journal.state().result_attempt(id)?.clone()))
 }
 #[derive(Debug, PartialEq, Eq)]
 enum PreLaunch {

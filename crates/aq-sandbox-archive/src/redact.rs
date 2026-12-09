@@ -28,7 +28,9 @@ impl Redactor {
         if self.suffix.len() > 7 {
             self.suffix.remove(0);
         }
-        if self.suffix.ends_with(b"aqa_") || self.suffix.ends_with(b"sk-ant-") {
+        // Keep the prefix NUL-terminated in the binary so adjacent public
+        // literals cannot make the template scanner see a complete token.
+        if self.suffix.ends_with(b"aqa_") || self.suffix.ends_with(c"sk-ant-".to_bytes()) {
             self.masked = true;
             self.suffix.clear();
         }

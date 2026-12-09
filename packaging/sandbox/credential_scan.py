@@ -25,7 +25,7 @@ TOKEN_PATTERN = re.compile(
     rb'(?:proj-|ant-)?[A-Za-z0-9_-]{20,}'
     rb'|gh[pousr]_[A-Za-z0-9]{20,}'
     rb'|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{30,}|AKIA[A-Z0-9]{16}'
-    rb'|https?://[^\s/:\x22\x27]+:[^\s/@\x22\x27]+@'
+    rb'|https?://[^\x00-\x20\x7f/:\x22\x27]+:[^\x00-\x20\x7f/@\x22\x27]+@'
     rb'|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}'
     rb'|(?i:authorization\s*:\s*(?:bearer|basic)\s+[A-Za-z0-9_+/=-]{4,})'
     rb'|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)')
@@ -47,6 +47,8 @@ PUBLIC_FILE_CONSTANTS = {
     '708c77b204db30086ff6f1ed34577bda03e1be74ced80557cbf7b54249ebf0bd': 337814032,
     # opt/aq/harnesses/opencode/opencode
     '77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa': 185690240,
+    # opt/aq/harnesses/antigravity/agy (AG1 qualification, distribution/digests.txt)
+    'f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449': 318768104,
     # opt/aq/harnesses/gemini/README.md
     '7235196f55461732c246c20ce9996cc56ba2e52641f183ccf4e6493bd93c1c94': 12107,
     # opt/aq/harnesses/gemini/bundle/bundled/chrome-devtools-mcp.mjs

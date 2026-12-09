@@ -143,13 +143,11 @@ key too, unless `--name` gives another.
   `machine.json`, `native.json`, one `slots/N/worker.toml` per enrolled node).
 - Durable state: `state_root` in `service.toml`, by default
   `~/.local/state/agent-q/service/PROFILE/`: each slot's journal, Git state,
-  materials and archives. Today nothing deletes old archives or kept sandboxes;
-  release them by hand (below). Target (2026-11-13, implementation pending): both are rolling
-  sets under aq-server
-  [architecture 0006](../../../aq-server/docs/architecture/0006-records-are-rolling.md) and SBX22: the most recent 20 archives per slot, none
-  older than 14 days, and the most recent `preserve.max_count` kept sandboxes
-  (default 2 per machine), none older than `preserve.max_age` (default 3
-  days); the service deletes older ones itself.
+  materials and archives. Archives are a rolling set over the whole state root:
+  one older than `max_age_days` (default 14) is deleted, then the oldest until
+  all together take at most `max_mb` MiB (default 20000). Both are keys of
+  `[kept]` in `service.toml`; the service checks them each time a slot archives
+  an attempt. Nothing deletes kept sandboxes yet; release them by hand (below).
 - Runtime files: every Unix socket (aq-git's, tmux's, the session host's) and
   the session host's per-launch directories live under a short runtime root,
   `$XDG_RUNTIME_DIR/aq/PROFILE/` (for example `/run/user/1000/aq/local/`), or
@@ -266,6 +264,129 @@ error, shown in `service status` (the server sees `local_recovery`). The
 slot's state and the attempt's sandbox are kept. The held slot is rechecked
 every minute and freed as soon as recovery succeeds; a recheck that fails
 again keeps the hold without another round of retries.
+
+### Diagnose a held slot
+
+Available slots also support scoped [positive stop evidence](available-slot-evidence.md).
+Pass `--expected-boot-id` and `--expected-generation` to match the historical
+attempt; absence or slot reuse alone produces unknown, never stopped.
+
+Run the diagnostic on the enrolled host as the service owner. Use the local
+enrollment number for `--node` and the server's node UUID for `--node-id`.
+
+```sh
+aq-worker service diagnose-hold --profile "$profile" --node "$node" \
+  --node-id "$node_id" --slot "$slot" --expected-attempt-id "$historical_attempt"
+```
+
+Each invocation reads the selected slot's current state under its recovery
+lock. The JSON includes the observation time, allowlisted hold code, the
+attempt named by the hold, and any validated local journal identity and stop
+receipt digest. Fixed evidence-gap codes keep raw errors, paths, journal
+contents and credentials out of the output.
+
+Compare the local attempt, launch boot, assignment generation and stopped
+receipt digest with the AQ owner's authoritative record for that node and slot.
+Supply `--expected-generation` when the server generation is known. An unnamed
+hold may show the journal's sole candidate with `hold_attempt_missing`. Keep
+holds with missing or mismatching evidence and send the scoped JSON to the AQ
+owner. Retry `current_state_unavailable` or `slot_state_changed` between
+background recovery checks.
+
+The hosted receiver can collect the same evidence over its authenticated
+`POST /v1/worker/diagnostics` poll. Version 2 retains the empty poll body and
+advertises `X-AQ-Receiver-Version: 2` and
+`X-AQ-Receiver-Features: held_slot_diagnosis_v1`. The server can deliver a
+`held_slot_diagnosis_v1` job to an enrolled node that advertises the feature.
+The job supplies `operation_id`, `node_id`, the historical attempt's `boot_id`,
+one runtime `slot`, `expected_attempt_id` and `expected_generation`. The
+receiver selects the profile and local node number from its installation.
+
+For a profile installed locally with `aq-worker service install`, activate the
+diagnostics receiver as the same service owner. Use the profile directory
+that contains the running service's `service.toml`.
+
+```sh
+profile=ms1
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/agent-q/service/$profile"
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+python3 packaging/service/worker-install-config.py install-hold-receiver "$config_dir"
+systemd-analyze --user verify "$unit_dir/aq-hold-diagnostic-$profile.service" \
+  "$unit_dir/aq-hold-diagnostic-$profile.timer"
+systemctl --user status "aq-hold-diagnostic-$profile.timer"
+journalctl --user -u "aq-hold-diagnostic-$profile.service" -n 20
+```
+
+This enables a separate user timer using the profile's existing HTTPS
+enrollment. The receiver finds the active `aq-node@PROFILE.service` process,
+checks its service configuration and runs the diagnostic from that process's
+executable. The timer starts independently of the worker and polls every ten
+seconds after a pass finishes. Use the existing control receiver for hosted
+profiles.
+
+After the server's supervisor capability is deployed, confirm a fresh version
+2 advertisement with `held_slot_diagnosis_v1`, request diagnosis for the held
+slot and record the production operation ID and report status. Compare the
+report with the server's historical node, boot, slot, attempt and generation.
+
+The acknowledgement uses the existing `operation_id` and `report` envelope.
+The report has phase `held_slot_diagnosis` and a `details.status` of
+`observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,
+`unavailable`, `unsupported` or `invalid_scope`. `ok` is true for
+`observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
+when the journal identity matches. An unavailable journal can carry a gap
+when the hold marker names the requested attempt. Repeating a pending
+operation with the same scope returns its saved report.
+
+Before native recovery, verify the physical stop, retained checkout or sandbox
+custody, and server disposition for that exact generation. Preserve the source,
+journal, result and grant records. Confirm recovery using a later Started
+receipt with a distinct attempt on the same node and slot. Check subsequent
+Started receipts on sibling slots for continued work.
+
+### Dispatch receipt recovery
+
+Release the receipt-recovery receiver only after the server can dispatch
+`receipt_recovery_v1` by receiver feature. A recovery job uses the same
+operation, node, original boot, slot, attempt and generation fields as a
+held-slot diagnosis. The receiver resolves the enrolled machine key and node
+ordinal locally. It invokes `service recover-receipts` using the pinned
+executable. A slot reassigned to another attempt yields `slot_occupied`.
+
+The `receipt_recovery` acknowledgment carries the same receiver identity as the
+claim. It reports typed status, any inventory refusal, replayed receipt kinds,
+and the inventory's release and handoff facts. `recovered` and
+`already_complete` require verified receipts, compute
+release and delivery handoff. The receiver persists the report by operation
+ID before sending the acknowledgment. Redelivery returns that report for the
+same scope, including after a service restart. Changing the scope of a
+recorded operation yields `invalid_scope`. If the hold clears before acknowledgment,
+the server can request `receipt_recovery_cached_v1`. The receiver returns its
+saved report or `unavailable` if the report is missing. This request never runs recovery.
+
+### Stopped output uploads
+
+A stopped journal can have a frozen output checkpoint and upload with a missing
+source receipt. `service diagnose-hold` includes its output commit, transfer ID
+and any journaled receipt ID. Normal service recovery checks the original
+transfer with the AQ server and replays its saved upload when necessary. A
+matching central Git receipt is required before the service detaches the
+generation. The custody directory keeps the original result outbox and checkout.
+
+An enrolled host owner can request the same recovery for an absent sandbox with
+`service recover-checkout --terminal-retention --detach`, using the original
+attempt ID and `--expected-head` set to the frozen output commit. For
+`terminal_retention_pending`, share the slot diagnosis and recorded cause with
+the AQ owner. Have the server owner check the transfer under the original node,
+boot, attempt, generation and repository binding. If status or replay is
+refused, keep the generation held until the server can confirm the exact output.
+A terminal custody receipt for the admitted input covers only that input.
+
+After detachment, use `service status` to locate the custody checkout. Verify
+the output commit with `git cat-file -e <commit>^{commit}` and compare the log's
+output receipt with the server's retained transfer. Record a distinct later
+Started receipt for each recovered slot. Central source custody and result
+report recording are separate operations.
 
 ### Stopped npm workspaces
 
@@ -494,6 +615,11 @@ and exits non-zero, so no machine is told to update to an image it cannot pull.
 `scripts/ms1-worker-deploy.py` always passes it (`gateway_url` and `nginx` in
 its configuration).
 
+A restage keeps the base bundle's template. To ship a newly built and
+allowlisted template, supply `--template NAME@VERSION`,
+`--template-allowlist ALLOWLIST`, `--template-image IMAGE@DIGEST` and
+`--gateway-url URL` together. See [template-rollout.md](template-rollout.md).
+
 - **Tailscale**. Run `tailscale serve --bg --https=8443 http://127.0.0.1:28443`
   on the server host. On Windows, use its PowerShell and the Windows Tailscale
   client. Complete the tailnet HTTPS approval if prompted. Copy the private
@@ -528,6 +654,29 @@ Point supervisor commands and any existing deployment timer at that installed
 path, using the existing `~/.config/agent-q/ms1-worker-deploy.toml` configuration.
 Rerun setup when updating the checkout so supervisors inherit rollout fixes.
 
+Each newly published installer records `qualified_image` in `state.json`: the
+Docker image ID, repository digests, and verified worker version. If a later
+registry pull fails, resume that publication with an explicit immutable reference:
+
+```sh
+~/.local/bin/ms1-worker-deploy.py apply --image 'repository@sha256:<digest>'
+```
+
+Use the repository digest from that publication's `qualified_image.digests`.
+The local image must still have that digest, image ID and source revision label,
+and its extracted worker must report the recorded version. A matching publication
+reuses its installer and the existing machine rollout receipts. Tags always pull
+from the registry, including on repeat apply; a failed tag pull cannot authorize
+using a cached image. Missing qualification (including older publication records)
+or a missing or mismatching local image returns deferred status 75 with a reason;
+restore registry access and retry the requested reference. No local evidence is
+inferred from an old manifest alone.
+
+After rollout, obtain an owner-host `status` receipt and check its published
+revision and immutable image evidence, per-machine completed deployments, update
+operation IDs, final admission generation and observed worker versions. Local
+fake-host tests do not replace this production verification.
+
 Rollout checks every node for active agents, manual sessions and authoritative
 allocations before draining, then reads them again after the generation-fenced
 machine drain. A claim acquired between those reads prevents installation until
@@ -535,6 +684,164 @@ it ends. A busy sibling node prevents updating that whole machine. The selected
 receiver must still be fresh after the drain, and successful installation still
 requires the expected worker revision and a fresh capability inventory from all
 nodes. No journal, sandbox or quarantine cleanup is part of this tool.
+
+Installer delivery also requires an explicit `receiver_update_v1` feature in
+the diagnostics feed's receiver `features` array. A fresh local diagnosis timer
+is insufficient. Machines with only that timer, or legacy receivers without
+explicit installer capability, are listed as belonging to their enrolled service
+operator before any drain. That operator owns the existing service update
+procedure; the deployer does not replace a locally installed worker binary.
+
+The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
+On job polls and receipt submissions, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
+the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
+supported job kinds. Both receivers announce `held_slot_diagnosis_v1` and
+`slot_release_v1`, the server's order to free one held slot: the receiver writes
+`server-released` into the slot's `current` and the worker's next pass archives it.
+Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and
+`service_restart_v1`. Either receiver can also announce `receipt_recovery_v1`
+when the running executable for its enrolled profile reports
+`receipt-inventory-v2` through `service receipt-recovery-contract`.
+
+Server integration is pending in aq-server task
+`c4b1d7e2-9a3f-4e6b-8d15-fb8b7dd90a01`: persist freshness and features separately
+by `(node_id, receiver_id)`, expose each receiver's `features` array and
+`receiver_id` in the diagnostics feed, and filter queued jobs by that receiver's
+supported kind before claiming. Do not merge capabilities across receivers or
+infer installer support from version, freshness or missing features. The helper's
+HTTP request function is the protocol boundary; there is no Rust receiver wire
+type for these polls. Older servers already claim inside the poll before returning
+the kind. The earliest worker refusal is therefore immediately after delivery:
+raise a local unsupported-delivery error, with no completion acknowledgement,
+execution or cached receipt. There is no new wire refusal message. Preventing
+the old server's claim requires the server change above.
+
+For hosted machines that can take the same workloads, enable automatic update
+reservations in the supervisor's TOML configuration. Use machine IDs from
+`/api/v1/swarm`.
+
+```toml
+reservation_machines = ["desktop-machine-id", "laptop-machine-id"]
+reservation_cooldown_secs = 1800
+```
+
+Use one deployment supervisor per fleet, or have all controllers for the fleet
+point to the same `state_dir` on a filesystem that shares `flock` across those
+hosts. Use the same fleet configuration and gateway on each controller. The
+supervisor holds the fleet lock through reservation, installation and cleanup.
+After a process exit, its persisted ownership record keeps the next controller
+from opening another window until it reconciles the first one. The rollout journal
+marks these windows with `kind = "reservation"` for the reservation supervisor.
+For moving image tags, the deployment host uses `docker buildx imagetools inspect`
+to check the registry manifest during the window.
+
+After three busy deferrals for the same qualified image revision and machine
+generation, `apply` can reserve that machine even while it has live allocations.
+Another configured machine must report fresh eligible capacity with at least one
+idle slot. It remains open to dispatch while the selected machine drains. The
+supervisor can send the installer once every target node reports zero compute
+claims and manual allocations observed at or after the confirmed drain, and its
+agent and manual-session checks are clear. The receiver's reported version and
+fresh inventory are required before normal completion.
+
+The `drain_timeout_secs` deadline starts before the drain request and includes
+registry, receipt and inventory reads. The supervisor closes the window when the
+image tag moves, evidence becomes unavailable, or the deadline passes before
+installation starts. A submitted receiver job is reconciled before reopening
+admission. A later timer invocation of `apply` recovers interrupted cleanup before
+pulling an image. `ms1-worker-deploy.py reconcile` can also handle expired windows
+and interrupted cleanup directly. The supervisor uses the persisted drain and
+start operation IDs to recover replies and leaves a later operator generation in
+place. A canceled or expired window starts the fleet-wide reservation cooldown
+when cleanup finishes. Normal idle rollouts can continue after cleanup.
+
+For a deployed observation, use `status` to record the reservation's machine,
+image revision, drain deadline and operation, receiver update operation, verified
+version, and final admission generation. If runnable work exists, confirm that
+the restored generation admits a fresh grant on the updated machine.
+
+Admission requests are saved in `state.json` before sending, with explicit operation
+IDs and the original expected generation. Both drain and start inspect the operation
+journal, including after an uncertain CLI reply. Only a definite `rejected` receipt
+with error code `busy` permits a new operation ID; each invocation sends at most
+three requests per admission transition, separated by `poll_secs`. Exhaustion is
+`admission_busy_exhausted` and returns recoverable exit status 75, without marking
+the worker revision failed. Pending or unavailable receipts also defer; the next
+run inspects the same operation rather than issuing a replacement.
+
+`status` includes per-machine `deployments` receipts with drain/start operation IDs,
+receiver update IDs, the pinned revision, original admission generation, and final
+machine observation. Interrupted runs resume the pinned deployment and reconcile
+existing receiver jobs before sending an update. Admission reopens only at this
+rollout's confirmed drain generation. A later operator action, an initially drained
+host, or a revoked host does not authorize reopening. Legacy `drained` entries
+without an operation and generation fence do not prove ownership and require
+operator review if admission needs reopening.
+
+Before sending the drain, the deployer saves the machine, owner and wall-clock
+deadline under `deployments.<machine>.window` in `state.json`. The deadline is
+`drain_timeout_secs` from the first request and bounds the idle wait across
+restarts. The deployer records the confirmed generation and drain operation ID
+when it verifies the receipt.
+
+The supervisor's scheduled `apply` reconciles expired windows and interrupted
+cleanup before image resolution, including for failed revisions. Run
+`ms1-worker-deploy.py reconcile` to perform the same recovery independently.
+Reconciliation verifies the drain receipt, checks for deployer holds, and uses
+a journaled start operation fenced to the confirmed drain generation. Running
+attempts retain their IDs. The release receipt records the resulting control
+and observed per-node capacity.
+
+Inspect `window.reason` and `window.history` for `deployer_hold`,
+`receiver_update_in_flight`, `drain_unconfirmed`, `admission_ownership_unknown`,
+`evidence_unavailable`, and pending or busy start receipts. These defer
+reconciliation with exit status 75. A newer operator generation closes the
+window as `operator_generation_changed` and preserves the operator's control.
+An API outage during cleanup leaves the revision eligible for a future rollout.
+
+Each receiver update and rollback is saved in `requests` before it is sent.
+A reset connection, an HTTP 5xx or an unreadable reply proves neither success nor
+failure. If the server reads fail three times in a row, or the job or a fresh
+inventory is still missing after `update_timeout_secs`, the run defers with
+`receiver_update_unconfirmed` or `receiver_update_pending`. The window keeps its
+drain, and `deployments.<machine>.pending` records the reason. Nothing is rolled back.
+Later `apply` and `reconcile` runs check the same operation ID again. If the
+job feed no longer lists it, they resend it under that same ID while the
+machine is idle at the window's generation. Success needs all of these:
+
+- a completed job for the selected node
+- the job's `details.installer_sha256` equal to the installer sent
+- the expected worker version
+- a capability inventory from every node, observed after the request, that
+  reports this version
+
+An already successful installation then reopens admission at the window's
+generation with one start, without a second update or a rollback. Only a receiver
+that reports a failure or another worker counts as a verified failure, and so does
+a fresh inventory in which every node reports another version. A verified failure
+is rolled back once, and a verified rollback failure holds the machine. Under a
+newer operator generation, the window is superseded and no rollback is sent.
+A mismatched node or installer reports `receiver_update_identity_mismatch` and
+waits for review.
+
+The exact legacy terminal refusal `This receiver does not support the requested
+check.` (`ok: false`, phase `receiver`) is handled separately when its operation,
+node and update kind match, and any installer digest present matches the request.
+It records `receiver_update_unsupported` durably and closes only this rollout's
+own drain using the existing generation fence. It sends no rollback or repeat
+update, even if the completed job later disappears from the feed. A newer
+operator generation remains in control. Other machines continue updating to the same
+release. If the affected receiver still advertises installer capability, the
+deployer reports that machine deferred. After repairing the receiver, use
+`apply --retry-failed` to retry that revision. Other errors and mismatched receipts
+retain the existing uncertain-outcome handling.
+
+In the simulated outage test, laptop's generation 6 window expired at
+10:22:00 UTC. The cleanup and the first restarted run both recorded
+`evidence_unavailable` for HTTP 503. After recovery at 10:22:15 UTC, the receipt
+showed one confirmed start at generation 6 and running admission at generation
+7. Node `n1` was online with four occupied slots and four compute claims.
+Attempts `attempt-0` through `attempt-3` retained their IDs.
 
 The linked Server prerequisite is task
 `eb1267c2-267c-4188-a158-cc747d368e01` (a draft contract handoff under worker

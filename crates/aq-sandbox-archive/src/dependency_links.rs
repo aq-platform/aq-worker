@@ -24,14 +24,14 @@ use std::{
 
 /// Install trees an ordinary package-manager layout puts at the checkout root.
 const INSTALL_TREES: &[&str] = &["node_modules"];
-/// Stopped checkouts may also contain a disposable link to compiled output.
-const SALVAGE_TREES: &[&str] = &["node_modules", "dist"];
+/// Stopped checkouts may also contain a disposable link to compiled output or a Playwright report.
+const SALVAGE_TREES: &[&str] = &["node_modules", "dist", "playwright-report"];
 /// The most of a `.gitignore` read from the source checkout.
 const IGNORE_FILE_BOUND: u64 = 1 << 20;
 
 /// The stopped tree without its disposable top-level install links, and the links it dropped.
 ///
-/// A top-level `node_modules` or `dist` symlink is dropped when all of these hold:
+/// A top-level symlink in the applicable list is dropped when all of these hold:
 /// - the source checkout (`checkout`, the node's clean checkout of the attempt's base, which
 ///   the sandbox never writes) has nothing at that path, or only the same link (its own
 ///   untracked copy, which the copy-back then removes, never following it), and neither its
@@ -74,8 +74,12 @@ pub(crate) fn prove_install_links(
     for link in escaping_links(entries, INSTALL_TREES) {
         // An ordinary return keeps the checkout's own omitted paths, so it needs them absent.
         let git = Path::new("git");
-        if !omitted.contains(link) && disposable(git, checkout, entries, link, Held::None).is_ok() {
+        // Git only sees the checkout. The returned tree must still agree that this
+        // root link is disposable, even when the generic ignore check accepted it.
+        if disposable(git, checkout, entries, link, Held::None).is_ok() {
             omitted.insert(link.to_owned());
+        } else {
+            omitted.remove(link);
         }
     }
 }
@@ -436,28 +440,34 @@ mod tests {
     }
 
     #[test]
-    fn stopped_dist_link_requires_matching_git_and_archive_evidence() {
-        let rules = b"dist/\n";
-        let dir = checkout(rules);
+    fn stopped_output_links_require_matching_git_and_archive_evidence() {
+        for name in ["dist", "playwright-report"] {
+            assert_stopped_output_link_evidence(name);
+        }
+    }
+
+    fn assert_stopped_output_link_evidence(name: &str) {
+        let rules = format!("{name}/\n");
+        let dir = checkout(rules.as_bytes());
         let external = tempfile::tempdir().unwrap();
         let sentinel = external.path().join("untouched");
         std::fs::write(&sentinel, b"outside").unwrap();
         let target = external.path().to_str().unwrap();
-        let mut entries = stopped(rules);
-        *entries.last_mut().unwrap() = link("dist", target);
-        std::os::unix::fs::symlink(target, dir.path().join("dist")).unwrap();
+        let mut entries = stopped(rules.as_bytes());
+        *entries.last_mut().unwrap() = link(name, target);
+        std::os::unix::fs::symlink(target, dir.path().join(name)).unwrap();
         let kept = salvage_tree(dir.path(), entries.clone(), None).unwrap();
         assert_eq!(kept, entries[..3]);
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
 
         let mut changed_rules = entries.clone();
-        changed_rules[0] = file(".gitignore", b"!dist/\n");
-        assert_eq!(refused(dir.path(), changed_rules), "dist");
+        changed_rules[0] = file(".gitignore", format!("!{name}/\n").as_bytes());
+        assert_eq!(refused(dir.path(), changed_rules), name);
         let mut with_child = entries.clone();
-        with_child.push(file("dist/source.js", b"source"));
-        assert_eq!(refused(dir.path(), with_child), "dist");
-        git(dir.path(), &["add", "--force", "--", "dist"]);
-        assert_eq!(refused(dir.path(), entries), "dist");
+        with_child.push(file(&format!("{name}/source.js"), b"source"));
+        assert_eq!(refused(dir.path(), with_child), name);
+        git(dir.path(), &["add", "--force", "--", name]);
+        assert_eq!(refused(dir.path(), entries), name);
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
     }
 
@@ -701,8 +711,14 @@ mod tests {
         let (kept, omitted) =
             omit_install_links(Path::new("git"), dir.path(), directory.clone()).unwrap();
         assert!(omitted.is_empty() && kept == directory);
+        // A nested install link this module keeps is left out by the generic checks: the
+        // checkout's directory-only rule ignores it (AQ 341735b1).
+        let nested = vec![link("web/node_modules", TARGET)];
+        assert_eq!(
+            salvage_tree(dir.path(), nested.clone(), None).unwrap(),
+            nested
+        );
         for (entries, path) in [
-            (vec![link("web/node_modules", TARGET)], "web/node_modules"),
             (vec![link("vendor", "/etc")], "vendor"),
             (vec![link("d", "sub"), file("d/x.txt", b"x")], "d/x.txt"),
             (vec![file("../escape.txt", b"x")], "../escape.txt"),

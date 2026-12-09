@@ -69,3 +69,31 @@ fn gemini_short_filename_prefix_is_never_sufficient_without_full_metadata_key() 
     .unwrap();
     assert!(matches!(d.resolve().unwrap(), Resolution::Found(_)));
 }
+#[test]
+fn antigravity_reads_only_the_exact_stdout_capture_never_brain() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let mut d = discovery(&temp, Format::AntigravityStreamJson1525);
+    d.root = root.clone();
+    let init = b"{\"event\":\"init\",\"conversation_id\":\"native-fixture\",\"init\":{}}\n";
+    std::fs::write(root.join("stdout.jsonl"), init).unwrap();
+    std::fs::write(root.join("native-fixture.jsonl"), init).unwrap();
+    // No scan and no key-derived name: the runner names its capture exactly.
+    assert_eq!(d.resolve().unwrap(), Resolution::Unsupported);
+    d.exact_member = Some("stdout.jsonl".into());
+    assert!(matches!(d.resolve().unwrap(), Resolution::Found(_)));
+    std::fs::write(
+        root.join("other.jsonl"),
+        b"{\"event\":\"init\",\"conversation_id\":\"another\",\"init\":{}}\n",
+    )
+    .unwrap();
+    d.exact_member = Some("other.jsonl".into());
+    assert_eq!(d.resolve().unwrap(), Resolution::IdentityMismatch);
+    // The native transcript directory is refused even when named exactly.
+    let brain = root.join("brain");
+    std::fs::create_dir(&brain).unwrap();
+    std::fs::write(brain.join("stdout.jsonl"), init).unwrap();
+    d.root = brain;
+    d.exact_member = Some("stdout.jsonl".into());
+    assert_eq!(d.resolve().unwrap(), Resolution::Unsupported);
+}

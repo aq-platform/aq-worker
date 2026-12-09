@@ -177,11 +177,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-antigravity-mapper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aq-observation-engine",
+ "aq-session-protocol",
+ "libc",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "aq-codex-mapper"
 version = "0.1.1"
 dependencies = [
  "anyhow",
  "aq-session-protocol",
+ "serde",
  "serde_json",
  "toml",
 ]
@@ -294,10 +311,17 @@ name = "aq-node-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+<<<<<<< HEAD
  "aq-agent-channel",
+=======
+ "aq-admission 0.3.2",
+ "aq-agent-channel",
+ "aq-antigravity-mapper",
+>>>>>>> refs/remotes/central/main
  "aq-handoff-note",
  "aq-lifecycle-protocol",
  "aq-machine-load",
+ "aq-opencode-mapper",
  "aq-protocol",
  "aq-sandbox-archive",
  "async-trait",
@@ -383,6 +407,17 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "aq-opencode-mapper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aq-session-protocol",
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -564,6 +599,7 @@ dependencies = [
  "aq-agent-channel",
  "aq-agent-client",
  "aq-agent-result-local",
+ "aq-antigravity-mapper",
  "aq-codex-mapper",
  "aq-environment-builder",
  "aq-finite-responses",
@@ -577,6 +613,7 @@ dependencies = [
  "aq-observation-admission",
  "aq-observation-engine",
  "aq-observation-store",
+ "aq-opencode-mapper",
  "aq-phase-terminal-protocol",
  "aq-protocol",
  "aq-responses-transport",

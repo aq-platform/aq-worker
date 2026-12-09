@@ -161,6 +161,81 @@ fn a_push_whose_connection_dropped_is_retried_with_the_same_lease() {
 }
 
 #[test]
+fn stopped_result_push_reuses_the_frozen_commit_after_a_lost_reply() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let mut config = config(state.path());
+    config.push_attempts = 1;
+    let node = config.node(remote(&central));
+    let (attempt, path) = (Uuid::from_u128(34), at(state.path(), 34));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let tree = runtime
+        .block_on(node.start(attempt, path.clone(), central.grant("r2", None)))
+        .unwrap();
+    std::fs::write(path.join("result.txt"), "stopped source").unwrap();
+    let mut frozen = None;
+    central.drop_push.store(true, Ordering::SeqCst);
+    let result =
+        runtime.block_on(
+            node.finish_result(path.clone(), attempt, None, None, async |commit| {
+                assert!(central.head(&tree.grant.task_ref).is_none());
+                frozen = Some(commit);
+                Ok(())
+            }),
+        );
+    assert!(result.is_err(), "the first push's reply is lost");
+    let frozen = frozen.unwrap();
+    assert_eq!(
+        central.head(&tree.grant.task_ref).as_deref(),
+        Some(frozen.hex.as_str())
+    );
+    let publication_requests = central.requests("POST git-receive-pack");
+    let push_advertisements = central.requests("GET info/refs?service=git-receive-pack");
+    let reads = central.requests("GET info/refs?service=git-upload-pack");
+    assert!(publication_requests > 0);
+    let retry = || {
+        node.finish_result(
+            path.clone(),
+            attempt,
+            None,
+            Some(frozen.clone()),
+            async |_| panic!("the original commit must be reused"),
+        )
+    };
+    let pushed = runtime.block_on(retry()).unwrap();
+    assert_eq!(
+        pushed,
+        Pushed::Pushed {
+            commit: frozen.hex.clone(),
+            task_ref: tree.grant.task_ref
+        }
+    );
+    assert_eq!(
+        central.requests("GET info/refs?service=git-upload-pack"),
+        reads + 1
+    );
+    assert_eq!(
+        central.requests("GET info/refs?service=git-receive-pack"),
+        push_advertisements
+    );
+    assert_eq!(
+        central.requests("POST git-receive-pack"),
+        publication_requests
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD^"]), tree.start);
+    git(&path, &["reset", "--hard", "HEAD^"]);
+    let changed = runtime.block_on(retry()).unwrap_err();
+    assert!(changed.is::<client::WorkspaceChanged>());
+    assert_eq!(
+        central.requests("POST git-receive-pack"),
+        publication_requests
+    );
+}
+
+#[test]
 fn a_task_ref_moved_since_the_offer_is_a_push_conflict_and_never_forced() {
     let central = Central::start();
     let state = tempfile::tempdir().unwrap();
@@ -316,14 +391,33 @@ fn a_node_reads_its_grant_then_finishes_and_ends_from_the_worktree_record() {
     assert_eq!(wt.grant.task_ref, "refs/heads/aq/n1");
     git(&path, &["commit", "--allow-empty", "-m", "pre-authored"]);
     let preauthored = git(&path, &["rev-parse", "HEAD"]);
-    let verify =
-        |id, head: &str| runtime.block_on(node.verify_checkout(id, path.clone(), head.to_owned()));
-    verify(attempt, &preauthored).unwrap();
-    assert!(verify(Uuid::new_v4(), &preauthored).is_err());
-    assert!(verify(attempt, &wt.start).is_err());
+    let verify = |id, repository, head: &str| {
+        runtime.block_on(node.verify_checkout(
+            id,
+            path.clone(),
+            repository,
+            wt.grant.task_ref.clone(),
+            head.to_owned(),
+        ))
+    };
+    let repository = wt.grant.repository_id;
+    verify(attempt, repository, &preauthored).unwrap();
+    assert!(verify(Uuid::new_v4(), repository, &preauthored).is_err());
+    assert!(verify(attempt, Uuid::new_v4(), &preauthored).is_err());
+    assert!(verify(attempt, repository, &wt.start).is_err());
+    let dot_git = path.join(".git");
+    let moved = state.path().join("checkout-metadata");
+    std::fs::rename(&dot_git, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dot_git).unwrap();
+    assert!(verify(attempt, repository, &preauthored).is_err());
+    std::fs::remove_file(&dot_git).unwrap();
+    std::fs::rename(moved, dot_git).unwrap();
     let preauthored_identity = identities(&path, &preauthored);
     std::fs::write(path.join("e.txt"), "five\n").unwrap();
-    assert!(verify(attempt, &preauthored).is_err(), "untracked file");
+    assert!(
+        verify(attempt, repository, &preauthored).is_err(),
+        "untracked file"
+    );
     let again = config(state.path()).node(remote(&central));
     let (_, pushed) = runtime
         .block_on(again.finish_as(path.clone(), "done".into(), Some(creator())))

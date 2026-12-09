@@ -8,8 +8,8 @@ pub mod sandbox;
 pub use claude_docker::offered_pins;
 pub use claude_docker::{
     ClaudeDockerExecutor, ClaudeDockerSettings, CodexDockerSettings, InstalledExecutor,
-    destroy_claimed_sandboxes, launch_pins, release_claimed_sandboxes, release_preserved_sandbox,
-    write_back_login,
+    OpenCodeDockerSettings, destroy_claimed_sandboxes, launch_pins, release_claimed_sandboxes,
+    release_preserved_sandbox, write_back_login,
 };
 pub use codex::{CodexExecutor, CodexSettings, ExecutorConfig};
 #[cfg(all(test, feature = "test-support"))]
@@ -26,7 +26,7 @@ mod recovery;
 pub(crate) use recovery::StoppedArchive as TestStoppedArchive;
 pub use recovery::{
     ReconcileDisposition, SalvageDisposition, claimed_attempts, lock_recovery_scope,
-    reconcile_native, retained_attempts, salvage_interrupted,
+    reconcile_native, retained_attempts, salvage_interrupted, source_retention_unknown,
 };
 pub(super) mod publish_output;
 use super::{

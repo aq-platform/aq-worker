@@ -78,8 +78,10 @@ Parents are either the exact configured `os_image`, a previously admitted
 `name@version`, or `codex-universal`/the exact configured `universal_image`.
 The optional universal image must also be digest-pinned. Its finalize
 bootstrap installs OS prerequisites using apt, creates runner/agent when
-absent, and copies the pinned sandbox OS's `/opt/git` before copying the
-runtime bundle. It requires an apt-compatible Linux amd64 image and compatible
+absent, and copies the pinned sandbox OS's `/opt/git` and its patched
+`/usr/local/bin/tmux` (not the distribution's tmux, so every pane has one VS16 width
+model) before copying the runtime bundle. The configured `os_image` must therefore
+be a sandbox OS image that has that tmux; an older one fails the `COPY`. It requires an apt-compatible Linux amd64 image and compatible
 runtime libraries; unsupported bases fail their build. Existing users are
 retained. This optional bootstrap is not a qualification of every upstream
 universal image.
@@ -274,3 +276,18 @@ must be unique in the allowlist, matching aq-server's reading of the file
 `InstalledHarness.environment.digest` C4 pins, and `harnesses` lists the
 entry's exact `harness_versions`. Each resolved digest must also be a
 `docker_local.templates` entry or the configuration is refused.
+An allowlisted `opencode` version is advertised only when the block also sets
+`"opencode": true`, and then only as the pinned 1.18.35; see
+[enabling OpenCode on a node](../../docs/operations/opencode-node.md).
+
+An allowlisted `antigravity` version is advertised when the block sets
+`"antigravity": true` and the version is 1.5.25. Configure the docker-local
+executor's `antigravity` settings with `executable` set to
+`/opt/aq/harnesses/antigravity/agy` and its `adapter`, `environment` and
+`composite_definition` pins for the `antigravity-1.5.25-docker-local-result-local-v1`
+profile. Each attempt needs one leased Google API key. The node driver reads
+the key from its private 0600 file and serves the Gemini API proxy over the
+attempt's Unix socket. The container runs with loopback networking and the CLI
+gets an attempt-local capability in its environment. The CLI home starts empty.
+The API key lease requires no login write-back. See the
+[Antigravity qualification](../../docs/implementation/antigravity-cli-qualification.md).

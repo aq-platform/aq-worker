@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use aq_admission::{ArtifactRef, Digest, LaunchBinding, SessionIdentity};
 use aq_node_service::{LinkError, ServerLink, session::check_state_root, write_private};
 use aq_session_protocol::Validate as _;
-use aq_worker::native::journal::Attempt;
+use aq_worker::native::journal::{Attempt, launch::NativeHostHistory};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
@@ -246,6 +246,10 @@ pub(super) struct Identity {
 }
 
 impl Identity {
+    pub(super) fn scope(&self) -> (&LaunchBinding, Uuid) {
+        (&self.request.binding, self.task_id)
+    }
+
     /// Journal::open has already checked the stop outbox, original owner and input manifest.
     pub(super) fn from_attempt(a: &Attempt, node: Uuid, head: &str) -> Result<Self> {
         let offered = &a.reservation.offer.offered.offer;
@@ -254,13 +258,7 @@ impl Identity {
             .as_ref()
             .context("native host history absent")?;
         ensure!(h.stopped.is_some(), "physical stop proof missing");
-        let frozen = h.terminal.as_ref().and_then(|t| t.stopped.as_ref());
-        let refresh = h.refresh_terminal.as_ref().and_then(|t| t.stopped.as_ref());
-        let stop = match (frozen, refresh) {
-            (Some(s), None) => s.receipt.as_ref().map(|r| &r.original),
-            (None, Some(s)) => s.receipt.as_ref().map(|r| &r.original),
-            _ => None,
-        }
+        let stop = stopped_receipt(h)
         .context("original guardian stop receipt absent; reconcile the guardian stop with the AQ owner, then retry")?;
         let m = a
             .source
@@ -268,8 +266,14 @@ impl Identity {
             .and_then(|s| s.manifest.as_ref())
             .context("admitted export absent from the journal; escalate to the AQ owner")?;
         ensure!(
-            m.checkpoint.hex == head,
-            "verified checkout differs from the admitted export; keep both copies and escalate to the AQ owner"
+            m.checkpoint.hex == head
+                && a.result.as_ref().is_none_or(|h| {
+                    h.source
+                        .checkpoint
+                        .as_ref()
+                        .is_none_or(|c| c.source == m.checkpoint)
+                }),
+            "stopped output differs from the admitted export; recover the original output transfer or escalate to the AQ owner"
         );
         ensure!(
             stop.binding == offered.binding && stop.grant_id == h.intent.grant_id,
@@ -300,6 +304,19 @@ impl Identity {
             "terminal retention node or task scope"
         );
         Ok(Self { request, task_id })
+    }
+}
+
+pub(super) fn stopped_receipt(host: &NativeHostHistory) -> Option<&aq_admission::stopped::Receipt> {
+    let frozen = host.terminal.as_ref().and_then(|t| t.stopped.as_ref());
+    let refresh = host
+        .refresh_terminal
+        .as_ref()
+        .and_then(|t| t.stopped.as_ref());
+    match (frozen, refresh) {
+        (Some(s), None) => s.receipt.as_ref().map(|r| &r.original),
+        (None, Some(s)) => s.receipt.as_ref().map(|r| &r.original),
+        _ => None,
     }
 }
 
@@ -336,7 +353,7 @@ pub(in crate::service) fn journaled_attempt(root: &Path) -> Result<Option<Uuid>>
     Ok(None)
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

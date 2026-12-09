@@ -1,0 +1,49 @@
+# Files under the private HOME after one API-key headless run with a run_command tool call (fixture 04 settings).
+# Excludes the extracted builtin skill/plugin trees (builtin/skills, builtin/plugins, builtin/contrib).
+# Nothing was written outside HOME and the workspace (find / -xdev -newer <marker>, excluding /proc, /sys).
+700 ./.gemini/antigravity-cli/bin/agentapi
+600 ./.gemini/antigravity-cli/brain/5cc294dc-4492-4a71-b71d-561ffbceff43/.system_generated/logs/chunks/transcript/00000000.jsonl
+600 ./.gemini/antigravity-cli/brain/5cc294dc-4492-4a71-b71d-561ffbceff43/.system_generated/logs/chunks/transcript_full/00000000.jsonl
+600 ./.gemini/antigravity-cli/brain/5cc294dc-4492-4a71-b71d-561ffbceff43/.system_generated/logs/transcript.jsonl
+600 ./.gemini/antigravity-cli/brain/5cc294dc-4492-4a71-b71d-561ffbceff43/.system_generated/logs/transcript_full.jsonl
+600 ./.gemini/antigravity-cli/brain/5cc294dc-4492-4a71-b71d-561ffbceff43/.system_generated/steps/2/output.txt
+600 ./.gemini/antigravity-cli/builtin/.checksum
+600 ./.gemini/antigravity-cli/builtin/.manifest
+600 ./.gemini/antigravity-cli/builtin/keep.txt
+600 ./.gemini/antigravity-cli/cache/default_project_id.txt
+600 ./.gemini/antigravity-cli/cache/last_conversations.json
+600 ./.gemini/antigravity-cli/cache/onboarding.json
+600 ./.gemini/antigravity-cli/conversation_summaries.db
+600 ./.gemini/antigravity-cli/conversations/5cc294dc-4492-4a71-b71d-561ffbceff43.db
+600 ./.gemini/antigravity-cli/implicit/3791949e-4110-41f4-a5aa-914c156501f7.pb
+600 ./.gemini/antigravity-cli/installation_id
+600 ./.gemini/antigravity-cli/jetbox_summaries_proto.pb
+600 ./.gemini/antigravity-cli/jetski_state.pbtxt
+600 ./.gemini/antigravity-cli/log/cli-20261207_202246.log
+600 ./.gemini/antigravity-cli/presence/5cc294dc-4492-4a71-b71d-561ffbceff43.lock
+600 ./.gemini/antigravity-cli/settings.json
+600 ./.gemini/config/.migrated
+600 ./.gemini/config/config.json
+600 ./.gemini/config/mcp_config.json
+600 ./.gemini/config/projects/default-cli-project.json
+
+# .gemini/antigravity-cli/bin/agentapi:
+#!/bin/sh
+exec "<agy>" agentapi "$@"
+
+# .gemini/config/config.json:
+{
+  "plugins": {
+    "swarm": {
+      "enabled": true
+    }
+  }
+}# .gemini/antigravity-cli/settings.json after the run (written by the test, normalised by agy):
+{
+  "modelProvider": "gemini",
+  "permissions": {
+    "allow": [
+      "command(*)"
+    ]
+  }
+}

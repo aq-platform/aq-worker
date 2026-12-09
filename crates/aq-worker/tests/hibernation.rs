@@ -217,6 +217,8 @@ impl FakeRetention {
     }
 }
 
+#[path = "hibernation/live_harness.rs"]
+mod live_harness;
 #[path = "hibernation/routes.rs"]
 mod routes;
 include!("hibernation/node.rs");

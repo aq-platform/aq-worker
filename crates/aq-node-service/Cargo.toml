@@ -6,17 +6,26 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+<<<<<<< HEAD
 base64 = "0.22"
 aq-sandbox-archive = { path = "../aq-sandbox-archive" }
 aq-agent-channel = { path = "../aq-agent-channel" }
 fs2.workspace = true
+=======
+aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.2" }
+aq-antigravity-mapper = { path = "../aq-antigravity-mapper" }
+aq-agent-channel = { path = "../aq-agent-channel" }
+aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol" }
+>>>>>>> refs/remotes/central/main
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 aq-handoff-note = { path = "../aq-handoff-note" }
 aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol" }
 aq-protocol.workspace = true
 aq-machine-load = { path = "../aq-machine-load" }
+aq-opencode-mapper = { path = "../aq-opencode-mapper" }
 async-trait = "0.1"
 chrono.workspace = true
+fs2.workspace = true
 libc.workspace = true
 reqwest.workspace = true
 rand.workspace = true

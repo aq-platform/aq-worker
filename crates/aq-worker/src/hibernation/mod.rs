@@ -11,7 +11,11 @@ pub mod journal;
 pub mod launcher;
 pub mod ports;
 
+<<<<<<< HEAD
 pub use aq_node_service::agent_checkpoint::{HarnessCheckpoint, HarnessLifecycle};
+=======
+pub use aq_node_service::agent_checkpoint::HarnessCheckpoint;
+>>>>>>> refs/remotes/central/main
 pub use continuation::{ContinuationBootstrap, OperationsGate, SessionLauncher, Woken};
 pub use credentials::{CredentialLayout, ScrubbedSecrets};
 pub use http::{Directives, HttpLifecycleApi, LifecycleStatus};
@@ -19,6 +23,8 @@ pub use launcher::{
     FreshSessionLauncher, IssuedCredentials, SessionHostStart, SuccessorCredentials,
 };
 pub use ports::{AgentLifecycle, LocalGuardian, NodePorts, WriterGuardian};
+pub type HarnessLifecycle =
+    aq_node_service::agent_checkpoint::HarnessLifecycle<crate::artifact_client::ArtifactClient>;
 pub use suspend::{
     CheckpointRequest, InputFence, InputGate, Suspended, Suspender, SuspensionPorts, WriterStop,
     agent_checkpoint_claim,

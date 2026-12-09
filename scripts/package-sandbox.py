@@ -14,8 +14,10 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = 'packaging/sandbox/'
-OS_INPUTS = ('git.tar.xz',)
-RUNTIME_INPUTS = ('aq-git', 'aqv2', 'codex', 'claude', 'opencode', 'gemini.tgz', 'node.tar.xz')
+OS_INPUTS = ('git.tar.xz', 'tmux.tar.gz')
+# Committed source patches for OS inputs, read from the selected revision.
+OS_PATCHES = ('tmux-3.4-vs16-padding.patch',)
+RUNTIME_INPUTS = ('aq-git', 'aqv2', 'codex', 'claude', 'opencode', 'antigravity', 'gemini.tgz', 'node.tar.xz')
 
 
 def git(*args):
@@ -67,17 +69,28 @@ def require_format(pattern, value, error):
         raise ValueError(error)
 
 
-def validate_pins(pins, inputs):
+def validate_pins(pins, inputs, runtime_inputs=RUNTIME_INPUTS):
     if pins['schema_version'] != 1 or pins['platform'] != 'linux/amd64':
         raise ValueError('unsupported pins schema/platform')
     for field in ('base', 'builder'):
         require_format(r'[a-z0-9./:-]+@sha256:[0-9a-f]{64}', pins[field], f'{field} must be digest-pinned')
     require_format(r'\d{8}T\d{6}Z', pins['debian_snapshot'], 'invalid Debian snapshot timestamp')
-    validate_inputs(pins['inputs'], inputs)
+    validate_inputs(pins['inputs'], inputs, runtime_inputs)
+    validate_patches(pins.get('patches', {}))
 
 
-def validate_inputs(pins, inputs):
-    if set(pins) != set(OS_INPUTS + RUNTIME_INPUTS):
+def validate_patches(patches):
+    if set(patches) != set(OS_PATCHES):
+        raise ValueError('unsupported source patch set')
+    for name, pin in patches.items():
+        require_format(r'[0-9a-f]{64}', pin['sha256'], f'invalid patch SHA-256: {name}')
+        require_format(r'packaging/[a-z0-9_./-]+\.patch', pin['path'], f'invalid patch path: {name}')
+        if '..' in pin['path'].split('/') or pin['applies_to'] not in OS_INPUTS:
+            raise ValueError(f'invalid patch pin: {name}')
+
+
+def validate_inputs(pins, inputs, runtime_inputs):
+    if set(pins) != set(OS_INPUTS + runtime_inputs):
         raise ValueError('unsupported public input set')
     for name, pin in pins.items():
         require_format(r'[0-9a-f]{64}', pin['sha256'], f'invalid input SHA-256: {name}')
@@ -85,16 +98,18 @@ def validate_inputs(pins, inputs):
             raise ValueError(f'not a regular input: {name}')
 
 
-def write_dockerfiles(os_context, runtime, pins, read):
+def write_dockerfiles(os_context, runtime, pins, read, runtime_inputs):
     replacements = {'@@BASE@@': pins['base'], '@@BUILDER@@': pins['builder']}
-    for kind, context, names in (('os', os_context, OS_INPUTS), ('runtime', runtime, RUNTIME_INPUTS)):
+    for kind, context, names in (('os', os_context, OS_INPUTS), ('runtime', runtime, runtime_inputs)):
         definition = read(PACKAGE + 'Dockerfile.' + kind).decode()
         for token, value in replacements.items():
             definition = definition.replace(token, value)
         (context / 'Dockerfile').write_text(definition)
         (context / 'snapshot.sources').write_text(snapshot_sources(pins['debian_snapshot']))
-        (context / 'SHA256SUMS').write_text(''.join(
-            pins['inputs'][name]['sha256'] + '  ' + name + '\n' for name in names))
+        sums = [(pins['inputs'][name]['sha256'], name) for name in names]
+        if kind == 'os':
+            sums += [(pins['patches'][name]['sha256'], name) for name in OS_PATCHES]
+        (context / 'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for sha, name in sums))
 
 
 def package(revision, inputs, destination, *, pins=None):
@@ -102,8 +117,11 @@ def package(revision, inputs, destination, *, pins=None):
         raise ValueError('destination already exists; use a fresh context directory')
     revision = git('rev-parse', '--verify', revision + '^{commit}').decode().strip()
     read = lambda path: git('show', revision + ':' + path)
-    pins = pins if pins is not None else json.loads(read(PACKAGE + 'pins.json'))
-    validate_pins(pins, inputs)
+    committed_pins = json.loads(read(PACKAGE + 'pins.json'))
+    runtime_inputs = tuple(name for name in RUNTIME_INPUTS
+                           if name != 'antigravity' or name in committed_pins['inputs'])
+    pins = pins if pins is not None else committed_pins
+    validate_pins(pins, inputs, runtime_inputs)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.sandbox-', dir=destination.parent) as temporary:
         stage = Path(temporary)
@@ -111,9 +129,15 @@ def package(revision, inputs, destination, *, pins=None):
         os_context.mkdir()
         runtime.mkdir()
         for name in sorted(pins['inputs']):
-            context = os_context if name == 'git.tar.xz' else runtime
+            context = os_context if name in OS_INPUTS else runtime
             checked_copy(inputs / name, context / name, pins['inputs'][name]['sha256'])
-        write_dockerfiles(os_context, runtime, pins, read)
+        for name, pin in pins['patches'].items():
+            data = read(pin['path'])
+            if hashlib.sha256(data).hexdigest() != pin['sha256']:
+                raise ValueError(f'patch checksum mismatch: {name}')
+            (os_context / name).write_bytes(data)
+            (os_context / name).chmod(0o644)
+        write_dockerfiles(os_context, runtime, pins, read, runtime_inputs)
         (runtime / 'pins.json').write_text(json.dumps(pins, sort_keys=True, indent=2) + '\n')
         (runtime / 'bundle_manifest.py').write_bytes(read(PACKAGE + 'bundle_manifest.py'))
         # Git archive exports committed paths only; no worktree traversal or homes.

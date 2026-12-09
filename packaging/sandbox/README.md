@@ -1,6 +1,8 @@
 # AQ sandbox artifacts (linux/amd64)
 
-`aq-sandbox-os` contains Debian bookworm, Git 2.56.0, tmux, bubblewrap,
+`aq-sandbox-os` contains Debian bookworm, Git 2.56.0, tmux 3.4 (built from the
+pinned upstream source with the committed VS16 padding patch, at
+`/usr/local/bin/tmux`), bubblewrap,
 CA certificates and separate `runner` (10001) and `agent` (10002) users.
 It starts as root; B6b owns the runner's privilege transitions. A dated,
 signature-verified Debian snapshot fixes the OS dependency inputs. Scheduled
@@ -43,9 +45,18 @@ with `cargo build --locked`.
 ## Prepare and build
 
 Use Python 3.11+ (`hashlib.file_digest` and `tomllib`), Git and
-Docker BuildKit. Supply a directory containing the following eight public files:
+Docker BuildKit. Supply a directory containing the following nine public files:
 
 - `git.tar.xz`: the upstream Git archive at its pinned URL.
+- `tmux.tar.gz`: the upstream tmux 3.4 release archive at its pinned URL (the same
+  archive and SHA-256 as the native runtime's `tmux-3.4.tar.gz`). The OS build applies
+  [`packaging/tmux/tmux-3.4-vs16-padding.patch`](../tmux/tmux-3.4-vs16-padding.patch),
+  which the generator reads from the selected revision and checks against
+  `patches` in pins.json. It is not read from the inputs directory. The patch gives
+  hand-started (supervisor) panes the same VS16 width model as agent panes
+  ([docs/operations/terminal-stream.md](../../docs/operations/terminal-stream.md#emoji-with-vs16-ufe0f)).
+  libevent is linked statically, and the build refuses any `tmux -V` other than
+  `tmux 3.4`.
 - `aq-git`: the published aq-git linux-x86_64 binary at its pinned URL.
 - `aqv2`: the static (musl) v2 CLI from aq-server at the pinned
   `source_revision`. aq-server publishes no release asset for it yet, so build
@@ -68,13 +79,16 @@ Docker BuildKit. Supply a directory containing the following eight public files:
 - `opencode`: extract the pinned `archive_member` (`package/bin/opencode`)
   from the pinned npm tarball of `opencode-linux-x64` (glibc), verified the
   same way; the build checks `opencode --version` against the pinned version.
+- `antigravity`: extract the pinned `antigravity` member from Google's
+  qualified 1.5.25 archive. Verify `archive_sha256` before extraction. The
+  generator checks the executable digest and the build checks `agy --version`.
 - `gemini.tgz`: the pinned npm tarball of `@google/gemini-cli` as published
   (verify against `sha256` and the registry `integrity`). The build extracts
   `package/` to `/opt/aq/harnesses/gemini`, checks `bundle/gemini.js` against
   `bundle_sha256` and `gemini --version` against the pinned version.
 - `node.tar.xz`: the official Node archive at its pinned URL.
 
-Only those eight names are read from the public inputs directory. Use no
+Only those ten names are read from the public inputs directory. Use no
 credentials, login homes or private build configuration. Example:
 
 ```sh
@@ -93,11 +107,12 @@ revision. Output directories must be fresh; corrupt inputs leave no context.
 
 ## Installed interface
 
-- `/opt/aq/bin/{aq,aq-worker,aq-session-host,aq-git,codex,claude,opencode,gemini}`
+- `/opt/aq/bin/{aq,aq-worker,aq-session-host,aq-git,codex,claude,opencode,agy,gemini}`
 - `/opt/aq/bin/aq-agent` (a deprecated wrapper: `exec /opt/aq/bin/aq "$@"`)
 - `/opt/aq/harnesses/codex/codex` (the native executable; `bin/codex` selects it)
 - `/opt/aq/harnesses/claude/claude` (the native executable; `bin/claude` selects it)
 - `/opt/aq/harnesses/opencode/opencode` (the native executable; `bin/opencode` selects it)
+- `/opt/aq/harnesses/antigravity/agy` (the native executable; `bin/agy` selects it)
 - `/opt/aq/harnesses/gemini/` (the extracted npm package; `bin/gemini` is a
   wrapper that execs `/opt/aq/node/bin/node /opt/aq/harnesses/gemini/bundle/gemini.js`)
 - `/opt/aq/node/bin/node` (absolute private runtime path, independent of the
@@ -112,8 +127,9 @@ entry has `name`, `version`, absolute `path`, lowercase hex `sha256` of the
 installed bytes and `bytes`. `source` records the worker revision, source tar
 digest and crate versions. `harnesses` is a list so later tasks can extend it;
 today it lists Codex, Claude Code (`claude`, the version the C6a recipe
-admits), OpenCode (`opencode`, the version the I3 recipe admits) and Gemini CLI (`gemini`, the bundle script the I2 recipe runs with
-the bundle Node). Proxy values are `in-process:aq-worker`.
+admits), OpenCode (`opencode`, the version the I3 recipe admits), Antigravity
+(`antigravity`, 1.5.25) and Gemini CLI (`gemini`, the bundle script the I2 recipe
+runs with the bundle Node). Proxy values are `in-process:aq-worker`.
 The manifest generator hashes the installed files after copying/extraction.
 Downstream template advertising (SBX18) can read this list directly.
 

@@ -32,6 +32,9 @@ pub struct ServiceConfig {
     /// `[retry]`: how long a slot pauses after a failed attempt. Optional, as is each key.
     #[serde(default, skip_serializing_if = "RetryConfig::is_default")]
     pub retry: RetryConfig,
+    /// `[kept]`: how long and how much the slots' archived attempt state is kept.
+    #[serde(default, skip_serializing_if = "KeptConfig::is_default")]
+    pub kept: KeptConfig,
     /// `[observations]`: every limit of the node's observation store. Optional, as is each key.
     #[serde(default, skip_serializing_if = "ObservationConfig::is_default")]
     pub observations: ObservationConfig,
@@ -160,6 +163,29 @@ impl RetryConfig {
         *self == Self::default()
     }
 }
+/// Limits of what finished attempts leave in the slots' `archive` directories, over the whole
+/// state root. Past either limit the oldest archives are deleted until both hold again.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct KeptConfig {
+    /// An archive older than this many days is deleted.
+    pub max_age_days: u32,
+    /// The most all archives together may take, in MiB.
+    pub max_mb: u64,
+}
+impl Default for KeptConfig {
+    fn default() -> Self {
+        Self {
+            max_age_days: 14,
+            max_mb: 20_000,
+        }
+    }
+}
+impl KeptConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManualConfig {
@@ -277,8 +303,19 @@ impl ServiceConfig {
         if let Some(migrated) = retire_measurement(path, &text)? {
             text = migrated;
         }
-        let config: Self =
-            Self::parse(&text).with_context(|| format!("parse {}", path.display()))?;
+        Self::parse_validated(path, &text)
+    }
+    /// Read the installed configuration with legacy settings normalized in memory.
+    pub fn inspect(path: &Path) -> Result<Self> {
+        let text = read_private(path)?;
+        let text = without_repositories(&text).unwrap_or(text);
+        let text = without_measurement(&text)
+            .map(|(migrated, _)| migrated)
+            .unwrap_or(text);
+        Self::parse_validated(path, &text)
+    }
+    fn parse_validated(path: &Path, text: &str) -> Result<Self> {
+        let config = Self::parse(text).with_context(|| format!("parse {}", path.display()))?;
         config
             .validate()
             .with_context(|| format!("invalid {}", path.display()))?;

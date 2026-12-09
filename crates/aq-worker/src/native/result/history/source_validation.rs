@@ -141,9 +141,7 @@ impl ResultHistory {
                 .context("result receipt before transport")?;
             let u = h.upload.as_ref().unwrap();
             ensure!(
-                u.begun
-                    && u.pending.is_none()
-                    && (u.manifest_offset, u.bundle_offset) == (t.manifest_bytes, t.bundle_bytes),
+                u.is_complete(t),
                 "result source receipt before complete upload"
             );
             let e = h.export.as_ref().unwrap();

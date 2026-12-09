@@ -100,9 +100,17 @@ impl Launch<'_> {
             ..
         } = *self;
         let m = &offer.offered.offer.manifest;
-        let launch = match select_harness(m.harness.harness.as_str(), profile.codex.is_some())? {
+        let (codex, opencode) = (profile.codex.is_some(), profile.opencode.is_some());
+        let launch = match select_harness(
+            m.harness.harness.as_str(),
+            codex,
+            opencode,
+            profile.antigravity.is_some(),
+        )? {
             DockerHarness::Claude => claude_launch(scope, m, profile)?,
             DockerHarness::Codex => codex_launch(scope, m, profile)?,
+            DockerHarness::OpenCode => opencode_launch(scope, m, profile)?,
+            DockerHarness::Antigravity => antigravity_launch(scope, m, profile)?,
         };
         let (node_id, boot_id) = match &i.binding.session {
             aq_session_protocol::SessionIdentity::Remote {
@@ -139,6 +147,7 @@ impl Launch<'_> {
         let mut docker_local = admission.docker_local;
         let m = &self.offer.offered.offer.manifest;
         let (private, transcript) = self.transcript_directory(&mut docker_local, &launch)?;
+<<<<<<< HEAD
         let workspace = self.scope.inputs.workspace().workspace().path.clone();
         if admission.agent_channel {
             let logins = if launch.harness.is_claude() {
@@ -160,6 +169,20 @@ impl Launch<'_> {
                 .context("attempt agent channel absent")?
                 .set_suspension(checkpoint.clone())?;
             physical.suspension = Some(checkpoint);
+=======
+        if admission.agent_channel {
+            let logins = launch.harness.login_secrets(&launch.token)?;
+            let checkpoint = crate::hibernation::HarnessCheckpoint::open(
+                &private.join("suspension"),
+                self.offer.offered.lifecycle_binding.clone(),
+                logins,
+            )?;
+            lock(&self.entry.physical)?
+                .channel
+                .as_ref()
+                .context("attempt agent channel absent")?
+                .set_suspension(Arc::new(checkpoint))?;
+>>>>>>> refs/remotes/central/main
         }
         let token_file = private.join("token");
         let guard = TokenGuard(Some(token_file.clone()));
@@ -210,6 +233,9 @@ impl Launch<'_> {
             codex_runtime_bundle: launch.codex_runtime_bundle,
             build_cache: (self.profile.config.build_cache.as_ref())
                 .and_then(|c| c.slot(m.bindings.project_id, m.bindings.task_id, template.as_str())),
+            checkpoint_worker: (admission.agent_channel
+                && launch.harness != crate::sandbox_driver::DriverHarness::OpenCode)
+                .then(|| self.profile.driver.checkpoint_worker()),
         };
         #[cfg(feature = "project_environments")]
         if let (Some(cache), Some(held)) = (
@@ -263,10 +289,10 @@ impl Launch<'_> {
         } = *self;
         let mut docker_local = profile.config.docker_local.clone();
         docker_local.workspace_bind_paths = docker_local.project_bind_paths();
-        let template = profile.config.template.clone();
-        #[cfg(feature = "project_environments")]
-        let template = docker_local
-            .offered_template(&offer.offered.offer.manifest.harness.environment, &template)?;
+        let template = docker_local.offered_template(
+            &offer.offered.offer.manifest.harness.environment,
+            &profile.config.template,
+        )?;
         let agent_channel = profile.config.agent_channel.is_required();
         if agent_channel {
             let channel = profile.open_channel(&i.binding.session, deadline_ms)?;

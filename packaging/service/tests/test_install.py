@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+from types import SimpleNamespace
+import uuid
 
 import pytest
 
@@ -42,6 +45,515 @@ from install_service_scenarios import (
     test_network_tools_install_is_private_pinned_and_restarts_only_aq_daemon,
     test_host_companion_extracts_only_regular_allowlisted_files,
 )
+
+
+@pytest.fixture(params=["hosted", "local"])
+def held_slot_receiver(tmp_path, monkeypatch, request):
+    builder_spec = importlib.util.spec_from_file_location(
+        "install_builder", SCRIPT.with_name("prepare-worker-install.py"),
+    )
+    builder = importlib.util.module_from_spec(builder_spec)
+    builder_spec.loader.exec_module(builder)
+    helper = login_helper()
+    local = request.param == "local"
+    profile = "ms1" if local else "laptop"
+    config = tmp_path / "config/agent-q/service" / profile
+    package = tmp_path / "package"
+    package.mkdir()
+    config.mkdir(parents=True)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    # The installed config, rather than the receiver process's defaults, selects
+    # the profile the service-owner command will inspect.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "other-config"))
+    origin = "https://worker.example"
+    state = tmp_path / "custom state"
+    runtime = tmp_path / "custom runtime"
+    service_config = config / "service.toml"
+    service_config.write_text(f'profile = "{profile}"\nmachine_key = "fixture-machine"\n'
+                              f'nodes = 2\nstate_root = "{state}"\nruntime_root = "{runtime}"\n')
+    if not local:
+        (config / "hosted-install.json").write_text(json.dumps({"origin": origin}))
+    node, boot, attempt, task, operation = (str(uuid.uuid4()) for _ in range(5))
+    for number, node_id in ((1, str(uuid.uuid4())), (2, node)):
+        enrollment = config / f"slots/{number}/worker.toml"
+        enrollment.parent.mkdir(parents=True)
+        enrollment.write_text(f'server_url = "{origin}"\nnode_id = "{node_id}"\ncredential = "node-{number}"\n')
+        enrollment.chmod(0o600)
+
+    journal = {
+        "boot_id": boot, "journal_revision": 17, "attempt_id": attempt, "generation": 3,
+        "task_id": task, "physical_stop_recorded": True, "stopped_receipt_digest": "b" * 64,
+        "result_scope_recorded": True, "result_receipt_recorded": False,
+    }
+    diagnosis = {
+        "schema_version": 1, "node_id": node, "slot": 4, "observed_at_ms": 531,
+        "expected_attempt_id": attempt, "expected_generation": 3,
+        "hold_code": "credential_in_workspace" if local else "sandbox_absent",
+        "hold_attempt_id": attempt, "journal_attempt": journal,
+        "missing_evidence": None, "recovery_owner": "enrolled_worker_owner",
+    }
+    job = {
+        "operation_id": operation, "kind": "held_slot_diagnosis_v1", "node_id": node,
+        "boot_id": boot, "slot": 4, "expected_attempt_id": attempt, "expected_generation": 3,
+    }
+    worker = (tmp_path / "fixture/diagnostic-cli" if local else
+              home / ".local/share/agent-q/runtime/aq-worker")
+    worker.parent.mkdir(parents=True)
+    worker.write_text(f"#!{sys.executable}\n" + """
+import json, os, pathlib, sys
+root = pathlib.Path(__file__).parent
+if sys.argv[2:] == ["diagnose-hold", "--help"]:
+    sys.exit(2 if (root / "unsupported").exists() else 0)
+if sys.argv[2:] == ["receipt-recovery-contract"]:
+    if not (root / "recovery-supported").exists():
+        sys.exit(2)
+    print("receipt-inventory-v2")
+    sys.exit(0)
+with (root / "calls").open("a") as calls:
+    calls.write(json.dumps([os.environ["XDG_CONFIG_HOME"], sys.argv[1:]]) + "\\n")
+assert sys.stdin.read() == ""
+if sys.argv[2] == "recover-receipts":
+    if (root / "interrupt-recovery").exists():
+        (root / "interrupt-recovery").unlink()
+        os.kill(os.getpid(), 15)
+    answer = json.loads((root / "answer.json").read_text())
+    print(json.dumps(answer))
+    sys.exit(0 if answer["reason"] == "verified" else 1)
+if (root / "unsupported").exists():
+    print("error: unrecognized subcommand 'diagnose-hold'", file=sys.stderr)
+    sys.exit(2)
+print((root / "answer.json").read_text())
+""".lstrip())
+    worker.chmod(0o700)
+    for slot in (4, 5):
+        slot_state = state / f"nodes/2/slots/{slot}"
+        names = ["current/journal/journal.json", "current/git/fixture", "current/claim"]
+        if slot == 4:
+            names += ["held", "current/quarantined-sandbox"]
+        for name in names:
+            item = slot_state / name
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.write_text(f"{slot} {name}")
+    def state_snapshot():
+        paths = [service_config, *config.glob("slots/*/worker.toml"), *state.rglob("*"), *runtime.rglob("*")]
+        return {p: (p.read_bytes(), p.stat().st_mode) for p in paths
+                if p.is_file()}
+
+    server = {"job": job, "reports": [], "polls": [], "claims": [], "lose_ack": False, "config": config}
+    class Opener:
+        def open(self, request, timeout):
+            endpoint = request.full_url.removeprefix(origin)
+            assert request.get_method() == "POST"
+            headers = {key.lower(): value for key, value in request.header_items()}
+            assert headers["authorization"] in {"Bearer node-1", "Bearer node-2"}
+            body = json.loads(request.data)
+            if endpoint == "/v1/worker/logins":
+                assert not local and body == {}
+                reply = {"generation": None, "logins": []}
+            elif endpoint == "/v1/worker/diagnostics" and body == {}:
+                server["polls"].append(headers)
+                reply = server["job"] if headers["authorization"] == "Bearer node-2" else {}
+                if reply.get("kind") in ("receipt_recovery_v1", "receipt_recovery_cached_v1") and server.get("filter_recovery", True):
+                    features = headers.get("x-aq-receiver-features", "").split(",")
+                    if (headers.get("x-aq-receiver-version") != "2"
+                            or headers.get("x-aq-receiver-id") not in ("hosted", "local_diagnosis")
+                            or reply["kind"] not in features):
+                        reply = {}
+                if reply:
+                    server["claims"].append(reply["operation_id"])
+            else:
+                assert endpoint == "/v1/worker/diagnostics" and headers["authorization"] == "Bearer node-2"
+                assert set(body) == {"operation_id", "report"}
+                for header in ("x-aq-receiver-id", "x-aq-receiver-version", "x-aq-receiver-features"):
+                    assert headers[header] == server["polls"][-1][header]
+                if body["report"]["phase"] == "receipt_recovery":
+                    assert "receipt_recovery_v1" in headers["x-aq-receiver-features"].split(",")
+                server["reports"].append(body)
+                if server["lose_ack"]:
+                    server["lose_ack"] = False
+                    raise OSError("simulated lost acknowledgement")
+                reply = {}
+            return io.BytesIO(json.dumps(reply).encode())
+
+    # Exercise the real /proc executable lookup for both installed receivers.
+    runtime.mkdir()
+    live_worker = runtime / "aq-worker"
+    monkeypatch.chdir(runtime)
+    (runtime / "run").write_text("printf 'ready\\n'\nIFS= read -r\n")
+    (runtime / "service").write_text('exec "$AQ_DIAGNOSTIC_FIXTURE" service "$@"\n')
+    monkeypatch.setenv("AQ_DIAGNOSTIC_FIXTURE", str(worker))
+
+    def start_process():
+        live_worker.unlink(missing_ok=True)
+        shutil.copy2(shutil.which("bash"), live_worker)
+        process = subprocess.Popen(
+            [str(live_worker), "run", "--service-config", str(server.get("service_config", service_config))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        assert process.stdout.readline().strip() == "ready"
+        live_worker.unlink()
+        live_worker.write_text("a replacement file which cannot execute")
+        return process
+
+    process = start_process()
+
+    def stop_process():
+        process.stdin.close()
+        process.stdout.close()
+        process.wait()
+
+    def restart_process():
+        nonlocal process
+        stop_process()
+        process = start_process()
+
+    request.addfinalizer(stop_process)
+    server["restart_worker"] = restart_process
+    commands = []
+    server["commands"] = commands
+    real_run = subprocess.run
+
+    def run(args, **kwargs):
+        if args[:2] != ["systemctl", "--user"]:
+            return real_run(args, **kwargs)
+        commands.append(args[2:])
+        if args[2] == "show":
+            assert args[3] == f"aq-node@{profile}.service"
+            return SimpleNamespace(stdout=f"ActiveState=active\nMainPID={process.pid}\n")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if local:
+        monkeypatch.setattr(sys, "argv", [str(SCRIPT), "install-hold-receiver", str(config)])
+        before = state_snapshot()
+        helper.main()
+        target = config / "hold-diagnostic.py"
+        assert state_snapshot() == before
+        assert process.poll() is None
+    else:
+        target = config / "login-sync.py"
+        helper.install_receiver(builder.render_bootstrap("a" * 64), target)
+
+    def poll(answer):
+        (worker.parent / "answer.json").write_text(json.dumps(answer))
+        before = state_snapshot()
+        # A fresh module represents a new oneshot process. Only the receipt persists.
+        receiver = helper.installed_receiver(target)
+
+        def opener(*handlers):
+            assert len(handlers) == 1 and isinstance(handlers[0], receiver.NoRedirect)
+            return Opener()
+
+        monkeypatch.setattr(receiver.urllib.request, "build_opener", opener)
+        try:
+            if server.get("legacy_receiver"):
+                enrollment = receiver.read_toml(config / "slots/2/worker.toml")
+                return receiver.enrolled_request(enrollment, origin, {}, receiver.DIAGNOSTICS_ENDPOINT)
+            if local:
+                monkeypatch.setattr(sys, "argv", [str(target), "sync-hold-receiver", str(config)])
+                receiver.main()
+            else:
+                monkeypatch.setattr(receiver, "ensure_host_terminal", lambda _config: None)
+                if "startup" in server:
+                    monkeypatch.setattr(receiver, "sandbox_diagnostics", server["startup"])
+                    monkeypatch.setattr(receiver, "worker_service_report", lambda _config: {"umask": None})
+                receiver.sync_logins(package, config)
+        finally:
+            assert process.poll() is None
+            assert state_snapshot() == before
+        return server["reports"][-1] if server["reports"] else None
+
+    def calls():
+        path = worker.parent / "calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    return server, job, diagnosis, worker, poll, calls
+
+
+def recovery_fixture(job, worker, *, enable=True):
+    if enable:
+        (worker.parent / "recovery-supported").touch()
+    job["kind"] = "receipt_recovery_v1"
+    return {
+        "binding": {
+            "machine_key": "fixture-machine", "node_id": job["node_id"], "boot_id": job["boot_id"],
+            "slot": job["slot"], "attempt_id": job["expected_attempt_id"], "generation": job["expected_generation"],
+        },
+        "reason": "verified", "refusal": None, "receipts_verified": True, "replayed": ["stopped", "result"],
+        "release": {"state": "released", "at_ms": 531},
+        "handoff": {"state": "delivered", "report_id": str(uuid.uuid4())},
+        "journal_digest": "b" * 64, "local_path": str(worker),
+    }
+
+
+def test_receipt_recovery_enrolled_receiver_replays_ack_after_worker_restart(held_slot_receiver, tmp_path):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    server["lose_ack"] = True
+    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
+        poll(answer)
+    receipt_dir = server["config"] / "receipt-recovery-operations"
+    receipt = receipt_dir / f'{job["operation_id"]}.json'
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    assert receipt_dir.stat().st_mode & 0o777 == 0o700
+    first = server["reports"][0]
+    assert first == {
+        "operation_id": job["operation_id"],
+        "report": {"ok": True, "phase": "receipt_recovery", "details": {
+            "status": "recovered", "refusal": None,
+            "replayed": {"stopped": True, "result": True, "outbox_kinds": ["stopped", "result"]},
+            "release": answer["release"], "handoff": answer["handoff"],
+            "inventory_contract": "receipt-inventory-v2",
+        }},
+    }
+    assert calls() == [[str(tmp_path / "config"), [
+        "service", "recover-receipts", "--profile", server["config"].name, "--node", "2",
+        "--machine-key", "fixture-machine", "--node-id", job["node_id"], "--boot-id", job["boot_id"],
+        "--slot", "4", "--generation", "3", "--attempt-id", job["expected_attempt_id"],
+    ]]]
+    server["restart_worker"]()
+    server["job"] = {**job, "kind": "receipt_recovery_cached_v1"}
+    assert poll({"invalid": "hold already cleared"}) == first
+    server["job"] = {**server["job"], "operation_id": str(uuid.uuid4())}
+    assert poll(answer)["report"]["details"]["status"] == "unavailable"
+    assert len(calls()) == 1
+    another_operation = str(uuid.uuid4())
+    server["job"] = {**job, "operation_id": another_operation}
+    assert poll({**answer, "replayed": []})["report"]["details"]["status"] == "already_complete"
+    server["job"] = job
+    assert poll({"invalid": "a duplicate must use the durable report"}) == first
+    server["job"] = {**job, "slot": 5}
+    assert poll(answer)["report"]["details"]["status"] == "invalid_scope"
+    assert len(calls()) == 2
+
+
+def test_receipt_recovery_claim_requires_enrolled_receiver_capability(held_slot_receiver):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    recovery_fixture(job, worker, enable=False)
+    assert poll(diagnosis) is None
+    assert not server["claims"] and not calls()
+    server["filter_recovery"] = False
+    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
+        poll(diagnosis)
+    assert not server["reports"] and not calls()
+    assert not (server["config"] / "receipt-recovery-operations").exists()
+    server["claims"].clear()
+    (worker.parent / "recovery-supported").touch()
+    server.update(filter_recovery=True, legacy_receiver=True)
+    assert poll(diagnosis) == {}
+    assert not server["claims"] and not calls()
+    (worker.parent / "recovery-supported").unlink()
+    server["legacy_receiver"] = False
+    job["kind"] = "held_slot_diagnosis_v1"
+    assert poll(diagnosis)["report"]["details"]["status"] == "observed"
+    assert "receipt_recovery_v1" not in server["polls"][-1]["x-aq-receiver-features"]
+
+
+def test_receipt_recovery_cannot_use_a_worker_from_another_profile(held_slot_receiver):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    recovery_fixture(job, worker)
+    server["service_config"] = server["config"].with_name("other") / "service.toml"
+    server["restart_worker"]()
+    if server["config"].name == "ms1":
+        with pytest.raises(ValueError, match="different service configuration"):
+            poll(diagnosis)
+        assert not server["polls"]
+    else:
+        assert poll(diagnosis) is None
+        assert "receipt_recovery_v1" not in server["polls"][-1]["x-aq-receiver-features"]
+    assert not server["claims"] and not server["reports"] and not calls()
+
+
+@pytest.mark.parametrize(("case", "status"), [
+    ("wrong_node", "stale_node"),
+    ("wrong_boot", "stale_boot"),
+    ("wrong_generation", "wrong_generation"),
+    ("wrong_attempt", "stale_attempt"),
+    ("reused_slot", "slot_occupied"),
+    ("unknown_fields", "invalid_scope"),
+    ("wrong_output_scope", "invalid_scope"),
+])
+def test_receipt_recovery_typed_refusals(held_slot_receiver, case, status):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    refusal = None
+    if case == "wrong_node":
+        job["node_id"] = str(uuid.uuid4())
+    elif case == "wrong_boot":
+        answer["reason"] = "local_boot_mismatch"
+    elif case == "wrong_generation":
+        answer["reason"] = "local_generation_mismatch"
+    elif case == "wrong_attempt":
+        answer["reason"] = "archived_attempt_missing"
+    elif case == "reused_slot":
+        answer.update(reason="server_slot_reassigned", refusal="slot_reassigned")
+        refusal = "slot_reassigned"
+    elif case == "unknown_fields":
+        job["machine_id"] = "another-machine"
+    else:
+        answer["binding"]["attempt_id"] = str(uuid.uuid4())
+    answer.update(replayed=[], release=None, handoff=None, receipts_verified=False)
+    report = poll(answer)["report"]
+    assert report["phase"] == "receipt_recovery" and report["ok"] is False
+    assert report["details"]["status"] == status
+    assert report["details"]["refusal"] == refusal
+    assert report["details"]["replayed"]["outbox_kinds"] == []
+    assert len(calls()) == (0 if case in ("unknown_fields", "wrong_node") else 1)
+
+
+def test_receipt_recovery_redelivers_an_interrupted_invocation(held_slot_receiver):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    (worker.parent / "interrupt-recovery").touch()
+    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
+        poll(answer)
+    assert not server["reports"]
+    assert not list((server["config"] / "receipt-recovery-operations").glob("*.json"))
+    outcome = poll({**answer, "replayed": []})
+    assert outcome["report"]["details"]["status"] == "already_complete"
+    assert len(calls()) == 2
+
+
+def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    config = server["config"]
+    answer = {**diagnosis, "local_path": str(worker)}
+    answer["journal_attempt"] = {**diagnosis["journal_attempt"], "checkout": str(worker)}
+    server["lose_ack"] = True
+    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
+        poll(answer)
+    report = poll({"invalid": "a duplicate must reuse the recorded observation"})
+    assert server["reports"] == [report, report]
+    assert report == {
+        "operation_id": job["operation_id"],
+        "report": {"ok": True, "phase": "held_slot_diagnosis",
+                   "details": {"status": "observed", "diagnosis": diagnosis}},
+    }
+    assert calls() == [[str(tmp_path / "config"), [
+        "service", "diagnose-hold", "--profile", config.name, "--node", "2",
+        "--node-id", job["node_id"], "--slot", "4", "--expected-attempt-id",
+        job["expected_attempt_id"], "--expected-generation", "3",
+        "--expected-boot-id", job["boot_id"],
+    ]]]
+    assert len(server["polls"]) == 4
+    features = ("held_slot_diagnosis_v1,slot_release_v1" if config.name == "ms1" else
+                                  "held_slot_diagnosis_v1,slot_release_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
+    assert all(headers["x-aq-receiver-version"] == "2" and
+               headers["x-aq-receiver-features"] == features and
+               headers["x-aq-receiver-id"] == ("local_diagnosis" if config.name == "ms1" else "hosted")
+               for headers in server["polls"])
+    server["job"] = {**job, "slot": 5}
+    assert poll(answer)["report"]["details"] == {"status": "invalid_scope"}
+    server["job"] = job
+    enrollment = config / "slots/2/worker.toml"
+    enrollment.write_text(enrollment.read_text().replace(job["node_id"], str(uuid.uuid4())))
+    assert poll(answer)["report"]["details"] == {"status": "stale_node"}
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize(("case", "status", "invocations"), [
+    ("node", "stale_node", 0),
+    ("boot", "stale_boot", 1),
+    ("attempt", "stale_attempt", 1),
+    ("generation", "wrong_generation", 1),
+    ("journal_missing", "unavailable", 1),
+    ("older_worker", "unsupported", 1),
+    ("extra_command", "invalid_scope", 0),
+    ("bad_slot", "invalid_scope", 0),
+    ("bad_output", "unavailable", 1),
+])
+def test_held_slot_diagnosis_reports_only_scoped_evidence(
+    held_slot_receiver, case, status, invocations,
+):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    if case == "node":
+        job["node_id"] = str(uuid.uuid4())
+    elif case == "boot":
+        job["boot_id"] = str(uuid.uuid4())
+    elif case == "attempt":
+        job["expected_attempt_id"] = diagnosis["expected_attempt_id"] = str(uuid.uuid4())
+        diagnosis["missing_evidence"] = "expected_attempt_mismatch"
+    elif case == "generation":
+        job["expected_generation"] = diagnosis["expected_generation"] = 4
+        diagnosis["missing_evidence"] = "expected_generation_mismatch"
+    elif case == "journal_missing":
+        diagnosis.update(journal_attempt=None, missing_evidence="journal_missing", recovery_owner="aq_owner")
+    elif case == "older_worker":
+        (worker.parent / "unsupported").touch()
+        if server["config"].name == "ms1":
+            with pytest.raises(ValueError, match="running worker does not support"):
+                poll(diagnosis)
+            assert not server["polls"] and not server["reports"] and not calls()
+            return
+    elif case == "extra_command":
+        job["command"] = "fixture-command"
+    elif case == "bad_slot":
+        job["slot"] = True
+    elif case == "bad_output":
+        diagnosis["journal_attempt"]["stopped_receipt_digest"] = str(worker)
+    expected = {"status": status}
+    if case == "journal_missing":
+        expected["diagnosis"] = diagnosis
+    assert poll(diagnosis) == {
+        "operation_id": job["operation_id"],
+        "report": {"ok": False, "phase": "held_slot_diagnosis", "details": expected},
+    }
+    assert len(calls()) == invocations
+    assert len(server["reports"]) == 1
+
+
+def test_receiver_handles_v1_diagnostic_poll(held_slot_receiver):
+    server, job, diagnosis, _, poll, calls = held_slot_receiver
+    server["job"] = {"kind": "sandbox_startup_v1", "operation_id": job["operation_id"]}
+    server["startup"] = lambda _config: {"ok": True, "phase": "complete"}
+    if server["config"].name == "ms1":
+        with pytest.raises(ValueError, match="diagnostic delivery failed"):
+            poll(diagnosis)
+        assert server["reports"] == []
+    else:
+        report = poll(diagnosis)
+        assert report["operation_id"] == job["operation_id"]
+        assert report["report"] == {"ok": True, "phase": "complete", "details": {"worker": {"umask": None}}}
+    assert calls() == []
+
+
+@pytest.mark.parametrize("held_slot_receiver", ["local"], indirect=True)
+@pytest.mark.parametrize("kind", ["service_restart_v1", "receiver_update_v1"])
+def test_local_hold_receiver_refuses_mutating_diagnostics(held_slot_receiver, kind):
+    server, job, diagnosis, _, poll, calls = held_slot_receiver
+    server["job"] = {"kind": kind, "operation_id": job["operation_id"]}
+    command_count = len(server["commands"])
+    # Even a receipt written by an older receiver must not acknowledge this kind.
+    receipt = server["config"] / "hold-diagnostic-receipt-2.json"
+    receipt.write_text(json.dumps({"operation_id": job["operation_id"], "report": {"ok": False}}))
+    before = receipt.read_bytes()
+    with pytest.raises(ValueError, match="diagnostic delivery failed"):
+        poll(diagnosis)
+    assert server["reports"] == [] and receipt.read_bytes() == before
+    assert [args[0] for args in server["commands"][command_count:]] == ["show"]
+    assert calls() == []
+
+
+@pytest.mark.parametrize("held_slot_receiver", ["local"], indirect=True)
+def test_local_hold_receiver_installs_only_its_profile_units(held_slot_receiver, tmp_path):
+    server, _, _, _, _, _ = held_slot_receiver
+    config = server["config"]
+    name = "aq-hold-diagnostic-ms1"
+    units = tmp_path / "other-config/systemd/user"
+    assert {p.name for p in units.iterdir()} == {name + ".service", name + ".timer"}
+    service = (units / (name + ".service")).read_text()
+    assert f'ExecStart=:"{sys.executable}" "{config / "hold-diagnostic.py"}" "sync-hold-receiver" "{config}"\n' in service
+    assert "Type=oneshot\nUMask=0077" in service
+    timer = (units / (name + ".timer")).read_text()
+    assert "OnUnitInactiveSec=10s\nAccuracySec=1s" in timer
+    assert "WantedBy=timers.target" in timer
+    assert server["commands"] == [
+        ["show", "aq-node@ms1.service", "--property=ActiveState,ActiveEnterTimestamp,ActiveEnterTimestampMonotonic,MainPID"],
+        ["daemon-reload"], ["enable", "--now", name + ".timer"], ["start", "--no-block", name + ".service"],
+    ]
+    assert (config / "hold-diagnostic.py").stat().st_mode & 0o777 == 0o600
+    assert not (config / "hosted-install.json").exists()
 
 
 def with_socket(host):
@@ -509,6 +1021,114 @@ def with_template_image(package, image):
     (package / "native.json").write_text(json.dumps(template))
 
 
+@pytest.mark.parametrize("enabled", [(), ("opencode",), ("antigravity",), ("opencode", "antigravity")])
+def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled):
+    helper = login_helper()
+    package, config, _ = hosted_profile(tmp_path, "a" * 64)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    origin, socket = "https://worker.example", tmp_path / "podman.sock"
+    image = "registry.invalid/owner/qualified@sha256:" + "1" * 64
+    with_template_image(package, image)
+    digest = image.rsplit("@", 1)[1]
+    native = json.loads((package / "native.json").read_text())
+    native["executor"]["settings"]["host"]["template"] = digest
+    def ref(name):
+        return {"id": name, "version": "1", "digest": hashlib.sha256(name.encode()).hexdigest()}
+    native["runtime"] = {"runtime": ref("test-runtime"), "qualification": ref("test-runtime-qualification")}
+    native["harness_qualifications"] = [ref("test-claude-qualification"), ref("test-codex-qualification")]
+    (package / "native.json").write_text(json.dumps(native))
+    original_path = config / "native.json"
+    work = tmp_path / "work"
+    work.mkdir()
+    helper.prepare(package, work, origin, socket, config, "a" * 64)
+    original = (work / "native.json").read_bytes()
+    helper.atomic_text(original_path, original.decode())
+    (config / "service.toml").write_text(f'slots = 1\nnative_template = "{original_path}"\n')
+    (config / "slots/1/worker.toml").write_text(f'server_url = "{origin}"\n')
+    settings = {
+        "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+        "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
+    }
+    allowlist = {"schema_version": 1, "entries": [{"name": "aq-tools", "version": "2",
+                 "image_digest": digest, "harness_versions": {key: value[0] for key, value in settings.items()}}]}
+    allowlist_path = package / "template-allowlist.json"
+    allowlist_path.write_text(json.dumps(allowlist))
+    policy = {"image_digest": digest, "harnesses": {}}
+    definition_refs = {"contract": ref("test-result-contract")}
+    for harness in enabled:
+        version, adapter_id, _ = settings[harness]
+        recipe = ref(f"aq.{harness}-docker-local-result-local-recipe")
+        definition_refs[harness + "_recipe"] = {**recipe, "body": "{}"}
+        definition = {
+            "schema_version": 1, "profile": f"{harness}-{version}-docker-local-result-local-v1",
+            "recipe": recipe, "contract": definition_refs["contract"],
+            "environment": ref("test-environment"), "runtime": native["runtime"]["runtime"],
+            "client_manifest": ref("aq.agent-result-client-installation"), "client_executable": ref("test-client"),
+            "permission_digest": ref("test-plan")["digest"], "reserved_client_bytes": 64 * 1024 * 1024,
+        }
+        body = json.dumps(definition, separators=(",", ":"), sort_keys=True)
+        definition_digest = hashlib.sha256(body.encode()).hexdigest()
+        helper.atomic_text(config / f"{harness}-{definition_digest}.json", body)
+        policy["harnesses"][harness] = {
+            "adapter": {**ref(adapter_id), "digest": definition_digest},
+            "qualification": ref(f"test-{harness}-qualification"),
+        }
+    policy_path = config / "template-harnesses.json"
+    policy_path.write_text(json.dumps(policy))
+
+    def definitions_command(argv, **kwargs):
+        assert enabled and argv == [str(package / "aq-worker"), "ms1-definitions"]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(definition_refs).encode(), b"")
+    monkeypatch.setattr(helper.subprocess, "run", definitions_command)
+    helper.prepare(package, work, origin, socket, config, "a" * 64)
+    installed = (work / "native.json").read_bytes()
+    path, received, received_image, received_socket = helper.bundle_template(config, package, origin)
+    assert (path, received.encode(), received_image, received_socket) == (
+        original_path, installed, "worker.example/" + image.split("/", 1)[1], str(socket))
+    generated = json.loads(installed)
+    if not enabled:
+        assert installed == original
+        assert not (config / "native.json.update").exists()
+        return
+    assert (config / "native.json.update").read_bytes() == installed
+    block = generated["template_allowlist"]
+    assert block["path"] == str(allowlist_path)
+    assert block["advertise"][0]["environment"] == "aq-tools@2"
+    assert generated["harness_qualifications"] == native["harness_qualifications"]
+    assert generated["template_harness_qualifications"] == {
+        harness: policy["harnesses"][harness]["qualification"] for harness in enabled}
+    for harness, (_, _, executable) in settings.items():
+        assert block.get(harness, False) == (harness in enabled)
+        if harness in enabled:
+            adapter_digest = policy["harnesses"][harness]["adapter"]["digest"]
+            path = config / f"{harness}-{adapter_digest}.json"
+            assert generated["executor"]["settings"][harness] == {
+                "adapter": policy["harnesses"][harness]["adapter"], "environment": ref("test-environment"),
+                "composite_definition": str(path), "executable": executable}
+        else:
+            assert harness not in generated["executor"]["settings"]
+
+    # A stale allowlist digest or any other enabled CLI version is refused in both paths.
+    for harness in enabled:
+        versions = allowlist["entries"][0]["harness_versions"]
+        version, versions[harness] = versions[harness], "9.9.9"
+        allowlist_path.write_text(json.dumps(allowlist))
+        with pytest.raises(ValueError, match=f"allowlisted {harness} version must be"):
+            helper.prepare(package, work, origin, socket, config, "a" * 64)
+        with pytest.raises(ValueError, match=f"allowlisted {harness} version must be"):
+            helper.bundle_template(config, package, origin)
+        versions[harness] = version
+    allowlist["entries"][0]["image_digest"] = "sha256:" + "2" * 64
+    allowlist_path.write_text(json.dumps(allowlist))
+    with pytest.raises(ValueError, match="allowlisted launch image digest"):
+        helper.bundle_template(config, package, origin)
+    policy_path.unlink()
+    helper.atomic_text(original_path, installed.decode())
+    helper.prepare(package, work, origin, socket, config, "a" * 64)
+    assert (config / "native.json.update").read_bytes() == original
+    assert helper.bundle_template(config, package, origin)[1].encode() == original
+
+
 def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first(tmp_path, monkeypatch):
     """LW2 (2026-11-28): a hosted update replaced the worker but kept the template of its first
     install, so it launched an older image than its environment names."""
@@ -923,6 +1543,11 @@ def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(ho
         else:
             assert (restaged / rel).read_bytes() == (original / rel).read_bytes(), rel
 
+    plain = prepare.restage(argparse.Namespace(
+        base_bundle=base, worker=worker, output=output, manifest=manifest, max_workspace_bytes=None))
+    with tarfile.open(output / "install" / (plain["bundle_sha256"] + ".tar.gz")) as archive:
+        assert archive.extractfile("native.json").read() == (original / "native.json").read_bytes()
+
 
 
 class ImageRegistry:
@@ -933,6 +1558,7 @@ class ImageRegistry:
         import http.server
         import threading
         self.content = {"/v2/": b"{}"}
+        self.unserved_at_gateway = set()
         self.calls = tmp_path / "nginx-calls"
         self.calls.write_text("")
         self.conf = tmp_path / "gateway/nginx.conf"
@@ -969,7 +1595,8 @@ class ImageRegistry:
                     if registry.reloads != seen:
                         registry.reloads = seen
                         registry.allowed = set(re.findall(r"location = (/v2/\S*) \{", registry.conf.read_text()))
-                body = registry.content.get(self.path) if not gateway or self.path in registry.allowed else None
+                served = self.path in registry.allowed and self.path not in registry.unserved_at_gateway
+                body = registry.content.get(self.path) if not gateway or served else None
                 self.send_response(200 if body is not None else 404)
                 if body is not None and "/blobs/" in self.path:
                     self.send_header("Docker-Content-Digest", self.path.rsplit("/", 1)[1])
@@ -1008,7 +1635,7 @@ def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tm
     gateway.mkdir()
     source = ImageRegistry(tmp_path)
     try:
-        _, _, old_paths = source.add_image("owner/claude-rust", [b"old config", b"shared layer"])
+        old_image, old_digest, old_paths = source.add_image("owner/claude-rust", [b"old config", b"shared layer"])
         image, digest, paths = source.add_image("owner/rust-node", [b"new config", b"shared layer", b"node layer"])
         # The running gateway was configured for the older template.
         listener = argparse.Namespace(listen="127.0.0.1:28443", worker_port=28081, tls_cert=None, tls_key=None, output=gateway)
@@ -1046,13 +1673,227 @@ def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tm
         manifest.write_text("kept")
         with pytest.raises(ValueError, match="does not serve 2 of the 4 paths"):
             restage(missing, missing_digest)
+        assert (gateway / "nginx.conf").read_text() == conf
+        with urllib.request.urlopen(source.gateway_url + paths[-1], timeout=5) as response:
+            assert response.read() == source.content[paths[-1]]
         assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
         # A configuration nginx refuses is put back, and nothing is published.
         monkeypatch.setenv("FAKE_NGINX_T", "1")
         with pytest.raises(ValueError, match="did not take its new image routes"):
-            restage(image, digest)
-        assert "owner/rust-gpu" in (gateway / "nginx.conf").read_text() and "owner/rust-node" not in (gateway / "nginx.conf").read_text()
+            restage(old_image, old_digest)
+        assert (gateway / "nginx.conf").read_text() == conf
         assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
     finally:
         for server in source.servers:
             server.shutdown()
+
+
+def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_serves(tmp_path, monkeypatch):
+    """A release ships a template built from a runtime bundle that pins OpenCode and Antigravity:
+    the restaged native template names it, and the gateway must serve its manifest and blobs."""
+    import re
+    spec = importlib.util.spec_from_file_location("prepare_template", SCRIPT.with_name("prepare-worker-install.py"))
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    monkeypatch.setattr(prepare, "GATEWAY_RETRY_SECS", 0)
+    pins = json.loads((ROOT / "packaging/sandbox/pins.json").read_text())["inputs"]
+    assert (pins["opencode"]["version"], pins["antigravity"]["version"]) == ("1.18.35", "1.5.25")
+    gateway = tmp_path / "gateway"
+    gateway.mkdir()
+    source = ImageRegistry(tmp_path)
+    try:
+        old, old_digest, old_paths = source.add_image("aq/template", [b"old config", b"shared layer"])
+        new, new_digest, new_paths = source.add_image("aq/template", [b"new config", b"shared layer", b"harness layer"])
+        no_blob, no_blob_digest, _ = source.add_image("aq/template", [b"unserved config", b"unserved layer"], served=False)
+        no_manifest, no_manifest_digest, _ = source.add_image("aq/template", [b"orphan config", b"orphan layer"])
+        manifest_path = f"/v2/aq/template/manifests/{no_manifest_digest}"
+        source.unserved_at_gateway.add(manifest_path)
+        listener = argparse.Namespace(listen="127.0.0.1:28443", worker_port=28081, tls_cert=None, tls_key=None, output=gateway)
+        (gateway / "nginx.conf").write_text(prepare.nginx_config(listener, source.registry, old_paths))
+        nginx = tmp_path / "nginx"
+        nginx.write_text(f'#!/bin/sh\necho "$@" >> {source.calls}\n')
+        nginx.chmod(0o755)
+        harnesses = {"codex": "0.166.0", "claude": "2.1.318", "opencode": "1.18.35", "antigravity": "1.5.25"}
+        allowlist = tmp_path / "allowlist.json"
+        allowlist.write_text(json.dumps({"schema_version": 1, "entries": [
+            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": "0.166.0"}},
+            {"name": "aq-tools", "version": "2", "image_digest": new_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "1.5.24"}},
+            {"name": "aq-tools", "version": "4", "image_digest": no_blob_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "5", "image_digest": no_manifest_digest, "harness_versions": harnesses},
+            {"name": "aq-tools", "version": "6", "image_digest": old_digest, "harness_versions": harnesses},
+        ]}))
+        worker = tmp_path / "aq-worker"
+        worker.write_text("#!/bin/sh\necho 'aq-worker 0.6.0+" + "e" * 40 + "'\n")
+        worker.chmod(0o755)
+        manifest = tmp_path / "install-manifest.json"
+        base = gateway_base_bundle(tmp_path, old, old_digest)
+
+        def restage(template, image, gateway_url=source.gateway_url):
+            return prepare.restage(argparse.Namespace(
+                base_bundle=base, worker=worker, output=gateway, manifest=manifest, max_workspace_bytes=None,
+                gateway_url=gateway_url, nginx=nginx, template=template, template_allowlist=allowlist,
+                template_image=image))
+
+        with pytest.raises(ValueError, match="requires --gateway-url"):
+            restage("aq-tools@2", new, gateway_url=None)
+        assert not (gateway / "install").exists() and not manifest.exists()
+
+        published = restage("aq-tools@2", new)
+        with tarfile.open(gateway / "install" / (published["bundle_sha256"] + ".tar.gz")) as archive:
+            native = json.load(archive.extractfile("native.json"))
+            bundled_allowlist = json.load(archive.extractfile("template-allowlist.json"))
+        assert bundled_allowlist == {"schema_version": 1, "entries": [
+            {"name": "aq-tools", "version": "2", "image_digest": new_digest, "harness_versions": harnesses},
+        ]}
+        host = native["executor"]["settings"]["host"]
+        assert host["docker_local"]["templates"] == [{"image": new, "digest": new_digest}]
+        assert host["template"] == new_digest and new.endswith("@" + new_digest)
+        conf = (gateway / "nginx.conf").read_text()
+        assert re.findall(r"location = (/v2/\S*) \{ limit_except GET", conf) == new_paths
+
+        before = sorted((gateway / "install").iterdir())
+        manifest.write_text("kept")
+        refusals = [
+            ("aq-tools@3", new, "does not carry antigravity 1.5.25"),
+            ("aq-tools@1", old, "does not carry opencode 1.18.35"),
+            ("aq-tools@6", old, "already names"),
+            ("aq-tools@2", old, "by its allowlisted digest"),
+            ("aq-tools@9", new, "no single entry aq-tools@9"),
+            ("aq-tools@4", no_blob, "does not serve 2 of the 4 paths"),  # its blobs are missing
+            ("aq-tools@5", no_manifest, "does not serve 1 of the 4 paths"),
+        ]
+        for template, image, refusal in refusals:
+            with pytest.raises(ValueError, match=refusal):
+                restage(template, image)
+            assert sorted((gateway / "install").iterdir()) == before and manifest.read_text() == "kept"
+            assert (gateway / "nginx.conf").read_text() == conf
+        del source.content[manifest_path]
+        with pytest.raises(ValueError, match="does not serve the image manifest"):
+            restage("aq-tools@5", no_manifest)
+        with pytest.raises(ValueError, match="together"):
+            restage("aq-tools@2", None)
+
+        base = gateway / "install" / (published["bundle_sha256"] + ".tar.gz")
+        carried = prepare.restage(argparse.Namespace(base_bundle=base, worker=worker, output=gateway,
+                                  manifest=manifest, gateway_url=source.gateway_url, nginx=nginx))
+        with tarfile.open(gateway / "install" / (carried["bundle_sha256"] + ".tar.gz")) as archive:
+            assert json.load(archive.extractfile("template-allowlist.json")) == bundled_allowlist
+        allowlist.write_text(json.dumps({"schema_version": 1, "entries": [
+            {"name": "aq-tools", "version": "2", "image_digest": old_digest, "harness_versions": harnesses},
+        ]}))
+        with pytest.raises(ValueError, match="bump the template version"):
+            restage("aq-tools@2", old)
+    finally:
+        for server in source.servers:
+            server.shutdown()
+
+
+@pytest.mark.parametrize("state", ["stopped", "running", "unknown"])
+@pytest.mark.parametrize("reused", [False, True])
+def test_available_slot_diagnosis_preserves_scoped_evidence(held_slot_receiver, state, reused):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    evidence = {
+        "state": state, "reason": "physical_stop_missing" if state == "unknown" else None,
+        "launched": True, "boot_id": job["boot_id"], "generation": job["expected_generation"],
+        "journal_revision": 18, "stop_proof_digest": "b" * 64 if state == "stopped" else None,
+        "reused_by_attempt_id": str(uuid.uuid4()) if reused else None,
+        "inventory_stale": True if state == "running" else None,
+    }
+    diagnosis.update(hold_code=None, hold_attempt_id=None, journal_attempt=None,
+                     available_slot=evidence, missing_evidence=evidence["reason"])
+    result = poll(diagnosis)["report"]["details"]
+    assert result == {"status": "observed", "diagnosis": diagnosis}
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize("case", ["boot", "generation", "no_proof", "unknown_with_proof", "historical_start"])
+def test_available_slot_diagnosis_refuses_unproven_stop(held_slot_receiver, case):
+    _, job, diagnosis, _, poll, _ = held_slot_receiver
+    evidence = {
+        "state": "stopped", "reason": None, "launched": True,
+        "boot_id": job["boot_id"], "generation": job["expected_generation"],
+        "journal_revision": 18, "stop_proof_digest": "b" * 64,
+        "reused_by_attempt_id": None, "inventory_stale": None,
+    }
+    if case == "boot":
+        evidence["boot_id"] = str(uuid.uuid4())
+    elif case == "generation":
+        evidence["generation"] += 1
+    elif case == "no_proof":
+        evidence["stop_proof_digest"] = None
+    elif case == "unknown_with_proof":
+        evidence.update(state="unknown", reason="physical_stop_missing")
+    else:
+        evidence.update(state="running", stop_proof_digest=None, inventory_stale=None)
+    diagnosis.update(hold_code=None, hold_attempt_id=None, journal_attempt=None,
+                     available_slot=evidence, missing_evidence=evidence["reason"])
+    assert poll(diagnosis)["report"]["details"] == {"status": "unavailable"}
+
+
+def test_receiver_capabilities_are_distinct_for_the_same_enrollment(tmp_path, monkeypatch):
+    helper = login_helper()
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append(request)
+            return io.BytesIO(b'{}')
+
+    monkeypatch.setattr(helper.urllib.request, "build_opener", lambda *_args: Opener())
+    enrollment = {"credential": "node-1"}
+    for local in (True, False, True):
+        helper.enrolled_request(enrollment, "https://worker.example", {}, helper.DIAGNOSTICS_ENDPOINT,
+                                announce_receiver=True, local_diagnostics=local)
+    headers = [{k.lower(): v for k, v in r.header_items()} for r in requests]
+    assert headers[0] == headers[2]
+    assert headers[0]["authorization"] == headers[1]["authorization"]
+    assert headers[0]["x-aq-receiver-id"] != headers[1]["x-aq-receiver-id"]
+    assert headers[0]["x-aq-receiver-features"] .split(",") == list(helper.LOCAL_RECEIVER_KINDS)
+    assert set(headers[1]["x-aq-receiver-features"].split(",")) == set(helper.HOSTED_RECEIVER_KINDS)
+    assert all(json.loads(r.data) == {} for r in requests)  # v1 poll compatibility
+
+
+def test_receipt_identifies_the_receiver_that_polled(tmp_path, monkeypatch):
+    helper = login_helper()
+    origin = "https://worker.example"
+    (tmp_path / "hosted-install.json").write_text(json.dumps({"origin": origin}))
+    monkeypatch.setattr(helper, "read_toml", lambda _: {"server_url": origin})
+    sent = []
+
+    def send(enrollment, url, body, endpoint, timeout=12, *, announce_receiver,
+             local_diagnostics=False, receipt_recovery=False):
+        sent.append((body, announce_receiver, local_diagnostics, receipt_recovery))
+        return {}
+
+    monkeypatch.setattr(helper, "enrolled_request", send)
+    receipt = {"operation_id": str(uuid.uuid4()), "report": {"ok": True}}
+    for body in ({}, receipt):
+        helper.diagnostic_request(tmp_path, body)
+    monkeypatch.setattr(helper, "local_hold_profile", lambda _: ("local", [1]))
+    monkeypatch.setattr(helper, "supported_service_worker", lambda *_: os.open(os.devnull, os.O_RDONLY))
+
+    monkeypatch.setattr(helper, "recovery_capable", lambda *_: True)
+
+    def sync(config, slot, request, worker_fd, *, recovery_worker_fd):
+        assert recovery_worker_fd == worker_fd
+        request({})
+        request(receipt)
+
+    monkeypatch.setattr(helper, "sync_diagnostic", sync)
+    helper.sync_hold_receiver(tmp_path)
+    assert sent == [({}, True, False, False), (receipt, True, False, False),
+                    ({}, True, True, True), (receipt, True, True, True)]
+
+
+def test_unknown_hosted_delivery_is_not_acknowledged_or_cached(tmp_path):
+    helper = login_helper()
+    bodies = []
+
+    def request(body):
+        bodies.append(body)
+        return {"operation_id": str(uuid.uuid4()), "kind": "future_check_v9"}
+
+    with pytest.raises(ValueError, match="Unsupported diagnostic delivery"):
+        helper.sync_diagnostic(tmp_path, 1, request)
+    assert bodies == [{}] and not list(tmp_path.iterdir())

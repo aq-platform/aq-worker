@@ -1,5 +1,5 @@
 //! A service-lifetime node boot and the coordination shared by its agent slots.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use aq_protocol::{ControlResponse, NODE_SLOTS_SCHEMA_VERSION};
 use std::{
     future::Future,
@@ -253,6 +253,41 @@ impl NodeSession {
         let used = self.occupancy.lock().unwrap();
         used.queued + used.manual.len() as u32 >= self.slots()
     }
+}
+
+/// Lock an existing slot state root without opening or changing its journal.
+pub fn lock_state_root(path: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    fs2::FileExt::try_lock_exclusive(&held).context("native state scope already owned")?;
+    check_state_root(path, &held)?;
+    Ok(held)
+}
+
+/// Explicitly release the directory lock on orderly owner shutdown, even if an
+/// unrelated subprocess still holds an inherited copy of the file description.
+pub fn own_state_root(path: &std::path::Path) -> Result<crate::owner_lock::OwnerLock> {
+    lock_state_root(path).map(crate::owner_lock::OwnerLock::from_locked)
+}
+
+#[cfg(test)]
+#[test]
+fn orderly_scope_release_allows_recovery_while_an_inherited_descriptor_is_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = own_state_root(dir.path()).unwrap();
+    let inherited = owner.try_clone().unwrap();
+    assert!(own_state_root(dir.path()).is_err());
+    drop(owner);
+    let successor = own_state_root(dir.path()).unwrap();
+    drop(inherited);
+    assert!(own_state_root(dir.path()).is_err());
+    drop(successor);
+    own_state_root(dir.path()).unwrap();
 }
 
 /// Verify a held directory descriptor still names the same private state root.

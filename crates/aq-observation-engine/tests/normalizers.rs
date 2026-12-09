@@ -1,3 +1,5 @@
+#[path = "../../aq-observation/tests/normalizers/antigravity.rs"]
+mod antigravity;
 #[path = "normalizers/framing.rs"]
 mod frame_tests;
 mod support;
@@ -164,6 +166,29 @@ fn codex_recorded_stream_keeps_models_and_deltas_sum_to_final_totals() {
     let final_totals = fields.map(|key| total[key].as_u64().unwrap());
     assert_eq!(summed_deltas, final_totals);
     assert_eq!(summed_deltas, [115950, 85760, 0, 1060, 66]);
+}
+
+#[test]
+fn codex_0_166_auxiliary_rollout_rows_preserve_model_attribution() {
+    let mut s = Normalizer::new(source(Format::CodexRollout67f0994), 128).unwrap();
+    let rows = fixtures()["codex"].as_array().unwrap().clone();
+    apply(&mut s, &rows[0]);
+    apply(&mut s, &rows[1]);
+    let mut gaps = Vec::new();
+    for auxiliary in [
+        json!({"type":"world_state","payload":{"full":true,"state":{}}}),
+        json!({"type":"token_usage_record","payload":{
+            "usage":{"input_tokens":100},"thread_token_usage":{"input_tokens":100}
+        }}),
+    ] {
+        gaps.extend(apply(&mut s, &auxiliary));
+    }
+    let out = apply(&mut s, &rows[2]);
+    assert_eq!(usages(&out)[0].call.model.as_str(), "model-a");
+    assert!(
+        gaps.is_empty(),
+        "auxiliary rows emit neither usage nor gaps"
+    );
 }
 
 #[test]

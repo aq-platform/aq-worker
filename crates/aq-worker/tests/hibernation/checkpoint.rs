@@ -136,7 +136,11 @@ fn checkpoint_mediation_trusts_only_the_verified_retained_summary() {
     assert_missing_agent_summary();
 }
 fn assert_missing_agent_summary() {
+<<<<<<< HEAD
     // The server accepts a missing checkpoint but cannot use it as a fence.
+=======
+    // A missing claim is recorded but cannot authorize stop or release.
+>>>>>>> refs/remotes/central/main
     let a = node();
     dirty_workspace(&a.layout);
     let mut retention = FakeRetention::default();
@@ -146,10 +150,17 @@ fn assert_missing_agent_summary() {
     let error = Suspender::new(&a.journal, predecessor(), a.layout.clone())
         .suspend(&suspend_directive(), &mut ports, &mut aq, &mut retention)
         .unwrap_err();
+<<<<<<< HEAD
     assert!(error.to_string().contains("agent did not checkpoint"));
     assert_eq!(aq.sent.len(), 1);
     assert_eq!((ports.closes, ports.stops, ports.computes), (0, 0, 0));
     assert!(retention.all_bytes().is_empty());
+=======
+    assert!(error.to_string().contains("cannot park without the harness checkpoint"));
+    assert!(ports.pending.is_empty(), "no invented pending ids");
+    assert!(retention.all_bytes().is_empty());
+    assert_eq!(aq.sent.len(), 1);
+>>>>>>> refs/remotes/central/main
 }
 
 #[test]

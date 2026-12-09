@@ -268,7 +268,11 @@ impl ResultClient {
     }
 }
 /// Read only the fixed outbox entry beneath an already verified directory.
-fn read_submission_bytes(submissions: &File) -> Result<Option<Vec<u8>>> {
+fn read_submission_bytes(
+    submissions: &File,
+) -> Result<Option<Vec<u8>>, storage::RetainedSubmissionError> {
+    use storage::RetainedSubmissionError::{CustodyChanged, Invalid, Unavailable};
+
     let fd = unsafe {
         libc::openat(
             submissions.as_raw_fd(),
@@ -278,30 +282,33 @@ fn read_submission_bytes(submissions: &File) -> Result<Option<Vec<u8>>> {
     };
     if fd < 0 {
         let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
-        return Err(e.into());
+        return match e.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err(CustodyChanged),
+            _ => Err(Unavailable(e)),
+        };
     }
     let mut file = unsafe { File::from_raw_fd(fd) };
-    let before = file.metadata()?;
-    ensure!(
-        before.is_file()
-            && before.nlink() == 1
-            && before.uid() == unsafe { libc::geteuid() }
-            && before.mode() & 0o7777 == 0o600
-            && before.len() <= wire::MAX_BYTES as u64,
-        "result submission owner/type/mode/bound"
-    );
+    let before = file.metadata().map_err(Unavailable)?;
+    if !before.is_file()
+        || before.nlink() != 1
+        || before.uid() != unsafe { libc::geteuid() }
+        || before.mode() & 0o7777 != 0o600
+    {
+        return Err(CustodyChanged);
+    }
+    if before.len() > wire::MAX_BYTES as u64 {
+        return Err(Invalid);
+    }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(wire::MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let after = file.metadata()?;
-    ensure!(
-        bytes.len() == before.len() as usize && same_file(&before, &after),
-        "result submission changed during read"
-    );
+        .read_to_end(&mut bytes)
+        .map_err(Unavailable)?;
+    let after = file.metadata().map_err(Unavailable)?;
+    if bytes.len() != before.len() as usize || !same_file(&before, &after) {
+        return Err(CustodyChanged);
+    }
     Ok(Some(bytes))
 }
 

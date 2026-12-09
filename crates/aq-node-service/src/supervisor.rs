@@ -41,6 +41,9 @@ pub enum AttemptOutcome {
 }
 /// Written into a slot's `current` when its attempt ended on a refusal the server answered.
 const SERVER_REFUSED: &str = "server-refused";
+/// Written into a slot's `current` by the receiver when the server orders the slot released
+/// (`slot_release_v1`): whatever recovery cannot settle is archived, never held or retried.
+const SERVER_RELEASED: &str = "server-released";
 const PREPARE_UNKNOWN: &str = "prepare_disposition_unknown";
 /// Failed recoveries in a row after which a slot stops retrying (AQ a3e62332). Recovery
 /// errors used to be retried with back-off for as long as the service ran, so an error a
@@ -84,6 +87,12 @@ pub enum RecoverOutcome {
     /// Its host was lost: the server failed it and retries the task (D2 ruling C). Its unsaved
     /// work was not salvaged; its sandbox is kept for `release-sandbox`. The slot is free.
     Lost,
+    /// Server-confirmed custody, ready to move the whole stopped generation.
+    TerminalRetained {
+        attempt: Uuid,
+        generation: u64,
+        managed: Option<crate::ManagedCheckout>,
+    },
     Held(String),
 }
 #[async_trait::async_trait]
@@ -585,19 +594,27 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         {
             tracing::warn!(slot = ctx.slot, "archive failed: {e:#}");
         }
+        // Off the slot's path: the first pass over a long-unpruned state root reads a lot.
+        let (l, kept) = (l.clone(), self.sup.config.kept.clone());
+        tokio::task::spawn_blocking(move || match l.prune_kept(kept.max_age_days, kept.max_mb) {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "old slot archives deleted"),
+            Err(e) => tracing::warn!("slot archives not pruned: {e:#}"),
+        });
     }
     /// Recovers or archives what the last attempt left in `current`. False when recovery is
     /// held for the owner (its reason is recorded for `service status`); an error is retried
     /// by the caller with backoff.
     async fn settle(&self, slot: u32, node_id: Uuid) -> Result<bool> {
         let layout = &self.sup.layout;
+        layout.resume_terminal_detach(slot)?;
         let current = layout.current(slot);
         let ctx = self.ctx(slot, node_id, current.clone());
         let has_journal = current.join("journal").exists();
         if has_journal && !self.settle_journal(&ctx).await? {
             return Ok(false);
         }
-        if has_journal || current.exists() {
+        if current.exists() {
             self.archive(&ctx);
         }
         let _ = layout.prune_empty(slot);
@@ -609,6 +626,25 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let layout = &self.sup.layout;
         let current = &ctx.state_dir;
         let recovered = self.recover(ctx).await;
+        // The server's order outranks the journal: a slot it released takes work again.
+        let released = current.join(SERVER_RELEASED).exists();
+        let recovered = match recovered {
+            Ok(RecoverOutcome::Held(why)) if released => {
+                tracing::warn!(
+                    slot,
+                    "the server released this slot; archived instead of held: {why}"
+                );
+                Ok(RecoverOutcome::Clean)
+            }
+            Err(e) if released => {
+                tracing::warn!(
+                    slot,
+                    "the server released this slot; archived instead of retried: {e:#}"
+                );
+                Ok(RecoverOutcome::Clean)
+            }
+            other => other,
+        };
         if recovered.is_err() {
             // Retried with backoff, so not held: `service status` shows no stale reason.
             let _ = std::fs::remove_file(layout.slot_held(slot));
@@ -626,13 +662,47 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             other => other,
         };
-        if let RecoverOutcome::Held(why) = recovered {
-            self.mark_held(slot, &why);
-            return Ok(false);
+        match recovered {
+            RecoverOutcome::Held(why) => {
+                self.mark_held(slot, &why);
+                return Ok(false);
+            }
+            RecoverOutcome::TerminalRetained {
+                attempt,
+                generation,
+                managed,
+            } => {
+                let layout = layout.clone();
+                let detached = tokio::task::spawn_blocking(move || {
+                    layout.detach_terminal(slot, attempt, generation, managed)
+                })
+                .await
+                .context("wait for terminal detach")
+                .and_then(|result| result);
+                match detached {
+                    Ok(custody) => {
+                        tracing::info!(slot, %attempt, generation, path = %custody.display(), "stopped attempt detached");
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        self.mark_held(
+                            slot,
+                            &format!("terminal_detach_failed: attempt {attempt}: {e:#}"),
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => {}
         }
         // Which claims preserved their sandbox is read from the journal (durable), so this
         // holds after a reboot emptied the runtime dir and its driver markers.
-        self.sup.backend.release_claimed(ctx.clone()).await?;
+        match self.sup.backend.release_claimed(ctx.clone()).await {
+            Err(e) if released => {
+                tracing::warn!(slot, "released slot's sandbox not destroyed: {e:#}")
+            }
+            other => drop(other?),
+        }
         Ok(true)
     }
 
@@ -656,7 +726,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         self.sup.layout.slot_runtime_for_recovery(ctx.slot)?;
         let git = self.sup.git.start(&ctx.state_dir, &ctx.git_socket).await?;
         let out = self.sup.backend.recover(ctx.clone()).await;
-        let _ = git.stop().await;
+        let stopped = git.stop().await;
+        if let Ok(RecoverOutcome::TerminalRetained { attempt, .. }) = &out
+            && let Err(e) = stopped
+        {
+            return Ok(RecoverOutcome::Held(format!(
+                "terminal_detach_failed: attempt {attempt}: stop the slot's aq-git: {e:#}"
+            )));
+        }
         out
     }
     async fn attempt(&self, slot: u32, node_id: Uuid, hold: Duration) -> Result<AttemptOutcome> {

@@ -23,17 +23,17 @@ use aq_agent_client::completion::storage;
 use creation::{ChannelIntent, RecordedChannel};
 use history::*;
 pub use pins::ResultInstallationPins;
+pub(in crate::native) use report::send_report;
 use salvage::{Live, ResultJournal, StoppedOwner};
-pub use salvage::{SalvageRoots, finish_salvage, salvage_roots};
+pub use salvage::{SalvageRoots, finish_salvage, resume_frozen_output, salvage_roots};
 use source::snapshot;
-pub(crate) use source::transfer_bound;
 pub use stopped::{DurableStoppedResult, ResultStopCause, StoppedSubmissionPending};
-use storage::ChannelStorage;
+use storage::{ChannelStorage, RetainedSubmissionError};
 pub(in crate::native) fn retained_submission(
     scope: &ScopeRecord,
-) -> Result<Option<wire::Submission>> {
+) -> Result<Option<wire::Submission>, RetainedSubmissionError> {
     let StorageStage::Ready { pins, .. } = &scope.storage else {
-        return Ok(None);
+        return Err(RetainedSubmissionError::CustodyChanged);
     };
     let original = storage::retained_submission(&scope.root, pins, &scope.binding)?;
     Ok(original.filter(|submission| {

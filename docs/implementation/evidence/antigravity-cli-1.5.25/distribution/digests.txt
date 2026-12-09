@@ -1,0 +1,14 @@
+# Pinned Antigravity CLI 1.5.25 (linux_amd64), fetched 2026-12-07
+installer_url https://antigravity.google/cli/install.sh
+installer_sha256 62966c07365423bd4dc209355060744058fb30d60f5323e2d360e39de64e5042  (Last-Modified: Mon, 07 Dec 2026 05:45:26 GMT; 7643 bytes)
+manifest_url https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json
+archive_url https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz
+archive_sha512 b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a
+archive_sha256 1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210
+archive_size 108905425
+archive_member antigravity (single member; mode 0755; mtime 2026-12-05 01:59 UTC)
+binary_sha256 f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449
+binary_size 318768104
+binary_version 1.5.25
+go_build go1.28-20261102-RC01 cl/1012564305 +298f53e483 X:fieldtrack,boringcrypto,nogolistexportnewformat
+genai_sdk_user_agent google-genai-sdk/1.80.0 (from the x-goog-api-client request header)

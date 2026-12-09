@@ -9,17 +9,24 @@ pub mod enrollment_file;
 pub mod git;
 pub mod invocation;
 pub mod layout;
+<<<<<<< HEAD
 pub mod lifecycle;
+=======
+>>>>>>> refs/remotes/central/main
 pub mod lifecycle_journal;
 pub mod link;
 pub mod os_service;
 pub mod supervisor;
+<<<<<<< HEAD
 pub mod suspension;
+=======
+pub mod template_allowlist;
+>>>>>>> refs/remotes/central/main
 
 pub use config::{AqGitConfig, ManualConfig, ObservationConfig, RetryConfig, ServiceConfig};
 pub use enrollment_file::{EnrollmentFile, write_private};
 pub use git::AqGit;
-pub use layout::{Layout, write_machine_json};
+pub use layout::{Layout, ManagedCheckout, write_machine_json};
 pub use link::{LinkError, ServerLink, checked_origin, default_machine_key};
 pub use os_service::{Preflight, ServiceManager, ServiceState, UnitSpec, detect, preflight};
 pub use supervisor::{
@@ -37,3 +44,5 @@ pub mod source_hash;
 pub mod backoff;
 pub mod native_transport;
 pub mod transport_health;
+
+pub mod owner_lock;
