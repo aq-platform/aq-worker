@@ -530,12 +530,15 @@ async fn a_released_lost_attempt_frees_the_slot() {
 async fn a_held_slot_is_rechecked_and_freed_without_a_restart() {
     let rig = rig(1);
     journal(&rig, 1);
+    let held = "sandbox_absent";
+    let changed = "sandbox_absent: stopped workspace moved";
     let backend = Arc::new(FakeBackend::default());
     backend.recovery.lock().unwrap().insert(
         1,
         [
-            Ok(RecoverOutcome::Held("sandbox_absent".into())),
-            Ok(RecoverOutcome::Held("sandbox_absent".into())),
+            Ok(RecoverOutcome::Held(held.into())),
+            Ok(RecoverOutcome::Held(held.into())),
+            Ok(RecoverOutcome::Held(changed.into())),
             Ok(RecoverOutcome::Salvaged),
         ]
         .into(),
@@ -544,19 +547,124 @@ async fn a_held_slot_is_rechecked_and_freed_without_a_restart() {
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
     sleep(Duration::from_secs(1)).await;
     assert_eq!(*backend.calls.lock().unwrap(), ["recover:1"]);
+    use std::os::unix::fs::MetadataExt;
+    let first = std::fs::File::open(rig.layout.slot_held(1)).unwrap();
+    let inode = || std::fs::metadata(rig.layout.slot_held(1)).unwrap().ino();
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(held));
     // Not yet due: the hold stands, and nothing runs.
     sleep(Duration::from_secs(30)).await;
     assert_eq!(*backend.calls.lock().unwrap(), ["recover:1"]);
     sleep(Duration::from_secs(40)).await;
     assert_eq!(*backend.calls.lock().unwrap(), ["recover:1", "recover:1"]);
-    assert_eq!(rig.layout.held_reason(1).as_deref(), Some("sandbox_absent"));
-    // The second recovery still held it: the slot stays held until the next due pass.
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(held));
+    assert_eq!(
+        inode(),
+        first.metadata().unwrap().ino(),
+        "unchanged hold record"
+    );
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(changed));
+    assert_ne!(
+        inode(),
+        first.metadata().unwrap().ino(),
+        "new cause recorded"
+    );
     sleep(Duration::from_secs(70)).await;
     assert_eq!(
         *backend.calls.lock().unwrap(),
-        ["recover:1", "recover:1", "recover:1", "run:1"]
+        ["recover:1", "recover:1", "recover:1", "recover:1", "run:1"]
     );
     assert_eq!(rig.layout.held_reason(1), None);
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_hold_keeps_retrying_at_the_capped_fault_backoff() {
+    let mut rig = rig(1);
+    rig.config.retry.fault_backoff_start_ms = 10_000;
+    rig.config.retry.fault_backoff_max_ms = 40_000;
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend::default());
+    let reason =
+        "result_source_retention_failed: source transfer endpoint returned 503 Service Unavailable";
+    let outcomes = (0..4)
+        .map(|_| Err(()))
+        .chain((0..5).map(|_| Ok(RecoverOutcome::RetryHeld(reason.into()))))
+        .chain([Ok(RecoverOutcome::Salvaged)]);
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, outcomes.collect());
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    let recoveries = || {
+        backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "recover:1")
+            .count()
+    };
+    sleep(Duration::from_secs(1)).await;
+    for (index, seconds) in [10, 20, 40, 40, 40, 40, 40, 40, 40].into_iter().enumerate() {
+        sleep(Duration::from_secs(seconds - 2)).await;
+        assert_eq!(recoveries(), index + 1);
+        if index >= 4 {
+            assert_eq!(rig.layout.held_reason(1).as_deref(), Some(reason));
+        }
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(recoveries(), index + 2);
+    }
+    assert!(backend.calls.lock().unwrap().contains(&"run:1".into()));
+    assert_eq!(rig.layout.held_reason(1), None);
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_release_archives_the_workspace_and_reuses_the_slot() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let current = rig.layout.current(1);
+    write_private(
+        &current.join("git/workspaces/project/changes"),
+        b"saved work",
+    )
+    .unwrap();
+    write_private(
+        &rig.layout.slot_held(1),
+        b"result_source_retention_failed: git ls-remote returned 403",
+    )
+    .unwrap();
+    let backend = Arc::new(FakeBackend {
+        release_failures: Mutex::new(1),
+        ..Default::default()
+    });
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Ok(RecoverOutcome::Released)].into());
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(*backend.calls.lock().unwrap(), ["recover:1", "run:1"]);
+    assert_eq!(rig.layout.held_reason(1), None);
+    let archive = rig
+        .layout
+        .archive_dir(1)
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read(archive.join("git/workspaces/project/changes")).unwrap(),
+        b"saved work"
+    );
+    assert!(archive.join("journal").exists());
     stop(handle, tx).await;
 }
 

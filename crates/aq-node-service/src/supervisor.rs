@@ -45,13 +45,13 @@ const SERVER_REFUSED: &str = "server-refused";
 /// (`slot_release_v1`): whatever recovery cannot settle is archived, never held or retried.
 const SERVER_RELEASED: &str = "server-released";
 const PREPARE_UNKNOWN: &str = "prepare_disposition_unknown";
-/// Failed recoveries in a row after which a slot stops retrying (AQ a3e62332). Recovery
+/// Default failed recoveries in a row before a slot records a hold (AQ a3e62332). Recovery
 /// errors used to be retried with back-off for as long as the service ran, so an error a
 /// retry cannot change (a refused push or report, a partial copy-back) kept the slot in
 /// `recovery_retry` for good with no reason recorded. At the back-off defaults (30 s, doubling
 /// to 300 s) the bound is reached after about 12 minutes.
 pub const RECOVERY_RETRY_BOUND: u32 = 6;
-/// The hold code of a slot whose recovery failed [`RECOVERY_RETRY_BOUND`] times in a row:
+/// The hold code of a slot whose recovery reached the configured pass limit:
 /// `recovery_exhausted: attempt <id>: <bounded cause>`. Like every hold it keeps the slot's
 /// state and the attempt's sandbox (nothing is archived or released) and is rechecked on the
 /// held slot's passes, which free the slot once recovery succeeds.
@@ -79,6 +79,14 @@ fn exhausted_reason(e: &anyhow::Error, failures: u32) -> String {
         attempt.unwrap_or_default()
     )
 }
+fn hold_log_key(reason: &str) -> (&str, &str) {
+    if reason.starts_with(RECOVERY_EXHAUSTED)
+        && let Some((_, cause)) = reason.split_once(" recoveries failed, the last: ")
+    {
+        return (RECOVERY_EXHAUSTED, cause);
+    }
+    ("", reason)
+}
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoverOutcome {
     Clean,
@@ -94,6 +102,16 @@ pub enum RecoverOutcome {
         managed: Option<crate::ManagedCheckout>,
     },
     Held(String),
+    /// Source retention is held while a transient error is retried with fault backoff.
+    RetryHeld(String),
+    /// AQ confirmed release of the stopped attempt. Archive even if sandbox cleanup fails.
+    Released,
+}
+
+enum Settlement {
+    Ready,
+    Held,
+    RetryHeld,
 }
 #[async_trait::async_trait]
 pub trait SlotBackend: Send + Sync + 'static {
@@ -438,24 +456,32 @@ impl HeldWatch {
     }
 }
 
-/// Waits until the owner recorded a handoff or a pass of `watch` says recovery is due (true),
-/// or the service stops (false).
+/// Waits for a recorded handoff, a server release, or the next recovery pass (true),
+/// or for the service to stop (false). Transfer retries use the fault backoff timer.
 async fn await_recheck<B: SlotBackend>(
     recorded: &Path,
     watch: &mut HeldWatch,
     (backend, ctx): (&B, &SlotContext),
     stopping: &mut watch::Receiver<bool>,
+    retry_delay: Option<Duration>,
 ) -> bool {
+    let released = ctx.state_dir.join(SERVER_RELEASED);
+    let retry = async {
+        match retry_delay {
+            Some(delay) => tokio::time::sleep(delay).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(retry);
     loop {
-        let stopped = tokio::select! {
-            () = async { let _ = stopping.wait_for(|v| *v).await; } => true,
-            () = tokio::time::sleep(CONTROL_INTERVAL) => false,
-        };
-        if stopped {
-            return false;
+        tokio::select! {
+            _ = stopping.wait_for(|v| *v) => return false,
+            () = &mut retry => return true,
+            () = tokio::time::sleep(CONTROL_INTERVAL) => {}
         }
         if std::fs::remove_file(recorded).is_ok()
-            || watch.pass(backend.runtime_available(ctx).await)
+            || released.exists()
+            || (retry_delay.is_none() && watch.pass(backend.runtime_available(ctx).await))
         {
             return true;
         }
@@ -477,9 +503,11 @@ async fn back_off(
     backoff: &mut Duration,
     max: Duration,
 ) -> bool {
-    let waited = wait(stopping, *backoff).await;
-    *backoff = (*backoff * 2).min(max);
-    waited
+    wait(stopping, advance_backoff(backoff, max)).await
+}
+fn advance_backoff(backoff: &mut Duration, max: Duration) -> Duration {
+    let next = (*backoff * 2).min(max);
+    std::mem::replace(backoff, next)
 }
 /// Waits `time`; false when the service stops first.
 async fn wait(stopping: &mut watch::Receiver<bool>, time: Duration) -> bool {
@@ -553,9 +581,10 @@ impl Failures {
             _ => 0,
         };
         if kind == FailureKind::Fault {
-            let now = self.fault;
-            self.fault = (now * 2).min(Duration::from_millis(retry.fault_backoff_max_ms));
-            return now;
+            return advance_backoff(
+                &mut self.fault,
+                Duration::from_millis(retry.fault_backoff_max_ms),
+            );
         }
         let pause = retry
             .offer_pause_ms
@@ -602,34 +631,38 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             Err(e) => tracing::warn!("slot archives not pruned: {e:#}"),
         });
     }
-    /// Recovers or archives what the last attempt left in `current`. False when recovery is
+    /// Recovers or archives what the last attempt left in `current`. Recovery can be
     /// held for the owner (its reason is recorded for `service status`); an error is retried
     /// by the caller with backoff.
-    async fn settle(&self, slot: u32, node_id: Uuid) -> Result<bool> {
+    async fn settle(&self, slot: u32, node_id: Uuid) -> Result<Settlement> {
         let layout = &self.sup.layout;
         layout.resume_terminal_detach(slot)?;
         let current = layout.current(slot);
         let ctx = self.ctx(slot, node_id, current.clone());
         let has_journal = current.join("journal").exists();
-        if has_journal && !self.settle_journal(&ctx).await? {
-            return Ok(false);
+        if has_journal {
+            match self.settle_journal(&ctx).await? {
+                Settlement::Ready => {}
+                held => return Ok(held),
+            }
         }
         if current.exists() {
             self.archive(&ctx);
         }
         let _ = layout.prune_empty(slot);
         let _ = std::fs::remove_file(layout.slot_held(slot));
-        Ok(true)
+        Ok(Settlement::Ready)
     }
-    async fn settle_journal(&self, ctx: &SlotContext) -> Result<bool> {
+    async fn settle_journal(&self, ctx: &SlotContext) -> Result<Settlement> {
         let slot = ctx.slot;
         let layout = &self.sup.layout;
         let current = &ctx.state_dir;
         let recovered = self.recover(ctx).await;
         // The server's order outranks the journal: a slot it released takes work again.
-        let released = current.join(SERVER_RELEASED).exists();
+        let released = current.join(SERVER_RELEASED).exists()
+            || matches!(recovered, Ok(RecoverOutcome::Released));
         let recovered = match recovered {
-            Ok(RecoverOutcome::Held(why)) if released => {
+            Ok(RecoverOutcome::Held(why) | RecoverOutcome::RetryHeld(why)) if released => {
                 tracing::warn!(
                     slot,
                     "the server released this slot; archived instead of held: {why}"
@@ -645,10 +678,6 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             other => other,
         };
-        if recovered.is_err() {
-            // Retried with backoff, so not held: `service status` shows no stale reason.
-            let _ = std::fs::remove_file(layout.slot_held(slot));
-        }
         // A Prepare the server answered with a refusal has a known disposition: no grant.
         // Without this the slot was held for good after one refused Prepare.
         let refused = current.join(SERVER_REFUSED).exists();
@@ -665,7 +694,17 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         match recovered {
             RecoverOutcome::Held(why) => {
                 self.mark_held(slot, &why);
-                return Ok(false);
+                return Ok(Settlement::Held);
+            }
+            RecoverOutcome::RetryHeld(why) => {
+                self.mark_held(slot, &why);
+                return Ok(Settlement::RetryHeld);
+            }
+            RecoverOutcome::Released => {
+                tracing::warn!(
+                    slot,
+                    "the server released this attempt; archiving its workspace"
+                );
             }
             RecoverOutcome::TerminalRetained {
                 attempt,
@@ -682,14 +721,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 match detached {
                     Ok(custody) => {
                         tracing::info!(slot, %attempt, generation, path = %custody.display(), "stopped attempt detached");
-                        return Ok(true);
+                        return Ok(Settlement::Ready);
                     }
                     Err(e) => {
                         self.mark_held(
                             slot,
                             &format!("terminal_detach_failed: attempt {attempt}: {e:#}"),
                         );
-                        return Ok(false);
+                        return Ok(Settlement::Held);
                     }
                 }
             }
@@ -703,12 +742,18 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             other => drop(other?),
         }
-        Ok(true)
+        Ok(Settlement::Ready)
     }
 
     fn mark_held(&self, slot: u32, why: &str) {
         self.observe_slot(slot, Some(why));
-        tracing::error!(slot, "slot held until the owner releases it: {why}");
+        let previous = self.sup.layout.held_reason(slot);
+        if previous.as_deref() == Some(why) {
+            return;
+        }
+        if previous.as_deref().map(hold_log_key) != Some(hold_log_key(why)) {
+            tracing::error!(slot, "slot held: {why}");
+        }
         if let Err(e) = write_private(&self.sup.layout.slot_held(slot), why.as_bytes()) {
             tracing::warn!(slot, "holding reason not recorded: {e:#}");
         }
