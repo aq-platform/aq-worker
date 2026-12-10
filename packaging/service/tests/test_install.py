@@ -493,6 +493,10 @@ def test_held_slot_diagnosis_reports_only_scoped_evidence(
     elif case == "bad_output":
         diagnosis["journal_attempt"]["stopped_receipt_digest"] = str(worker)
     expected = {"status": status}
+    if status == "unavailable":
+        expected["missing_evidence"] = {
+            "journal_missing": "journal_missing",
+        }.get(case, "diagnosis_output_invalid")
     if case == "journal_missing":
         expected["diagnosis"] = diagnosis
     assert poll(diagnosis) == {
@@ -501,6 +505,36 @@ def test_held_slot_diagnosis_reports_only_scoped_evidence(
     }
     assert len(calls()) == invocations
     assert len(server["reports"]) == 1
+
+
+@pytest.mark.parametrize("reason", [
+    "profile_unavailable", "service_configuration_unavailable", "native_template_unavailable",
+    "node_not_enrolled", "node_enrollment_unavailable", "node_identity_mismatch",
+    "recovery_in_progress", "current_state_missing", "current_state_unavailable",
+    "slot_state_unavailable", "hold_unreadable", "slot_state_changed", "journal_missing",
+    "recovery_failures_unreadable", "recovery_failures_invalid",
+])
+def test_held_slot_unavailable_always_carries_a_specific_reason(held_slot_receiver, reason):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(journal_attempt=None, missing_evidence=reason, recovery_owner="aq_owner")
+    if reason in {"profile_unavailable", "service_configuration_unavailable",
+                  "native_template_unavailable", "node_not_enrolled",
+                  "node_enrollment_unavailable", "node_identity_mismatch"}:
+        diagnosis.update(hold_code=None, hold_attempt_id=None)
+    details = poll(diagnosis)["report"]["details"]
+    assert details["status"] == "unavailable"
+    assert details["missing_evidence"] == reason
+    assert details["missing_evidence"]
+
+
+def test_held_slot_projects_recovery_failures(held_slot_receiver):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(hold_code="result_source_retention_failed", journal_attempt=None,
+                     missing_evidence="recovery_in_progress", recovery_owner="aq_owner",
+                     recovery_failures={"count": 8, "last_cause": "source_transport_unconfirmed"})
+    details = poll(diagnosis)["report"]["details"]
+    assert details["missing_evidence"] == "recovery_in_progress"
+    assert details["diagnosis"] == diagnosis
 
 
 def test_receiver_handles_v1_diagnostic_poll(held_slot_receiver):
@@ -1828,7 +1862,9 @@ def test_available_slot_diagnosis_refuses_unproven_stop(held_slot_receiver, case
         evidence.update(state="running", stop_proof_digest=None, inventory_stale=None)
     diagnosis.update(hold_code=None, hold_attempt_id=None, journal_attempt=None,
                      available_slot=evidence, missing_evidence=evidence["reason"])
-    assert poll(diagnosis)["report"]["details"] == {"status": "unavailable"}
+    assert poll(diagnosis)["report"]["details"] == {
+        "status": "unavailable", "missing_evidence": "diagnosis_evidence_invalid",
+    }
 
 
 def test_receiver_capabilities_are_distinct_for_the_same_enrollment(tmp_path, monkeypatch):
@@ -1897,3 +1933,101 @@ def test_unknown_hosted_delivery_is_not_acknowledged_or_cached(tmp_path):
     with pytest.raises(ValueError, match="Unsupported diagnostic delivery"):
         helper.sync_diagnostic(tmp_path, 1, request)
     assert bodies == [{}] and not list(tmp_path.iterdir())
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("configuration", "service_configuration_unavailable"),
+    ("profile", "profile_scope_invalid"),
+    ("spawn", "diagnosis_command_unavailable"),
+    ("timeout", "diagnosis_command_timed_out"),
+    ("exit", "diagnosis_command_failed"),
+    ("large", "diagnosis_output_too_large"),
+    ("json", "diagnosis_output_invalid"),
+    ("fields", "diagnosis_output_invalid"),
+    ("scope", "diagnosis_evidence_invalid"),
+    ("failures", "recovery_failures_invalid"),
+    ("available", "diagnosis_evidence_invalid"),
+])
+def test_hold_diagnosis_failure_paths_keep_nonempty_reasons(monkeypatch, tmp_path, case, reason):
+    spec = importlib.util.spec_from_file_location(
+        "hold_diagnosis_errors", SCRIPT.with_name("worker-install-config.py"),
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    scope = {"node_id": str(uuid.uuid4()), "boot_id": str(uuid.uuid4()), "slot": 1,
+             "expected_attempt_id": str(uuid.uuid4()), "expected_generation": 1}
+    diagnosis = {"schema_version": 1, "node_id": scope["node_id"], "slot": 1,
+                 "expected_attempt_id": scope["expected_attempt_id"], "expected_generation": 1,
+                 "observed_at_ms": 1, "hold_code": None, "hold_attempt_id": None,
+                 "journal_attempt": None, "missing_evidence": "journal_missing",
+                 "recovery_owner": "aq_owner"}
+    config = tmp_path / "agent-q/service/test"
+    monkeypatch.setattr(module, "read_toml", lambda _: {"profile": "test"})
+    if case == "configuration":
+        def missing(_):
+            raise FileNotFoundError("private path")
+        monkeypatch.setattr(module, "read_toml", missing)
+    elif case == "profile":
+        config = tmp_path / "wrong-profile"
+    elif case == "scope":
+        diagnosis["slot"] = 2
+    elif case == "failures":
+        diagnosis["recovery_failures"] = {"count": -1, "last_cause": "private cause"}
+    elif case == "available":
+        diagnosis["available_slot"] = dict.fromkeys(
+            ("state", "reason", "launched", "boot_id", "generation", "journal_revision",
+             "stop_proof_digest", "reused_by_attempt_id", "inventory_stale"))
+    output = json.dumps(diagnosis).encode()
+    if case == "large":
+        output = b"x" * 4097
+    elif case == "json":
+        output = b"private non-json output"
+    elif case == "fields":
+        output = b"{}"
+    def command(*_):
+        if case == "spawn":
+            raise OSError("private executable path")
+        if case == "timeout":
+            raise subprocess.TimeoutExpired("private command", 10)
+        return SimpleNamespace(returncode=1 if case == "exit" else 0,
+                               stderr=b"private command cause", stdout=output)
+    monkeypatch.setattr(module, "run_hold_command", command)
+    details = module.diagnose_held_slot(config, scope, 1)["details"]
+    assert details["status"] == "unavailable"
+    assert details["missing_evidence"] == reason
+    assert details["missing_evidence"]
+    assert "private" not in json.dumps(details)
+
+
+def test_held_slot_legacy_unavailable_receipt_gets_a_reason(held_slot_receiver):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(journal_attempt=None, missing_evidence="journal_missing", recovery_owner="aq_owner")
+    poll(diagnosis)
+    prefix = "hold-diagnostic" if server["config"].name == "ms1" else "diagnostic"
+    receipt = server["config"] / f"{prefix}-receipt-2.json"
+    prior = json.loads(receipt.read_text())
+    prior["report"]["details"].pop("missing_evidence")
+    receipt.write_text(json.dumps(prior))
+    details = poll({"invalid": "must reuse the saved observation"})["report"]["details"]
+    assert details["status"] == "unavailable"
+    assert details["missing_evidence"] == "legacy_diagnosis_unavailable"
+    assert len(calls()) == 1
+
+
+def test_held_slot_missing_enrollment_has_a_reason(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "hold_diagnosis_enrollment", SCRIPT.with_name("worker-install-config.py"),
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    job = {"kind": "held_slot_diagnosis_v1", "operation_id": str(uuid.uuid4()),
+           "node_id": str(uuid.uuid4()), "boot_id": str(uuid.uuid4()), "slot": 1,
+           "expected_attempt_id": str(uuid.uuid4()), "expected_generation": 1}
+    answers = []
+    def request(value):
+        if not value:
+            return job
+        answers.append(value)
+    module.sync_diagnostic(tmp_path, 1, request)
+    assert answers[0]["report"]["details"] == {
+        "status": "unavailable", "missing_evidence": "node_enrollment_unavailable",
+    }

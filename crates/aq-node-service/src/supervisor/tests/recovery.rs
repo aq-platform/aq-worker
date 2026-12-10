@@ -834,7 +834,7 @@ async fn bounded_recovery_retries_hold_the_slot_with_a_specific_reason() {
         held.starts_with("recovery_exhausted: 6 recoveries failed, the last: server unreachable"),
         "{held}"
     );
-    assert_eq!(code(), Some(vec!["local_recovery".to_owned()]));
+    assert_eq!(code(), Some(vec!["recovery_exhausted".to_owned()]));
     let kept = rig.layout.current(1).join("journal").exists();
     assert!(kept && backend.releases.lock().unwrap().is_empty());
     // The held recheck (one minute) fails again: held at once, no new retry round.
@@ -846,7 +846,7 @@ async fn bounded_recovery_retries_hold_the_slot_with_a_specific_reason() {
             .unwrap()
             .starts_with("recovery_exhausted: 7 ")
     );
-    assert_eq!(code(), Some(vec!["local_recovery".to_owned()]));
+    assert_eq!(code(), Some(vec!["recovery_exhausted".to_owned()]));
     assert!(!backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
     // The next recheck recovers: the slot is free and takes work.
     sleep(Duration::from_secs(65)).await;

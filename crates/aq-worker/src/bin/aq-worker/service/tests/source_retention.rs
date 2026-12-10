@@ -397,3 +397,35 @@ async fn a_held_or_failed_attempt_does_not_stop_the_others_in_its_slot() {
     }
     assert_eq!(slot.finish().unwrap(), RecoverOutcome::Salvaged);
 }
+
+#[tokio::test]
+async fn an_interrupted_salvage_hold_is_reported_and_rechecked_without_using_the_error_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let attempt = Uuid::new_v4();
+    let recovered = recovery::disposition(
+        attempt,
+        Ok(SalvageDisposition::Unsalvageable(
+            "no_sandbox_executor",
+            None,
+        )),
+    )
+    .unwrap();
+    let result = source_retries(dir.path(), attempt, async { Ok(recovered) })
+        .await
+        .unwrap();
+    let RecoverOutcome::Held(why) = &result else {
+        panic!("a permanent salvage hold")
+    };
+    assert_eq!(
+        aq_machine_load::slot_availability::public_code(why),
+        "no_sandbox_executor"
+    );
+    let saved =
+        std::fs::read_to_string(dir.path().join(format!("result-source-{attempt}.failures")))
+            .unwrap();
+    assert_eq!(saved, "0\n");
+    let again = source_retries(dir.path(), attempt, async { Ok(RecoverOutcome::Salvaged) })
+        .await
+        .unwrap();
+    assert_eq!(again, RecoverOutcome::Salvaged);
+}

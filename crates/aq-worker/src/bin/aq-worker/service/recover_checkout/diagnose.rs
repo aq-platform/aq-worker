@@ -1,6 +1,7 @@
 //! Read only the current slot's bounded hold marker and sealed native journal.
 mod available;
 
+use super::super::recovery::SourceFailure;
 use super::*;
 use aq_admission::Digest;
 use aq_machine_load::{now_ms, slot_availability::public_code};
@@ -30,46 +31,56 @@ pub struct DiagnoseHold {
 
 impl DiagnoseHold {
     pub(in crate::service) fn run(&self) -> Result<()> {
-        ensure!(
-            (1..=aq_protocol::MAX_NODE_SLOTS).contains(&self.slot)
-                && !self.node_id.is_nil()
-                && !self.expected_attempt_id.is_nil()
-                && self.expected_generation != Some(0)
-                && !self.expected_boot_id.is_some_and(|id| id.is_nil()),
-            "invalid diagnostic scope"
-        );
-        let defaults = Layout::for_profile(&self.profile)
-            .map_err(|_| anyhow::anyhow!("enrolled service profile unavailable"))?;
-        let service = ServiceConfig::inspect(&defaults.service_toml())
-            .map_err(|_| anyhow::anyhow!("enrolled service configuration unavailable"))?;
-        let machine = Layout::for_service(&defaults.config_dir, &service);
-        let layout = self.enrolled_layout(&machine)?;
-        let limits = NativeConfig::load(&service.native_template)
-            .map_err(|_| anyhow::anyhow!("enrolled native template unavailable"))?
-            .capacity;
-        let diagnosis = self.inspect(&layout, limits);
+        let diagnosis = match self.setup() {
+            Ok((layout, limits)) => self.inspect(&layout, limits),
+            Err(reason) => self.unavailable(reason),
+        };
         println!("{}", serde_json::to_string(&diagnosis)?);
         Ok(())
     }
 
-    fn enrolled_layout(&self, machine: &Layout) -> Result<Layout> {
-        ensure!(
-            machine.enrolled_nodes().contains(&self.node),
-            "diagnostic node is not enrolled"
-        );
+    fn setup(&self) -> std::result::Result<(Layout, Limits), &'static str> {
+        if !(1..=aq_protocol::MAX_NODE_SLOTS).contains(&self.slot)
+            || self.node_id.is_nil()
+            || self.expected_attempt_id.is_nil()
+            || self.expected_generation == Some(0)
+            || self.expected_boot_id.is_some_and(|id| id.is_nil())
+        {
+            return Err("invalid_diagnostic_scope");
+        }
+        let defaults = Layout::for_profile(&self.profile).map_err(|_| "profile_unavailable")?;
+        self.setup_profile(&defaults)
+    }
+
+    fn setup_profile(
+        &self,
+        defaults: &Layout,
+    ) -> std::result::Result<(Layout, Limits), &'static str> {
+        let service = ServiceConfig::inspect(&defaults.service_toml())
+            .map_err(|_| "service_configuration_unavailable")?;
+        let machine = Layout::for_service(&defaults.config_dir, &service);
+        let layout = self.enrolled_layout(&machine)?;
+        let limits = NativeConfig::load(&service.native_template)
+            .map_err(|_| "native_template_unavailable")?
+            .capacity;
+        Ok((layout, limits))
+    }
+
+    fn enrolled_layout(&self, machine: &Layout) -> std::result::Result<Layout, &'static str> {
+        if !machine.enrolled_nodes().contains(&self.node) {
+            return Err("node_not_enrolled");
+        }
         let layout = machine.for_node(self.node);
         let enrolled = EnrollmentFile::load(&layout.slot_enrollment(self.slot))
-            .map_err(|_| anyhow::anyhow!("node enrollment unavailable"))?;
-        ensure!(
-            enrolled.node_id == self.node_id,
-            "diagnostic node identity mismatch"
-        );
+            .map_err(|_| "node_enrollment_unavailable")?;
+        if enrolled.node_id != self.node_id {
+            return Err("node_identity_mismatch");
+        }
         Ok(layout)
     }
 
-    fn inspect(&self, layout: &Layout, mut limits: Limits) -> Diagnosis {
-        limits.slots = 1;
-        let mut diagnosis = Diagnosis {
+    fn unavailable(&self, reason: &'static str) -> Diagnosis {
+        Diagnosis {
             schema_version: 1,
             node_id: self.node_id,
             slot: self.slot,
@@ -77,12 +88,18 @@ impl DiagnoseHold {
             expected_generation: self.expected_generation,
             hold_code: None,
             hold_attempt_id: None,
+            recovery_failures: None,
             journal_attempt: None,
             available_slot: None,
-            missing_evidence: None,
+            missing_evidence: Some(reason),
             recovery_owner: "aq_owner",
-            observed_at_ms: 0,
-        };
+            observed_at_ms: now_ms(),
+        }
+    }
+
+    fn inspect(&self, layout: &Layout, mut limits: Limits) -> Diagnosis {
+        limits.slots = 1;
+        let mut diagnosis = self.unavailable("inspection_incomplete");
         diagnosis.missing_evidence = self.observe(layout, limits.clone(), &mut diagnosis).err();
         if diagnosis.missing_evidence == Some("hold_absent") {
             let evidence = available::observe(self, layout, limits);
@@ -129,13 +146,16 @@ impl DiagnoseHold {
         diagnosis.hold_attempt_id = named.flatten().filter(|_| code != "local_recovery");
 
         let current = layout.current(self.slot);
+        if let Some(attempt) = diagnosis.hold_attempt_id
+            && current.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        {
+            diagnosis.recovery_failures = recovery_failures(&current, attempt)?;
+        }
         let held = lock_state_root(&current).map_err(|e| {
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            {
-                "current_state_missing"
-            } else {
-                "current_state_unavailable"
+            match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
+                Some(std::io::ErrorKind::NotFound) => "current_state_missing",
+                Some(std::io::ErrorKind::WouldBlock) => "recovery_in_progress",
+                _ => "current_state_unavailable",
             }
         })?;
         let root = current.join("journal");
@@ -233,6 +253,9 @@ fn diagnostic_code(reason: &str) -> &'static str {
         "prepare_history_conflict" => "prepare_history_conflict",
         "prepare_reconciliation_scope_refused" => "prepare_reconciliation_scope_refused",
         "recovery_exhausted" => "recovery_exhausted",
+        "result_source_retention_failed" => "result_source_retention_failed",
+        "result_source_workspace_missing" => "result_source_workspace_missing",
+        "result_source_workspace_changed" => "result_source_workspace_changed",
         "result_scope_absent" => "result_scope_absent",
         "sandbox_ambiguous" => "sandbox_ambiguous",
         "sandbox_staging_unproven" => "sandbox_staging_unproven",
@@ -261,6 +284,43 @@ fn journal_gap(root: &Path, error: &anyhow::Error) -> &'static str {
 }
 
 #[derive(Serialize)]
+struct RecoveryFailures {
+    count: u32,
+    last_cause: &'static str,
+}
+
+fn recovery_failures(
+    current: &Path,
+    attempt: Uuid,
+) -> std::result::Result<Option<RecoveryFailures>, &'static str> {
+    let path = current.join(format!("result-source-{attempt}.failures"));
+    let Some(bytes) =
+        terminal_retention::read(&path).map_err(|_| "recovery_failures_unreadable")?
+    else {
+        return Ok(None);
+    };
+    let saved = std::str::from_utf8(&bytes).map_err(|_| "recovery_failures_invalid")?;
+    let (count, cause) = saved.split_once('\n').ok_or("recovery_failures_invalid")?;
+    let count = count.parse().map_err(|_| "recovery_failures_invalid")?;
+    let (kind, cause) = SourceFailure::saved(cause);
+    let cause = cause.strip_prefix("held\n").unwrap_or(cause);
+    // The file stores private command diagnostics. Return a bounded cause category,
+    // never command text, paths, URLs or credentials from those diagnostics.
+    let last_cause = if cause.is_empty() {
+        "last_pass_interrupted"
+    } else if diagnostic_code(cause) != "local_recovery" {
+        diagnostic_code(cause)
+    } else {
+        match kind {
+            SourceFailure::Transient => "source_transport_unconfirmed",
+            SourceFailure::Refused => "source_access_refused",
+            SourceFailure::Other => "source_recovery_failed",
+        }
+    };
+    Ok(Some(RecoveryFailures { count, last_cause }))
+}
+
+#[derive(Serialize)]
 struct Diagnosis {
     schema_version: u32,
     node_id: Uuid,
@@ -270,6 +330,8 @@ struct Diagnosis {
     expected_generation: Option<u64>,
     hold_code: Option<&'static str>,
     hold_attempt_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_failures: Option<RecoveryFailures>,
     journal_attempt: Option<AttemptEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     available_slot: Option<available::Evidence>,

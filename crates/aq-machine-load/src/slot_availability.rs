@@ -85,6 +85,14 @@ pub fn public_code(reason: &str) -> &'static str {
         Some("journal_unreadable") => "journal_unreadable",
         Some("prepare_disposition_unknown") => "prepare_disposition_unknown",
         Some("recovery_retry") => "recovery_retry",
+        Some("recovery_exhausted") => "recovery_exhausted",
+        Some("result_source_retention_failed") => "result_source_retention_failed",
+        Some("result_source_workspace_missing") => "result_source_workspace_missing",
+        Some("result_source_workspace_changed") => "result_source_workspace_changed",
+        Some("no_sandbox_executor") => "no_sandbox_executor",
+        Some("result_scope_absent") => "result_scope_absent",
+        Some("sandbox_ambiguous") => "sandbox_ambiguous",
+        Some("sandbox_staging_unproven") => "sandbox_staging_unproven",
         _ => "local_recovery",
     }
 }

@@ -1286,6 +1286,7 @@ HOLD_CODES = {
     "prepare_reconciliation_scope_refused", "recovery_exhausted", "result_scope_absent",
     "sandbox_ambiguous", "sandbox_staging_unproven", "terminal_detach_failed",
     "terminal_retention_journaled", "terminal_retention_pending",
+    "result_source_retention_failed", "result_source_workspace_missing", "result_source_workspace_changed",
 }
 HOLD_EVIDENCE_GAPS = {
     "hold_absent", "slot_state_unavailable", "hold_unreadable", "current_state_missing",
@@ -1297,7 +1298,10 @@ HOLD_EVIDENCE_GAPS = {
     "unique_sandbox_identity_missing", "sandbox_staging_proof_missing", "journal_format",
     "journal_checksum", "journal_node_mismatch", "journal_inconsistent", "journal_missing",
     "journal_unreadable", "expected_boot_mismatch", "history_scan_limit",
-    "ambiguous_attempt_history",
+    "ambiguous_attempt_history", "invalid_diagnostic_scope", "profile_unavailable",
+    "service_configuration_unavailable", "native_template_unavailable", "node_not_enrolled",
+    "node_enrollment_unavailable", "node_identity_mismatch", "recovery_in_progress",
+    "recovery_failures_unreadable", "recovery_failures_invalid",
 }
 HOLD_SCOPE_FIELDS = ("node_id", "boot_id", "slot", "expected_attempt_id", "expected_generation")
 HOLD_DIAGNOSIS_FIELDS = (
@@ -1345,8 +1349,12 @@ def diagnostic_node_id(config, node):
         return None
 
 
-def held_slot_report(status, diagnosis=None):
+def held_slot_report(status, diagnosis=None, reason=None):
     details = {"status": status}
+    if status == "unavailable":
+        details["missing_evidence"] = reason or (
+            diagnosis.get("missing_evidence") if diagnosis else None
+        ) or "diagnosis_evidence_invalid"
     if diagnosis is not None:
         details["diagnosis"] = diagnosis
     return {"ok": status == "observed", "phase": "held_slot_diagnosis", "details": details}
@@ -1387,6 +1395,17 @@ def report_hold_evidence(output, scope):
     ):
         return held_slot_report("unavailable")
 
+    if "recovery_failures" in value:
+        failures = value["recovery_failures"]
+        if (not isinstance(failures, dict)
+            or not diagnostic_uint(failures.get("count"), minimum=0, maximum=2**32 - 1)
+            or failures.get("last_cause") not in {
+                "last_pass_interrupted", "result_source_workspace_missing",
+                "result_source_workspace_changed", "source_transport_unconfirmed",
+                "source_access_refused", "source_recovery_failed", *HOLD_CODES - {"local_recovery"},
+            }):
+            return held_slot_report("unavailable", reason="recovery_failures_invalid")
+        diagnosis["recovery_failures"] = {key: failures[key] for key in ("count", "last_cause")}
     if "available_slot" in value:
         return report_available_evidence(value["available_slot"], diagnosis, scope)
     journal = diagnosis["journal_attempt"]
@@ -1399,7 +1418,10 @@ def report_hold_evidence(output, scope):
         return held_slot_report("stale_attempt")
     if journal is None:
         # With no journal, only a marker naming this attempt can be returned.
-        return held_slot_report("unavailable", diagnosis if hold_attempt == attempt else None)
+        return held_slot_report(
+            "unavailable", diagnosis if hold_attempt == attempt else None,
+            reason=gap or "journal_attempt_missing",
+        )
     if journal["generation"] != scope["expected_generation"]:
         return held_slot_report("wrong_generation")
     diagnosis["journal_attempt"] = journal
@@ -1458,28 +1480,36 @@ def diagnose_held_slot(config, scope, node, worker_fd=None):
     """Run the service-owner probe against the installed profile."""
     try:
         profile = checked_profile(read_toml(config / "service.toml")["profile"])
-        if config.parts[-3:] != ("agent-q", "service", profile) or not config.is_absolute():
-            return held_slot_report("unavailable")
+    except (OSError, ValueError, TypeError, KeyError):
+        return held_slot_report("unavailable", reason="service_configuration_unavailable")
+    if config.parts[-3:] != ("agent-q", "service", profile) or not config.is_absolute():
+        return held_slot_report("unavailable", reason="profile_scope_invalid")
+    try:
         result = run_hold_command(
             config, ["--profile", profile, "--node", str(node), "--node-id", scope["node_id"],
                      "--slot", str(scope["slot"]), "--expected-attempt-id", scope["expected_attempt_id"],
                      "--expected-generation", str(scope["expected_generation"]),
                      "--expected-boot-id", scope["boot_id"]], worker_fd,
         )
-        if result.returncode != 0:
-            first_line = result.stderr.partition(b"\n")[0]
-            if result.returncode == 2 and first_line in (
-                b"error: unrecognized subcommand 'diagnose-hold'",
-                b"error: unrecognized subcommand 'service'",
-            ):
-                return held_slot_report("unsupported")
-            return held_slot_report("unavailable")
-        if len(result.stdout) <= 4096:
-            return report_hold_evidence(result.stdout, scope)
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired:
+        return held_slot_report("unavailable", reason="diagnosis_command_timed_out")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return held_slot_report("unavailable", reason="diagnosis_command_unavailable")
+    if result.returncode != 0:
+        first_line = result.stderr.partition(b"\n")[0]
+        if result.returncode == 2 and first_line in (
+            b"error: unrecognized subcommand 'diagnose-hold'",
+            b"error: unrecognized subcommand 'service'",
+        ):
+            return held_slot_report("unsupported")
+        return held_slot_report("unavailable", reason="diagnosis_command_failed")
+    if len(result.stdout) > 4096:
+        return held_slot_report("unavailable", reason="diagnosis_output_too_large")
+    try:
+        return report_hold_evidence(result.stdout, scope)
+    except (ValueError, TypeError, KeyError, RecursionError):
         # Configuration, CLI errors and malformed output can contain local paths.
-        pass
-    return held_slot_report("unavailable")
+        return held_slot_report("unavailable", reason="diagnosis_output_invalid")
 
 
 RECOVERY_REFUSALS = {
@@ -1717,9 +1747,15 @@ def sync_diagnostic(config, slot, request, worker_fd=None, *, recovery_worker_fd
     if (held_slot and scope is None) or (duplicate and prior.get("held_slot_scope") != scope):
         report = held_slot_report("invalid_scope")
     elif scope is not None and node_id != scope["node_id"]:
-        report = held_slot_report("stale_node" if node_id else "unavailable")
+        report = held_slot_report("stale_node" if node_id else "unavailable", reason="node_enrollment_unavailable")
     elif duplicate:
         report = prior["report"]
+        if held_slot and report.get("details", {}).get("status") == "unavailable":
+            details = report["details"]
+            if not details.get("missing_evidence"):
+                report = held_slot_report(
+                    "unavailable", details.get("diagnosis"), reason="legacy_diagnosis_unavailable",
+                )
     else:
         if held_slot:
             report = diagnose_held_slot(config, scope, slot, worker_fd)

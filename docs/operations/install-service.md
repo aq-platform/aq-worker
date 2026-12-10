@@ -262,7 +262,7 @@ even when every slot is held.
 Recovery errors that are not a hold (`recovery_retry`) are retried at most
 six times in a row (about 12 minutes at the default back-off). After that
 the slot is held as `recovery_exhausted: attempt ATTEMPT: ...` with the last
-error, shown in `service status` (the server sees `local_recovery`). The
+error, shown in `service status` (the server sees `recovery_exhausted`). The
 slot's state and the attempt's sandbox are kept. The held slot is rechecked
 every minute and freed as soon as recovery succeeds; a recheck that fails
 again keeps the hold without another round of retries.
@@ -336,8 +336,12 @@ The report has phase `held_slot_diagnosis` and a `details.status` of
 `observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,
 `unavailable`, `unsupported` or `invalid_scope`. `ok` is true for
 `observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
-when the journal identity matches. An unavailable journal can carry a gap
-when the hold marker names the requested attempt. Repeating a pending
+when the journal identity matches. Every `unavailable` report also includes a
+nonempty `details.missing_evidence`, including setup errors and
+`recovery_in_progress` when a recovery pass owns the current slot. A hold naming
+the requested attempt can include `recovery_failures.count` and
+`recovery_failures.last_cause` from its saved failures file. The last cause is a
+bounded category; private diagnostics stay on the node. Repeating a pending
 operation with the same scope returns its saved report.
 
 Before native recovery, verify the physical stop, retained checkout or sandbox
