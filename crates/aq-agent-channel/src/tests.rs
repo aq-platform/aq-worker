@@ -651,3 +651,73 @@ async fn a_concurrent_sweep_never_breaks_an_opening_channel() {
 
 #[cfg(feature = "environment-try")]
 mod checkpoint;
+
+/// A file hand-in (`result.present`) larger than the channel buffers reaches
+/// aq-server whole and with its length; aq-server's own body limit, not the
+/// channel, refuses a larger one, and the caller reads that refusal. A caller
+/// that stops short never completes a request upstream.
+#[tokio::test]
+async fn a_command_upload_over_the_buffer_streams_and_the_server_limit_decides() {
+    let limit = crate::forward::MAX_BODY + (2 << 20);
+    let handled = Arc::new(AtomicU64::new(0));
+    let count = handled.clone();
+    let app = Router::new()
+        .fallback(move |headers: HeaderMap, body: Bytes| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let length = headers["content-length"].to_str().unwrap().to_owned();
+                let intact = body.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8);
+                format!("{length} {} {intact}", body.len())
+            }
+        })
+        .layer(axum::extract::DefaultBodyLimit::max(limit));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let channel = AgentChannel::open(
+        config(root.path(), &origin, now() + 600_000),
+        scripted(600_000, u64::MAX),
+    )
+    .await
+    .unwrap();
+    let socket = channel.socket_path();
+    let upload = |path: &'static str, length: usize, sent: usize| {
+        let socket = socket.clone();
+        async move {
+            let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: aq\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n"
+            );
+            let body: Vec<u8> = (0..sent).map(|i| (i % 251) as u8).collect();
+            stream.write_all(head.as_bytes()).await.unwrap();
+            // A local refusal can close the socket before the body is written.
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out).await;
+            let text = String::from_utf8(out).unwrap();
+            let status: u16 = text[9..12].parse().unwrap();
+            (status, text.split_once("\r\n\r\n").unwrap().1.to_owned())
+        }
+    };
+    let fits = crate::forward::MAX_BODY + (1 << 20);
+    let answer = upload("/api/v1/commands/result.present", fits, fits).await;
+    assert_eq!(answer, (200, format!("{fits} {fits} true")));
+
+    let over = limit + (1 << 20);
+    let (status, body) = upload("/api/v1/commands/result.present", over, over).await;
+    assert_eq!(status, 413, "aq-server's refusal is relayed: {body}");
+    assert!(body.contains("length limit exceeded"), "{body}");
+
+    // Stopping short aborts the upstream request: nothing is handled.
+    let (status, body) = upload("/api/v1/commands/result.present", fits, fits - 1).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("framing"), "{body}");
+    // Only registry commands stream; a body over the buffer elsewhere is refused locally.
+    let (status, _) = upload("/v1/agent/context", fits, fits).await;
+    assert_eq!(status, 400);
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+    channel.stop().await.unwrap();
+}
