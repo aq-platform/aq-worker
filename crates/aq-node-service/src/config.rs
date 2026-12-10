@@ -147,6 +147,9 @@ pub struct RetryConfig {
     pub fault_backoff_start_ms: u64,
     /// Ceiling of that back-off.
     pub fault_backoff_max_ms: u64,
+    /// Consecutive recovery failures before recording a hold. Source retention records
+    /// its own hold one pass earlier and keeps retrying transient transfer failures.
+    pub recovery_pass_limit: u32,
 }
 impl Default for RetryConfig {
     fn default() -> Self {
@@ -155,6 +158,7 @@ impl Default for RetryConfig {
             offer_pause_max_ms: 30_000,
             fault_backoff_start_ms: crate::supervisor::BACKOFF_START.as_millis() as u64,
             fault_backoff_max_ms: crate::supervisor::BACKOFF_MAX.as_millis() as u64,
+            recovery_pass_limit: crate::supervisor::RECOVERY_RETRY_BOUND,
         }
     }
 }
@@ -379,6 +383,10 @@ impl ServiceConfig {
                 && (1_000..=3_600_000).contains(&r.fault_backoff_start_ms)
                 && (r.fault_backoff_start_ms..=86_400_000).contains(&r.fault_backoff_max_ms),
             "invalid [retry]: offer_pause_ms 100..=60000 <= offer_pause_max_ms <= 600000, fault_backoff_start_ms 1000..=3600000 <= fault_backoff_max_ms <= 86400000"
+        );
+        ensure!(
+            r.recovery_pass_limit >= 2,
+            "[retry].recovery_pass_limit must be at least 2"
         );
         Ok(())
     }

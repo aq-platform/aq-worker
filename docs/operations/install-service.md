@@ -59,7 +59,8 @@ repositories as `sha1`.
 
 A slot whose attempt failed is settled at once and comes up again. It reports to the
 server (heartbeat, inventory) while it waits and only asks for no offer until the pause
-has passed. Optional `[retry]` keys in `service.toml` set the pauses, in milliseconds:
+has passed. Configure the pauses and recovery pass limit with the optional `[retry]` keys
+in `service.toml`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -67,6 +68,7 @@ has passed. Optional `[retry]` keys in `service.toml` set the pauses, in millise
 | `offer_pause_max_ms` | 30000 | Ceiling of that pause. It doubles while the same kind of failure repeats and starts again after another kind or a finished attempt. |
 | `fault_backoff_start_ms` | 30000 | After any other failure (the sandbox, the disk, a refused credential) and after a failed recovery. Doubles until an attempt finishes. |
 | `fault_backoff_max_ms` | 300000 | Ceiling of that back-off. |
+| `recovery_pass_limit` | 6 | Failed recovery passes before a hold, with a minimum of 2. Source retention holds one pass earlier and continues retrying transient transfer failures at the capped fault backoff. |
 
 A slot that fails as it starts cannot report; it waits the same time without reporting.
 

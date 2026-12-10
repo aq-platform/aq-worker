@@ -122,6 +122,7 @@ impl Nodes {
         conversation_root: &Path,
     ) -> Result<(Arc<NativeSlotBackend>, Vec<ObservationNode>)> {
         let mut native_backend = NativeSlotBackend::new(config.native_template.clone());
+        native_backend.source_recovery_pass_limit = config.retry.recovery_pass_limit - 1;
         native_backend.conversation_root = Some(conversation_root.to_owned());
         native_backend.manual_pause = std::mem::take(&mut self.manual_pause);
         native_backend.native_active = std::mem::take(&mut self.native_active);

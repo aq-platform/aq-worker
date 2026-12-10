@@ -250,6 +250,7 @@ fn assert_retry_defaults(c: &ServiceConfig) {
         (r.fault_backoff_start_ms, r.fault_backoff_max_ms),
         (30_000, 300_000)
     );
+    assert_eq!(r.recovery_pass_limit, 6);
     assert!(!toml::to_string(c).unwrap().contains("retry"));
 }
 
@@ -268,14 +269,21 @@ fn assert_observation_overrides(text: &str, c: &ServiceConfig) {
 }
 
 fn assert_retry_overrides(text: &str) {
-    let set = format!("{text}[retry]\noffer_pause_max_ms = 10000\n");
+    let set = format!("{text}[retry]\noffer_pause_max_ms = 10000\nrecovery_pass_limit = 9\n");
     let set = ServiceConfig::parse(&set).unwrap();
     set.validate().unwrap();
     assert_eq!(set.retry.offer_pause_max_ms, 10_000);
+    assert_eq!(set.retry.recovery_pass_limit, 9);
     assert_eq!(set.retry.offer_pause_ms, 3_000, "each key is optional");
     let again = ServiceConfig::parse(&toml::to_string(&set).unwrap()).unwrap();
     assert_eq!(again.retry, set.retry);
     let mut bad = set.clone();
     bad.retry.offer_pause_max_ms = 1_000;
     assert!(bad.validate().is_err(), "a ceiling below the pause");
+    let mut bad = set;
+    bad.retry.recovery_pass_limit = 1;
+    assert!(
+        bad.validate().is_err(),
+        "the source hold needs at least one pass"
+    );
 }

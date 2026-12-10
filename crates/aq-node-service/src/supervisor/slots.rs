@@ -16,7 +16,7 @@ struct SlotRun {
     // A held attempt reports during its delay. If it cannot stay up, wait here.
     resume: tokio::time::Instant,
     holds: bool,
-    /// Failed recoveries in a row, bounded by [`RECOVERY_RETRY_BOUND`].
+    /// Failed recoveries in a row.
     recovery_failures: u32,
 }
 
@@ -105,25 +105,33 @@ impl SlotRun {
         shared: &Shared<B, C>,
     ) -> SlotAction {
         let slot = self.slot;
+        let retry = &shared.sup.config.retry;
+        let max = Duration::from_millis(retry.fault_backoff_max_ms);
         match shared.settle(slot, self.node_id).await {
-            Ok(true) => {
+            Ok(Settlement::Ready) => {
                 self.recovery_failures = 0;
                 shared.observe_slot(slot, None);
                 SlotAction::Attempt
             }
-            Ok(false) => {
+            Ok(Settlement::Held) => {
                 self.recovery_failures = 0;
-                self.await_held(shared).await
+                self.await_held(shared, None).await
+            }
+            Ok(Settlement::RetryHeld) => {
+                self.recovery_failures = 0;
+                let delay = advance_backoff(&mut self.failures.fault, max);
+                self.await_held(shared, Some(delay)).await
             }
             Err(e) => {
                 self.recovery_failures = self.recovery_failures.saturating_add(1);
-                if self.recovery_failures >= RECOVERY_RETRY_BOUND {
+                if self.recovery_failures >= retry.recovery_pass_limit {
                     // Bounded: a specific, recorded reason instead of `recovery_retry` for
                     // good. Like any hold it keeps the slot's state and the attempt's
                     // sandbox (settle archived and released nothing), and is rechecked.
                     shared.mark_held(slot, &exhausted_reason(&e, self.recovery_failures));
-                    return self.await_held(shared).await;
+                    return self.await_held(shared, None).await;
                 }
+                let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
                 shared.observe_slot(slot, Some("recovery_retry"));
                 tracing::warn!(
                     slot,
@@ -131,13 +139,7 @@ impl SlotRun {
                     "recovery failed, retrying in {}s: {e:#}",
                     self.failures.fault.as_secs()
                 );
-                if !back_off(
-                    &mut self.stopping,
-                    &mut self.failures.fault,
-                    Duration::from_millis(shared.sup.config.retry.fault_backoff_max_ms),
-                )
-                .await
-                {
+                if !back_off(&mut self.stopping, &mut self.failures.fault, max).await {
                     return SlotAction::Stop;
                 }
                 SlotAction::Retry
@@ -150,6 +152,7 @@ impl SlotRun {
     async fn await_held<B: SlotBackend, C: ControlSource>(
         &mut self,
         shared: &Shared<B, C>,
+        retry_delay: Option<Duration>,
     ) -> SlotAction {
         let ctx = shared.ctx(
             self.slot,
@@ -157,12 +160,14 @@ impl SlotRun {
             shared.sup.layout.current(self.slot),
         );
         let backend = &*shared.sup.backend;
-        let mut watch = HeldWatch::new(backend.runtime_available(&ctx).await);
+        let mut watch =
+            HeldWatch::new(retry_delay.is_none() && backend.runtime_available(&ctx).await);
         if !await_recheck(
             &shared.sup.layout.recovery_recorded(self.slot),
             &mut watch,
             (backend, &ctx),
             &mut self.stopping,
+            retry_delay,
         )
         .await
         {
