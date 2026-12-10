@@ -112,7 +112,7 @@ impl SlotRecovery {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceFailure {
+pub(super) enum SourceFailure {
     Transient,
     Refused,
     Other,
@@ -168,7 +168,7 @@ impl SourceFailure {
         }
     }
 
-    fn saved(last: &str) -> (Self, &str) {
+    pub(super) fn saved(last: &str) -> (Self, &str) {
         if let Some(cause) = last.strip_prefix("transient\n") {
             (Self::Transient, cause)
         } else if let Some(cause) = last.strip_prefix("refused\n") {
@@ -231,7 +231,12 @@ pub(super) async fn source_retries(
         let passes = passes.saturating_add(1);
         save(passes, last)?;
         let e = match recover.await {
-            Ok(outcome) => return Ok(outcome),
+            Ok(outcome) => {
+                // A deliberate hold is rechecked by the supervisor. It is not a failed
+                // pass and must not consume the error budget or freeze that recheck.
+                save(passes.saturating_sub(1), last)?;
+                return Ok(outcome);
+            }
             Err(e) => e,
         };
         if let Some(RecoveryHold(code, cause)) = e.downcast_ref::<RecoveryHold>() {
@@ -300,7 +305,7 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
-        let (binding, frozen_output, source_unknown) = {
+        let (binding, frozen_output, source_unknown, stopped) = {
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
             let capacity = self.cfg.capacity.clone();
@@ -316,7 +321,12 @@ impl Recovery<'_> {
             let frozen_output = !source_unknown
                 && (recorded.result.as_ref())
                     .is_some_and(|h| h.report.is_none() && h.source.export.is_some());
-            (binding, frozen_output, source_unknown)
+            let stopped = recorded
+                .native_host
+                .as_ref()
+                .is_some_and(|h| h.stopped.is_some())
+                && recorded.result.as_ref().is_none_or(|h| h.receipt.is_none());
+            (binding, frozen_output, source_unknown, stopped)
         };
         // R4: keep the salvage future small when the retry state owns it.
         let recover = Box::pin(async {
@@ -330,7 +340,9 @@ impl Recovery<'_> {
             }
             self.recover(attempt, frozen_output, source_unknown).await
         });
-        if source_unknown {
+        // Missing provider telemetry does not change a retained physical stop. Apply
+        // the same durable retry policy to interrupted salvage as to failed live capture.
+        if source_unknown || (stopped && !frozen_output) {
             source_retries(
                 &self.cfg.state_dir,
                 attempt,
@@ -359,8 +371,9 @@ impl Recovery<'_> {
                 .get(&attempt)
                 .context("native recovery attempt absent")?;
             ensure!(
-                source_retention_unknown(a),
-                "expected a stopped result with unretained source"
+                source_retention_unknown(a)
+                    || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
+                "expected a stopped attempt"
             );
             let host = a
                 .native_host
