@@ -96,7 +96,15 @@ fn a_launch_registers_its_transcript_with_the_node_store() {
     let unobserved = observation_offer(&entry, 7, "claude", false);
     assert!(observe(Some(&store), &unobserved, account, mount("none")).is_none());
     let unobserved = observation_offer(&entry, 10, "codex", false);
-    assert!(observe(Some(&store), &unobserved, account, mount("codex-no-catalog")).is_none());
+    assert!(
+        observe(
+            Some(&store),
+            &unobserved,
+            account,
+            mount("codex-no-catalog")
+        )
+        .is_none()
+    );
     assert!(
         observe(
             None,
@@ -117,18 +125,19 @@ fn a_launch_registers_its_transcript_with_the_node_store() {
     );
 
     let (claude, codex) = (mount("claude"), mount("codex"));
-    write_transcript_fixtures(&claude, &codex);
     for (attempt, harness, directory) in [(4, "claude", claude), (5, "codex", codex)] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let handle = observe(
             Some(&store),
             &observation_offer(&entry, attempt, harness, true),
             account,
-            directory,
+            directory.clone(),
         )
         .unwrap_or_else(|| panic!("{harness} launch not registered"));
         let derived = observation_source::source_id(Uuid::from_u128(attempt), 1, &entry).unwrap();
         assert_eq!(handle.source_id(), derived);
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        // Launch registration precedes the harness creating its transcript.
+        write_transcript_fixture(&directory, harness);
         while handle.status() != Some(SourceStatus::Collecting) {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -145,13 +154,19 @@ fn a_launch_registers_its_transcript_with_the_node_store() {
                 event.body.provenance.source_id == derived
                     && matches!(
                         event.body.kind,
-                        aq_lifecycle_protocol::ObservationKind::TextReference { .. }
+                        aq_lifecycle_protocol::ObservationKind::TextReference {
+                            role: aq_lifecycle_protocol::TextRole::Assistant,
+                            ..
+                        }
                     )
             });
             assert!(
                 !received.iter().any(|event| {
                     event.body.provenance.source_id == derived
-                        && matches!(event.body.kind, aq_lifecycle_protocol::ObservationKind::Gap { .. })
+                        && matches!(
+                            event.body.kind,
+                            aq_lifecycle_protocol::ObservationKind::Gap { .. }
+                        )
                 }),
                 "{harness} forwarded a gap"
             );
@@ -159,7 +174,10 @@ fn a_launch_registers_its_transcript_with_the_node_store() {
             if progress {
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "{harness}: no forwarded progress");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{harness}: no forwarded progress"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -226,10 +244,7 @@ fn transcript_node(
         owner: Default::default(),
         receipts: Default::default(),
     };
-    let limits = NodeLimits {
-        poll: Duration::from_millis(5),
-        ..NodeLimits::default()
-    };
+    let limits = NodeLimits::default();
     Node::start(
         &root.join("store"),
         Uuid::from_u128(1),
@@ -241,13 +256,21 @@ fn transcript_node(
     .unwrap()
 }
 
-fn write_transcript_fixtures(claude: &std::path::Path, codex: &std::path::Path) {
-    let session = Uuid::from_u128(4);
-    let line = json!({"type":"assistant","uuid":"u1","sessionId":session,
+fn write_transcript_fixture(directory: &std::path::Path, harness: &str) {
+    if harness == "claude" {
+        let session = Uuid::from_u128(4);
+        let line = json!({"type":"assistant","uuid":"u1","sessionId":session,
         "message":{"id":"m1","model":"model-a","content":[{"type":"text","text":"step"}]}});
-    std::fs::write(claude.join(format!("{session}.jsonl")), format!("{line}\n")).unwrap();
+        std::fs::write(
+            directory.join(format!("{session}.jsonl")),
+            format!("{line}\n"),
+        )
+        .unwrap();
+        return;
+    }
+    assert_eq!(harness, "codex");
     // The later rollout is not this session's: choosing it would never collect.
-    let day = codex.join("2026/11/18");
+    let day = directory.join("2026/11/18");
     std::fs::create_dir_all(&day).unwrap();
     let rollout = "0199a213-81c0-7800-8aa1-bbab2a035a53";
     for (time, name, id) in [
