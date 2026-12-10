@@ -68,15 +68,19 @@ impl DriverHarness {
     /// Codex's `$CODEX_HOME/auth.json`, OpenCode's `$XDG_DATA_HOME/opencode/auth.json`.
     pub fn login_file(&self) -> Option<&'static str> {
         match self {
-            Self::Claude | Self::Antigravity => None,
+            Self::Claude => None,
             Self::Codex => Some("/aq/home/codex/auth.json"),
             Self::OpenCode => Some("/aq/home/opencode/data/opencode/auth.json"),
+            Self::Antigravity => Some(aq_agent_channel::login::antigravity::FILE),
         }
     }
     /// The secrets of this harness's login material (the parsed Claude token, or a
     /// shape-checked `auth.json`) that must never leave the sandbox.
     pub fn login_secrets(&self, login: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>> {
         match self {
+            Self::Antigravity if aq_agent_channel::login::antigravity::is_login(login) => {
+                Ok(aq_agent_channel::login::antigravity::Login::parse(login)?.secrets())
+            }
             Self::Claude | Self::Antigravity => Ok(vec![Zeroizing::new(login.to_vec())]),
             Self::Codex => codex_login_tokens(login),
             Self::OpenCode => opencode_login_tokens(login),

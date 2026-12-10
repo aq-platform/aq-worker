@@ -105,6 +105,10 @@ pub fn create_body(
             "AutoRemove": false,
         },
     });
+    if config.loopback_only && config.antigravity_login_egress {
+        body["HostConfig"]["ExtraHosts"] =
+            json!(aq_antigravity_mapper::login_egress::hosts_entries());
+    }
     if request.postgres {
         use aq_sandbox_archive::task_postgres as postgres;
         body["HostConfig"]["Tmpfs"] = json!({ (postgres::ROOT): postgres::TMPFS });

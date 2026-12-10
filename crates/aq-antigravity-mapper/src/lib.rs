@@ -2,6 +2,8 @@
 pub mod docker_local;
 pub mod gemini_proxy;
 pub mod home;
+pub mod login_egress;
+pub use aq_agent_channel::login::antigravity as login;
 
 use anyhow::{Context, Result, ensure};
 use aq_session_protocol::{
@@ -152,20 +154,24 @@ pub fn map(
     })
 }
 
-fn environment(home: &Path, origin: &str, capability: &str) -> Result<BTreeMap<String, String>> {
-    let environment = [
+fn base_environment(home: &Path) -> Result<BTreeMap<String, String>> {
+    Ok([
         (
             "HOME",
             home.to_str().context("Antigravity home path UTF-8")?,
         ),
         ("PATH", "/usr/local/bin:/usr/bin:/bin"),
         ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
-        ("GOOGLE_GEMINI_BASE_URL", origin),
-        ("GEMINI_API_KEY", capability),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value.to_owned()))
-    .collect();
+    .collect())
+}
+
+fn environment(home: &Path, origin: &str, capability: &str) -> Result<BTreeMap<String, String>> {
+    let mut environment = base_environment(home)?;
+    environment.insert("GOOGLE_GEMINI_BASE_URL".into(), origin.into());
+    environment.insert("GEMINI_API_KEY".into(), capability.into());
     Ok(environment)
 }
 

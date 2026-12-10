@@ -6,11 +6,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+aq-agent-channel = { path = "../aq-agent-channel" }
 aq-session-protocol.workspace = true
 aq-observation-engine = { path = "../aq-observation-engine" }
 libc.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

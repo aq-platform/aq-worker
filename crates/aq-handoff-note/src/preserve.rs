@@ -1,5 +1,5 @@
 //! What the driver leaves beside its `driver.json` for the node: the exit record, and the
-//! marker of a sandbox it preserved because the work in it was never copied back.
+//! marker of a sandbox kept for operator recovery.
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 
 /// Written before a preserved claim. The node never destroys such a sandbox; the operator
@@ -106,15 +106,22 @@ pub fn preserved_claim(error: &anyhow::Error, sandbox: &str, config_path: &Path)
     if error.downcast_ref::<CopyBackIncomplete>().is_some() {
         return None;
     }
-    let marker = config_path.parent()?.join(PRESERVED_MARKER);
-    match create(&marker, b"") {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
-    }
+    mark_preserved(config_path).ok()?;
     Some(format!(
         "{PRESERVED_PREFIX}{sandbox} preserved; Changes: unknown; Runner failure: {error:#}"
     ))
+}
+
+/// Prevent normal teardown from discarding a stopped sandbox after an uncertain
+/// login write-back or an incomplete workspace handoff.
+pub fn mark_preserved(config_path: &Path) -> std::io::Result<()> {
+    let dir = config_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("driver directory absent"))?;
+    match create(&dir.join(PRESERVED_MARKER), b"") {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
 }
 /// How a preserved claim's conclusion starts (before any folding can cut it).
 const PRESERVED_PREFIX: &str = "Sandbox ";
