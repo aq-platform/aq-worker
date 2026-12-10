@@ -19,6 +19,8 @@ use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
 
+pub mod antigravity;
+
 /// File beside `driver.json` holding the attempt's `LoginLease`.
 pub const LEASE_FILE: &str = "login-lease.json";
 const REFRESH_PATH: &str = "/v1/worker/profiled/material/refresh";
@@ -66,6 +68,14 @@ impl WriteBack {
 /// advancing is the refresh; its fingerprint never matches a Codex login's.
 fn stamp(auth: &[u8]) -> Result<(Option<DateTime<Utc>>, Uuid)> {
     let login: Value = serde_json::from_slice(auth).context("Codex login JSON")?;
+    if login.get("auth_method").is_some() {
+        let login = antigravity::Login::parse(auth)?;
+        let account = format!("antigravity:{}", login.email());
+        return Ok((
+            Some(login.expiry()),
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, account.as_bytes()),
+        ));
+    }
     if let Some(opencode) = login.get("openai") {
         let account = opencode["accountId"].as_str().filter(|a| !a.is_empty());
         let account = account.context("OpenCode login account")?;

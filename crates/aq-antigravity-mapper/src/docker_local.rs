@@ -1,5 +1,8 @@
 //! The fixed Antigravity docker-local recipe and in-container runner.
-use crate::{AntigravityPaths, EXECUTABLE, is_capability, validate_settings};
+use crate::{
+    AntigravityPaths, EXECUTABLE, gemini_proxy, is_capability, login, login_egress,
+    validate_settings,
+};
 use anyhow::{Context, Result, ensure};
 use aq_observation_engine::AgyError;
 use aq_session_protocol::{ArtifactRef, Digest, HarnessSettings, ModelSettings, Text};
@@ -8,7 +11,8 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Read, Write},
+    net::SocketAddrV4,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -19,6 +23,7 @@ use tokio::{
     process::Command,
     task::JoinSet,
 };
+use zeroize::Zeroizing;
 
 pub const TRANSCRIPT_DIR: &str = "/aq/events/antigravity";
 pub use aq_observation_engine::ANTIGRAVITY_TRANSCRIPT_FILE as TRANSCRIPT_FILE;
@@ -79,9 +84,62 @@ pub fn recipe_artifact() -> ArtifactRef {
 
 pub fn material<T>(materials: &[T]) -> Result<&T> {
     let [material] = materials else {
-        anyhow::bail!("Antigravity docker-local requires one exact Google API key lease");
+        anyhow::bail!("Antigravity docker-local requires one exact Google credential lease");
     };
     Ok(material)
+}
+
+pub fn read_credential(bytes: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>> {
+    if login::is_login(&bytes) {
+        login::Login::parse(&bytes)?;
+        Ok(bytes)
+    } else {
+        Ok(Zeroizing::new(
+            gemini_proxy::parse_key(&bytes)?.as_bytes().to_vec(),
+        ))
+    }
+}
+
+pub fn credential_lease(
+    token: &[u8],
+    lease: impl FnOnce() -> Result<Option<aq_agent_channel::login::LoginLease>>,
+) -> Result<Option<aq_agent_channel::login::LoginLease>> {
+    if login::is_login(token) {
+        return Ok(Some(
+            lease()?.context("Antigravity requires a versioned Google login lease")?,
+        ));
+    }
+    Ok(None)
+}
+
+pub enum Forwarding {
+    Login(login_egress::LoginEgress),
+    ApiKey(gemini_proxy::GeminiApiProxy),
+}
+
+impl Forwarding {
+    pub fn start(
+        transcript: Option<&(PathBuf, String)>,
+        material_path: &str,
+        material_uid: u32,
+        material: &mut Zeroizing<Vec<u8>>,
+        secrets: &mut Vec<Zeroizing<Vec<u8>>>,
+    ) -> Result<Self> {
+        let (directory, target) = transcript.context("Antigravity transcript mount absent")?;
+        ensure!(
+            target == TRANSCRIPT_DIR
+                && material_path == "/aq/private/material"
+                && material_uid == 0,
+            "Antigravity requires the fixed transcript mount and private material path"
+        );
+        if login::is_login(material) {
+            return Ok(Self::Login(login_egress::LoginEgress::start(directory)?));
+        }
+        let proxy = gemini_proxy::GeminiApiProxy::unix(material, directory, AUTHORITY)?;
+        *material = Zeroizing::new(proxy.local_capability().as_bytes().to_vec());
+        secrets.push(material.clone());
+        Ok(Self::ApiKey(proxy))
+    }
 }
 
 pub fn validate_manifest(manifest: &aq_session_protocol::LaunchManifest) -> Result<()> {
@@ -104,7 +162,7 @@ pub fn arguments(
 fn paths() -> AntigravityPaths<'static> {
     AntigravityPaths {
         workspace: Path::new("/aq/work"),
-        private_home: Path::new("/aq/home/antigravity"),
+        private_home: Path::new(login::HOME),
         settings_dir: Path::new("/aq/antigravity-settings"),
     }
 }
@@ -113,7 +171,7 @@ pub async fn run() -> Result<i32> {
     let root = Path::new("/aq");
     let p = paths();
     fs::create_dir_all(p.private_home.parent().context("Antigravity home parent")?)?;
-    run_at(root, p, Path::new(TRANSCRIPT_DIR), AUTHORITY).await
+    run_at(root, p, Path::new(TRANSCRIPT_DIR), AUTHORITY, 443).await
 }
 
 /// Runner implementation shared with the fake-CLI test. The production entry
@@ -123,34 +181,59 @@ pub async fn run_at(
     paths: AntigravityPaths<'_>,
     transcript: &Path,
     authority: &str,
+    https_port: u16,
 ) -> Result<i32> {
     let input = root.join("in");
     let output = root.join("out");
     let material = root.join("private/material");
-    let meta = fs::symlink_metadata(&material)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&material)?;
+    let meta = file.metadata()?;
     ensure!(
         meta.is_file()
             && meta.mode() & 0o7777 == 0o600
             && meta.uid() == unsafe { libc::geteuid() }
-            && meta.len() == 74,
-        "Antigravity proxy capability file refused"
+            && meta.len() <= login::MAX_BYTES as u64,
+        "Antigravity private material file refused"
     );
-    let capability = fs::read_to_string(&material)?;
+    let mut bytes = Zeroizing::new(Vec::new());
     fs::remove_file(&material)?;
-    ensure!(
-        is_capability(&capability),
-        "Antigravity proxy capability refused"
-    );
-    crate::home::install(paths)?;
+    file.take(login::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let (login, capability) = if login::is_login(&bytes) {
+        (Some(login::Login::parse(&bytes)?), None)
+    } else {
+        let capability = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|value| is_capability(value))
+            .context("Antigravity proxy capability refused")?;
+        (None, Some(capability))
+    };
+    crate::home::install_with_login(paths, login.as_ref().map(|_| bytes.as_slice()))?;
     fs::create_dir_all(&output)?;
-    let listener = TcpListener::bind(authority).await?;
-    let bridge = tokio::spawn(bridge(listener, transcript.join(SOCKET)));
-    let result = run_cli(&input, &output, paths, transcript, authority, &capability).await;
-    bridge.abort();
-    result
+    let mut bridges = JoinSet::new();
+    if login.is_some() {
+        for (index, (_, ip)) in login_egress::ENDPOINTS.into_iter().enumerate() {
+            let listener = TcpListener::bind(SocketAddrV4::new(ip, https_port)).await?;
+            bridges.spawn(bridge(
+                listener,
+                transcript.join(login_egress::SOCKET),
+                Some(index as u8),
+            ));
+        }
+    } else {
+        let listener = TcpListener::bind(authority).await?;
+        bridges.spawn(bridge(listener, transcript.join(SOCKET), None));
+    }
+    run_cli(
+        &input, &output, paths, transcript, authority, capability, login,
+    )
+    .await
 }
 
-async fn bridge(listener: TcpListener, socket: PathBuf) -> Result<()> {
+async fn bridge(listener: TcpListener, socket: PathBuf, login_route: Option<u8>) -> Result<()> {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -159,6 +242,9 @@ async fn bridge(listener: TcpListener, socket: PathBuf) -> Result<()> {
                 let socket = socket.clone();
                 connections.spawn(async move {
                     let mut proxy = UnixStream::connect(socket).await?;
+                    if let Some(route) = login_route {
+                        proxy.write_u8(route).await?;
+                    }
                     copy_bidirectional(&mut client, &mut proxy).await
                 });
             }
@@ -173,7 +259,8 @@ async fn run_cli(
     paths: AntigravityPaths<'_>,
     transcript: &Path,
     authority: &str,
-    capability: &str,
+    capability: Option<&str>,
+    login: Option<login::Login>,
 ) -> Result<i32> {
     let executable = fs::read_to_string(input.join("executable"))?;
     let args = fs::read_to_string(input.join("args"))?;
@@ -192,16 +279,17 @@ async fn run_cli(
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     let path = env.remove("PATH");
-    env.extend(crate::environment(paths.private_home, &origin, capability)?);
+    if let Some(capability) = capability {
+        env.extend(crate::environment(paths.private_home, &origin, capability)?);
+    } else {
+        env.extend(crate::base_environment(paths.private_home)?);
+        env.retain(|name, _| !name.to_ascii_lowercase().ends_with("_proxy"));
+    }
     if let Some(path) = path {
         env.insert("PATH".into(), path);
     }
     let prompt = fs::read_to_string(input.join("prompt"))?;
-    let mut stream = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(transcript.join(TRANSCRIPT_FILE))?;
+    let mut stream = Transcript::new(transcript, login.is_some())?;
     let mut child = Command::new(executable)
         .args(args.lines())
         .env_clear()
@@ -233,7 +321,7 @@ async fn run_cli(
             if let Some(event) = event.filter(|e| e["event"] == "result") {
                 terminal = Some(event);
             } else {
-                writeln!(stream, "{line}")?;
+                stream.line(&line)?;
             }
         }
         Ok::<_, std::io::Error>(terminal)
@@ -249,23 +337,94 @@ async fn run_cli(
     };
     let (_, terminal, error, status) = tokio::try_join!(send, record, diagnostics, child.wait())?;
     let rc = status.code().unwrap_or(1);
-    if let Some(mut event) = terminal {
+    let mut terminal = terminal;
+    if let Some(event) = terminal.as_mut() {
         if let Some(error) = error {
             event["aq_agy_error"] = serde_json::to_value(error)?;
         }
-        writeln!(stream, "{event}")?;
-        if rc == 0
-            && event["result"]["status"] == "SUCCESS"
-            && let Some(response) = event["result"]["response"].as_str()
-        {
-            fs::write(
-                output.join("stop.tmp"),
-                json!({"last_assistant_message":response}).to_string(),
-            )?;
-            fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
-        }
+        stream.line(&event.to_string())?;
+    }
+    stream.publish(transcript, paths.private_home, login)?;
+    if rc == 0
+        && let Some(event) = terminal
+        && event["result"]["status"] == "SUCCESS"
+        && let Some(response) = event["result"]["response"].as_str()
+    {
+        fs::write(
+            output.join("stop.tmp"),
+            json!({"last_assistant_message":response}).to_string(),
+        )?;
+        fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
     }
     Ok(rc)
+}
+
+enum Transcript {
+    Live(fs::File),
+    // Keep login output private until the final on-disk tokens can be checked.
+    Pending(Zeroizing<String>),
+}
+
+impl Transcript {
+    fn open(directory: &Path) -> std::io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join(TRANSCRIPT_FILE))
+    }
+
+    fn new(directory: &Path, login: bool) -> Result<Self> {
+        if login {
+            Ok(Self::Pending(Zeroizing::default()))
+        } else {
+            Ok(Self::Live(Self::open(directory)?))
+        }
+    }
+
+    fn line(&mut self, line: &str) -> std::io::Result<()> {
+        match self {
+            Self::Live(file) => writeln!(file, "{line}"),
+            Self::Pending(buf) => {
+                if buf.len() + line.len() + 1 > 8 * 1024 * 1024 {
+                    return Err(std::io::Error::other(
+                        "Antigravity login transcript exceeded 8 MiB",
+                    ));
+                }
+                buf.push_str(line);
+                buf.push('\n');
+                Ok(())
+            }
+        }
+    }
+
+    fn publish(self, directory: &Path, home: &Path, original: Option<login::Login>) -> Result<()> {
+        if let (Self::Pending(buf), Some(original)) = (self, original) {
+            let current = crate::home::read_login(home)?;
+            let tokens = [original.tokens(), current.tokens()].concat();
+            ensure!(
+                !tokens.iter().any(|token| buf.contains(token))
+                    && !buf
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .any(|value| json_holds_token(&value, &tokens)),
+                "Antigravity transcript withheld because it contained a login secret"
+            );
+            Self::open(directory)?.write_all(buf.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn json_holds_token(value: &Value, tokens: &[&str]) -> bool {
+    match value {
+        Value::String(text) => tokens.iter().any(|token| text.contains(token)),
+        Value::Array(items) => items.iter().any(|item| json_holds_token(item, tokens)),
+        Value::Object(fields) => fields.iter().any(|(name, value)| {
+            tokens.iter().any(|token| name.contains(token)) || json_holds_token(value, tokens)
+        }),
+        _ => false,
+    }
 }
 
 pub fn validate_environment<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<()> {

@@ -33,8 +33,6 @@ impl<T: DockerTransport> Drive<'_, T> {
     {
         let workspace = collect_tree(&self.config.workspace, self.workspace_budget)?;
         let login = self.login;
-        let tokens = login.redact.iter().map(|t| t.as_slice()).collect();
-        let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
         let projects = projects::upload_trees(
             &self.config.workspace,
             projects::after_tree(self.workspace_budget, &workspace)?,
@@ -72,6 +70,21 @@ impl<T: DockerTransport> Drive<'_, T> {
         };
         let ended = self.wait_for_end(signals).await?;
         let pane_leak = relay.finish().await;
+        let mut latest = Vec::new();
+        if self.config.harness == DriverHarness::Antigravity && agy_login::is_login(&login.token) {
+            let bytes = self
+                .backend
+                .read_file(self.sandbox, agy_login::FILE)
+                .await?;
+            latest = agy_login::Login::parse(&Zeroizing::new(bytes))?.secrets();
+        }
+        let tokens = login
+            .redact
+            .iter()
+            .chain(&latest)
+            .map(|t| t.as_slice())
+            .collect();
+        let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
         self.copy_back(ended, &secrets, pane_leak).await
     }
     pub(super) async fn preserve(

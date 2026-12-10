@@ -634,18 +634,19 @@ fn antigravity_launch(
     m: &aq_session_protocol::LaunchManifest,
     profile: &ClaudeDockerHostProfile,
 ) -> Result<HarnessLaunch> {
-    use aq_antigravity_mapper::{docker_local, gemini_proxy};
+    use aq_antigravity_mapper::docker_local;
     let host = profile
         .antigravity
         .as_ref()
         .context("Antigravity docker-local settings absent")?;
     let materials = provider_material(scope, m, "google");
-    let key = docker_local::material(&materials)?.read_private()?;
-    let key = gemini_proxy::parse_key(&key)?;
+    let material = docker_local::material(&materials)?;
+    let token = docker_local::read_credential(material.read_private()?)?;
+    let login_lease = docker_local::credential_lease(&token, || login_lease(material, &token))?;
     let container = crate::native::runner::sandbox::confinement::ConfinementMode::declared(m)?
         == crate::native::runner::sandbox::confinement::ConfinementMode::Container;
     Ok(HarnessLaunch {
-        token: zeroize::Zeroizing::new(key.as_bytes().to_vec()),
+        token,
         executable: host
             .executable
             .to_str()
@@ -656,7 +657,7 @@ fn antigravity_launch(
         settings_json: String::new(),
         harness: crate::sandbox_driver::DriverHarness::Antigravity,
         codex_runtime_bundle: None,
-        login_lease: None,
+        login_lease,
     })
 }
 
