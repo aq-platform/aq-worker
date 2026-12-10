@@ -896,3 +896,151 @@ async fn server_release_frees_a_held_or_failing_slot() {
         stop(handle, tx).await;
     }
 }
+
+/// Every hold the supervisor records is in the node's report, with its public code, whatever
+/// put it there, also on a slot above a lowered server count (AQ 56ba1a93: a
+/// `result_source_retention_failed` hold on slot 11 of a node whose count had been lowered was
+/// left out, so the owner's `worker.slot.release` was refused).
+#[tokio::test(start_paused = true)]
+async fn every_hold_kind_is_reported_and_a_release_frees_the_slot() {
+    let mut rig = rig(1);
+    rig.layout.node = Some(1);
+    rig.config.retry.recovery_pass_limit = 2;
+    let attempt = Uuid::from_u128(0xd7ef9df6);
+    let retention = format!(
+        "result_source_retention_failed: attempt {attempt}: 5 recovery passes used: git ls-remote failed: The requested URL returned error: 403"
+    );
+    // (outcome, why, expected public code): Held, RetryHeld, or a failed recovery (Err).
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Held,
+        RetryHeld,
+        Err,
+    }
+    let mut kinds: Vec<(Kind, String, &str)> = vec![
+        (
+            Kind::Held,
+            retention.clone(),
+            "result_source_retention_failed",
+        ),
+        (
+            Kind::RetryHeld,
+            format!("result_source_retention_failed: attempt {attempt}: connection reset"),
+            "result_source_retention_failed",
+        ),
+        (
+            Kind::Held,
+            retention.clone(),
+            "result_source_retention_failed",
+        ),
+        (
+            Kind::Held,
+            format!("terminal_detach_failed: attempt {attempt}: io"),
+            "local_recovery",
+        ),
+        (
+            Kind::Held,
+            format!("terminal_retention_pending: attempt {attempt}"),
+            "local_recovery",
+        ),
+        (
+            Kind::Held,
+            "an unknown private reason".into(),
+            "local_recovery",
+        ),
+    ];
+    for code in [
+        "sandbox_absent",
+        "copy_back_refused",
+        "credential_in_workspace",
+        "journal_inconsistent",
+        "journal_unreadable",
+        "prepare_disposition_unknown",
+        "result_source_workspace_missing",
+        "result_source_workspace_changed",
+        "no_sandbox_executor",
+        "result_scope_absent",
+        "sandbox_ambiguous",
+        "sandbox_staging_unproven",
+    ] {
+        kinds.push((Kind::Held, format!("{code}: attempt {attempt}"), code));
+    }
+    // Recovery errors: `recovery_retry`, then `recovery_exhausted` at the pass limit.
+    kinds.push((Kind::Err, String::new(), "recovery_retry"));
+    let backend = Arc::new(FakeBackend::default());
+    let mut expected = std::collections::BTreeMap::new();
+    for (slot, (kind, why, code)) in (1..).zip(kinds) {
+        journal(&rig, slot);
+        let outcome = || match kind {
+            Kind::Held => Ok(RecoverOutcome::Held(why.clone())),
+            Kind::RetryHeld => Ok(RecoverOutcome::RetryHeld(why.clone())),
+            Kind::Err => Err(()),
+        };
+        let repeated = (0..50).map(|_| outcome()).collect();
+        backend.recovery.lock().unwrap().insert(slot, repeated);
+        script(&backend, slot, vec![Step::Hang]);
+        expected.insert(slot, code.to_owned());
+    }
+    let last = expected.len() as u32;
+    let reads = std::sync::atomic::AtomicU64::new(0);
+    let listed = || {
+        let later = 1000 * reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut history = rig.history.lock().unwrap();
+        let report = (history.snapshot(
+            Uuid::nil(),
+            Uuid::nil(),
+            2,
+            aq_machine_load::now_ms() + later,
+        ))
+        .expect("the advertised slots are covered");
+        (report.unavailable.into_iter())
+            .map(|u| (u.slot, u.code))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (handle, tx) = start(&rig, &backend, &control(vec![slots_reply(2)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(listed(), expected);
+    assert!(
+        !backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("run"))
+    );
+    // The second failed recovery (after the 30 s back-off) is the bound.
+    sleep(Duration::from_secs(40)).await;
+    expected.insert(last, "recovery_exhausted".into());
+    assert_eq!(listed(), expected);
+    assert!(
+        (rig.layout.held_reason(last)).is_some_and(|why| why.starts_with("recovery_exhausted")),
+        "a recorded hold"
+    );
+
+    // The server's release order (`slot_release_v1`) for the retention hold within the count
+    // and for the one above it: both archive their state; the first takes work again.
+    for slot in [1, 3] {
+        assert_eq!(
+            rig.layout.held_reason(slot).as_deref(),
+            Some(retention.as_str())
+        );
+        write_private(&rig.layout.current(slot).join(SERVER_RELEASED), b"op").unwrap();
+    }
+    sleep(Duration::from_secs(30)).await;
+    for slot in [1, 3] {
+        assert_eq!(rig.layout.held_reason(slot), None, "slot {slot}");
+        assert!(
+            !rig.layout.current(slot).join("journal").exists(),
+            "slot {slot} archived"
+        );
+        expected.remove(&slot);
+    }
+    assert_eq!(listed(), expected);
+    let calls = backend.calls.lock().unwrap().clone();
+    assert!(calls.contains(&"run:1".to_string()), "{calls:?}");
+    assert!(
+        !calls.contains(&"run:3".to_string()),
+        "above the count: {calls:?}"
+    );
+    stop(handle, tx).await;
+}
