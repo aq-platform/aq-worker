@@ -1,7 +1,9 @@
 //! Non-secret launch inputs sent to the fixed source-only sandbox runner.
 use crate::{build_cache::SlotCache, projects, tar::TreeEntry, task_postgres as postgres};
 use anyhow::{Result, ensure};
-use aq_handoff_note::harness::{CHANNEL_NOTE, DriverHarness, RUNNER_NOTE, SUSPENSION_NOTE};
+use aq_handoff_note::harness::{
+    CAPTURE_NOTE, CHANNEL_NOTE, DriverHarness, RUNNER_NOTE, SUSPENSION_NOTE,
+};
 use std::{collections::BTreeMap, path::Path};
 
 pub struct LaunchInputs<'a> {
@@ -53,6 +55,7 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
             .bytes(),
     );
     prompt.extend_from_slice(RUNNER_NOTE.as_bytes());
+    prompt.extend_from_slice(CAPTURE_NOTE.as_bytes());
     if config.postgres {
         prompt.extend_from_slice(postgres::NOTE.as_bytes());
     }

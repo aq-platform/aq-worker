@@ -131,7 +131,9 @@ dependencies = [
  "aq-node-git",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
+ "http-body-util",
  "libc",
  "reqwest",
  "serde",
@@ -1182,6 +1184,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]

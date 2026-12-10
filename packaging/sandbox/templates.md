@@ -165,6 +165,14 @@ adversary-proof or cryptographically signed database. Launch enforcement
 belongs to C2/C7. The file is bounded to 1 MiB/1024 entries; backend metadata
 is bounded to 64 KiB per entry. A version already admitted must be bumped.
 
+## Headless browsers for UI workspaces
+
+The opt-in [Playwright environment](../../docs/operations/task-browser.md)
+preinstalls pinned Node, Playwright, Chromium and its system libraries. Recipes
+declaring `playwright` in `provides` must pass a mandatory headless Chromium
+test and screenshot check with BuildKit networking disabled. See that guide
+for paths, routing, version compatibility and the dashboard evidence boundary.
+
 ## PostgreSQL for task workspaces
 
 A project environment recipe can declare `postgres` in `provides`. Install
