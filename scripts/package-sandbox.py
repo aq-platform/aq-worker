@@ -145,6 +145,10 @@ def package(revision, inputs, destination, *, pins=None):
         helpers = []
         if git('ls-tree', '--name-only', revision, '--', PACKAGE + 'template_contract.py'):
             helpers = [PACKAGE + 'environment_recipe.py', PACKAGE + 'template_contract.py']
+        # aq-sandbox-archive embeds the native runtime pins (include_str!), so the runner build needs them.
+        native_pins = 'packaging/native-runtime/pins.json'
+        if git('ls-tree', '--name-only', revision, '--', native_pins):
+            helpers.append(native_pins)
         with (runtime / 'worker-source.tar').open('xb') as output:
             subprocess.run(['git', 'archive', '--format=tar', revision, 'Cargo.toml', 'Cargo.lock', 'crates', 'vendor',
                             PACKAGE + 'template_tool.py', PACKAGE + 'credential_scan.py',
