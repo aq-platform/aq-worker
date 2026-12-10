@@ -194,6 +194,16 @@ pub const RUNNER_NOTE: &str = "\n\nRunner note (docker-local sandbox): AQ_AGENT_
 result client. The node runner submits your final message as the AQ result claim and ends this session when your turn ends. A background build or test does not resume a finished session. Run checks in the foreground or wait on the original background task ID and read its exit status. Polling process names can match the monitor itself. Continue the task after reading the result. End with exactly one line: Changes: ...; Checks: exact commands \
 and outcomes; Limits: ... (write Changes: none when you changed no file), and above it one line Outcome: done, or Outcome: blocked when you could not \
 do the task. Your worktree is retained as is: keep build outputs out of it (for a Rust crate add a .gitignore with /target, or run cargo clean).\n";
+/// Appended after [`RUNNER_NOTE`]: the one supported way to capture a web page
+/// in a docker-local sandbox (the opt-in `playwright` project environment,
+/// `.aq/environments/playwright.md`). What to capture comes from the server.
+pub const CAPTURE_NOTE: &str = "To capture a web page you built (a screenshot the task asks for): \
+only a sandbox built from the playwright project environment has a browser, headless Chromium under /opt/aq-browser; \
+elsewhere there is none, and one downloaded at run time cannot start because its system libraries are missing. \
+There, serve the page from /aq/work on 127.0.0.1 and run: PLAYWRIGHT_BROWSERS_PATH=/opt/aq-browser/browsers \
+/opt/aq-browser/node_modules/.bin/playwright screenshot --full-page http://127.0.0.1:PORT/ /tmp/capture/page.png \
+(a PNG). A video needs a Playwright script with recordVideo, which writes WebM, not MP4. Keep captures under /tmp \
+unless the task asks you to commit them.\n";
 /// Appended when the attempt has an agent channel.
 pub const CHANNEL_NOTE: &str = "The aq CLI (/opt/aq/bin/aq, where installed) reaches AQ from this \
 sandbox through AQ_CHANNEL; no credential is needed or accepted. `aq commands` lists what you may run.\n";
