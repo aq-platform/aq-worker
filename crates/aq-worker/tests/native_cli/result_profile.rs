@@ -515,3 +515,158 @@ fn opencode_result_profile_and_long_phase_admit_the_same_headless_manifest() {
     assert!(loaded.validate_manifest(&offered).is_err());
     assert!(policy.validate_for_manifest(&offered).is_err());
 }
+
+/// Each row uses the real mapper constant, recipe hash and compiled adapter id.
+/// A change to any of those must be released with the shared catalog.
+#[test]
+fn compiled_harnesses_match_shared_catalog() {
+    use aq_worker::native::adapter::{antigravity, claude, codex, opencode};
+    for (name, version, profile) in [
+        (
+            "claude",
+            claude::CLAUDE_CLI_VERSION,
+            ResultAdapterKind::Claude2318DockerLocalV1,
+        ),
+        (
+            "codex",
+            codex::CODEX_CLI_VERSION,
+            ResultAdapterKind::Codex0166DockerLocalV1,
+        ),
+        (
+            "opencode",
+            opencode::OPENCODE_CLI_VERSION,
+            ResultAdapterKind::OpenCode11835DockerLocalV1,
+        ),
+        (
+            "antigravity",
+            antigravity::ANTIGRAVITY_CLI_VERSION,
+            ResultAdapterKind::Antigravity1525DockerLocalV1,
+        ),
+    ] {
+        let harness = aq_harness_catalog::catalog().harness(name).unwrap();
+        let mut adapter = definition();
+        adapter.profile = profile;
+        adapter.recipe = adapter.recipe_artifact();
+        assert_eq!(harness.cli_version, version, "{name} version");
+        assert_eq!(
+            harness.adapter_id,
+            adapter.artifact().unwrap().id.as_str(),
+            "{name} adapter"
+        );
+        assert_eq!(
+            serde_json::to_value(&adapter.profile).unwrap(),
+            harness.result_profile,
+            "{name} profile"
+        );
+        assert_eq!(
+            harness.recipe.id,
+            adapter.recipe.id.as_str(),
+            "{name} recipe id"
+        );
+        assert_eq!(
+            harness.recipe.version,
+            adapter.recipe.version.as_str(),
+            "{name} recipe version"
+        );
+        assert_eq!(
+            harness.recipe.digest,
+            adapter.recipe.digest.as_str(),
+            "{name} recipe digest"
+        );
+    }
+}
+
+#[test]
+fn catalog_observation_parsers_match_compiled_sources() {
+    use aq_observation::{
+        Format, Source,
+        lifecycle::{Binding, SessionIdentity},
+    };
+    for (name, format) in [
+        ("claude", Format::ClaudeV1Jsonl9a9b8e8),
+        ("codex", Format::CodexRollout67f0994),
+        ("opencode", Format::OpenCodeSessionDto6c24ec9),
+        ("antigravity", Format::AntigravityStreamJson1525),
+    ] {
+        for observation in &aq_harness_catalog::catalog()
+            .harness(name)
+            .unwrap()
+            .observations
+        {
+            let id = uuid::Uuid::from_u128(1);
+            let source = Source {
+                binding: Binding {
+                    project_id: id,
+                    task_id: id,
+                    lineage_id: id,
+                    attempt_id: id,
+                    attempt_generation: 1,
+                    session: SessionIdentity::Central {
+                        authority_id: id,
+                        session_id: id,
+                        generation: 1,
+                    },
+                },
+                source_id: id,
+                generation: 1,
+                native_session_key: Text::new("catalog-test").unwrap(),
+                format: format.clone(),
+                provider: Text::new(&observation.provider).unwrap(),
+                account_reference: Text::new("catalog-test").unwrap(),
+                registered_session_key: None,
+            };
+            assert_eq!(
+                serde_json::to_value(&format).unwrap(),
+                observation.source,
+                "{name} source"
+            );
+            assert_eq!(
+                serde_json::to_value(source.parser()).unwrap(),
+                serde_json::to_value(&observation.parser).unwrap(),
+                "{name} parser"
+            );
+        }
+    }
+}
+
+#[test]
+fn ms1_definitions_retains_the_compiled_recipe_bytes() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_aq-worker"))
+        .arg("ms1-definitions")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    use aq_worker::native::adapter::{claude, opencode};
+    let mut expected = serde_json::json!({
+        "contract": aq_agent_result_local::artifact(),
+        "startup": aq_agent_result_local::startup_artifact(),
+    });
+    for (key, recipe, body) in [
+        (
+            "recipe",
+            claude::docker_local_recipe_artifact(),
+            claude::docker_local_recipe_body(),
+        ),
+        (
+            "codex_recipe",
+            aq_codex_mapper::docker_local::recipe_artifact(),
+            aq_codex_mapper::docker_local::recipe_body(),
+        ),
+        (
+            "opencode_recipe",
+            opencode::docker_local_recipe_artifact(),
+            opencode::docker_local_recipe_body(),
+        ),
+        (
+            "antigravity_recipe",
+            aq_antigravity_mapper::docker_local::recipe_artifact(),
+            aq_antigravity_mapper::docker_local::recipe_body(),
+        ),
+    ] {
+        expected[key] = serde_json::json!({"id": recipe.id, "version": recipe.version, "digest": recipe.digest, "body": body});
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+}

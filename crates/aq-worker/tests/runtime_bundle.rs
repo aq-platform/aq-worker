@@ -412,3 +412,27 @@ mod opencode_advertisement {
         );
     }
 }
+
+/// The legacy image installer consumes pins.json; CI refuses catalog drift.
+#[test]
+fn harness_pins_match_shared_catalog() {
+    let pins: Value =
+        serde_json::from_str(include_str!("../../../packaging/sandbox/pins.json")).unwrap();
+    for harness in &aq_harness_catalog::catalog().harnesses {
+        let bundle = &harness.bundle;
+        assert_eq!(pins["platform"], bundle.platform);
+        let pin = &pins["inputs"][&harness.name];
+        assert_eq!(
+            pin,
+            &serde_json::json!({
+                "version": harness.cli_version,
+                "url": bundle.url,
+                "archive_sha256": bundle.archive_sha256,
+                "archive_member": bundle.member,
+                "sha256": bundle.binary_sha256,
+            }),
+            "{} pin differs from catalog",
+            harness.name
+        );
+    }
+}

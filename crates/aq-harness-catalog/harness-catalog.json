@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "harnesses": [
+    {
+      "name": "claude",
+      "cli_version": "2.1.318",
+      "bundle": {
+        "platform": "linux/amd64",
+        "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.318.tgz",
+        "archive_sha256": "2a4d5e3bd0f5bd2959bb1955bd99ea97f57af162681991dcae00fee82f9d554f",
+        "member": "package/claude",
+        "binary_sha256": "708c77b204db30086ff6f1ed34577bda03e1be74ced80557cbf7b54249ebf0bd",
+        "installed_size_bytes": 337814032
+      },
+      "runtime_dependency": null,
+      "adapter_id": "aq.claude-result-local-adapter",
+      "result_profile": "claude-2.1.318-docker-local-result-local-v1",
+      "recipe": {
+        "id": "aq.claude-docker-local-result-local-recipe",
+        "version": "1",
+        "digest": "16f60ca10678169804096f15c0c98f0e935f6ba53784d3086fc7bcf55f633524"
+      },
+      "routes": [
+        {
+          "provider": "anthropic",
+          "credential_kind": "claude_oauth_token",
+          "transport": "anthropic_subscription",
+          "local_endpoint": null
+        }
+      ],
+      "model_constraints": {
+        "allowed_models": null
+      },
+      "reasoning_levels": [
+        "default",
+        "off",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "required_capabilities": [
+        {
+          "id": "aq.harness.container-confinement",
+          "version": 1
+        }
+      ],
+      "observations": [
+        {
+          "provider": "anthropic",
+          "source": "claude_v1_jsonl9a9b8e8",
+          "parser": {
+            "id": "claude-v1-9a9b8e8",
+            "version": "0.1.0",
+            "digest": "e57cf961dd608587509b2c7aa2d59a6750a8adbe76f16723f9c21c2cff5a4c9b"
+          }
+        }
+      ]
+    },
+    {
+      "name": "codex",
+      "cli_version": "0.166.0",
+      "bundle": {
+        "platform": "linux/amd64",
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-x86_64-unknown-linux-musl.tar.gz",
+        "archive_sha256": "a0bf572d2f93f056c6712a6da348e96078dc84f3885fd7be67807ef389cb3978",
+        "member": "codex-x86_64-unknown-linux-musl",
+        "binary_sha256": "b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8",
+        "installed_size_bytes": 319346888
+      },
+      "runtime_dependency": null,
+      "adapter_id": "aq.codex-docker-result-local-adapter",
+      "result_profile": "codex-0.166-docker-local-result-local-v1",
+      "recipe": {
+        "id": "aq.codex-docker-local-result-local-recipe",
+        "version": "1",
+        "digest": "453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9"
+      },
+      "routes": [
+        {
+          "provider": "openai",
+          "credential_kind": "codex_chatgpt_auth",
+          "transport": "openai_subscription",
+          "local_endpoint": null
+        }
+      ],
+      "model_constraints": {
+        "allowed_models": null
+      },
+      "reasoning_levels": [
+        "default",
+        "low",
+        "medium",
+        "high"
+      ],
+      "required_capabilities": [
+        {
+          "id": "aq.harness.container-confinement",
+          "version": 1
+        }
+      ],
+      "observations": [
+        {
+          "provider": "openai",
+          "source": "codex_rollout67f0994",
+          "parser": {
+            "id": "codex-rollout-67f0994",
+            "version": "0.1.0",
+            "digest": "61ead4e257430a761c5a2e18b8d27674d0eb3d30193f63e93acb78c83d24da05"
+          }
+        }
+      ]
+    },
+    {
+      "name": "opencode",
+      "cli_version": "1.18.35",
+      "bundle": {
+        "platform": "linux/amd64",
+        "url": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.18.35.tgz",
+        "archive_sha256": "e5c8997d5d0024d9686a849f20d462766d83646e74d9751dfb172715f2216133",
+        "member": "package/bin/opencode",
+        "binary_sha256": "77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa",
+        "installed_size_bytes": 185690240
+      },
+      "runtime_dependency": null,
+      "adapter_id": "aq.opencode-result-local-adapter",
+      "result_profile": "opencode-1.18.35-docker-local-result-local-v1",
+      "recipe": {
+        "id": "aq.opencode-docker-local-result-local-recipe",
+        "version": "1",
+        "digest": "e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93"
+      },
+      "routes": [
+        {
+          "provider": "openai",
+          "credential_kind": "opencode_chatgpt_auth",
+          "transport": "openai_subscription",
+          "local_endpoint": null
+        },
+        {
+          "provider": "ollama",
+          "credential_kind": "none",
+          "transport": "local_openai_compatible",
+          "local_endpoint": {
+            "url_template": "http://{host}:{port}/v1",
+            "address_scope": "loopback_or_link_local"
+          }
+        }
+      ],
+      "model_constraints": {
+        "allowed_models": null
+      },
+      "reasoning_levels": [
+        "default",
+        "low",
+        "medium",
+        "high"
+      ],
+      "required_capabilities": [
+        {
+          "id": "aq.harness.container-confinement",
+          "version": 1
+        }
+      ],
+      "observations": [
+        {
+          "provider": "openai",
+          "source": "open_code_session_dto6c24ec9",
+          "parser": {
+            "id": "opencode-session-dto-6c24ec9",
+            "version": "0.1.0",
+            "digest": "3370386a06d850a590d2c29e4c83f394ea10b94edc2a01c525de5af0b9a83643"
+          }
+        },
+        {
+          "provider": "ollama",
+          "source": "open_code_session_dto6c24ec9",
+          "parser": {
+            "id": "opencode-session-dto-6c24ec9",
+            "version": "0.1.0",
+            "digest": "3370386a06d850a590d2c29e4c83f394ea10b94edc2a01c525de5af0b9a83643"
+          }
+        }
+      ]
+    },
+    {
+      "name": "antigravity",
+      "cli_version": "1.5.25",
+      "bundle": {
+        "platform": "linux/amd64",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz",
+        "archive_sha256": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210",
+        "member": "antigravity",
+        "binary_sha256": "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449",
+        "installed_size_bytes": 318768104
+      },
+      "runtime_dependency": null,
+      "adapter_id": "aq.antigravity-docker-result-local-adapter",
+      "result_profile": "antigravity-1.5.25-docker-local-result-local-v1",
+      "recipe": {
+        "id": "aq.antigravity-docker-local-result-local-recipe",
+        "version": "1",
+        "digest": "0acc4454c29ef147888de8f57b85f435cb2525d3bb7655df39f5ecb9b9710453"
+      },
+      "routes": [
+        {
+          "provider": "google",
+          "credential_kind": "api_key",
+          "transport": "gemini_api_proxy",
+          "local_endpoint": null
+        },
+        {
+          "provider": "google",
+          "credential_kind": "antigravity_oauth_token",
+          "transport": "google_login_egress",
+          "local_endpoint": null
+        }
+      ],
+      "model_constraints": {
+        "allowed_models": [
+          "gemini-4-neon-high",
+          "gemini-4-neon-xhigh",
+          "gemini-4-neon-medium",
+          "gemini-4-neon-low",
+          "gemini-4-carbon-high",
+          "gemini-4-carbon-medium",
+          "gemini-4-carbon-low",
+          "gemini-4-hydrogen-high",
+          "gemini-4-hydrogen-xhigh",
+          "gemini-4-hydrogen-medium",
+          "gemini-4-hydrogen-low",
+          "gemini-4-argon-high",
+          "gemini-4-argon-medium",
+          "gemini-4-argon-low",
+          "gemini-3.8-flash-high",
+          "gemini-3.8-flash-medium",
+          "gemini-3.8-flash-low",
+          "gemini-3.7-flash-high",
+          "gemini-3.7-flash-medium",
+          "gemini-3.7-flash-low",
+          "gemini-3.6-flash-high",
+          "gemini-3.6-flash-medium",
+          "gemini-3.6-flash-low",
+          "gemini-3.1-pro-high",
+          "gemini-3.1-pro-low"
+        ]
+      },
+      "reasoning_levels": [
+        "default"
+      ],
+      "required_capabilities": [
+        {
+          "id": "aq.harness.container-confinement",
+          "version": 1
+        }
+      ],
+      "observations": [
+        {
+          "provider": "google",
+          "source": "antigravity_stream_json1525",
+          "parser": {
+            "id": "antigravity-stream-json-1.5.25",
+            "version": "0.1.0",
+            "digest": "9a1e4a37f9bebe4b4506f4c3958b403e930cea85c4229378e7307952e35abacb"
+          }
+        }
+      ]
+    }
+  ]
+}
