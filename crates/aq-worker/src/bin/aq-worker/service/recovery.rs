@@ -305,7 +305,6 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
-<<<<<<< HEAD
         // A predecessor parked on an owner wait reports its retained suspension; it is
         // not restarted, so it gets no restart handoff notice.
         match aq_worker::native::runner::resume_owner_wait(&self.worker, &self.cfg, attempt).await {
@@ -317,10 +316,7 @@ impl Recovery<'_> {
             }
         }
         self.notify(attempt).await;
-        let (binding, frozen_output, source_unknown) = {
-=======
         let (binding, frozen_output, source_unknown, stopped) = {
->>>>>>> refs/remotes/central/main
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
             let capacity = self.cfg.capacity.clone();

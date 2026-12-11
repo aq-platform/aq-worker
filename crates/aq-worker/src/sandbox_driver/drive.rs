@@ -57,9 +57,6 @@ impl<T: DockerTransport> Drive<'_, T> {
         };
         let ended = self.wait_for_end(signals).await?;
         let pane_leak = relay.finish().await;
-<<<<<<< HEAD
-        self.config.wait_for_parking().await?;
-=======
         let mut latest = Vec::new();
         if self.config.harness == DriverHarness::Antigravity && agy_login::is_login(&login.token) {
             let bytes = self
@@ -75,7 +72,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             .map(|t| t.as_slice())
             .collect();
         let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
->>>>>>> refs/remotes/central/main
+        self.config.wait_for_parking().await?;
         self.copy_back(ended, &secrets, pane_leak).await
     }
     pub(super) async fn preserve(
