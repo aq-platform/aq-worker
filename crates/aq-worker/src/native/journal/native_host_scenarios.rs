@@ -65,17 +65,52 @@ fn profile(h: &Inputs, mode: SyntheticMode) -> SyntheticHostProfile {
 // The ordinary lifecycle scenarios need time for hashing, fsync and real tmux startup.
 const HOST_OBSERVATION_WINDOW_MS: u64 = 15_000;
 async fn ready(window: u64) -> (Inputs, GitPeer, DurablePhaseExecution) {
+    ready_profile(window, false, false).await
+}
+async fn ready_profile(
+    window: u64,
+    codex: bool,
+    postgres: bool,
+) -> (Inputs, GitPeer, DurablePhaseExecution) {
     let export = synthetic();
     let manifest = export.manifest.clone();
     let h = {
         // Only the synthetic one-second proposal uses the fixture clock. Drop it
         // before preparing the execution grant or starting the physical host.
         let _clock = crate::native::http::test_clock::TestClock::new();
-        Inputs::new_phase(export).await
+        if postgres {
+            Inputs::new_phase_service(export, codex).await
+        } else {
+            assert!(!codex);
+            Inputs::new_phase(export).await
+        }
     };
     let git = GitPeer::new(h.root.clone(), manifest);
     h.grant_window_ms.store(window, Ordering::SeqCst);
-    let inputs = phase_join(&h, git.client.clone()).await;
+    let mut local = git.client.clone();
+    let service_task = if postgres {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/v1/git/grants/{attempt}/workspaces",
+            get(|| async { Json(json!({"workspaces":[], "services":[{"service":"postgres"}]})) }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        local.node = Some(Arc::new(
+            aq_node_git::test_support::config(h._dir.path()).node(aq_node_git::Remote::new(
+                &origin,
+                "synthetic-node",
+                None,
+            )),
+        ));
+        Some(task)
+    } else {
+        None
+    };
+    let inputs = phase_join(&h, local).await;
+    if let Some(task) = service_task {
+        task.abort();
+    }
     let snapshot = h.pipeline().snapshot().await.unwrap();
     let a = &snapshot.attempts[&h.id];
     let intent = a.phase_acceptance.as_ref().unwrap();
@@ -187,3 +222,7 @@ include!("native_host_scenarios/acknowledgment.rs");
 #[cfg(feature = "test-support")]
 #[path = "output_relay_scenarios.rs"]
 mod output_relay_scenarios;
+
+#[cfg(feature = "test-support")]
+#[path = "native_host_scenarios/services.rs"]
+mod services;

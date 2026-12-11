@@ -189,7 +189,8 @@ private tmpfs and runner gate (capability failure 95, startup failure 96).
 
 The node journal logs `workspace service provisioning` with `attempt_id`, the
 sealed `workspace_required`, frozen `services`, selected `backend`, and the
-`postgres` gate flag. The same decision is retained at
+`postgres_gate` flag, `postgres` outcome and `refusal` detail. Backend names
+are `native_host`, `synthetic` and `docker_local`. The same decision is retained at
 `native_host.intent.provisioning` in the worker's durable attempt journal.
 `not_required` means the plan named no service; `refused` includes the typed
 reason; `pending_gate` means DockerLocal must still prove SQL readiness before
@@ -199,8 +200,17 @@ executing the harness. Host Started alone is not database readiness. The runner'
 The pinned Started and launch-closure wire contracts have no extensible metadata
 field. Adding one also changes the schema digests used by the Frozen/Refresh
 contract pins, so an in-place extension would invalidate their negotiation.
-Server-visible refusal and provisioning evidence still require a coordinated,
-versioned contract change with aq-server; local evidence does not satisfy that
-reporting requirement. This blocker was sent to the global supervisor for task
-`fc84cd07-9cb0-43d4-9b2e-cf64bc5484e1` (message `e7809fec`). The wire contracts
-remain unchanged in this partial implementation.
+Server-visible refusal and provisioning evidence belong to the coordinated
+server contract change (aq-server `bd9a1c5e`) and worker follow-up `bd802fa2`.
+For this task, the supervisor approved structured journal evidence; no new fields
+are emitted on the wire and contract schema digests and Frozen/Refresh pins stay
+unchanged. A local launch refusal reaches the existing executor failure path.
+
+The retained local shape is `{workspace_required, services, backend,
+postgres_gate, postgres: {outcome, refusal?}}`, where `outcome` is `not_required`,
+`pending_gate` or `refused`. A refusal is
+`{reason: "required_service_unavailable", service: {service: "postgres"}, backend}`.
+The proposed future wire entry `{service, status, reason?, detail?, version?}`
+needs surrounding `workspace_required` and `backend` context to distinguish a
+missing sealed requirement from an unsupported launch path. `pending_gate`
+must not be translated to `provided` before runner readiness evidence exists.

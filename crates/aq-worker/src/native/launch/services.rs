@@ -26,12 +26,22 @@ impl fmt::Display for ServiceRefusal {
                 backend,
             } => write!(
                 f,
-                "required_service_unavailable: service=postgres backend={backend:?}"
+                "required_service_unavailable: service=postgres backend={}",
+                backend.as_str()
             ),
         }
     }
 }
 impl std::error::Error for ServiceRefusal {}
+impl Backend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeHost => "native_host",
+            Self::Synthetic => "synthetic",
+            Self::DockerLocal => "docker_local",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -93,9 +103,16 @@ impl Provisioning {
         Ok(())
     }
     pub(super) fn log(&self, attempt_id: Uuid) {
+        let (postgres, refusal) = match &self.postgres {
+            PostgresProvisioning::NotRequired => ("not_required", None),
+            PostgresProvisioning::PendingGate => ("pending_gate", None),
+            PostgresProvisioning::Refused { refusal } => ("refused", Some(refusal.to_string())),
+        };
+        // JSON preserves the plan's tagged service names in journal readers.
+        let services = serde_json::to_string(&self.services).expect("service names serialize");
         tracing::info!(%attempt_id, workspace_required = self.workspace_required,
-            services = ?self.services, backend = ?self.backend,
-            postgres = self.postgres_gate, provisioning = ?self.postgres,
+            %services, backend = self.backend.as_str(), postgres_gate = self.postgres_gate,
+            postgres, refusal = refusal.as_deref().unwrap_or(""),
             "workspace service provisioning");
     }
 }
@@ -168,30 +185,68 @@ mod tests {
                 Ok(())
             }
         }
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let sink = bytes.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || Capture(sink.clone()))
-            .finish();
-        let id = Uuid::new_v4();
-        tracing::subscriber::with_default(subscriber, || {
-            Provisioning::decide(true, plan(), Backend::NativeHost, true).log(id);
-        });
-        let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-        for expected in [
-            id.to_string().as_str(),
-            "workspace_required=true",
-            "services=[Postgres]",
-            "backend=NativeHost",
-            "postgres=false",
-            "RequiredServiceUnavailable",
-            "workspace service provisioning",
+        for (required, plan, backend, expected) in [
+            (
+                true,
+                plan(),
+                Backend::NativeHost,
+                vec![
+                    "workspace_required=true",
+                    "services=[{\"service\":\"postgres\"}]",
+                    "backend=\"native_host\"",
+                    "postgres_gate=false",
+                    "postgres=\"refused\"",
+                    "required_service_unavailable: service=postgres backend=native_host",
+                ],
+            ),
+            (
+                true,
+                plan(),
+                Backend::DockerLocal,
+                vec![
+                    "workspace_required=true",
+                    "services=[{\"service\":\"postgres\"}]",
+                    "backend=\"docker_local\"",
+                    "postgres_gate=true",
+                    "postgres=\"pending_gate\"",
+                    "refusal=\"\"",
+                ],
+            ),
+            (
+                false,
+                Workspaces::default(),
+                Backend::DockerLocal,
+                vec![
+                    "workspace_required=false",
+                    "services=[]",
+                    "backend=\"docker_local\"",
+                    "postgres_gate=false",
+                    "postgres=\"not_required\"",
+                    "refusal=\"\"",
+                ],
+            ),
         ] {
-            assert!(log.contains(expected), "missing {expected} in {log}");
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let sink = bytes.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || Capture(sink.clone()))
+                .finish();
+            let id = Uuid::new_v4();
+            tracing::subscriber::with_default(subscriber, || {
+                Provisioning::decide(required, plan, backend, true).log(id);
+            });
+            let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+            assert_eq!(log.lines().count(), 1);
+            assert!(log.contains(&id.to_string()));
+            assert!(log.contains("workspace service provisioning"));
+            for expected in expected {
+                assert!(log.contains(expected), "missing {expected} in {log}");
+            }
         }
     }
+
     #[test]
     fn docker_postgres_gate_and_absent_service_evidence() {
         let decision = Provisioning::decide(true, plan(), Backend::DockerLocal, true);

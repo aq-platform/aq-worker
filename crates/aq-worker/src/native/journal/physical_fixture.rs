@@ -362,9 +362,9 @@ impl Inputs {
         .await
     }
     async fn new_collect(export:Export)->Self {
-        Box::pin(Self::new_count_policy_impl(export,true,0,false,false,true,false)).await
+        Box::pin(Self::new_count_policy_impl(export,true,0,false,false,true,(false,false))).await
     }
-    async fn new_result(export:Export)->Self { Box::pin(Self::new_count_policy_impl(export,true,0,true,true,true,true)).await }
+    async fn new_result(export:Export)->Self { Box::pin(Self::new_count_policy_impl(export,true,0,true,true,true,(true,false))).await }
     async fn new_count_policy(
         export: Export,
         phase_mode: bool,
@@ -372,7 +372,11 @@ impl Inputs {
         output_only: bool,
         codex: bool,
     ) -> Self {
-        Box::pin(Self::new_count_policy_impl(export,phase_mode,count,output_only,codex,false,false)).await
+        Box::pin(Self::new_count_policy_impl(export,phase_mode,count,output_only,codex,false,(false,false))).await
+    }
+    #[allow(dead_code)]
+    async fn new_phase_service(export: Export, codex: bool) -> Self {
+        Box::pin(Self::new_count_policy_impl(export, true, 0, codex, codex, false, (false, true))).await
     }
     async fn new_count_policy_impl(
         mut export: Export,
@@ -381,8 +385,9 @@ impl Inputs {
         output_only: bool,
         codex: bool,
         defer_phase_accept: bool,
-        result:bool,
+        result_and_workspace_required: (bool, bool),
     ) -> Self {
+        let (result, workspace_required) = result_and_workspace_required;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("journal");
         let materials = dir.path().join("materials");
@@ -476,7 +481,7 @@ impl Inputs {
         capacity.disk_bytes = 64 * 1024 * 1024 * 1024;
         let mut journal = Journal::create_identity(&root, identity(), capacity).unwrap();
         let id = journal
-            .reserve(
+            .reserve_with_workspaces(
                 offered.clone(),
                 qualification(),
                 boot_ns().unwrap()
@@ -486,6 +491,7 @@ impl Inputs {
                         29_000_000_000
                     },
                 32 * 1024 * 1024 * 1024,
+                workspace_required,
             )
             .unwrap();
         let accept = if phase_mode {
