@@ -250,6 +250,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-harness-catalog"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aq-lifecycle-protocol"
 version = "0.1.0"
 dependencies = [
@@ -605,6 +613,7 @@ dependencies = [
  "aq-environment-builder",
  "aq-finite-responses",
  "aq-handoff-note",
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-machine-load",
  "aq-manual-session",
