@@ -60,6 +60,7 @@ impl NativeCodexHostProfile {
             "native runtime installation differs from grant"
         );
         let pins = HostPins {
+            backend: services::Backend::NativeHost,
             pid_context: "native PID namespace UTF8",
             root: (self.root_path.clone(), self.root.identity()),
             profile_digest: self.digest.clone(),
@@ -76,6 +77,7 @@ impl NativeCodexHostProfile {
         entry.hook(Checkpoint::Outer, &mut owner.journal)?;
         owner.journal.begin_native_launch(entry.id, intent)?;
         entry.snapshot(&owner.journal)?;
+        entry.require_services()?;
         entry.current(&owner)?;
         Ok((offer, git_author))
     }

@@ -177,3 +177,40 @@ project or node fence, no file permission and no template pin.
   gate and cleanup. On a single-UID sandbox it stands in for the `agent`
   account with an unprivileged child user namespace. That stand-in shares the
   sandbox's host UID, so it demonstrates the scripts, not account separation.
+
+## Launch refusal and provisioning attribution
+
+The worker reads the frozen workspace plan for every launch profile. A required
+`postgres` service on native host, synthetic, or DockerLocal built without
+`project_environments` refuses before harness execution with the typed
+`required_service_unavailable` reason naming the service and backend. No host
+PostgreSQL fallback is attempted. DockerLocal retains its unprivileged setup,
+private tmpfs and runner gate (capability failure 95, startup failure 96).
+
+The node journal logs `workspace service provisioning` with `attempt_id`, the
+sealed `workspace_required`, frozen `services`, selected `backend`, and the
+`postgres_gate` flag, `postgres` outcome and `refusal` detail. Backend names
+are `native_host`, `synthetic` and `docker_local`. The same decision is retained at
+`native_host.intent.provisioning` in the worker's durable attempt journal.
+`not_required` means the plan named no service; `refused` includes the typed
+reason; `pending_gate` means DockerLocal must still prove SQL readiness before
+executing the harness. Host Started alone is not database readiness. The runner's
+`task PostgreSQL ready` output establishes that the gate succeeded.
+
+The pinned Started and launch-closure wire contracts have no extensible metadata
+field. Adding one also changes the schema digests used by the Frozen/Refresh
+contract pins, so an in-place extension would invalidate their negotiation.
+Server-visible refusal and provisioning evidence belong to the coordinated
+server contract change (aq-server `bd9a1c5e`) and worker follow-up `bd802fa2`.
+For this task, the supervisor approved structured journal evidence; no new fields
+are emitted on the wire and contract schema digests and Frozen/Refresh pins stay
+unchanged. A local launch refusal reaches the existing executor failure path.
+
+The retained local shape is `{workspace_required, services, backend,
+postgres_gate, postgres: {outcome, refusal?}}`, where `outcome` is `not_required`,
+`pending_gate` or `refused`. A refusal is
+`{reason: "required_service_unavailable", service: {service: "postgres"}, backend}`.
+The proposed future wire entry `{service, status, reason?, detail?, version?}`
+needs surrounding `workspace_required` and `backend` context to distinguish a
+missing sealed requirement from an unsupported launch path. `pending_gate`
+must not be translated to `provided` before runner readiness evidence exists.
