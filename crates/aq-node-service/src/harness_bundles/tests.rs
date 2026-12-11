@@ -311,3 +311,181 @@ async fn an_unused_bundle_is_removed_only_when_no_attempt_holds_it() {
     assert!(bundles.hold(a, "antigravity", "1.5.25").is_err());
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
 }
+
+/// Installs a stub executable as the bundle of every catalog harness, each from its own fixture
+/// archive at the catalog's member path. Returns the bundles, the stubs and the fixtures.
+async fn install_stubs(root: &Path) -> (HarnessBundles, Vec<(String, Vec<u8>)>, Vec<Fixture>) {
+    let mut catalog = aq_harness_catalog::catalog().clone();
+    let (mut stubs, mut fixtures, mut set) = (vec![], vec![], vec![]);
+    for h in &mut catalog.harnesses {
+        let stub = format!("#!/bin/sh\necho \"{} stub $*\"\n", h.name).into_bytes();
+        let bytes = archive(&h.bundle.member, &stub);
+        let fixture = serve(bytes.clone()).await;
+        (h.bundle.url, h.bundle.archive_sha256) = (fixture.url.clone(), sha(&bytes));
+        h.bundle.binary_sha256 = sha(&stub);
+        set.push((h.name.clone(), h.cli_version.clone(), sha(&bytes)));
+        stubs.push((h.name.clone(), stub));
+        fixtures.push(fixture);
+    }
+    let bundles = HarnessBundles::new(root.to_owned(), catalog).unwrap();
+    let wanted: Vec<_> = (set.iter())
+        .map(|(n, v, d)| (n.as_str(), v.as_str(), d.as_str()))
+        .collect();
+    let status = bundles.apply(&want(&wanted, 1 << 20)).await;
+    assert!(status.iter().all(|s| s.installed), "{status:?}");
+    (bundles, stubs, fixtures)
+}
+
+/// Runs `mount`'s guarded runner in a stand-in for the sandbox: `sandbox` holds the image's
+/// `/opt/aq/harnesses` with only the bound bundle in it (a symlink to the mount source stands in
+/// for the read-only bind), `PATH` has no agent CLI, and the runner reads the private material
+/// before it runs the CLI, as every docker-local runner does. Returns the exit code, the output
+/// and whether the material was read.
+fn run_guarded(mount: &BundleMount, sandbox: &Path) -> (i32, String, bool) {
+    let root = sandbox.join("opt/aq/harnesses");
+    std::fs::create_dir_all(&root).unwrap();
+    let bound = root.join(&mount.name);
+    let _ = std::fs::remove_file(&bound);
+    std::os::unix::fs::symlink(&mount.source, &bound).unwrap();
+    let material = sandbox.join("material");
+    std::fs::write(&material, b"credential").unwrap();
+    let read = sandbox.join("material-read");
+    let _ = std::fs::remove_file(&read);
+    // The launch passes the CLI as `/opt/aq/harnesses/<name>/<executable>`; here that path is
+    // under the stand-in root.
+    let executable = mount
+        .executable_path()
+        .replace(SANDBOX_ROOT, root.to_str().unwrap());
+    let runner = format!(
+        "cat '{}' > '{}'\nexec '{executable}' --version",
+        material.display(),
+        read.display()
+    );
+    let script = mount.guard_at(root.to_str().unwrap(), &runner).unwrap();
+    let output = std::process::Command::new("/bin/bash")
+        .args(["-c", &script])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    (output.status.code().unwrap(), text, read.exists())
+}
+
+/// Spec 0022 §3 AC1: Claude, Codex, OpenCode and Antigravity each run from their installed
+/// bundle, bound read-only at the image's path, with no agent CLI anywhere else.
+#[tokio::test]
+async fn every_harness_launches_from_its_bundle_mount_with_no_cli_on_the_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bundles, stubs, _fixtures) = install_stubs(&dir.path().join("harnesses")).await;
+    let attempt = Uuid::from_u128(7);
+    for (name, stub) in &stubs {
+        let version = &bundles.catalog.harness(name).unwrap().cli_version;
+        let mount = bundles.launch(attempt, name, version).unwrap();
+        let executable = executable_name(name);
+        assert_eq!(mount.source, bundles.bin_dir(name, version).unwrap());
+        assert_eq!(mount.binary_sha256, sha(stub));
+        assert_eq!(
+            mount.mount(),
+            serde_json::json!({"Type": "bind", "Source": mount.source,
+                "Target": format!("/opt/aq/harnesses/{name}"), "ReadOnly": true})
+        );
+        assert_eq!(
+            mount.executable_path(),
+            format!("/opt/aq/harnesses/{name}/{executable}")
+        );
+        let guarded = mount.guard("exec runner").unwrap();
+        assert!(guarded.starts_with(&format!(
+            "bundle_executable='/opt/aq/harnesses/{name}/{executable}'\nbundle_sha256={}\n",
+            sha(stub)
+        )));
+        assert!(guarded.ends_with("\nexec runner"));
+        let sandbox = dir.path().join(format!("sandbox-{name}"));
+        let (code, output, read) = run_guarded(&mount, &sandbox);
+        assert_eq!(
+            (code, output.as_str(), read),
+            (0, format!("{name} stub --version\n").as_str(), true)
+        );
+    }
+    // Every bundle is held by the attempt until it is released.
+    let held = |name: &str| {
+        let version = &bundles.catalog.harness(name).unwrap().cli_version;
+        let dir = bundles.bundle_dir(name, version);
+        dir.join(HOLDS).join(attempt.to_string()).exists()
+    };
+    assert!(stubs.iter().all(|(name, _)| held(name)));
+    release(Some(&bundles), attempt);
+    assert!(stubs.iter().all(|(name, _)| !held(name)));
+    // A harness whose bundle is not installed (or another version) runs from the image.
+    assert!(bundles.launch(attempt, "claude", "0.0.1").is_none());
+    assert!(bundles.launch(attempt, "gemini", "0.67.0").is_none());
+    release(None, attempt);
+}
+
+/// Spec 0022 §3 AC2: a bundle whose executable changed by one byte after install is refused in
+/// the sandbox, against the catalog's digest, before the runner reads the credential.
+#[tokio::test]
+async fn a_bundle_changed_after_install_is_refused_before_the_credential_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bundles, _stubs, _fixtures) = install_stubs(&dir.path().join("harnesses")).await;
+    for name in ["claude", "codex", "opencode", "antigravity"] {
+        let version = &bundles.catalog.harness(name).unwrap().cli_version;
+        let mount = bundles.launch(Uuid::from_u128(8), name, version).unwrap();
+        let executable = mount.source.join(&mount.executable);
+        let mut bytes = std::fs::read(&executable).unwrap();
+        let last = bytes.len() - 2;
+        bytes[last] ^= 0x01;
+        std::fs::write(&executable, &bytes).unwrap();
+        // The node still lists it as installed: only the sandbox check sees the change.
+        assert!(bundles.bin_dir(name, version).is_some());
+        let sandbox = dir.path().join(format!("sandbox-{name}"));
+        let (code, output, read) = run_guarded(&mount, &sandbox);
+        assert_eq!(code, BUNDLE_DIGEST_MISMATCH, "{output}");
+        assert!(
+            output.contains("sandbox_harness_bundle_digest_mismatch"),
+            "{output}"
+        );
+        assert!(!output.contains("stub"), "{output}");
+        assert!(!read, "{name}: the credential was read");
+
+        std::fs::remove_file(&executable).unwrap();
+        let (code, output, read) = run_guarded(&mount, &sandbox);
+        assert_eq!(code, BUNDLE_MISSING, "{output}");
+        assert!(
+            output.contains("sandbox_harness_bundle_missing"),
+            "{output}"
+        );
+        assert!(!read);
+    }
+    let mut malformed = bundles.launch(Uuid::from_u128(9), "claude", "0.0.1");
+    assert!(malformed.is_none());
+    malformed = Some(BundleMount {
+        name: "../claude".into(),
+        version: "1".into(),
+        source: "/x".into(),
+        executable: "claude".into(),
+        binary_sha256: "0".repeat(64),
+    });
+    assert!(malformed.unwrap().guard("true").is_err());
+}
+
+/// Spec 0022 §3 AC3: before its first reconcile, a (restarted) node advertises the bundles it
+/// has installed; afterwards, the state of each desired harness.
+#[tokio::test]
+async fn the_node_advertises_its_installed_bundles_before_the_first_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("harnesses");
+    let (bundles, _stubs, _fixtures) = install_stubs(&root).await;
+    let restarted = HarnessBundles::new(root, bundles.catalog.clone()).unwrap();
+    let mut advertised = restarted.report();
+    advertised.sort_by(|a, b| a.name.cmp(&b.name));
+    let catalog = aq_harness_catalog::catalog();
+    let version = |name: &str| catalog.harness(name).unwrap().cli_version.clone();
+    assert_eq!(
+        advertised,
+        ["antigravity", "claude", "codex", "opencode"].map(|n| installed(n, &version(n)))
+    );
+    assert!(restarted.apply(&want(&[], 1 << 20)).await.is_empty());
+    assert!(restarted.report().is_empty(), "the reconciled (empty) set");
+}

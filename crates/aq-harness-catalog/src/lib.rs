@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 pub const CATALOG_JSON: &str = include_str!("../harness-catalog.json");
+/// Spec 0022 §3: how a recipe's runner gets its CLI on a node with harness bundles. The installed
+/// bundle is bound read-only at `/opt/aq/harnesses/<name>` and the sandbox checks the executable
+/// against the catalog's `binary_sha256` before it reads any credential; a node without the
+/// bundle runs the image's CLI.
+pub const BUNDLE_LAUNCH: &str = "node_bundle_read_only_mount_sha256_checked_else_image_v1";
+/// The version of every recipe that carries [`BUNDLE_LAUNCH`].
+pub const BUNDLE_RECIPE_VERSION: &str = "2";
+/// Makes an image recipe body (a JSON object) the bundle recipe's body.
+pub fn bundle_recipe_body(body: &mut serde_json::Value) {
+    body["harness_bundle"] = BUNDLE_LAUNCH.into();
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +33,9 @@ pub struct Harness {
     pub adapter_id: String,
     pub result_profile: String,
     pub recipe: ArtifactRef,
+    /// The recipe a node runs with `provider_records` (spec 0022 §3): the image recipe with
+    /// [`BUNDLE_LAUNCH`], at [`BUNDLE_RECIPE_VERSION`].
+    pub bundle_recipe: ArtifactRef,
     pub routes: Vec<Route>,
     pub model_constraints: ModelConstraints,
     pub reasoning_levels: Vec<String>,
@@ -158,10 +172,14 @@ mod tests {
             assert!(!h.cli_version.is_empty() && !h.adapter_id.is_empty());
             assert!(!h.result_profile.is_empty() && !h.recipe.id.is_empty());
             assert!(!h.recipe.version.is_empty() && !h.reasoning_levels.is_empty());
+            assert_eq!(h.bundle_recipe.id, h.recipe.id);
+            assert_eq!(h.bundle_recipe.version, BUNDLE_RECIPE_VERSION);
+            assert_ne!(h.bundle_recipe.digest, h.recipe.digest);
             for digest in [
                 &h.bundle.archive_sha256,
                 &h.bundle.binary_sha256,
                 &h.recipe.digest,
+                &h.bundle_recipe.digest,
             ] {
                 assert_digest(digest);
             }

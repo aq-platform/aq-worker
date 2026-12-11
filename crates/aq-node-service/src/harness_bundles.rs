@@ -9,7 +9,7 @@
 //!
 //! Layout under the root (`<state_root>/harnesses`):
 //! - `<name>-<version>/bin/<executable>`: the executable, as the image has it under
-//!   `/opt/aq/harnesses/<name>/` (the launch mount source of a later slice);
+//!   `/opt/aq/harnesses/<name>/`; a launch binds `bin` read-only there ([`BundleMount`]);
 //! - `<name>-<version>/bundle.json`: what was verified; written before the rename that installs;
 //! - `<name>-<version>/holds/<attempt>`: one file per attempt that holds the bundle;
 //! - `.staging/`: downloads and extractions in progress, never read as installed;
@@ -66,13 +66,88 @@ pub fn executable_name(harness: &str) -> &str {
     }
 }
 
+/// Where a sandbox sees a bundle's `bin`: the image's own harness path.
+pub const SANDBOX_ROOT: &str = "/opt/aq/harnesses";
+/// The in-sandbox refusals of a bundle check: the executable is absent, or its bytes differ
+/// from the catalog's.
+pub const BUNDLE_MISSING: i32 = 84;
+pub const BUNDLE_DIGEST_MISMATCH: i32 = 85;
+const CHECK: &str = r#"
+check_harness_bundle() {
+    local digest
+    [ -f "$bundle_executable" ] && [ ! -L "$bundle_executable" ] || return 84
+    digest=$(/usr/bin/sha256sum -- "$bundle_executable") || return 85
+    [ "${digest%% *}" = "$bundle_sha256" ] || return 85
+}
+check_harness_bundle || {
+    rc=$?
+    case "$rc" in
+        84) reason=sandbox_harness_bundle_missing ;;
+        *) reason=sandbox_harness_bundle_digest_mismatch ;;
+    esac
+    echo "aq-runner: harness bundle refused before any credential was read: $reason" >&2
+    exit "$rc"
+}
+"#;
+
+/// One attempt's installed bundle, bound read-only into its sandbox at the image's path (a
+/// code-owned mount, like the checkpoint worker). The digest is the compiled catalog's, never
+/// read from the bundle: the sandbox checks the executable against it before the runner reads
+/// any credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleMount {
+    pub name: String,
+    pub version: String,
+    /// The bundle's `bin` on the node.
+    pub source: PathBuf,
+    pub executable: String,
+    pub binary_sha256: String,
+}
+impl BundleMount {
+    pub fn target(&self) -> String {
+        format!("{SANDBOX_ROOT}/{}", self.name)
+    }
+    /// The CLI inside the sandbox; the launch runs this path, never one on the image's PATH.
+    pub fn executable_path(&self) -> String {
+        format!("{}/{}", self.target(), self.executable)
+    }
+    pub fn mount(&self) -> serde_json::Value {
+        serde_json::json!({
+            "Type": "bind", "Source": self.source, "Target": self.target(), "ReadOnly": true,
+        })
+    }
+    /// `runner` behind the in-sandbox check of the mounted executable.
+    pub fn guard(&self, runner: &str) -> Result<String> {
+        self.guard_at(SANDBOX_ROOT, runner)
+    }
+    fn guard_at(&self, root: &str, runner: &str) -> Result<String> {
+        ensure!(
+            safe_component(&self.name)
+                && safe_component(&self.executable)
+                && self.source.is_absolute()
+                && self.binary_sha256.len() == 64
+                && (self.binary_sha256.bytes())
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "harness bundle mount of {} is malformed",
+            self.name
+        );
+        let executable = format!("{root}/{}/{}", self.name, self.executable);
+        Ok(format!(
+            "bundle_executable='{executable}'\nbundle_sha256={}\n{CHECK}\n{runner}",
+            self.binary_sha256
+        ))
+    }
+}
+
 pub struct HarnessBundles {
     root: PathBuf,
     catalog: Catalog,
     http: reqwest::Client,
     /// One reconcile at a time per root in this process (several nodes may share a root).
     reconcile: Arc<tokio::sync::Mutex<()>>,
-    report: Mutex<Vec<HarnessBundleStatus>>,
+    /// `None` until the first reconcile.
+    report: Mutex<Option<Vec<HarnessBundleStatus>>>,
 }
 
 /// The reconcile guard of `root`, shared by every `HarnessBundles` of this process on it.
@@ -83,6 +158,14 @@ fn reconcile_guard(root: &Path) -> Arc<tokio::sync::Mutex<()>> {
         .entry(root.to_path_buf())
         .or_default()
         .clone()
+}
+
+impl std::fmt::Debug for HarnessBundles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessBundles")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HarnessBundles {
@@ -104,9 +187,22 @@ impl HarnessBundles {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    /// The state of each desired harness after the last reconcile; empty before the first.
+    /// The node's harness advertisement: the state of each desired harness after the last
+    /// reconcile; before the first, the bundles installed here (a restarted node advertises what
+    /// it holds, not what its template lists).
     pub fn report(&self) -> Vec<HarnessBundleStatus> {
-        self.report.lock().unwrap().clone()
+        if let Some(report) = self.report.lock().unwrap().clone() {
+            return report;
+        }
+        (self.catalog.harnesses.iter())
+            .filter(|h| self.installed(h))
+            .map(|h| HarnessBundleStatus {
+                name: h.name.clone(),
+                version: h.cli_version.clone(),
+                installed: true,
+                waiting: None,
+            })
+            .collect()
     }
 
     /// Reconciles unless a reconcile is running (a later poll brings the set again).
@@ -158,7 +254,7 @@ impl HarnessBundles {
         if let Err(e) = self.remove_unneeded(&statuses) {
             tracing::warn!("harness bundle removal: {e:#}");
         }
-        *self.report.lock().unwrap() = statuses.clone();
+        *self.report.lock().unwrap() = Some(statuses.clone());
         statuses
     }
 
@@ -375,6 +471,26 @@ impl HarnessBundles {
         std::fs::remove_dir_all(&gone).with_context(|| format!("delete {}", gone.display()))
     }
 
+    /// The mount of `name` at `version` for `attempt`, held until [`release`](Self::release).
+    /// `None` when the bundle is not installed: the launch runs the image's CLI (today's
+    /// behaviour). A bundle is installed by one rename, so a half-installed one is never used.
+    pub fn launch(&self, attempt: Uuid, name: &str, version: &str) -> Option<BundleMount> {
+        let harness = self.catalog.harness(name)?;
+        let held = self.hold(attempt, name, version);
+        match held {
+            Ok(source) => Some(BundleMount {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                source,
+                executable: executable_name(name).to_owned(),
+                binary_sha256: harness.bundle.binary_sha256.clone(),
+            }),
+            Err(e) => {
+                tracing::info!(%attempt, "{name} {version} runs from the image: {e:#}");
+                None
+            }
+        }
+    }
     /// Records that `attempt` uses the installed bundle; it is not removed until released.
     /// Returns the executable directory.
     pub fn hold(&self, attempt: Uuid, name: &str, version: &str) -> Result<PathBuf> {
@@ -388,6 +504,9 @@ impl HarnessBundles {
     }
     /// Releases every bundle `attempt` holds.
     pub fn release(&self, attempt: Uuid) -> Result<()> {
+        if !self.root.exists() {
+            return Ok(());
+        }
         let _lock = self.lock()?;
         for entry in std::fs::read_dir(&self.root).context("list harness bundles")? {
             let dir = entry?.path();
@@ -419,6 +538,46 @@ impl HarnessBundles {
             .context("open harness bundle lock")?;
         file.lock_exclusive().context("lock harness bundles")?;
         Ok(file)
+    }
+}
+
+/// Releases what `attempt` holds of `bundles`, if any; a failure is logged (the bundle then
+/// stays until a later release).
+pub fn release(bundles: Option<&HarnessBundles>, attempt: Uuid) {
+    if let Some(Err(e)) = bundles.map(|b| b.release(attempt)) {
+        tracing::warn!(%attempt, "harness bundle release: {e:#}");
+    }
+}
+
+/// The node's bundles as its launches see them; none until the service sets them. Runtime
+/// state, not configuration: any two are equal, so a configuration compares as before.
+#[derive(Clone, Debug, Default)]
+pub struct NodeBundles(pub Option<Arc<HarnessBundles>>);
+impl PartialEq for NodeBundles {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for NodeBundles {}
+impl NodeBundles {
+    /// The machine's bundles under `<state_root>/harnesses`, installed only as the compiled
+    /// catalog lists them; none (the image's CLIs) when they cannot be opened.
+    pub fn open(state_root: &Path) -> Self {
+        let root = state_root.join("harnesses");
+        match HarnessBundles::new(root, aq_harness_catalog::catalog().clone()) {
+            Ok(bundles) => Self(Some(Arc::new(bundles))),
+            Err(e) => {
+                tracing::warn!("harness bundles unavailable: {e:#}");
+                Self(None)
+            }
+        }
+    }
+    /// [`HarnessBundles::launch`]; `None` (the image's CLI) without bundles.
+    pub fn launch(&self, attempt: Uuid, name: &str, version: &str) -> Option<BundleMount> {
+        self.0.as_ref()?.launch(attempt, name, version)
+    }
+    pub fn release(&self, attempt: Uuid) {
+        release(self.0.as_deref(), attempt)
     }
 }
 

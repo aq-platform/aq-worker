@@ -332,14 +332,8 @@ impl<B: SlotBackend, C: ControlSource> Supervisor<B, C> {
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         #[cfg(feature = "provider_records")]
         if self.bundles.is_none() {
-            let root = self.layout.state_root.join("harnesses");
-            match crate::harness_bundles::HarnessBundles::new(
-                root,
-                aq_harness_catalog::catalog().clone(),
-            ) {
-                Ok(bundles) => self.bundles = Some(Arc::new(bundles)),
-                Err(e) => tracing::warn!("harness bundles unavailable: {e:#}"),
-            }
+            let state_root = &self.layout.state_root;
+            self.bundles = crate::harness_bundles::NodeBundles::open(state_root).0;
         }
         let initial = if self.layout.node.is_some() {
             1

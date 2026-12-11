@@ -91,6 +91,11 @@ exit "$rc"
 /// Result adapter profile id of this recipe.
 pub const PROFILE: &str = "codex-0.166-docker-local-result-local-v1";
 
+/// The recipe version: [`aq_harness_catalog::BUNDLE_RECIPE_VERSION`] with `provider_records`.
+#[cfg(not(feature = "provider_records"))]
+pub const RECIPE_VERSION: &str = "1";
+#[cfg(feature = "provider_records")]
+pub const RECIPE_VERSION: &str = aq_harness_catalog::BUNDLE_RECIPE_VERSION;
 /// The public, content-addressed description of how the node driver runs Codex in
 /// a sandbox. Its bytes are a server Definition (`aq-worker ms1-definitions`).
 pub fn recipe_body() -> String {
@@ -106,6 +111,8 @@ pub fn recipe_body() -> String {
         "terminal": "interactive_tty_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    #[cfg(feature = "provider_records")]
+    aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }
@@ -113,7 +120,7 @@ pub fn recipe_artifact() -> aq_session_protocol::ArtifactRef {
     aq_session_protocol::ArtifactRef {
         id: aq_session_protocol::Text::new("aq.codex-docker-local-result-local-recipe")
             .expect("static id"),
-        version: aq_session_protocol::Text::new("1").expect("static version"),
+        version: aq_session_protocol::Text::new(RECIPE_VERSION).expect("static version"),
         digest: aq_session_protocol::Digest::of(recipe_body().as_bytes()),
     }
 }

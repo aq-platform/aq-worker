@@ -68,6 +68,8 @@ pub fn create_body(
         mounts.push(bind(channel, CHANNEL_TARGET, false));
     }
     mounts.extend(config.checkpoint_worker.iter().map(|worker| worker.mount()));
+    #[cfg(feature = "provider_records")]
+    mounts.extend(config.harness_bundle.iter().map(|bundle| bundle.mount()));
     if let Some((host, target)) = &config.transcript {
         mounts.push(bind(host, target, false));
     }

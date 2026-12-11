@@ -115,6 +115,11 @@ pub fn validate_material(material: &[u8], ollama: bool) -> Result<()> {
     crate::validate_chatgpt_auth_json(material).map(drop)
 }
 
+/// The recipe version: [`aq_harness_catalog::BUNDLE_RECIPE_VERSION`] with `provider_records`.
+#[cfg(not(feature = "provider_records"))]
+pub const RECIPE_VERSION: &str = "1";
+#[cfg(feature = "provider_records")]
+pub const RECIPE_VERSION: &str = aq_harness_catalog::BUNDLE_RECIPE_VERSION;
 /// Canonical public Definition emitted by `aq-worker ms1-definitions`.
 pub fn recipe_body(profile: &str, runner: &str) -> String {
     let mut value = serde_json::json!({
@@ -128,6 +133,8 @@ pub fn recipe_body(profile: &str, runner: &str) -> String {
         "terminal": "headless_stream_json_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    #[cfg(feature = "provider_records")]
+    aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }

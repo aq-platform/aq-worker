@@ -145,6 +145,11 @@ pub struct NativeSlotBackend {
     /// Spec 0017: each node's pulled admitted environments, shared by its slots.
     #[cfg(feature = "project_environments")]
     environments: std::collections::BTreeMap<Uuid, aq_environment_builder::node::Held>,
+    /// Spec 0022: the machine's harness bundles (`<state_root>/harnesses`) as launches bind them.
+    /// Each node supervisor installs into the same directory through its own instance, which
+    /// keeps that node's report; installs, holds and removals meet on disk.
+    #[cfg(feature = "provider_records")]
+    pub(crate) bundles: aq_node_service::harness_bundles::NodeBundles,
     /// The sandbox daemon's storage roots, read once for every node and slot of this service
     /// (they share the template's daemon), not on each admission check.
     daemon: aq_sandbox_archive::docker_engine::DaemonCache,
@@ -266,6 +271,8 @@ impl NativeSlotBackend {
             transcript_bound: None,
             #[cfg(feature = "project_environments")]
             environments: Default::default(),
+            #[cfg(feature = "provider_records")]
+            bundles: Default::default(),
             daemon: Default::default(),
         }
     }
@@ -281,6 +288,13 @@ impl NativeSlotBackend {
             }
             settings.host.docker_local.node_limits = limits;
             settings.host.docker_local.daemon = self.daemon.clone();
+        }
+        // Spec 0022: a bundle installed since the last cycle is used at this one, no restart.
+        #[cfg(feature = "provider_records")]
+        if let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &mut cfg.executor
+        {
+            settings.host.docker_local.harness_bundles = self.bundles.clone();
         }
         #[cfg(feature = "project_environments")]
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(held)) =

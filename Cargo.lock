@@ -190,6 +190,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aq-agent-channel",
+ "aq-harness-catalog",
  "aq-observation-engine",
  "aq-session-protocol",
  "libc",
@@ -207,6 +208,7 @@ name = "aq-codex-mapper"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "aq-harness-catalog",
  "aq-session-protocol",
  "serde",
  "serde_json",
@@ -429,6 +431,7 @@ name = "aq-opencode-mapper"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aq-harness-catalog",
  "aq-session-protocol",
  "libc",
  "serde",

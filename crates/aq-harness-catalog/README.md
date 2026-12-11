@@ -15,9 +15,13 @@ Update the vendored copy with each worker catalog release.
 For a CLI update, edit the catalog and sandbox pins together. CI's
 `runtime_bundle` test verifies every harness pin field against the catalog;
 `native_cli` tests verify compiled versions, adapter ids, profiles and recipe
-references for all four harnesses. These checks run without `provider_records`;
-that off-by-default feature reserves the later runtime cutover. This slice
-changes no runtime path or definition bytes.
+references for all four harnesses. Without `provider_records` the compiled
+recipes are `recipe` (version 1). With that off-by-default feature (spec 0022
+section 3) a node launches each harness from its installed bundle: the
+bundle is mounted read-only at `/opt/aq/harnesses/<name>` and its executable is
+checked against `binary_sha256` in the sandbox. That runner change gives each
+harness a new recipe, `bundle_recipe` (version 2, the version 1 body plus
+`harness_bundle`). The same tests check the compiled recipes against it.
 
 Bundle sizes are exact extracted executable lengths from the pinned archives,
 not download sizes. Runtime dependencies are null: none needs Node. Routes are

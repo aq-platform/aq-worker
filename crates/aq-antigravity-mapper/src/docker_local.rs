@@ -57,6 +57,11 @@ impl AntigravityDockerHost {
     }
 }
 
+/// The recipe version: [`aq_harness_catalog::BUNDLE_RECIPE_VERSION`] with `provider_records`.
+#[cfg(not(feature = "provider_records"))]
+pub const RECIPE_VERSION: &str = "1";
+#[cfg(feature = "provider_records")]
+pub const RECIPE_VERSION: &str = aq_harness_catalog::BUNDLE_RECIPE_VERSION;
 /// The canonical public Definition body emitted by `aq-worker ms1-definitions`.
 pub fn recipe_body() -> String {
     let mut value = json!({
@@ -70,6 +75,8 @@ pub fn recipe_body() -> String {
         "terminal": "headless_stream_json_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    #[cfg(feature = "provider_records")]
+    aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }
@@ -77,7 +84,7 @@ pub fn recipe_body() -> String {
 pub fn recipe_artifact() -> ArtifactRef {
     ArtifactRef {
         id: Text::new("aq.antigravity-docker-local-result-local-recipe").expect("static id"),
-        version: Text::new("1").expect("static version"),
+        version: Text::new(RECIPE_VERSION).expect("static version"),
         digest: Digest::of(recipe_body().as_bytes()),
     }
 }

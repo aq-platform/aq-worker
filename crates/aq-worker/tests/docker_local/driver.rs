@@ -239,6 +239,8 @@ fn fixture_driver_config(
         codex_runtime_bundle: None,
         build_cache: None,
         checkpoint_worker: None,
+        #[cfg(feature = "provider_records")]
+        harness_bundle: None,
         ollama: None,
     }
 }

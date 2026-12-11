@@ -219,7 +219,18 @@ async fn create(
         valid_slug(slug),
         "the session's repository is not an owner/name"
     );
-    let plan = provider::plan(config, settings, &a.spec)?;
+    let mut docker = settings.host.docker_local.clone();
+    #[cfg_attr(not(feature = "provider_records"), allow(unused_mut))]
+    let (mut runner, mut executable) = (RUNNER.to_owned(), None);
+    // Spec 0022 §3: the session's CLI comes from the node's bundle, bound and checked as an
+    // attempt's is; without an installed bundle it is the image's.
+    #[cfg(feature = "provider_records")]
+    if let Some(bundle) = provider::bundle(&docker, &a.spec, a.id) {
+        runner = bundle.guard(&runner)?;
+        executable = Some(bundle.executable_path().into());
+        docker.harness_bundle = Some(bundle);
+    }
+    let plan = provider::plan(config, settings, &a.spec, executable)?;
     // Before any sandbox exists: a refused lease leaves nothing to retain.
     let bytes = match &plan.secret {
         Some(file) => aq_manual_session::provider::read_claude_token(file, 65536)?,
@@ -231,8 +242,7 @@ async fn create(
         }
     };
     provider::validate_material(&a.spec, &bytes)?;
-    let mut docker = settings.host.docker_local.clone();
-    docker.runner_command = Some(vec!["/bin/bash".into(), "-c".into(), RUNNER.into()]);
+    docker.runner_command = Some(vec!["/bin/bash".into(), "-c".into(), runner]);
     let mut backend = DockerLocalBackend::connect_unix(docker).await?;
     let request = CreateRequest::new(
         Ownership {
@@ -506,12 +516,18 @@ pub async fn run(
     let native: aq_worker::native::runner::NativeConfig =
         serde_json::from_slice(&tokio::fs::read(&config.native_template).await?)?;
     let Some(aq_worker::native::runner::ExecutorConfig::ClaudeDockerLocalResultLocal {
-        settings,
+        #[cfg_attr(not(feature = "provider_records"), allow(unused_mut))]
+        mut settings,
         ..
     }) = native.executor
     else {
         bail!("manual sessions require the installed Claude sandbox")
     };
+    #[cfg(feature = "provider_records")]
+    {
+        let bundles = aq_node_service::harness_bundles::NodeBundles::open(&config.state_root);
+        settings.host.docker_local.harness_bundles = bundles;
+    }
     let exe = manual.podman_executable.clone();
     let legacy_max_slots = manual.max_slots;
     let providers = provider::available(&config);
@@ -585,7 +601,13 @@ pub async fn run(
                 .filter_map(|v| v["id"].as_str().and_then(|id| id.parse::<Uuid>().ok()))
                 .collect::<Vec<_>>();
             node.agents.retain(|id, a| {
-                ids.contains(id) || !matches!(a.status.as_str(), "stopped" | "failed")
+                let kept = ids.contains(id) || !matches!(a.status.as_str(), "stopped" | "failed");
+                // Spec 0022: a session that is gone no longer holds its harness bundle.
+                #[cfg(feature = "provider_records")]
+                if !kept {
+                    settings.host.docker_local.harness_bundles.release(*id);
+                }
+                kept
             });
             for a in node.agents.values_mut() {
                 // A successful poll confirms that the server received these
