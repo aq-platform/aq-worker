@@ -9,6 +9,10 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         }
     }
     async fn tick(self: &Arc<Self>, state: &mut ControlState) {
+        #[cfg(feature = "provider_records")]
+        if let Some(bundles) = &self.sup.bundles {
+            self.sup.control.report_harnesses(bundles.report());
+        }
         match self.sup.control.control().await {
             Ok(resp) => {
                 self.mark_accepted(state);
@@ -63,6 +67,13 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let layout = &self.sup.layout;
         if layout.node.is_some() {
             self.apply_node_slots(&resp).await?;
+        }
+        // Spec 0022: fetch and install in the background, without a restart. A reply without a
+        // desired set (an older server) changes nothing: the node runs from the image.
+        #[cfg(feature = "provider_records")]
+        if let (Some(set), Some(bundles)) = (&resp.harnesses, &self.sup.bundles) {
+            let (set, bundles) = (set.clone(), bundles.clone());
+            tokio::spawn(async move { bundles.apply_if_idle(&set).await });
         }
         for id in resp.handoff {
             if let Err(e) = mark_handoff(layout, &self.active_slots(), id, HandoffReason::OwnerStop)
