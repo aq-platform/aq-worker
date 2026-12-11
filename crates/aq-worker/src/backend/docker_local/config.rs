@@ -52,10 +52,12 @@ pub struct DockerLocalConfig {
     /// The runner gets a terminal (the node driver attaches its pane to it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner_tty: bool,
-    /// Only loopback is available in the container. The Antigravity driver
-    /// reaches its runner-held proxy over the per-attempt Unix socket.
+    /// Only loopback is available in the container.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loopback_only: bool,
+    /// Runtime-only fixed loopback aliases for Antigravity login.
+    #[serde(skip)]
+    pub(crate) antigravity_login_egress: bool,
     #[serde(default = "default_material_path")]
     pub material_path: String,
     #[serde(default)]
@@ -143,6 +145,7 @@ impl DockerLocalConfig {
             runner_command: None,
             runner_tty: false,
             loopback_only: false,
+            antigravity_login_egress: false,
             material_path: default_material_path(),
             material_uid: 0,
             material_gid: 0,

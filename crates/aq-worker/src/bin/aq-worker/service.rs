@@ -129,6 +129,7 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
 /// The native pipeline behind the supervisor: one `run_until_attempt` per call.
 pub struct NativeSlotBackend {
     template: PathBuf,
+    source_recovery_pass_limit: u32,
     conversation_root: Option<PathBuf>,
     /// Attempts whose restart handoff notice the server accepted; a retried recovery does
     /// not post them again.
@@ -254,6 +255,8 @@ impl NativeSlotBackend {
     pub fn new(template: PathBuf) -> Self {
         Self {
             template,
+            source_recovery_pass_limit: aq_node_service::RetryConfig::default().recovery_pass_limit
+                - 1,
             conversation_root: None,
             notified: Default::default(),
             manual_pause: Default::default(),
@@ -301,7 +304,6 @@ fn held_if_permanent(recovered: Result<RecoverOutcome>) -> Result<RecoverOutcome
     match recovered {
         Err(e) => match e.downcast_ref::<RecoveryHold>() {
             Some(RecoveryHold(reason, cause)) => {
-                tracing::error!("recovery held: {reason}: {cause:#}");
                 Ok(RecoverOutcome::Held(format!("{reason}: {cause:#}")))
             }
             None => Err(e),
@@ -817,8 +819,7 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
             "recovery: source retention is held for stopped attempt {attempt}. Share this reason with the AQ owner"
         ),
         aq_node_service::RECOVERY_EXHAUSTED => format!(
-            "recovery: retries stopped after {} failures in a row; the attempt's sandbox and the slot's state are kept, and the slot is rechecked every minute and freed once recovery succeeds. Fix the cause in this reason, or escalate it with attempt {attempt} to the AQ owner",
-            aq_node_service::RECOVERY_RETRY_BOUND
+            "recovery: the slot reached its recovery pass limit. The attempt's sandbox and the slot's state are kept. The slot is rechecked every minute and freed once recovery succeeds. Fix the recorded cause or escalate it with attempt {attempt} to the AQ owner"
         ),
         code => format!(
             "recovery: no local recovery command for {code}; escalate to the AQ owner with this slot's reason (the slot takes no work until then)"

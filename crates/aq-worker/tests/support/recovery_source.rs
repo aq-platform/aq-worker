@@ -682,3 +682,102 @@ fn only_a_failed_source_without_report_intent_is_recaptured() {
     });
     assert!(!source_retention_unknown(&reported));
 }
+
+/// db5317c4: provider telemetry is absent, but the stopped journal and retained
+/// checkpoint still suffice for salvage. No clock or Docker daemon is involved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_without_telemetry_salvages_the_retained_checkpoint_after_an_outage() {
+    let slot = Slot::new().await;
+    let id = Uuid::from_u128(0x5e9);
+    let mut attempt = source_unknown(&slot.config.git_root, "one", true);
+    let host = attempt.native_host.as_mut().unwrap();
+    host.intent.host_root = slot._dir.path().join("missing-provider-telemetry");
+    assert!(!host.intent.host_root.exists());
+    let history = attempt.result.as_mut().unwrap();
+    let claim = local::Submission::new(
+        history.scope.binding.clone(),
+        local::SubmissionInput {
+            schema_version: 1,
+            conclusion: local::Conclusion::new(
+                "Outcome: failed. Interrupted attempt; retain its checkpoint for the replacement.",
+            )
+            .unwrap(),
+        },
+    )
+    .unwrap();
+    let bytes = local::encode(&claim).unwrap();
+    let retained = history.claim.as_mut().unwrap();
+    retained.bytes_digest = aq_session_protocol::Digest::of(&bytes);
+    retained.bytes = bytes;
+    retained.submission_digest = claim.digest().unwrap();
+    history.stop.as_mut().unwrap().outcome = aq_admission::transport::ProcessOutcome::Failed;
+    let checkpoint = history.source.checkpoint.clone().unwrap();
+    slot.journal(vec![(id, attempt)]);
+    slot.central.lock().unwrap().down = true;
+    for _ in 0..8 {
+        assert!(
+            salvage_interrupted(&slot.worker, &slot.config, id)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(slot.history(id).source.checkpoint).unwrap(),
+            serde_json::to_value(Some(&checkpoint)).unwrap()
+        );
+    }
+    slot.central.lock().unwrap().down = false;
+    assert_eq!(
+        salvage_interrupted(&slot.worker, &slot.config, id)
+            .await
+            .unwrap(),
+        SalvageDisposition::AlreadyReported
+    );
+    let history = slot.history(id);
+    let central = slot.central.lock().unwrap();
+    assert_eq!(central.reports.len(), 1);
+    let report: aq_admission::transport::ResultReport =
+        serde_json::from_slice(&central.reports[0]).unwrap();
+    assert!(matches!(
+        report.outcome,
+        aq_admission::transport::ProcessOutcome::Failed
+    ));
+    assert_eq!(
+        history.source.receipt.as_ref().unwrap().source,
+        checkpoint.source
+    );
+    assert_eq!(
+        report.source_receipt_ids,
+        vec![history.source.receipt.as_ref().unwrap().receipt_id]
+    );
+    assert_eq!(central.reports[0], history.report.as_ref().unwrap().bytes);
+    assert!(history.receipt.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_without_telemetry_reports_an_explicit_hold_when_salvage_is_impossible() {
+    let slot = Slot::new().await;
+    let id = Uuid::from_u128(0x5ea);
+    let mut attempt = source_unknown(&slot.config.git_root, "one", true);
+    attempt.native_host.as_mut().unwrap().intent.host_root =
+        slot._dir.path().join("missing-telemetry");
+    let history = attempt.result.as_mut().unwrap();
+    history.failure = None;
+    let checkpoint = history.source.checkpoint.clone().unwrap();
+    slot.journal(vec![(id, attempt)]);
+    let disposition = salvage_interrupted(&slot.worker, &slot.config, id)
+        .await
+        .unwrap();
+    assert_eq!(
+        disposition,
+        SalvageDisposition::Unsalvageable("no_sandbox_executor", None)
+    );
+    assert_eq!(
+        aq_machine_load::slot_availability::public_code("no_sandbox_executor"),
+        "no_sandbox_executor"
+    );
+    assert_eq!(
+        serde_json::to_value(slot.history(id).source.checkpoint).unwrap(),
+        serde_json::to_value(Some(checkpoint)).unwrap()
+    );
+    assert!(slot.central.lock().unwrap().reports.is_empty());
+}

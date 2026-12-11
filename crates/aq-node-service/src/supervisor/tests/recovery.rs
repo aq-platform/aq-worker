@@ -530,12 +530,15 @@ async fn a_released_lost_attempt_frees_the_slot() {
 async fn a_held_slot_is_rechecked_and_freed_without_a_restart() {
     let rig = rig(1);
     journal(&rig, 1);
+    let held = "sandbox_absent";
+    let changed = "sandbox_absent: stopped workspace moved";
     let backend = Arc::new(FakeBackend::default());
     backend.recovery.lock().unwrap().insert(
         1,
         [
-            Ok(RecoverOutcome::Held("sandbox_absent".into())),
-            Ok(RecoverOutcome::Held("sandbox_absent".into())),
+            Ok(RecoverOutcome::Held(held.into())),
+            Ok(RecoverOutcome::Held(held.into())),
+            Ok(RecoverOutcome::Held(changed.into())),
             Ok(RecoverOutcome::Salvaged),
         ]
         .into(),
@@ -544,19 +547,124 @@ async fn a_held_slot_is_rechecked_and_freed_without_a_restart() {
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
     sleep(Duration::from_secs(1)).await;
     assert_eq!(*backend.calls.lock().unwrap(), ["recover:1"]);
+    use std::os::unix::fs::MetadataExt;
+    let first = std::fs::File::open(rig.layout.slot_held(1)).unwrap();
+    let inode = || std::fs::metadata(rig.layout.slot_held(1)).unwrap().ino();
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(held));
     // Not yet due: the hold stands, and nothing runs.
     sleep(Duration::from_secs(30)).await;
     assert_eq!(*backend.calls.lock().unwrap(), ["recover:1"]);
     sleep(Duration::from_secs(40)).await;
     assert_eq!(*backend.calls.lock().unwrap(), ["recover:1", "recover:1"]);
-    assert_eq!(rig.layout.held_reason(1).as_deref(), Some("sandbox_absent"));
-    // The second recovery still held it: the slot stays held until the next due pass.
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(held));
+    assert_eq!(
+        inode(),
+        first.metadata().unwrap().ino(),
+        "unchanged hold record"
+    );
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(changed));
+    assert_ne!(
+        inode(),
+        first.metadata().unwrap().ino(),
+        "new cause recorded"
+    );
     sleep(Duration::from_secs(70)).await;
     assert_eq!(
         *backend.calls.lock().unwrap(),
-        ["recover:1", "recover:1", "recover:1", "run:1"]
+        ["recover:1", "recover:1", "recover:1", "recover:1", "run:1"]
     );
     assert_eq!(rig.layout.held_reason(1), None);
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_hold_keeps_retrying_at_the_capped_fault_backoff() {
+    let mut rig = rig(1);
+    rig.config.retry.fault_backoff_start_ms = 10_000;
+    rig.config.retry.fault_backoff_max_ms = 40_000;
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend::default());
+    let reason =
+        "result_source_retention_failed: source transfer endpoint returned 503 Service Unavailable";
+    let outcomes = (0..4)
+        .map(|_| Err(()))
+        .chain((0..5).map(|_| Ok(RecoverOutcome::RetryHeld(reason.into()))))
+        .chain([Ok(RecoverOutcome::Salvaged)]);
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, outcomes.collect());
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    let recoveries = || {
+        backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "recover:1")
+            .count()
+    };
+    sleep(Duration::from_secs(1)).await;
+    for (index, seconds) in [10, 20, 40, 40, 40, 40, 40, 40, 40].into_iter().enumerate() {
+        sleep(Duration::from_secs(seconds - 2)).await;
+        assert_eq!(recoveries(), index + 1);
+        if index >= 4 {
+            assert_eq!(rig.layout.held_reason(1).as_deref(), Some(reason));
+        }
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(recoveries(), index + 2);
+    }
+    assert!(backend.calls.lock().unwrap().contains(&"run:1".into()));
+    assert_eq!(rig.layout.held_reason(1), None);
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_release_archives_the_workspace_and_reuses_the_slot() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let current = rig.layout.current(1);
+    write_private(
+        &current.join("git/workspaces/project/changes"),
+        b"saved work",
+    )
+    .unwrap();
+    write_private(
+        &rig.layout.slot_held(1),
+        b"result_source_retention_failed: git ls-remote returned 403",
+    )
+    .unwrap();
+    let backend = Arc::new(FakeBackend {
+        release_failures: Mutex::new(1),
+        ..Default::default()
+    });
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Ok(RecoverOutcome::Released)].into());
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(*backend.calls.lock().unwrap(), ["recover:1", "run:1"]);
+    assert_eq!(rig.layout.held_reason(1), None);
+    let archive = rig
+        .layout
+        .archive_dir(1)
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read(archive.join("git/workspaces/project/changes")).unwrap(),
+        b"saved work"
+    );
+    assert!(archive.join("journal").exists());
     stop(handle, tx).await;
 }
 
@@ -726,7 +834,7 @@ async fn bounded_recovery_retries_hold_the_slot_with_a_specific_reason() {
         held.starts_with("recovery_exhausted: 6 recoveries failed, the last: server unreachable"),
         "{held}"
     );
-    assert_eq!(code(), Some(vec!["local_recovery".to_owned()]));
+    assert_eq!(code(), Some(vec!["recovery_exhausted".to_owned()]));
     let kept = rig.layout.current(1).join("journal").exists();
     assert!(kept && backend.releases.lock().unwrap().is_empty());
     // The held recheck (one minute) fails again: held at once, no new retry round.
@@ -738,7 +846,7 @@ async fn bounded_recovery_retries_hold_the_slot_with_a_specific_reason() {
             .unwrap()
             .starts_with("recovery_exhausted: 7 ")
     );
-    assert_eq!(code(), Some(vec!["local_recovery".to_owned()]));
+    assert_eq!(code(), Some(vec!["recovery_exhausted".to_owned()]));
     assert!(!backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
     // The next recheck recovers: the slot is free and takes work.
     sleep(Duration::from_secs(65)).await;
@@ -787,4 +895,152 @@ async fn server_release_frees_a_held_or_failing_slot() {
         assert!(!rig.layout.current(1).join("journal").exists(), "archived");
         stop(handle, tx).await;
     }
+}
+
+/// Every hold the supervisor records is in the node's report, with its public code, whatever
+/// put it there, also on a slot above a lowered server count (AQ 56ba1a93: a
+/// `result_source_retention_failed` hold on slot 11 of a node whose count had been lowered was
+/// left out, so the owner's `worker.slot.release` was refused).
+#[tokio::test(start_paused = true)]
+async fn every_hold_kind_is_reported_and_a_release_frees_the_slot() {
+    let mut rig = rig(1);
+    rig.layout.node = Some(1);
+    rig.config.retry.recovery_pass_limit = 2;
+    let attempt = Uuid::from_u128(0xd7ef9df6);
+    let retention = format!(
+        "result_source_retention_failed: attempt {attempt}: 5 recovery passes used: git ls-remote failed: The requested URL returned error: 403"
+    );
+    // (outcome, why, expected public code): Held, RetryHeld, or a failed recovery (Err).
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Held,
+        RetryHeld,
+        Err,
+    }
+    let mut kinds: Vec<(Kind, String, &str)> = vec![
+        (
+            Kind::Held,
+            retention.clone(),
+            "result_source_retention_failed",
+        ),
+        (
+            Kind::RetryHeld,
+            format!("result_source_retention_failed: attempt {attempt}: connection reset"),
+            "result_source_retention_failed",
+        ),
+        (
+            Kind::Held,
+            retention.clone(),
+            "result_source_retention_failed",
+        ),
+        (
+            Kind::Held,
+            format!("terminal_detach_failed: attempt {attempt}: io"),
+            "local_recovery",
+        ),
+        (
+            Kind::Held,
+            format!("terminal_retention_pending: attempt {attempt}"),
+            "local_recovery",
+        ),
+        (
+            Kind::Held,
+            "an unknown private reason".into(),
+            "local_recovery",
+        ),
+    ];
+    for code in [
+        "sandbox_absent",
+        "copy_back_refused",
+        "credential_in_workspace",
+        "journal_inconsistent",
+        "journal_unreadable",
+        "prepare_disposition_unknown",
+        "result_source_workspace_missing",
+        "result_source_workspace_changed",
+        "no_sandbox_executor",
+        "result_scope_absent",
+        "sandbox_ambiguous",
+        "sandbox_staging_unproven",
+    ] {
+        kinds.push((Kind::Held, format!("{code}: attempt {attempt}"), code));
+    }
+    // Recovery errors: `recovery_retry`, then `recovery_exhausted` at the pass limit.
+    kinds.push((Kind::Err, String::new(), "recovery_retry"));
+    let backend = Arc::new(FakeBackend::default());
+    let mut expected = std::collections::BTreeMap::new();
+    for (slot, (kind, why, code)) in (1..).zip(kinds) {
+        journal(&rig, slot);
+        let outcome = || match kind {
+            Kind::Held => Ok(RecoverOutcome::Held(why.clone())),
+            Kind::RetryHeld => Ok(RecoverOutcome::RetryHeld(why.clone())),
+            Kind::Err => Err(()),
+        };
+        let repeated = (0..50).map(|_| outcome()).collect();
+        backend.recovery.lock().unwrap().insert(slot, repeated);
+        script(&backend, slot, vec![Step::Hang]);
+        expected.insert(slot, code.to_owned());
+    }
+    let last = expected.len() as u32;
+    let reads = std::sync::atomic::AtomicU64::new(0);
+    let listed = || {
+        let later = 1000 * reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut history = rig.history.lock().unwrap();
+        let report = (history.snapshot(
+            Uuid::nil(),
+            Uuid::nil(),
+            2,
+            aq_machine_load::now_ms() + later,
+        ))
+        .expect("the advertised slots are covered");
+        (report.unavailable.into_iter())
+            .map(|u| (u.slot, u.code))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (handle, tx) = start(&rig, &backend, &control(vec![slots_reply(2)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(listed(), expected);
+    assert!(
+        !backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("run"))
+    );
+    // The second failed recovery (after the 30 s back-off) is the bound.
+    sleep(Duration::from_secs(40)).await;
+    expected.insert(last, "recovery_exhausted".into());
+    assert_eq!(listed(), expected);
+    assert!(
+        (rig.layout.held_reason(last)).is_some_and(|why| why.starts_with("recovery_exhausted")),
+        "a recorded hold"
+    );
+
+    // The server's release order (`slot_release_v1`) for the retention hold within the count
+    // and for the one above it: both archive their state; the first takes work again.
+    for slot in [1, 3] {
+        assert_eq!(
+            rig.layout.held_reason(slot).as_deref(),
+            Some(retention.as_str())
+        );
+        write_private(&rig.layout.current(slot).join(SERVER_RELEASED), b"op").unwrap();
+    }
+    sleep(Duration::from_secs(30)).await;
+    for slot in [1, 3] {
+        assert_eq!(rig.layout.held_reason(slot), None, "slot {slot}");
+        assert!(
+            !rig.layout.current(slot).join("journal").exists(),
+            "slot {slot} archived"
+        );
+        expected.remove(&slot);
+    }
+    assert_eq!(listed(), expected);
+    let calls = backend.calls.lock().unwrap().clone();
+    assert!(calls.contains(&"run:1".to_string()), "{calls:?}");
+    assert!(
+        !calls.contains(&"run:3".to_string()),
+        "above the count: {calls:?}"
+    );
+    stop(handle, tx).await;
 }

@@ -77,6 +77,7 @@ impl ClaudeDockerHostProfile {
         let [executable, helper, tmux] =
             [&self.driver, &c.helper, &c.tmux].map(|p| p.artifact.clone());
         let pins = HostPins {
+            backend: services::Backend::DockerLocal,
             pid_context: "PID namespace text",
             root: (c.root.clone(), self.root.identity()),
             profile_digest: self.digest.clone(),
@@ -86,6 +87,7 @@ impl ClaudeDockerHostProfile {
         let intent = launch_intent(scope, state.revision, a, pins)?;
         owner.journal.begin_native_launch(entry.id, intent)?;
         entry.snapshot(&owner.journal)?;
+        entry.require_services()?;
         entry.current(&owner)?;
         Ok((offer, git_author, allocation))
     }
@@ -179,9 +181,19 @@ impl Launch<'_> {
             .as_ref()
             .map(|channel| channel.root().to_owned());
         let template = admission.template;
+<<<<<<< HEAD
         let postgres = aq_node_git::workspaces::load(&workspace)?
             .services
             .contains(&aq_node_git::workspaces::Service::Postgres);
+=======
+        let workspace = self.scope.inputs.workspace().workspace().path.clone();
+        let postgres = self
+            .intent
+            .provisioning
+            .as_ref()
+            .context("service decision absent")?
+            .postgres_gate;
+>>>>>>> refs/remotes/central/main
         #[cfg_attr(not(feature = "project_environments"), allow(unused_mut))]
         let mut driver = crate::sandbox_driver::DriverConfig {
             docker_local,

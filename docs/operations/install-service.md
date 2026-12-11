@@ -59,7 +59,8 @@ repositories as `sha1`.
 
 A slot whose attempt failed is settled at once and comes up again. It reports to the
 server (heartbeat, inventory) while it waits and only asks for no offer until the pause
-has passed. Optional `[retry]` keys in `service.toml` set the pauses, in milliseconds:
+has passed. Configure the pauses and recovery pass limit with the optional `[retry]` keys
+in `service.toml`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -67,6 +68,7 @@ has passed. Optional `[retry]` keys in `service.toml` set the pauses, in millise
 | `offer_pause_max_ms` | 30000 | Ceiling of that pause. It doubles while the same kind of failure repeats and starts again after another kind or a finished attempt. |
 | `fault_backoff_start_ms` | 30000 | After any other failure (the sandbox, the disk, a refused credential) and after a failed recovery. Doubles until an attempt finishes. |
 | `fault_backoff_max_ms` | 300000 | Ceiling of that back-off. |
+| `recovery_pass_limit` | 6 | Failed recovery passes before a hold, with a minimum of 2. Source retention holds one pass earlier and continues retrying transient transfer failures at the capped fault backoff. |
 
 A slot that fails as it starts cannot report; it waits the same time without reporting.
 
@@ -260,7 +262,7 @@ even when every slot is held.
 Recovery errors that are not a hold (`recovery_retry`) are retried at most
 six times in a row (about 12 minutes at the default back-off). After that
 the slot is held as `recovery_exhausted: attempt ATTEMPT: ...` with the last
-error, shown in `service status` (the server sees `local_recovery`). The
+error, shown in `service status` (the server sees `recovery_exhausted`). The
 slot's state and the attempt's sandbox are kept. The held slot is rechecked
 every minute and freed as soon as recovery succeeds; a recheck that fails
 again keeps the hold without another round of retries.
@@ -334,8 +336,12 @@ The report has phase `held_slot_diagnosis` and a `details.status` of
 `observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,
 `unavailable`, `unsupported` or `invalid_scope`. `ok` is true for
 `observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
-when the journal identity matches. An unavailable journal can carry a gap
-when the hold marker names the requested attempt. Repeating a pending
+when the journal identity matches. Every `unavailable` report also includes a
+nonempty `details.missing_evidence`, including setup errors and
+`recovery_in_progress` when a recovery pass owns the current slot. A hold naming
+the requested attempt can include `recovery_failures.count` and
+`recovery_failures.last_cause` from its saved failures file. The last cause is a
+bounded category; private diagnostics stay on the node. Repeating a pending
 operation with the same scope returns its saved report.
 
 Before native recovery, verify the physical stop, retained checkout or sandbox

@@ -1,5 +1,15 @@
 use super::*;
 impl Entry {
+    pub(super) fn require_services(&self) -> Result<()> {
+        lock(&self.history)?
+            .as_ref()
+            .context("launch history absent")?
+            .intent
+            .provisioning
+            .as_ref()
+            .context("service decision absent")?
+            .require_available()
+    }
     pub(super) fn cancel_transport(&self) {
         // Safety cancellation remains available if another owner panicked
         // while holding this mutex. It can revoke IO, never authorize effects.

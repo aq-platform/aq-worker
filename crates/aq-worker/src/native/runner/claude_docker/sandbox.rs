@@ -66,9 +66,7 @@ pub(crate) async fn stop_attempt_sandbox(
     stop_owned_sandboxes(&mut backend, node, attempt).await
 }
 
-/// C5b: a Codex or OpenCode login that the attempt's stopped sandbox refreshed goes
-/// back to the server's login store as the next version of this attempt's lease.
-/// Nothing to do without a lease file (Claude, or a login delivered without a version).
+/// Write a refresh from the stopped sandbox back under its versioned C5b lease.
 pub async fn write_back_login<T: crate::backend::docker_local::DockerTransport>(
     backend: &mut crate::backend::docker_local::DockerLocalBackend<T>,
     (node, attempt): (uuid::Uuid, uuid::Uuid),
@@ -76,23 +74,21 @@ pub async fn write_back_login<T: crate::backend::docker_local::DockerTransport>(
     link: &aq_agent_channel::NodeLink,
 ) -> Result<Option<aq_agent_channel::login::WriteBack>> {
     use crate::backend::PlacementBackend;
-    use crate::sandbox_driver::DriverHarness;
     use aq_agent_channel::login::{LEASE_FILE, LoginLease};
     let Ok(lease) = aq_handoff_note::read_private(&driver_dir.join(LEASE_FILE), 65536) else {
         return Ok(None);
     };
     let lease: LoginLease = serde_json::from_slice(&lease)?;
-    // The driver configuration names an OpenCode attempt; without that key it is Codex.
-    let config = aq_handoff_note::read_private(&driver_dir.join("driver.json"), 1 << 20);
-    let config = config
+    let harness = aq_handoff_note::read_private(&driver_dir.join("driver.json"), 1 << 20)
         .ok()
-        .and_then(|c| serde_json::from_slice::<serde_json::Value>(&c).ok());
-    let opencode = config.is_some_and(|c| c["harness"] == "opencode");
-    let harness = [DriverHarness::Codex, DriverHarness::OpenCode][usize::from(opencode)];
+        .and_then(|c| serde_json::from_slice::<serde_json::Value>(&c).ok())
+        .and_then(|c| serde_json::from_value::<DockerHarness>(c["harness"].clone()).ok())
+        .unwrap_or(DockerHarness::Codex);
     let valid = |auth: &[u8]| match harness {
-        DriverHarness::OpenCode => {
+        DockerHarness::OpenCode => {
             crate::native::adapter::opencode::validate_chatgpt_auth_json(auth).is_ok()
         }
+        DockerHarness::Antigravity => aq_antigravity_mapper::login::Login::parse(auth).is_ok(),
         _ => aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(auth).is_ok(),
     };
     let auth = harness.login_file().context("harness login file")?;
@@ -103,7 +99,11 @@ pub async fn write_back_login<T: crate::backend::docker_local::DockerTransport>(
         let after = zeroize::Zeroizing::new(backend.read_file(&entry.sandbox, auth).await?);
         if valid(&after) && lease.refreshed(&after) {
             let digest = serde_json::to_value(Digest::of(&after))?;
-            return Ok(Some(link.write_back_login(&lease, &after, digest).await?));
+            let written = link.write_back_login(&lease, &after, digest).await;
+            if harness == DockerHarness::Antigravity && written.is_err() {
+                aq_handoff_note::mark_preserved(&driver_dir.join("driver.json"))?;
+            }
+            return written.map(Some);
         }
     }
     Ok(None)

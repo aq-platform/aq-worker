@@ -21,7 +21,9 @@ pub struct UnavailableSlot {
     pub since_ms: u64,
 }
 
-/// Observations belong to a single node session and start empty on every boot.
+/// Observations belong to a single node session and start empty on every boot. They are
+/// recorded by the supervisor where it refuses or resumes work on a slot, so the reported
+/// list is the supervisor's own state.
 #[derive(Default)]
 pub struct SlotHistory {
     observed: BTreeMap<u32, Option<UnavailableSlot>>,
@@ -57,11 +59,10 @@ impl SlotHistory {
         {
             return None;
         }
-        let unavailable: Vec<_> = self
-            .observed
-            .range(..=slots)
-            .filter_map(|(_, state)| state.clone())
-            .collect();
+        // Coverage is of the advertised slots, but every slot the supervisor refuses work on is
+        // listed: a slot above a lowered count keeps its hold (and its loop) until it is
+        // released, and the server releases only a slot this list names.
+        let unavailable: Vec<_> = self.observed.values().filter_map(Option::clone).collect();
         if unavailable.iter().any(|s| s.since_ms > now) {
             return None;
         }
@@ -85,6 +86,14 @@ pub fn public_code(reason: &str) -> &'static str {
         Some("journal_unreadable") => "journal_unreadable",
         Some("prepare_disposition_unknown") => "prepare_disposition_unknown",
         Some("recovery_retry") => "recovery_retry",
+        Some("recovery_exhausted") => "recovery_exhausted",
+        Some("result_source_retention_failed") => "result_source_retention_failed",
+        Some("result_source_workspace_missing") => "result_source_workspace_missing",
+        Some("result_source_workspace_changed") => "result_source_workspace_changed",
+        Some("no_sandbox_executor") => "no_sandbox_executor",
+        Some("result_scope_absent") => "result_scope_absent",
+        Some("sandbox_ambiguous") => "sandbox_ambiguous",
+        Some("sandbox_staging_unproven") => "sandbox_staging_unproven",
         _ => "local_recovery",
     }
 }
@@ -123,5 +132,29 @@ mod tests {
                 .unavailable
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_held_slot_above_the_advertised_count_is_still_reported() {
+        let (node, boot) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut h = SlotHistory::default();
+        h.observe(1, None, 1);
+        h.observe(2, Some("recovery_exhausted: attempt x: cause"), 2);
+        h.observe(3, Some("result_source_retention_failed: attempt y: 403"), 3);
+        let report = h.snapshot(node, boot, 2, 4).unwrap();
+        let listed: Vec<_> = report
+            .unavailable
+            .iter()
+            .map(|s| (s.slot, s.code.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (2, "recovery_exhausted"),
+                (3, "result_source_retention_failed")
+            ]
+        );
+        h.observe(3, None, 5);
+        assert_eq!(h.snapshot(node, boot, 2, 6).unwrap().unavailable.len(), 1);
     }
 }

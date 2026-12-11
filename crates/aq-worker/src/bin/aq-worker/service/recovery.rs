@@ -1,5 +1,11 @@
 use super::*;
-use aq_worker::native::runner::source_retention_unknown;
+use aq_admission::{
+    control::{CurrentPhase, ReconcileEntry},
+    transport::{JournalEvidence, Reconcile, ReconcileAttempt},
+};
+use aq_worker::native::{
+    http::NativeClient, journal::canonical_digest, runner::source_retention_unknown,
+};
 use recover_checkout::detach;
 
 struct Recovery<'a> {
@@ -71,7 +77,7 @@ where
 /// the first error.
 pub(super) struct SlotRecovery {
     outcome: RecoverOutcome,
-    held: Option<String>,
+    held: Option<RecoverOutcome>,
     failed: Option<anyhow::Error>,
 }
 impl Default for SlotRecovery {
@@ -86,34 +92,111 @@ impl Default for SlotRecovery {
 impl SlotRecovery {
     pub(super) fn add(&mut self, recovered: Result<RecoverOutcome>) {
         match recovered {
-            Ok(RecoverOutcome::Held(why)) => self.held = self.held.take().or(Some(why)),
+            Ok(held @ (RecoverOutcome::Held(_) | RecoverOutcome::RetryHeld(_))) => {
+                self.held.get_or_insert(held);
+            }
             Err(e) => self.failed = self.failed.take().or(Some(e)),
             Ok(RecoverOutcome::Clean) => {}
+            Ok(_) if self.outcome == RecoverOutcome::Released => {}
             Ok(RecoverOutcome::Reported) if self.outcome != RecoverOutcome::Clean => {}
             Ok(next) => self.outcome = next,
         }
     }
     pub(super) fn finish(self) -> Result<RecoverOutcome> {
         match (self.held, self.failed) {
-            (Some(why), _) => Ok(RecoverOutcome::Held(why)),
+            (Some(held), _) => Ok(held),
             (None, Some(e)) => Err(e),
             (None, None) => Ok(self.outcome),
         }
     }
 }
 
-/// Failed recoveries of a `SourceRetentionUnknown` result before it is held (below the
-/// supervisor's bound, so this hold, not `recovery_exhausted`, names the cause).
-pub(super) const SOURCE_RETRY_BOUND: u32 = aq_node_service::RECOVERY_RETRY_BOUND - 1;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceFailure {
+    Transient,
+    Refused,
+    Other,
+}
+impl SourceFailure {
+    fn classify(cause: &str) -> Self {
+        // Also recognize the untagged causes saved by earlier workers. Git errors arrive
+        // as redacted command diagnostics, and source transport errors omit request URLs.
+        let status = [
+            "source transfer endpoint returned ",
+            "native endpoint returned ",
+            "The requested URL returned error: ",
+            "RPC failed; HTTP ",
+        ]
+        .into_iter()
+        .find_map(|prefix| {
+            cause
+                .split_once(prefix)?
+                .1
+                .split_whitespace()
+                .next()?
+                .parse::<reqwest::StatusCode>()
+                .ok()
+        });
+        if let Some(status) = status {
+            if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
+                return Self::Transient;
+            }
+            if status.is_client_error() {
+                return Self::Refused;
+            }
+        }
+        let cause = cause.to_ascii_lowercase();
+        if [
+            "connection refused",
+            "connection reset",
+            "connection was reset",
+            "couldn't connect to server",
+            "timed out",
+            "timeout",
+            "source transport exchange unconfirmed",
+            "source response body unconfirmed",
+            "transport failed; disposition unknown",
+        ]
+        .iter()
+        .any(|text| cause.contains(text))
+        {
+            Self::Transient
+        } else if cause.contains("refused (http 403)") {
+            Self::Refused
+        } else {
+            Self::Other
+        }
+    }
+
+    pub(super) fn saved(last: &str) -> (Self, &str) {
+        if let Some(cause) = last.strip_prefix("transient\n") {
+            (Self::Transient, cause)
+        } else if let Some(cause) = last.strip_prefix("refused\n") {
+            (Self::Refused, cause)
+        } else {
+            (Self::classify(last), last)
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Transient => "transient\n",
+            Self::Refused => "refused\n",
+            Self::Other => "",
+        }
+    }
+}
 
 /// Recovery of a result whose source capture or transfer failed live: its `result_source_*`
 /// hold names the attempt, and its failed passes are counted in the slot's state (so across
-/// restarts too). An error is retried with the supervisor's back-off until the bound, after
-/// which the attempt is held as `result_source_retention_failed` instead of retried forever.
+/// restarts too). Transient errors keep the supervisor's backoff after the hold starts.
+/// A refusal requires confirmation of release before the workspace can be archived.
 pub(super) async fn source_retries(
     state: &Path,
     attempt: Uuid,
+    limit: u32,
     recover: impl Future<Output = Result<RecoverOutcome>> + Send,
+    released: impl Future<Output = Result<bool>> + Send,
 ) -> Result<RecoverOutcome> {
     let file = state.join(format!("result-source-{attempt}.failures"));
     let saved = match std::fs::read_to_string(&file) {
@@ -130,52 +213,69 @@ pub(super) async fn source_retries(
     } else {
         count.trim().parse()?
     };
-    let exhausted = |cause| {
-        let code = held_attempt("result_source_retention_failed", attempt);
-        RecoverOutcome::Held(format!(
-            "{code}: {SOURCE_RETRY_BOUND} recovery passes used: {cause}"
-        ))
+    let (kind, cause) = SourceFailure::saved(last);
+    let save = |passes, tagged_cause: &str| -> Result<()> {
+        write_private(&file, format!("{passes}\n{tagged_cause}").as_bytes())?;
+        std::fs::File::open(state)?.sync_all()?;
+        Ok(())
     };
-    if passes >= SOURCE_RETRY_BOUND {
-        let cause = if last.is_empty() {
+    let (passes, kind, cause, error) = if passes >= limit && kind != SourceFailure::Transient {
+        let cause = if cause.is_empty() {
             "last pass interrupted"
         } else {
-            last
+            cause
         };
-        return Ok(exhausted(cause));
-    }
-    // Count the pass before any effect, including a process cut during recovery.
-    let passes = passes + 1;
-    write_private(&file, passes.to_string().as_bytes())?;
-    std::fs::File::open(state)?.sync_all()?;
-    let e = match recover.await {
-        Ok(outcome) => return Ok(outcome),
-        Err(e) => e,
-    };
-    let bounded = |e: &anyhow::Error| -> String {
+        (passes, kind, cause.to_owned(), None)
+    } else {
+        // Count the pass before any effect and preserve its previous cause across interruption.
+        let passes = passes.saturating_add(1);
+        save(passes, last)?;
+        let e = match recover.await {
+            Ok(outcome) => {
+                // A deliberate hold is rechecked by the supervisor. It is not a failed
+                // pass and must not consume the error budget or freeze that recheck.
+                save(passes.saturating_sub(1), last)?;
+                return Ok(outcome);
+            }
+            Err(e) => e,
+        };
+        if let Some(RecoveryHold(code, cause)) = e.downcast_ref::<RecoveryHold>() {
+            let reason = if code.starts_with("result_source_") {
+                held_attempt(code, attempt)
+            } else {
+                (*code).to_owned()
+            };
+            let why = format!("{reason}: {}", bounded_cause(&format!("{cause:#}")));
+            save(passes, &format!("held\n{why}"))?;
+            return Ok(RecoverOutcome::Held(why));
+        }
         let cause = format!("{e:#}");
-        let printable = cause.chars().map(|c| if c.is_control() { ' ' } else { c });
-        printable.take(240).collect()
+        let kind = SourceFailure::classify(&cause);
+        let cause = bounded_cause(&cause);
+        save(passes, &format!("{}{cause}", kind.tag()))?;
+        (passes, kind, cause, Some(e))
     };
-    if let Some(RecoveryHold(code, cause)) = e.downcast_ref::<RecoveryHold>() {
-        let reason = if code.starts_with("result_source_") {
-            held_attempt(code, attempt)
-        } else {
-            (*code).to_owned()
-        };
-        let why = format!("{reason}: {}", bounded(cause));
-        write_private(&file, format!("{passes}\nheld\n{why}").as_bytes())?;
-        std::fs::File::open(state)?.sync_all()?;
-        tracing::error!(%attempt, "result source recovery held: {why}");
-        return Ok(RecoverOutcome::Held(why));
+    if kind == SourceFailure::Refused && released.await.unwrap_or(false) {
+        return Ok(RecoverOutcome::Released);
     }
-    if passes < SOURCE_RETRY_BOUND {
+    if passes < limit
+        && let Some(e) = error
+    {
         return Err(e);
     }
-    let cause = bounded(&e);
-    write_private(&file, format!("{passes}\n{cause}").as_bytes())?;
-    std::fs::File::open(state)?.sync_all()?;
-    Ok(exhausted(&cause))
+    let code = held_attempt("result_source_retention_failed", attempt);
+    Ok(match kind {
+        SourceFailure::Transient => RecoverOutcome::RetryHeld(format!("{code}: {cause}")),
+        _ => RecoverOutcome::Held(format!("{code}: {limit} recovery passes used: {cause}")),
+    })
+}
+
+fn bounded_cause(cause: &str) -> String {
+    cause
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(240)
+        .collect()
 }
 
 pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> {
@@ -205,6 +305,7 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
+<<<<<<< HEAD
         // A predecessor parked on an owner wait reports its retained suspension; it is
         // not restarted, so it gets no restart handoff notice.
         match aq_worker::native::runner::resume_owner_wait(&self.worker, &self.cfg, attempt).await {
@@ -217,6 +318,9 @@ impl Recovery<'_> {
         }
         self.notify(attempt).await;
         let (binding, frozen_output, source_unknown) = {
+=======
+        let (binding, frozen_output, source_unknown, stopped) = {
+>>>>>>> refs/remotes/central/main
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
             let capacity = self.cfg.capacity.clone();
@@ -232,9 +336,15 @@ impl Recovery<'_> {
             let frozen_output = !source_unknown
                 && (recorded.result.as_ref())
                     .is_some_and(|h| h.report.is_none() && h.source.export.is_some());
-            (binding, frozen_output, source_unknown)
+            let stopped = recorded
+                .native_host
+                .as_ref()
+                .is_some_and(|h| h.stopped.is_some())
+                && recorded.result.as_ref().is_none_or(|h| h.receipt.is_none());
+            (binding, frozen_output, source_unknown, stopped)
         };
-        let recover = async {
+        // R4: keep the salvage future small when the retry state owns it.
+        let recover = Box::pin(async {
             if !source_unknown && let Some(binding) = binding {
                 let git = self.cfg.git_client(&self.worker)?;
                 tokio::task::spawn_blocking(move || {
@@ -244,12 +354,66 @@ impl Recovery<'_> {
                 .with_context(|| format!("register the repository of attempt {attempt}"))?;
             }
             self.recover(attempt, frozen_output, source_unknown).await
-        };
-        if source_unknown {
-            source_retries(&self.cfg.state_dir, attempt, recover).await
+        });
+        // Missing provider telemetry does not change a retained physical stop. Apply
+        // the same durable retry policy to interrupted salvage as to failed live capture.
+        if source_unknown || (stopped && !frozen_output) {
+            source_retries(
+                &self.cfg.state_dir,
+                attempt,
+                self.backend.source_recovery_pass_limit,
+                recover,
+                // R4: keep the native control exchange off the slot's stack.
+                Box::pin(self.source_attempt_released(attempt)),
+            )
+            .await
         } else {
             recover.await
         }
+    }
+
+    async fn source_attempt_released(&self, attempt: Uuid) -> Result<bool> {
+        let request = {
+            let _held = lock_recovery_scope(&self.cfg)?;
+            let journal = Journal::open(
+                &self.cfg.state_dir.join("journal"),
+                self.worker.node_id,
+                self.cfg.capacity.clone(),
+            )?;
+            let state = journal.state();
+            let a = state
+                .attempts
+                .get(&attempt)
+                .context("native recovery attempt absent")?;
+            ensure!(
+                source_retention_unknown(a)
+                    || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
+                "expected a stopped attempt"
+            );
+            let host = a
+                .native_host
+                .as_ref()
+                .context("native recovery host absent")?;
+            let reservation = &a.reservation;
+            Reconcile {
+                schema_version: 1,
+                operation_id: Uuid::new_v4(),
+                identity: state.identity.clone(),
+                after_attempt: None,
+                limit: 1,
+                attempts: vec![ReconcileAttempt {
+                    binding: reservation.offer.offered.offer.binding.clone(),
+                    guardian_id: reservation.guardian_id,
+                    launch_id: reservation.launch_id,
+                    last_grant_id: Some(host.intent.grant_id),
+                    journal: JournalEvidence::Recorded {
+                        revision: state.revision,
+                        digest: canonical_digest(state)?,
+                    },
+                }],
+            }
+        };
+        confirmed_release(&NativeClient::from_config(&self.worker)?, &request).await
     }
 
     async fn recover(
@@ -299,7 +463,6 @@ impl Recovery<'_> {
         why: String,
     ) -> Result<RecoverOutcome> {
         let Some(proof) = proof else {
-            tracing::error!(%attempt, "recovery held: {why}");
             return Ok(RecoverOutcome::Held(why));
         };
         let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
@@ -329,6 +492,14 @@ impl Recovery<'_> {
         )
         .await)
     }
+}
+
+pub(super) async fn confirmed_release(client: &NativeClient, request: &Reconcile) -> Result<bool> {
+    let page = client.reconcile(request).await?;
+    Ok(
+        matches!(page.attempts.as_slice(), [ReconcileEntry::Current { authority }]
+        if matches!(authority.phase, CurrentPhase::Released { .. })),
+    )
 }
 
 pub(super) fn disposition(

@@ -1,9 +1,9 @@
 //! Private harness home and root-owned settings installation.
-use crate::{AntigravityPaths, SETTINGS_JSON};
+use crate::{AntigravityPaths, SETTINGS_JSON, login};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -23,6 +23,10 @@ pub fn create_private_home(path: &Path) -> Result<PathBuf> {
 }
 
 pub fn install(paths: AntigravityPaths<'_>) -> Result<()> {
+    install_with_login(paths, None)
+}
+
+pub(crate) fn install_with_login(paths: AntigravityPaths<'_>, token: Option<&[u8]>) -> Result<()> {
     paths.validate()?;
     let home_parent = paths
         .private_home
@@ -40,11 +44,49 @@ pub fn install(paths: AntigravityPaths<'_>) -> Result<()> {
             .context("Antigravity settings directory has no parent")?,
     )?;
     let home = create_private_home(paths.private_home)?;
-    if let Err(error) = write_root_settings(dir, &paths.settings_file(), SETTINGS_JSON) {
-        fs::remove_dir(home).context("remove empty Antigravity home after settings failure")?;
+    let install = || {
+        let settings = if let Some(token) = token {
+            let file = home.join(login::RELATIVE_FILE);
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(file.parent().context("Antigravity login parent")?)?;
+            let mut token_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(file)?;
+            token_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            token_file.write_all(token)?;
+            token_file.sync_all()?;
+            // The CLI selects Google sign-in when modelProvider is absent.
+            br#"{"permissions":{"allow":["command(*)"],"deny":["write_file(/tmp)","read_url(*)","execute_url(*)","mcp(*)"]}}"#.as_slice()
+        } else {
+            SETTINGS_JSON
+        };
+        write_root_settings(dir, &paths.settings_file(), settings)
+    };
+    if let Err(error) = install() {
+        fs::remove_dir_all(home).context("remove incomplete Antigravity home")?;
         return Err(error);
     }
     Ok(())
+}
+
+pub(crate) fn read_login(home: &Path) -> Result<login::Login> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.join(login::RELATIVE_FILE))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.mode() & 0o7777 == 0o600 && meta.uid() == unsafe { libc::geteuid() },
+        "Antigravity login file refused"
+    );
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(login::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    login::Login::parse(&bytes)
 }
 
 pub fn write_root_settings(dir: &Path, settings: &Path, bytes: &[u8]) -> Result<()> {

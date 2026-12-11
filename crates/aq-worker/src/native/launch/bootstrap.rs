@@ -106,7 +106,10 @@ impl Entry {
                     _ => NativeHostLaunchResult::Unknown(HeldLaunchHistory { entry: self }),
                 })
             }
-            Err(_) => {
+            Err(error) => {
+                if error.downcast_ref::<services::ServiceRefusal>().is_some() {
+                    return Err(error);
+                }
                 let _ = self.stop_now();
                 self.finish_stopped_transport().await?;
                 let stopped = lock(&self.history)?
