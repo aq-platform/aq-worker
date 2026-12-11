@@ -62,13 +62,10 @@ fn opencode_recipe_for(
         .map(|l| zeroize::Zeroizing::new(l.clone()))
         .collect();
     let (harness, model) = opencode_settings(confinement);
-    aq_worker::native::launch::claude_docker::opencode_recipe(
-        &logins,
-        &harness,
-        &model,
-        mode,
-        std::path::Path::new("/opt/aq/bin/opencode"),
-    )
+    let container = mode == aq_worker::native::runner::sandbox::confinement::ConfinementMode::Container;
+    let exe = std::path::Path::new("/opt/aq/bin/opencode");
+    aq_opencode_mapper::docker_local::launch_recipe(logins, &harness, &model, container, exe, false)
+        .map(|(recipe, _)| recipe)
 }
 
 fn opencode_container_recipe() -> aq_worker::native::adapter::opencode::OpenCodeRecipe {
@@ -228,6 +225,7 @@ fn host_profile_digest_covers_optional_harnesses_only_when_configured() {
     };
     let opencode = OpenCodeDockerHost {
         executable: "/opt/aq/bin/opencode".into(),
+        ..Default::default()
     };
     let claude_only = profile_digest(&config, None, None, None).unwrap();
     let with_codex = profile_digest(&config, Some(&codex), None, None).unwrap();
@@ -589,4 +587,47 @@ async fn refreshed_opencode_login_is_written_back_from_the_stopped_sandbox() {
         assert_eq!(written.unwrap(), expected, "attempt {attempt}");
     }
     assert_eq!(*uploads.lock().unwrap(), vec![refreshed]);
+}
+
+/// OpenCode on the Ollama route: no login reaches the sandbox (the material is the
+/// empty credential store), the recipe names the `ollama` provider at the sandbox's
+/// loopback, the runner starts behind the bridge, and the node relay socket sits in
+/// the attempt's owner-only transcript directory.
+#[tokio::test]
+async fn sandbox_driver_runs_opencode_on_ollama_without_a_login() {
+    use aq_opencode_mapper::{docker_local::launch_recipe, ollama};
+    let message = "Fixed.\nOutcome: done\nChanges: fixture-output; Checks: none; Limits: none";
+    let mut event = recorded_text_event();
+    event["part"]["text"] = message.into();
+    let run = run_driver_with_docker("unused", &[], (b"", b""), |config, docker| {
+        opencode_driver_config(config);
+        let (harness, mut model) = opencode_settings(aq_session_protocol::CONTAINER_CONFINEMENT_CAPABILITY);
+        model.provider = aq_session_protocol::Text::new("ollama").unwrap();
+        model.model = aq_session_protocol::Text::new("qwen3.5:9b").unwrap();
+        let exe = std::path::Path::new("/opt/aq/bin/opencode");
+        let (recipe, material) = launch_recipe(vec![], &harness, &model, true, exe, true).unwrap();
+        config.arguments = recipe.arguments;
+        config.settings_json = String::from_utf8(recipe.config_json).unwrap();
+        config.ollama = Some(serde_json::from_value(json!("127.0.0.1:11434")).unwrap());
+        std::fs::remove_file(&config.token_file).unwrap();
+        write_private_fixture(&config.token_file, &material);
+        docker.on_start_write("/aq/out/stop.json", format!("{event}\n").into_bytes());
+    })
+    .await;
+    assert_eq!(run.code, 0, "proven success");
+    let names = run.docker.container_names();
+    let container = run.docker.container(&names[0]).unwrap();
+    assert_eq!(container.layer["/aq/private/material"].data, ollama::MATERIAL);
+    let args = String::from_utf8(container.layer["/aq/in/args"].data.clone()).unwrap();
+    assert_eq!(args, "run\n--format\njson\n--pure\n--model\nollama/qwen3.5:9b\n");
+    let settings: Value = serde_json::from_slice(&container.layer["/aq/in/settings.json"].data).unwrap();
+    assert_eq!(settings["enabled_providers"], json!(["ollama"]));
+    assert_eq!(settings["provider"]["ollama"]["options"]["baseURL"], "http://127.0.0.1:11434/v1");
+    let body = container.body.to_string();
+    assert!(body.contains("/aq/home/opencode/events/ollama.sock"), "the bridge fronts the runner");
+    assert!(body.contains("XDG_DATA_HOME/opencode/auth.json"), "then the OpenCode runner");
+    assert_eq!(container.body["HostConfig"]["PortBindings"], json!({}));
+    let socket = run.dir.path().join("private/transcript").join(ollama::SOCKET);
+    use std::os::unix::fs::FileTypeExt;
+    assert!(std::fs::metadata(socket).unwrap().file_type().is_socket(), "node relay socket");
 }

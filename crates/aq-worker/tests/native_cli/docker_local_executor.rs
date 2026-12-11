@@ -197,6 +197,80 @@ fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
     assert!(load(&dir, &config).is_err());
 }
 
+/// OpenCode on Ollama is advertised (its own inventory qualification) only by a
+/// node whose OpenCode settings name an Ollama endpoint; a node without one cannot
+/// advertise it, so it is never offered such an attempt.
+#[test]
+fn opencode_on_ollama_is_advertised_only_with_an_ollama_endpoint() {
+    use aq_opencode_mapper::ollama::QUALIFICATION;
+    use aq_worker::backend::TemplateDigest;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let opencode = |ollama: Option<&str>| {
+        let mut executor = executor(Some(codex()));
+        executor["settings"]["opencode"] = json!({
+            "adapter": artifact("aq.opencode-result-local-adapter"),
+            "environment": artifact("environment"),
+            "composite_definition": dir.join("opencode-composite.json"),
+            "executable": "/opt/aq/bin/opencode",
+        });
+        if let Some(endpoint) = ollama {
+            executor["settings"]["opencode"]["ollama"] = json!(endpoint);
+        }
+        executor
+    };
+    let image = opencode(None)["settings"]["host"]["template"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let digest = TemplateDigest::parse(image.clone()).unwrap();
+    std::fs::write(dir.join("template-allowlist.json"), json!({
+        "schema_version": 1, "entries": [{"name":"qualified", "version":"2", "image_digest":image,
+           "harness_versions":{"opencode":"1.18.35"}}]
+    }).to_string()).unwrap();
+    let node = |ollama: Option<&str>, qualifications: &[&str]| {
+        let mut config = native(&dir, opencode(ollama), &["claude", "codex"]);
+        config["template_allowlist"] = json!({
+            "path": "template-allowlist.json", "opencode": true,
+            "advertise": [{"environment": "qualified@2", "estimated_cold_start_ms": 0,
+                           "estimated_cold_start_cost": {"currency":"USD", "micros":0}}]
+        });
+        let named: serde_json::Map<_, _> = qualifications
+            .iter()
+            .map(|q| (q.to_string(), artifact(q)))
+            .collect();
+        config["template_harness_qualifications"] = json!(named);
+        load(&dir, &config)
+    };
+    // The desktop: an Ollama endpoint, so it advertises OpenCode on Ollama.
+    let desktop = node(Some("127.0.0.1:11434"), &["opencode", QUALIFICATION]).unwrap();
+    assert_eq!(
+        desktop.inventory_qualifications(Some(&digest)),
+        ["claude", "codex", "opencode", QUALIFICATION].map(reference)
+    );
+    assert!(
+        node(Some("127.0.0.1:11434"), &["opencode"]).is_err(),
+        "endpoint, not advertised"
+    );
+    // The laptop: no endpoint, so the Ollama qualification is refused at load.
+    let refused = node(None, &["opencode", QUALIFICATION]).err().unwrap();
+    assert!(
+        format!("{refused:#}").contains(QUALIFICATION),
+        "{refused:#}"
+    );
+    let laptop = node(None, &["opencode"]).unwrap();
+    let advertised = laptop.inventory_qualifications(Some(&digest));
+    assert!(!advertised.contains(&reference(QUALIFICATION)));
+    // The endpoint's origin rule holds at load: no routable address or name.
+    for bad in ["192.168.1.20:11434", "localhost:11434", "127.0.0.1:0"] {
+        assert!(
+            node(Some(bad), &["opencode", QUALIFICATION]).is_err(),
+            "{bad}"
+        );
+    }
+}
+
 fn pins(adapter: &str) -> ResultInstallationPins {
     ResultInstallationPins {
         adapter: reference(adapter),
@@ -337,6 +411,13 @@ fn opencode_offer_uses_preflighted_native_executor_pins() {
         "executable": "/opt/aq/bin/opencode",
     });
     config["executor"]["settings"]["opencode"] = opencode_settings;
+    // OpenCode with no model route enabled is refused at preflight.
+    let refused = preflight(&config).err().unwrap();
+    assert!(
+        format!("{refused:#}").contains("no model route"),
+        "{refused:#}"
+    );
+    config["executor"]["settings"]["opencode"]["ollama"] = json!("127.0.0.1:11434");
     let installed = preflight(&config).unwrap();
     assert_eq!(
         installed.select_launch_pins(&offered).unwrap(),

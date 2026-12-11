@@ -7,7 +7,7 @@ use crate::native::{
     adapter::result_profile::{ExpectedResultAdapter, ResultAdapterDefinition},
     launch::claude_docker::{
         AntigravityDockerHost, ClaudeDockerHostConfig, ClaudeDockerHostProfile, CodexDockerHost,
-        DockerHarness, OpenCodeDockerHost, select_harness,
+        DockerHarness, select_harness,
     },
     result::ResultInstallationPins,
 };
@@ -268,9 +268,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 ResultAdapterDefinition::is_opencode_docker,
                 "OpenCode",
             )?;
-            profile = profile.with_opencode(OpenCodeDockerHost {
-                executable: opencode.executable.clone(),
-            })?;
+            profile = profile.with_opencode(opencode.host()?)?;
             Some(pins)
         } else {
             None

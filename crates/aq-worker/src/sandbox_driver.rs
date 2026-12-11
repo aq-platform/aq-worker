@@ -110,6 +110,9 @@ pub struct DriverConfig {
     pub build_cache: Option<aq_sandbox_archive::build_cache::SlotCache>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_worker: Option<crate::backend::docker_local::CheckpointWorker>,
+    /// OpenCode's Ollama route: the endpoint its relay (OpenCode mount only) reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
 }
 
 impl DriverConfig {
@@ -220,7 +223,8 @@ where
             )
         })
         .transpose()?;
-
+    let relay = |e| aq_opencode_mapper::ollama::NodeRelay::start(docker.transcript.as_ref(), e);
+    let _ollama = config.ollama.map(relay).transpose()?;
     let mut backend = connect(docker).await.context("connect sandbox daemon")?;
     let sandbox = match backend.create(&request).await {
         Ok(s) => s,
@@ -404,7 +408,7 @@ fn read_launch(config_path: &Path) -> Result<(DriverConfig, Login)> {
         DriverHarness::Antigravity => antigravity::read_credential(raw)?,
         harness => {
             if harness == DriverHarness::OpenCode {
-                crate::native::adapter::opencode::validate_chatgpt_auth_json(&raw)?;
+                aq_opencode_mapper::docker_local::validate_material(&raw, config.ollama.is_some())?;
             } else {
                 aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&raw)?;
             }
@@ -435,7 +439,8 @@ impl DriverConfig {
         if self.harness == DriverHarness::Antigravity {
             docker.loopback_only = true;
         }
-        let mut harness = runner(self.harness).to_owned();
+        let mut harness =
+            aq_opencode_mapper::ollama::with_bridge(runner(self.harness), self.ollama.is_some());
         if let Some(worker) = &self.checkpoint_worker {
             harness = worker.guard(&harness)?;
             docker.checkpoint_worker = Some(worker.clone());

@@ -55,8 +55,17 @@ the composite as compact JSON with recursively sorted keys and no trailing
 newline. Omit `additional_permission_digests` when empty. Retain the composite
 under the matching adapter ref with artifact kind `Definition`.
 
-The production executor requires a headless container offer with provider
-`openai` and one ChatGPT subscription login of kind `opencode_chatgpt_auth`.
+`executor.settings.opencode` also chooses the model routes. Each is off unless
+set, and a configuration that enables neither is refused at preflight:
+
+| Key | Route |
+| --- | --- |
+| `ollama` | Provider `ollama`: the node's Ollama endpoint, `"<ipv4>:<port>"`. See [Enabling the Ollama route](#enabling-the-ollama-route-on-one-node). |
+| `subscription` | `true`: provider `openai` with a leased ChatGPT subscription login (below). Absent or `false`: an `openai` offer is refused before a sandbox exists. |
+
+On the subscription route the production executor requires a headless container
+offer with provider `openai` and one ChatGPT subscription login of kind
+`opencode_chatgpt_auth`.
 Use the existing `MaterialDelivery` envelope with a schema-1 `MaterialLease`.
 Return the raw OpenCode `auth.json` as `application/octet-stream` with
 `aq-material-delivery` and the stored login version as a decimal integer in
@@ -99,6 +108,60 @@ controls template advertisement. Set
 - `true`: the allowlist's `opencode` version is advertised, and it must be
   exactly `1.18.35`; any other version refuses the configuration, so the node
   never offers a version the I3 recipe does not admit.
+
+## Enabling the Ollama route on one node
+
+OpenCode can run against a local Ollama server with no credential at all. The
+owner enabled it on the desktop node only (2026-12-11); every other node leaves
+`ollama` unset and so never advertises or runs it.
+
+1. Ollama listens where the node's driver process can reach it, on loopback or
+   link-local only. The default `127.0.0.1:11434` is enough: the node relays to
+   it, so Ollama needs no other listener and no host port is opened for the
+   sandbox. Pull a tool-capable model, for example `qwen3.5:9b`.
+2. In `native.json`, add the endpoint to the OpenCode settings and leave
+   `subscription` out:
+
+   ```json
+   "opencode": {
+     "adapter": {"id": "aq.opencode-result-local-adapter", "version": "…", "digest": "…"},
+     "environment": {"id": "…", "version": "…", "digest": "…"},
+     "composite_definition": "/etc/aq/opencode-adapter.json",
+     "executable": "/opt/aq/bin/opencode",
+     "ollama": "127.0.0.1:11434"
+   }
+   ```
+
+   A name (`localhost`), a routable address, or port 0 is refused at load.
+3. Opt the template in (`template_allowlist.opencode: true`, above) and add
+   both inventory qualifications to `template_harness_qualifications`: the
+   OpenCode one under `opencode`, and the Ollama route's under
+   `opencode-ollama`. The node advertises `opencode-ollama` only when `ollama`
+   is set: a configuration that lists it without an endpoint, or names an
+   endpoint without listing it, is refused at load. The server offers OpenCode
+   with provider `ollama` only to nodes advertising it (aq-server half, filed
+   separately).
+4. Restart the node service and check `aq-worker check-native`.
+
+What an attempt on this route does:
+
+- The offer names provider `ollama` and no credential requirement; an `ollama`
+  offer that asks for a credential is refused. No login is leased and none is
+  written back. The runner's private material is the empty credential store
+  `{}`, so OpenCode's `auth.json` holds no login.
+- `opencode.json` enables only the `ollama` provider at
+  `http://127.0.0.1:11434/v1`, the sandbox's own loopback.
+- Before the fixed runner, the sandbox command starts a bridge (the template's
+  `/opt/aq/node/bin/node`) listening on the sandbox's `127.0.0.1:11434`. It
+  relays each connection to `ollama.sock` in the attempt's transcript mount
+  (`/aq/home/opencode/events`). If the socket is missing or the bridge does not
+  listen, the runner exits 94 before OpenCode starts.
+- The node driver owns `ollama.sock` (0600, in the owner-only transcript
+  directory) and connects each stream only to the configured endpoint. The
+  relay ends with the driver.
+
+The recipe Definition (`opencode_recipe` digest above) is unchanged. Its
+`login_delivery` still names the ChatGPT login of the subscription route.
 
 ## Checking a built image
 

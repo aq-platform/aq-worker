@@ -213,6 +213,7 @@ impl Launch<'_> {
             transcript_bound: self.profile.transcript_bound,
             harness: launch.harness,
             codex_runtime_bundle: launch.codex_runtime_bundle,
+            ollama: launch.ollama,
             build_cache: (self.profile.config.build_cache.as_ref())
                 .and_then(|c| c.slot(m.bindings.project_id, m.bindings.task_id, template.as_str())),
             checkpoint_worker: (admission.agent_channel
