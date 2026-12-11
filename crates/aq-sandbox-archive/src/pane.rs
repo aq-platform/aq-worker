@@ -132,6 +132,8 @@ impl Drop for Raw {
 /// output goes to the pane with the known secrets and credential shapes masked.
 pub struct Relay {
     leaked: Arc<AtomicBool>,
+    /// Set once when the pane write fails; the attach is then closed.
+    failure: tokio::sync::watch::Receiver<Option<PaneWriteError>>,
     output: tokio::task::JoinHandle<()>,
     input: tokio::task::JoinHandle<()>,
     _raw: Option<Raw>,
@@ -152,21 +154,40 @@ fn pane_input(mut input: Box<dyn Read + Send>) -> tokio::sync::mpsc::Receiver<Ve
     typed
 }
 
+/// The pane could not take the sandbox terminal's output: forwarding has stopped, so the
+/// relay ends the attach instead of leaving a live terminal nobody sees.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("sandbox terminal output could not be written to the pane ({forwarded} bytes forwarded)")]
+pub struct PaneWriteError {
+    /// Bytes written to the pane before the failure.
+    pub forwarded: u64,
+    #[source]
+    pub source: Arc<std::io::Error>,
+}
+
 async fn pane_output<R: AsyncRead + Unpin>(
     mut from: R,
     mut out: Box<dyn Write + Send>,
     secrets: Vec<Zeroizing<Vec<u8>>>,
     leaked: Arc<AtomicBool>,
-) {
+) -> std::result::Result<(), PaneWriteError> {
     let (mut exact, mut shapes) = (ExactRedactor::new(secrets), Redactor::default());
     let mut buffer = vec![0u8; 65536];
+    let mut forwarded = 0u64;
     while let Ok(n @ 1..) = from.read(&mut buffer).await {
         let frame = shapes.frame(&exact.frame(&buffer[..n]));
         leaked.fetch_or(exact.leaked, Ordering::SeqCst);
-        if out.write_all(&frame).and_then(|()| out.flush()).is_err() {
-            break;
+        if let Err(source) = out.write_all(&frame).and_then(|()| out.flush()) {
+            let error = PaneWriteError {
+                forwarded,
+                source: Arc::new(source),
+            };
+            tracing::error!(error = %error, cause = %error.source, "sandbox terminal relay ended");
+            return Err(error);
         }
+        forwarded += frame.len() as u64;
     }
+    Ok(())
 }
 
 impl Relay {
@@ -225,13 +246,35 @@ impl Relay {
             }
         });
         let leaked = Arc::new(AtomicBool::new(false));
-        let output = tokio::spawn(pane_output(from, pane.output, secrets, leaked.clone()));
+        let forwarding = pane_output(from, pane.output, secrets, leaked.clone());
+        let (failed, failure) = tokio::sync::watch::channel(None::<PaneWriteError>);
+        let input_side = input.abort_handle();
+        let output = tokio::spawn(async move {
+            if let Err(error) = forwarding.await {
+                // The read half is gone; ending the input side drops the write half, so the
+                // attach closes instead of staying open with nothing forwarded.
+                input_side.abort();
+                failed.send_replace(Some(error));
+            }
+        });
         Self {
             leaked,
+            failure,
             output,
             input,
             _raw: raw,
         }
+    }
+    /// Resolves when the pane could not take the terminal's output. The relay has then
+    /// closed the attach; the caller ends the attempt with this error. Never resolves
+    /// while forwarding works or after the terminal ended normally.
+    pub async fn failed(&mut self) -> PaneWriteError {
+        if let Ok(failure) = self.failure.wait_for(Option::is_some).await
+            && let Some(error) = failure.clone()
+        {
+            return error;
+        }
+        std::future::pending().await
     }
     /// Waits (bounded) for the last output of an ended terminal, restores the
     /// pane's mode and says whether a known secret was masked.
@@ -361,6 +404,81 @@ mod tests {
         assert_eq!(shown.len(), text.len());
         assert!(shown.starts_with("a ********************** b aqa_***"));
         assert!(!shown.contains("QQQ"));
+    }
+
+    /// A pane whose reader is gone: every write fails with a broken pipe.
+    fn broken_pane() -> (Pane, std::io::PipeWriter) {
+        let (input, keys) = std::io::pipe().unwrap();
+        let (screen, output) = std::io::pipe().unwrap();
+        drop(screen);
+        let pane = Pane {
+            input: Box::new(input),
+            output: Box::new(output),
+            tty: false,
+        };
+        (pane, keys)
+    }
+    /// stall_reproduction (aq-server stall bug 4d2b8e61): a broken pane write ended output
+    /// forwarding while the attach stayed open, so the attempt looked alive and showed
+    /// nothing. The attach must close. The clock is paused: on the old code the read
+    /// below never completes, the idle runtime advances the clock and the timeout fails it.
+    #[tokio::test(start_paused = true)]
+    async fn stall_reproduction_a_broken_pane_write_ends_the_attach() {
+        let (ours, mut sandbox) = tokio::io::duplex(1024);
+        let (pane, _keys) = broken_pane();
+        let relay = Relay::start(ours, pane, vec![]);
+        sandbox.write_all(b"codex output\r\n").await.unwrap();
+        let mut rest = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_secs(600), sandbox.read(&mut rest))
+            .await
+            .expect("the attach stayed open after forwarding stopped");
+        assert_eq!(closed.unwrap(), 0, "the attach is closed, not just quiet");
+        drop(relay);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_pane_write_is_a_typed_error_and_no_keys_reach_the_terminal_after_it() {
+        let (ours, mut sandbox) = tokio::io::duplex(1024);
+        let (pane, mut keys) = broken_pane();
+        let mut relay = Relay::start(ours, pane, vec![]);
+        sandbox.write_all(b"codex output\r\n").await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(600), relay.failed())
+            .await
+            .expect("a pane write error is reported");
+        assert_eq!(error.source.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(error.forwarded, 0);
+        let shown = format!("{:#}", anyhow::Error::new(error.clone()));
+        assert!(
+            shown.contains("could not be written to the pane"),
+            "{shown}"
+        );
+        // Asking again (the driver's wait loop polls it each round) gives the same error.
+        assert_eq!(relay.failed().await.forwarded, 0);
+        keys.write_all(b"late\r").unwrap();
+        let mut rest = Vec::new();
+        sandbox.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+        assert!(!relay.finish().await);
+    }
+    /// A terminal that ended normally never reports a pane failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_normally_ended_terminal_reports_no_pane_failure() {
+        let (ours, mut sandbox) = tokio::io::duplex(1024);
+        let (input, _keys) = std::io::pipe().unwrap();
+        let (mut screen, output) = std::io::pipe().unwrap();
+        let pane = Pane {
+            input: Box::new(input),
+            output: Box::new(output),
+            tty: false,
+        };
+        let mut relay = Relay::start(ours, pane, vec![]);
+        sandbox.write_all(b"bye\r\n").await.unwrap();
+        drop(sandbox);
+        (&mut relay.output).await.unwrap();
+        let failed = tokio::time::timeout(Duration::from_secs(600), relay.failed()).await;
+        assert!(failed.is_err(), "no failure after a normal end");
+        let mut shown = [0u8; 5];
+        screen.read_exact(&mut shown).unwrap();
+        assert_eq!(&shown, b"bye\r\n");
     }
 
     #[tokio::test]

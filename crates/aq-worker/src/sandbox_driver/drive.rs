@@ -60,7 +60,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             .filter(|p| p.is_dir())
             .map(crate::hibernation::InputGate::new)
             .transpose()?;
-        let relay = match gate {
+        let mut relay = match gate {
             Some(gate) => {
                 pane::Relay::start_with_admission(stream, pane, login.redact.clone(), move || {
                     gate.admit_input(uuid::Uuid::new_v4())
@@ -68,7 +68,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             }
             None => pane::Relay::start(stream, pane, login.redact.clone()),
         };
-        let ended = self.wait_for_end(signals).await?;
+        let ended = self.wait_for_end(signals, &mut relay).await?;
         let pane_leak = relay.finish().await;
         let mut latest = Vec::new();
         if self.config.harness == DriverHarness::Antigravity && agy_login::is_login(&login.token) {
@@ -94,7 +94,7 @@ impl<T: DockerTransport> Drive<'_, T> {
     ) -> Result<i32> {
         // Keep the disk: stop and preserve, never destroy unretained work.
         let stopped = self.backend.stop(self.sandbox).await;
-        println!(
+        say!(
             "aq-sandbox-harness: preserved sandbox {} after error: {error:#} (stop confirmed: {})",
             self.sandbox.backend_id,
             stopped.is_confirmed()
@@ -120,7 +120,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         }
         // The marker precedes the claim: the node never destroys a preserved sandbox.
         let Some(claim) = preserved_claim(&error, &self.sandbox.backend_id, config_path) else {
-            println!(
+            say!(
                 "aq-sandbox-harness: no claim (incomplete copy-back or no preserved marker); salvage copies the preserved sandbox again"
             );
             return Ok(5);
@@ -199,7 +199,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         println!("aq-sandbox-harness: runner started");
         Ok(())
     }
-    async fn wait_for_end(&mut self, signals: &mut Signals) -> Result<Ended> {
+    async fn wait_for_end(&mut self, signals: &mut Signals, relay: &mut Relay) -> Result<Ended> {
         let config = self.config;
         let sandbox = self.sandbox;
         let backend = &mut self.backend;
@@ -217,6 +217,7 @@ impl<T: DockerTransport> Drive<'_, T> {
                 _ = resized.recv() => { size = pane::window_size(); continue; },
                 _ = signals.term.recv() => bail!("stop requested"),
                 _ = signals.hup.recv() => bail!("pane closed"),
+                error = relay.failed() => return Err(error).context("sandbox terminal relay"),
             }
             let mount = (config.docker_local.transcript.as_ref()).zip(config.transcript_bound);
             let over = || mount.and_then(|((directory, _), bound)| bound.exceeded(directory));

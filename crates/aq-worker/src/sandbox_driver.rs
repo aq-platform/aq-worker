@@ -42,8 +42,8 @@ pub use aq_handoff_note::{
     fold_claim, handoff_note, holds_secret, holds_token, parse_token, proven_success,
     read_handoff_marker,
 };
-use aq_handoff_note::{final_message, now_ms, preserved_claim, read_private, write_exit};
-pub use aq_sandbox_archive::pane::{self, Pane};
+use aq_handoff_note::{final_message, now_ms, preserved_claim, read_private, say, write_exit};
+pub use aq_sandbox_archive::pane::{self, Pane, Relay};
 use aq_sandbox_archive::task_postgres as postgres;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -310,8 +310,8 @@ fn submit_claim(config: &DriverConfig, text: String) {
         Ok(client.submit(input)?.exit_code)
     })();
     match result {
-        Ok(code) => println!("aq-sandbox-harness: result claim submitted (exit {code})"),
-        Err(error) => println!("aq-sandbox-harness: result claim refused: {error:#}"),
+        Ok(code) => say!("aq-sandbox-harness: result claim submitted (exit {code})"),
+        Err(error) => say!("aq-sandbox-harness: result claim refused: {error:#}"),
     }
 }
 
