@@ -891,3 +891,13 @@ fn late_stopped_receipt_is_refused_for_a_sibling_attempt_of_the_same_boot() {
     replay.operation_id = b.evidence.stop_operation_id;
     assert!(replay.validate_for(&b).is_err());
 }
+
+#[cfg(feature = "test-support")]
+#[path = "support/service_decisions.rs"]
+mod service_decisions;
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+#[path = "support/service_launch.rs"]
+mod service_launch;
+
+use aq_worker::{config, native, source};
