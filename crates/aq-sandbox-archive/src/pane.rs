@@ -276,6 +276,14 @@ impl Relay {
         }
         std::future::pending().await
     }
+    /// Runs `work` (the driver's wait for the attempt's end) unless the pane fails first:
+    /// a pane failure ends it with the typed [`PaneWriteError`], never a silent live attach.
+    pub async fn guard<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            ended = work => ended,
+            error = self.failed() => Err(error).context("sandbox terminal relay"),
+        }
+    }
     /// Waits (bounded) for the last output of an ended terminal, restores the
     /// pane's mode and says whether a known secret was masked.
     pub async fn finish(mut self) -> bool {
@@ -458,6 +466,25 @@ mod tests {
         sandbox.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
         assert!(!relay.finish().await);
+    }
+    /// The driver's wait for the attempt's end never finishes by itself here: the
+    /// relay's guard ends it with the typed pane error instead of a silent live attach.
+    #[tokio::test(start_paused = true)]
+    async fn a_guarded_wait_ends_with_the_pane_write_error() {
+        let (ours, mut sandbox) = tokio::io::duplex(1024);
+        let (pane, _keys) = broken_pane();
+        let mut relay = Relay::start(ours, pane, vec![]);
+        sandbox.write_all(b"codex output\r\n").await.unwrap();
+        let wait = std::future::pending::<Result<()>>();
+        let ended = tokio::time::timeout(Duration::from_secs(600), relay.guard(wait))
+            .await
+            .expect("the driver observes the relay's end");
+        let error = ended.unwrap_err();
+        assert!(
+            error.downcast_ref::<PaneWriteError>().is_some(),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").starts_with("sandbox terminal relay: "));
     }
     /// A terminal that ended normally never reports a pane failure.
     #[tokio::test(start_paused = true)]

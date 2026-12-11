@@ -43,7 +43,7 @@ pub use aq_handoff_note::{
     read_handoff_marker,
 };
 use aq_handoff_note::{final_message, now_ms, preserved_claim, read_private, say, write_exit};
-pub use aq_sandbox_archive::pane::{self, Pane, Relay};
+pub use aq_sandbox_archive::pane::{self, Pane};
 use aq_sandbox_archive::task_postgres as postgres;
 use serde::{Deserialize, Serialize};
 use std::{

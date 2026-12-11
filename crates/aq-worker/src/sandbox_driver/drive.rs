@@ -68,7 +68,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             }
             None => pane::Relay::start(stream, pane, login.redact.clone()),
         };
-        let ended = self.wait_for_end(signals, &mut relay).await?;
+        let ended = relay.guard(self.wait_for_end(signals)).await?;
         let pane_leak = relay.finish().await;
         let mut latest = Vec::new();
         if self.config.harness == DriverHarness::Antigravity && agy_login::is_login(&login.token) {
@@ -199,7 +199,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         println!("aq-sandbox-harness: runner started");
         Ok(())
     }
-    async fn wait_for_end(&mut self, signals: &mut Signals, relay: &mut Relay) -> Result<Ended> {
+    async fn wait_for_end(&mut self, signals: &mut Signals) -> Result<Ended> {
         let config = self.config;
         let sandbox = self.sandbox;
         let backend = &mut self.backend;
@@ -217,7 +217,6 @@ impl<T: DockerTransport> Drive<'_, T> {
                 _ = resized.recv() => { size = pane::window_size(); continue; },
                 _ = signals.term.recv() => bail!("stop requested"),
                 _ = signals.hup.recv() => bail!("pane closed"),
-                error = relay.failed() => return Err(error).context("sandbox terminal relay"),
             }
             let mount = (config.docker_local.transcript.as_ref()).zip(config.transcript_bound);
             let over = || mount.and_then(|((directory, _), bound)| bound.exceeded(directory));
