@@ -98,6 +98,14 @@ pub const MACHINE_SCHEMA_VERSION: u32 = 1;
 pub const NODE_SLOTS_SCHEMA_VERSION: u32 = 2;
 /// A format bound on a node's slot count, not a limit: the limit is the server's Setting.
 pub const MAX_NODE_SLOTS: u32 = 1024;
+/// `ControlRequest.schema_version` of a worker built with provider records (spec 0022 §3). The
+/// reply to it may carry the node's desired harness set (`ControlResponse.harnesses`) and the
+/// request may carry the node's bundle report (`ControlRequest.harnesses`). A server that does
+/// not know it answers 400 `bad_request`; the worker then asks with `NODE_SLOTS_SCHEMA_VERSION`
+/// (and after that `MACHINE_SCHEMA_VERSION`) and runs its harnesses from the image.
+pub const NODE_HARNESSES_SCHEMA_VERSION: u32 = 3;
+/// A format bound on the desired harness set and the bundle report.
+pub const MAX_DESIRED_HARNESSES: usize = 32;
 
 /// The worker-machine/v1 `machine.key` rule: 1-63 characters of [a-z0-9-], not starting with '-'.
 pub fn valid_machine_key(key: &str) -> bool {
@@ -160,11 +168,16 @@ pub enum DesiredState {
 }
 
 /// POST /v1/worker/control, under the node's bearer. `schema_version` is
-/// `MACHINE_SCHEMA_VERSION`, or `NODE_SLOTS_SCHEMA_VERSION` to be told the node's slot count.
+/// `MACHINE_SCHEMA_VERSION`, `NODE_SLOTS_SCHEMA_VERSION` to be told the node's slot count, or
+/// `NODE_HARNESSES_SCHEMA_VERSION` to be told its desired harness set as well.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlRequest {
     pub schema_version: u32,
+    /// Spec 0022: the node's harness bundles after its last reconcile, sent only with
+    /// `NODE_HARNESSES_SCHEMA_VERSION`. Empty (and absent) before the first one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<HarnessBundleStatus>,
 }
 
 /// `generation` is >= 1. `handoff` lists attempts on this machine to hand off now.
@@ -188,6 +201,119 @@ pub struct ControlResponse {
     /// that has none admits no sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<NodeLimits>,
+    /// Spec 0022: the harness bundles this node should hold, derived from the providers enabled
+    /// for its machine. Sent only in the reply to a `NODE_HARNESSES_SCHEMA_VERSION` request.
+    /// Absent: the node keeps what it has and runs its harnesses from the image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harnesses: Option<DesiredHarnessSet>,
+}
+/// The node's desired harness set (spec 0022 §3). The server sends no download location: the
+/// worker installs only a bundle its own compiled catalog lists at that exact version and digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesiredHarnessSet {
+    pub harnesses: Vec<DesiredHarness>,
+    /// The server's Setting: the most one bundle download may take, in milliseconds (>= 1).
+    pub fetch_timeout_ms: u64,
+    /// The server's Setting: the most bytes one bundle archive, or the executable extracted
+    /// from it, may have (>= 1).
+    pub max_bundle_bytes: u64,
+}
+/// One harness the node should hold. `bundle_digest` is the bundle archive's SHA-256 (64
+/// lowercase hex), the catalog's `bundle.archive_sha256`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesiredHarness {
+    pub name: String,
+    pub version: String,
+    pub bundle_digest: String,
+}
+impl DesiredHarnessSet {
+    /// Format checks only: bounded, unique names, digest shape, nonzero Settings.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let short = |v: &str| (1..=128).contains(&v.len()) && !v.chars().any(char::is_control);
+        let names_unique = self
+            .harnesses
+            .iter()
+            .enumerate()
+            .all(|(i, h)| !self.harnesses[..i].iter().any(|o| o.name == h.name));
+        (self.harnesses.len() <= MAX_DESIRED_HARNESSES
+            && names_unique
+            && self.fetch_timeout_ms > 0
+            && self.max_bundle_bytes > 0
+            && self.harnesses.iter().all(|h| {
+                short(&h.name)
+                    && short(&h.version)
+                    && h.bundle_digest.len() == 64
+                    && h.bundle_digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }))
+        .then_some(())
+        .ok_or("invalid desired harness set")
+    }
+}
+/// One desired harness as the node holds it: installed, or the reason it is waiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessBundleStatus {
+    pub name: String,
+    pub version: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<HarnessBundleWaiting>,
+}
+/// Why a desired harness bundle is not installed. The machine is the reporting node's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HarnessBundleWaiting {
+    /// The worker's compiled catalog does not list the wanted version and digest; nothing was
+    /// installed. `catalog_version` is None when the catalog has no such CLI.
+    HarnessBundleCatalogMismatch {
+        cli: String,
+        server_version: String,
+        catalog_version: Option<String>,
+    },
+    /// Fetching, verifying or installing the catalog's bundle failed; nothing was installed.
+    HarnessBundleFetchFailed {
+        cli: String,
+        version: String,
+        reason: String,
+    },
+}
+impl HarnessBundleWaiting {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::HarnessBundleCatalogMismatch { .. } => "harness_bundle_catalog_mismatch",
+            Self::HarnessBundleFetchFailed { .. } => "harness_bundle_fetch_failed",
+        }
+    }
+}
+impl std::fmt::Display for HarnessBundleWaiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HarnessBundleCatalogMismatch {
+                cli,
+                server_version,
+                catalog_version,
+            } => write!(
+                f,
+                "{}: {cli}: the server wants {server_version}, the worker catalog has {}{}",
+                self.code(),
+                catalog_version.as_deref().unwrap_or("none"),
+                if catalog_version.as_deref() == Some(server_version) {
+                    " with another bundle digest"
+                } else {
+                    ""
+                }
+            ),
+            Self::HarnessBundleFetchFailed {
+                cli,
+                version,
+                reason,
+            } => write!(f, "{}: {cli} {version}: {reason}", self.code()),
+        }
+    }
 }
 /// Limits a node applies itself, from the server's Settings; read at every use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,7 +573,7 @@ mod tests {
         let f: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/machine-v1.json")).unwrap();
         let o = f.as_object().unwrap();
-        assert_eq!(o.len(), 8);
+        assert_eq!(o.len(), 10);
         rt::<ControlResponse>(&o["control_response_slots"]);
         let old: ControlResponse = serde_json::from_value(o["control_response"].clone()).unwrap();
         assert_eq!((old.slots, old.node_slots()), (None, 1));
@@ -457,6 +583,22 @@ mod tests {
         rt::<SlotsRequest>(&o["slots_request"]);
         rt::<SlotsResponse>(&o["slots_response"]);
         rt::<ControlRequest>(&o["control_request"]);
+        rt::<ControlRequest>(&o["control_request_harnesses"]);
+        rt::<ControlResponse>(&o["control_response_harnesses"]);
+        let wanted: ControlResponse =
+            serde_json::from_value(o["control_response_harnesses"].clone()).unwrap();
+        let set = wanted.harnesses.as_ref().unwrap();
+        assert_eq!(wanted.schema_version, NODE_HARNESSES_SCHEMA_VERSION);
+        assert_eq!(set.validate(), Ok(()));
+        assert_eq!(set.harnesses[0].name, "antigravity");
+        // Older replies carry no desired set: the node runs its harnesses from the image.
+        assert_eq!((old.harnesses, new.harnesses), (None, None));
+        let report: ControlRequest =
+            serde_json::from_value(o["control_request_harnesses"].clone()).unwrap();
+        assert_eq!(
+            report.harnesses[1].waiting.as_ref().unwrap().to_string(),
+            "harness_bundle_catalog_mismatch: codex: the server wants 0.167.0, the worker catalog has 0.166.0"
+        );
         rt::<ControlResponse>(&o["control_response"]);
         rt::<HandoffNotice>(&o["handoff_notice"]);
         rt::<MeasurementSubmission>(&o["measurement_submission"]);
@@ -486,6 +628,49 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&HandoffReason::ServiceStop).unwrap(),
             "\"service_stop\""
+        );
+    }
+
+    #[test]
+    fn desired_harness_set_format_is_checked() {
+        let harness = |name: &str| DesiredHarness {
+            name: name.into(),
+            version: "1.5.25".into(),
+            bundle_digest: "a".repeat(64),
+        };
+        let set = |harnesses| DesiredHarnessSet {
+            harnesses,
+            fetch_timeout_ms: 1,
+            max_bundle_bytes: 1,
+        };
+        assert_eq!(set(vec![harness("antigravity")]).validate(), Ok(()));
+        assert!(set(vec![harness("a"), harness("a")]).validate().is_err());
+        let mut upper = harness("a");
+        upper.bundle_digest = "A".repeat(64);
+        assert!(set(vec![upper]).validate().is_err());
+        assert!(set(vec![harness("")]).validate().is_err());
+        let mut zero = set(vec![]);
+        zero.max_bundle_bytes = 0;
+        assert!(zero.validate().is_err());
+        let failed = HarnessBundleWaiting::HarnessBundleFetchFailed {
+            cli: "antigravity".into(),
+            version: "1.5.25".into(),
+            reason: "archive digest mismatch".into(),
+        };
+        let json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(json["code"], "harness_bundle_fetch_failed");
+        assert_eq!(
+            failed.to_string(),
+            "harness_bundle_fetch_failed: antigravity 1.5.25: archive digest mismatch"
+        );
+        let same = HarnessBundleWaiting::HarnessBundleCatalogMismatch {
+            cli: "antigravity".into(),
+            server_version: "1.5.25".into(),
+            catalog_version: Some("1.5.25".into()),
+        };
+        assert!(
+            same.to_string()
+                .ends_with("1.5.25 with another bundle digest")
         );
     }
 

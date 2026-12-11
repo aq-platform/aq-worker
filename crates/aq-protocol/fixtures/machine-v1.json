@@ -22,6 +22,22 @@
     }
   },
   "control_response_slots": {"schema_version": 2, "machine_key": "desktop", "desired": "running", "generation": 3, "handoff": [], "slots": 8, "limits": {"sandbox_headroom_bytes": 34359738368, "build_cache_keys_kept": 2}},
+  "control_request_harnesses": {
+    "schema_version": 3,
+    "harnesses": [
+      {"name": "antigravity", "version": "1.5.25", "installed": true},
+      {"name": "codex", "version": "0.167.0", "installed": false, "waiting": {"code": "harness_bundle_catalog_mismatch", "cli": "codex", "server_version": "0.167.0", "catalog_version": "0.166.0"}}
+    ]
+  },
+  "control_response_harnesses": {
+    "schema_version": 3, "machine_key": "desktop", "desired": "running", "generation": 4, "handoff": [], "slots": 2,
+    "limits": {"sandbox_headroom_bytes": 34359738368, "build_cache_keys_kept": 2},
+    "harnesses": {
+      "harnesses": [{"name": "antigravity", "version": "1.5.25", "bundle_digest": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210"}],
+      "fetch_timeout_ms": 600000,
+      "max_bundle_bytes": 1073741824
+    }
+  },
   "handoff_notice": {"schema_version": 1, "attempt_id": "33333333-3333-4333-8333-333333333333", "reason": "owner_stop"},
   "measurement_submission": {
     "schema_version": 1,
