@@ -16,7 +16,17 @@ pub struct ServerLink {
     access: Option<(String, Zeroizing<String>)>,
     http: reqwest::Client,
     control_schema: std::sync::atomic::AtomicU32,
+    /// Spec 0022: the bundle report the next control request carries at
+    /// `NODE_HARNESSES_SCHEMA_VERSION` (never at an older schema).
+    harness_report: std::sync::Mutex<Vec<aq_protocol::HarnessBundleStatus>>,
 }
+/// The control schema a worker asks with first: with provider records it asks for the desired
+/// harness set, and steps down to the older schemas when the server does not know it.
+pub const FIRST_CONTROL_SCHEMA: u32 = if cfg!(feature = "provider_records") {
+    aq_protocol::NODE_HARNESSES_SCHEMA_VERSION
+} else {
+    aq_protocol::NODE_SLOTS_SCHEMA_VERSION
+};
 /// The error of a non-2xx response; callers find it with `e.downcast_ref::<LinkError>()`.
 #[derive(Debug, thiserror::Error)]
 #[error("server answered {status}{}", code.as_deref().map(|c| format!(" ({c})")).unwrap_or_default())]
@@ -160,9 +170,8 @@ impl ServerLink {
             credential: Zeroizing::new(credential.to_owned()),
             access: access.map(|(id, secret)| (id.to_owned(), Zeroizing::new(secret.to_owned()))),
             http,
-            control_schema: std::sync::atomic::AtomicU32::new(
-                aq_protocol::NODE_SLOTS_SCHEMA_VERSION,
-            ),
+            control_schema: std::sync::atomic::AtomicU32::new(FIRST_CONTROL_SCHEMA),
+            harness_report: Default::default(),
         })
     }
     pub fn from_enrollment(file: &EnrollmentFile) -> Result<Self> {
@@ -179,16 +188,25 @@ impl ServerLink {
     pub async fn control(&self) -> Result<ControlResponse> {
         use std::sync::atomic::Ordering;
         let version = self.control_schema.load(Ordering::SeqCst);
-        let (reply, version) = negotiate_control(version, |schema| async move {
-            self.post(
-                "/v1/worker/control",
-                &serde_json::json!({"schema_version": schema}),
-            )
-            .await
+        let report = self.harness_report.lock().unwrap().clone();
+        let (reply, version) = negotiate_control(version, |schema| {
+            let request = aq_protocol::ControlRequest {
+                schema_version: schema,
+                harnesses: if schema == aq_protocol::NODE_HARNESSES_SCHEMA_VERSION {
+                    report.clone()
+                } else {
+                    vec![]
+                },
+            };
+            async move { self.post("/v1/worker/control", &request).await }
         })
         .await?;
         self.control_schema.store(version, Ordering::SeqCst);
         Ok(reply)
+    }
+    /// The bundle report the next control request carries (spec 0022).
+    pub fn set_harness_report(&self, report: Vec<aq_protocol::HarnessBundleStatus>) {
+        *self.harness_report.lock().unwrap() = report;
     }
     pub async fn handoff(&self, notice: &HandoffNotice) -> Result<()> {
         self.post::<_, serde_json::Value>("/v1/worker/handoffs", notice)
@@ -402,15 +420,19 @@ impl ServerLink {
     }
 }
 pub fn validate_control(reply: &ControlResponse) -> Result<()> {
+    use aq_protocol::{NODE_HARNESSES_SCHEMA_VERSION as HARNESSES, NODE_SLOTS_SCHEMA_VERSION};
+    let schema = reply.schema_version;
+    let slots_schema = matches!(schema, NODE_SLOTS_SCHEMA_VERSION | HARNESSES);
     ensure!(
-        matches!(
-            reply.schema_version,
-            1 | aq_protocol::NODE_SLOTS_SCHEMA_VERSION
-        ) && reply.slots.is_none_or(|n| reply.schema_version
-            == aq_protocol::NODE_SLOTS_SCHEMA_VERSION
-            && n <= aq_protocol::MAX_NODE_SLOTS)
-            && (reply.limits.is_none()
-                || reply.schema_version == aq_protocol::NODE_SLOTS_SCHEMA_VERSION),
+        matches!(schema, 1 | NODE_SLOTS_SCHEMA_VERSION | HARNESSES)
+            && reply
+                .slots
+                .is_none_or(|n| slots_schema && n <= aq_protocol::MAX_NODE_SLOTS)
+            && (reply.limits.is_none() || slots_schema)
+            && reply
+                .harnesses
+                .as_ref()
+                .is_none_or(|set| { schema == HARNESSES && set.validate().is_ok() }),
         "invalid node control response"
     );
     Ok(())
@@ -420,16 +442,22 @@ where
     F: FnMut(u32) -> T,
     T: std::future::Future<Output = Result<ControlResponse>>,
 {
-    let (reply, version) = match post(version).await {
-        Err(e)
-            if version == aq_protocol::NODE_SLOTS_SCHEMA_VERSION
-                && e.downcast_ref::<LinkError>().is_some_and(|e| {
-                    e.status == 400 && e.code.as_deref() == Some("bad_request")
-                }) =>
-        {
-            (post(1).await?, 1)
+    // An older server answers 400 `bad_request` to a schema it does not know: step down one
+    // schema at a time (harnesses, slots, machine) and keep the one it answers.
+    let mut version = version;
+    let reply = loop {
+        match post(version).await {
+            Err(e)
+                if version > aq_protocol::MACHINE_SCHEMA_VERSION
+                    && version <= aq_protocol::NODE_HARNESSES_SCHEMA_VERSION
+                    && e.downcast_ref::<LinkError>().is_some_and(|e| {
+                        e.status == 400 && e.code.as_deref() == Some("bad_request")
+                    }) =>
+            {
+                version -= 1;
+            }
+            other => break other?,
         }
-        other => (other?, version),
     };
     validate_control(&reply)?;
     ensure!(
@@ -472,6 +500,7 @@ mod tests {
             handoff: vec![],
             qualification: None,
             limits: None,
+            harnesses: None,
         }
     }
     #[tokio::test]
@@ -526,6 +555,105 @@ mod tests {
         }
         assert!(validate_control(&control_reply(1, Some(3))).is_err());
         assert!(validate_control(&control_reply(2, Some(1025))).is_err());
+    }
+    #[tokio::test]
+    async fn steps_down_one_schema_at_a_time() {
+        let sent = std::sync::Mutex::new(vec![]);
+        let (reply, version) = negotiate_control(3, |schema| {
+            sent.lock().unwrap().push(schema);
+            async move {
+                if schema > 1 {
+                    Err(LinkError {
+                        status: 400,
+                        code: Some("bad_request".into()),
+                    }
+                    .into())
+                } else {
+                    Ok(control_reply(1, None))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*sent.lock().unwrap(), vec![3, 2, 1]);
+        assert_eq!((version, reply.harnesses), (1, None));
+        let mut wanted = control_reply(2, Some(1));
+        wanted.harnesses = Some(aq_protocol::DesiredHarnessSet {
+            harnesses: vec![],
+            fetch_timeout_ms: 1,
+            max_bundle_bytes: 1,
+        });
+        assert!(
+            validate_control(&wanted).is_err(),
+            "a desired set needs schema 3"
+        );
+        wanted.schema_version = 3;
+        assert!(validate_control(&wanted).is_ok());
+    }
+    /// Spec 0022 (AC5): a server that does not know schema 3 is asked with schema 2 from then
+    /// on, and its reply names no desired harness set; a server that knows it receives the
+    /// node's bundle report and answers with the set.
+    #[cfg(feature = "provider_records")]
+    #[tokio::test]
+    async fn an_old_server_is_asked_with_the_previous_schema() {
+        let serve = |newest: u64| async move {
+            let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+            let log = bodies.clone();
+            let app = Router::new().route(
+                "/v1/worker/control",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let log = log.clone();
+                    async move {
+                        log.lock().unwrap().push(body.clone());
+                        let schema = body["schema_version"].as_u64().unwrap();
+                        if schema > newest {
+                            let e = serde_json::json!({"error": "bad_request", "message": "schema"});
+                            return (axum::http::StatusCode::BAD_REQUEST, Json(e));
+                        }
+                        let mut reply = serde_json::json!({"schema_version": schema,
+                            "machine_key": "desk", "desired": "running", "generation": 1,
+                            "handoff": [], "slots": 2});
+                        if schema == 3 {
+                            reply["harnesses"] = serde_json::json!({"harnesses": [{"name": "antigravity",
+                                "version": "1.5.25", "bundle_digest": "a".repeat(64)}],
+                                "fetch_timeout_ms": 1000, "max_bundle_bytes": 1000});
+                        }
+                        (axum::http::StatusCode::OK, Json(reply))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (ServerLink::new(&origin, "c", None).unwrap(), bodies, server)
+        };
+        let report = vec![aq_protocol::HarnessBundleStatus {
+            name: "antigravity".into(),
+            version: "1.5.25".into(),
+            installed: true,
+            waiting: None,
+        }];
+        let (old, bodies, server) = serve(2).await;
+        old.set_harness_report(report.clone());
+        for _ in 0..2 {
+            let reply = old.control().await.unwrap();
+            assert_eq!((reply.schema_version, reply.node_slots()), (2, 2));
+            assert_eq!(reply.harnesses, None);
+        }
+        server.abort();
+        let sent: Vec<_> = bodies.lock().unwrap().clone();
+        let schemas: Vec<_> = sent.iter().map(|b| b["schema_version"].as_u64()).collect();
+        assert_eq!(schemas, [Some(3), Some(2), Some(2)]);
+        assert!(sent[1].get("harnesses").is_none() && sent[2].get("harnesses").is_none());
+
+        let (new, bodies, server) = serve(3).await;
+        new.set_harness_report(report.clone());
+        let reply = new.control().await.unwrap();
+        server.abort();
+        assert_eq!(reply.harnesses.unwrap().harnesses[0].name, "antigravity");
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["harnesses"], serde_json::to_value(&report).unwrap());
     }
     #[test]
     fn refuses_plain_http_off_loopback() {

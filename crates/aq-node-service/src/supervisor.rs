@@ -146,6 +146,8 @@ pub trait ControlSource: Send + Sync + 'static {
     async fn control(&self) -> Result<ControlResponse>;
     /// Posts the notice for an attempt of `slot`, under that slot's node credential.
     async fn handoff(&self, slot: u32, notice: &HandoffNotice) -> Result<()>;
+    /// Spec 0022: the harness bundle report the next control request carries.
+    fn report_harnesses(&self, _report: Vec<aq_protocol::HarnessBundleStatus>) {}
 }
 /// The machine's server calls. The control poll uses slot 1's credential (the
 /// server groups the slots by machine key). A handoff notice uses its own slot's: the server
@@ -182,6 +184,9 @@ impl ControlSource for MachineLink {
             return self.primary.handoff(notice).await;
         }
         self.slot(slot)?.handoff(notice).await
+    }
+    fn report_harnesses(&self, report: Vec<aq_protocol::HarnessBundleStatus>) {
+        self.primary.set_harness_report(report);
     }
 }
 #[async_trait::async_trait]
@@ -267,6 +272,9 @@ pub struct Supervisor<B: SlotBackend, C: ControlSource> {
     git: Arc<dyn GitFactory>,
     retiring: bool,
     recovery_slots: Arc<Mutex<aq_machine_load::slot_availability::SlotHistory>>,
+    /// Spec 0022: the node's harness bundles; `run` opens them under the state root when unset.
+    #[cfg(feature = "provider_records")]
+    bundles: Option<Arc<crate::harness_bundles::HarnessBundles>>,
 }
 struct Shared<B: SlotBackend, C: ControlSource> {
     sup: Supervisor<B, C>,
@@ -293,7 +301,18 @@ impl<B: SlotBackend, C: ControlSource> Supervisor<B, C> {
             git,
             retiring: false,
             recovery_slots: Default::default(),
+            #[cfg(feature = "provider_records")]
+            bundles: None,
         }
+    }
+    /// Uses `bundles` for the desired harness set instead of the state root's (tests).
+    #[cfg(feature = "provider_records")]
+    pub fn with_harness_bundles(
+        mut self,
+        bundles: Arc<crate::harness_bundles::HarnessBundles>,
+    ) -> Self {
+        self.bundles = Some(bundles);
+        self
     }
     pub fn with_slot_history(
         mut self,
@@ -309,7 +328,19 @@ impl<B: SlotBackend, C: ControlSource> Supervisor<B, C> {
     }
     /// Supervises every slot until `shutdown`. It returns only then: a slot that cannot run
     /// (held, or no enrollment) never ends the service, which would restart it in a loop.
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    #[cfg_attr(not(feature = "provider_records"), allow(unused_mut))]
+    pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        #[cfg(feature = "provider_records")]
+        if self.bundles.is_none() {
+            let root = self.layout.state_root.join("harnesses");
+            match crate::harness_bundles::HarnessBundles::new(
+                root,
+                aq_harness_catalog::catalog().clone(),
+            ) {
+                Ok(bundles) => self.bundles = Some(Arc::new(bundles)),
+                Err(e) => tracing::warn!("harness bundles unavailable: {e:#}"),
+            }
+        }
         let initial = if self.layout.node.is_some() {
             1
         } else {

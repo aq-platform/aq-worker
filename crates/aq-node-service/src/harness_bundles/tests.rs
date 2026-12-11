@@ -1,0 +1,313 @@
+//! Bundle fetch, verification, install and removal against an in-process HTTP fixture: no
+//! network, no sleeps, no timing.
+use super::*;
+use aq_protocol::DesiredHarness;
+use axum::{Router, routing::get};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const EXECUTABLE: &[u8] = b"#!/bin/sh\necho antigravity 1.5.25\n";
+
+struct Fixture {
+    url: String,
+    requests: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+/// Serves `body` at one path and counts the requests.
+async fn serve(body: Vec<u8>) -> Fixture {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let app = Router::new().route(
+        "/antigravity/cli_linux_x64.tar.gz",
+        get(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let body = body.clone();
+            async move { body }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/antigravity/cli_linux_x64.tar.gz",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Fixture {
+        url,
+        requests,
+        server,
+    }
+}
+/// A gzip tar holding a README and `member`.
+fn archive(member: &str, contents: &[u8]) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    for (path, data, mode) in [("README", &b"readme"[..], 0o644), (member, contents, 0o755)] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(mode);
+        header.set_cksum();
+        builder.append_data(&mut header, path, data).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+/// The compiled catalog with antigravity 1.5.25's source pointed at the fixture.
+fn catalog(url: &str, archive_sha256: &str, binary_sha256: &str) -> Catalog {
+    let mut catalog = aq_harness_catalog::catalog().clone();
+    let h = (catalog.harnesses.iter_mut())
+        .find(|h| h.name == "antigravity")
+        .unwrap();
+    assert_eq!(h.cli_version, "1.5.25");
+    h.bundle.url = url.into();
+    h.bundle.archive_sha256 = archive_sha256.into();
+    h.bundle.binary_sha256 = binary_sha256.into();
+    catalog
+}
+fn want(harnesses: &[(&str, &str, &str)], max_bundle_bytes: u64) -> DesiredHarnessSet {
+    DesiredHarnessSet {
+        harnesses: (harnesses.iter())
+            .map(|(name, version, digest)| DesiredHarness {
+                name: (*name).into(),
+                version: (*version).into(),
+                bundle_digest: (*digest).into(),
+            })
+            .collect(),
+        fetch_timeout_ms: 600_000,
+        max_bundle_bytes,
+    }
+}
+/// The installed names under the root and whether staging holds anything.
+fn contents(root: &Path) -> (Vec<String>, usize) {
+    let mut names: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    let staged = std::fs::read_dir(root.join(STAGING)).map_or(0, |d| d.count());
+    (names, staged)
+}
+fn installed(name: &str, version: &str) -> HarnessBundleStatus {
+    HarnessBundleStatus {
+        name: name.into(),
+        version: version.into(),
+        installed: true,
+        waiting: None,
+    }
+}
+
+/// AC1: wanted antigravity 1.5.25 is fetched, verified and installed by a running node; the
+/// next poll with the same set fetches nothing and changes nothing.
+#[tokio::test]
+async fn installs_the_wanted_bundle_once_and_a_second_poll_does_nothing() {
+    let bytes = archive("antigravity", EXECUTABLE);
+    let digest = sha(&bytes);
+    let fixture = serve(bytes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("harnesses");
+    let bundles = HarnessBundles::new(
+        root.clone(),
+        catalog(&fixture.url, &digest, &sha(EXECUTABLE)),
+    )
+    .unwrap();
+    let set = want(&[("antigravity", "1.5.25", &digest)], 1 << 20);
+    assert!(bundles.report().is_empty());
+    let first = bundles.apply_if_idle(&set).await.unwrap();
+    assert_eq!(first, [installed("antigravity", "1.5.25")]);
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    let bin = bundles.bin_dir("antigravity", "1.5.25").unwrap();
+    assert_eq!(bin, root.join("antigravity-1.5.25/bin"));
+    let executable = bin.join("agy");
+    assert_eq!(std::fs::read(&executable).unwrap(), EXECUTABLE);
+    let mode = std::fs::metadata(&executable).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(contents(&root), (vec!["antigravity-1.5.25".into()], 0));
+    let modified = std::fs::metadata(&executable).unwrap().modified().unwrap();
+
+    let second = bundles.apply(&set).await;
+    assert_eq!(second, first);
+    assert_eq!(bundles.report(), first);
+    assert_eq!(
+        fixture.requests.load(Ordering::SeqCst),
+        1,
+        "no second fetch"
+    );
+    let unchanged = std::fs::metadata(&executable).unwrap().modified().unwrap();
+    assert_eq!(unchanged, modified);
+    assert_eq!(contents(&root), (vec!["antigravity-1.5.25".into()], 0));
+}
+
+/// AC2: a corrupted archive, a corrupted executable, a missing member or an archive over the
+/// bundle limit is refused with a fetch-failure reason and leaves no partial install.
+#[tokio::test]
+async fn a_corrupted_archive_or_binary_is_refused_without_a_partial_install() {
+    let good = archive("antigravity", EXECUTABLE);
+    let mut corrupted = good.clone();
+    let middle = corrupted.len() / 2;
+    corrupted[middle] ^= 0xff;
+    let tampered = archive("antigravity", b"#!/bin/sh\necho tampered\n");
+    let missing = archive("bin/other", EXECUTABLE);
+    let cases = [
+        // Served bytes differ from the catalog's archive digest.
+        (
+            corrupted,
+            sha(&good),
+            1 << 20,
+            "harness archive checksum mismatch",
+        ),
+        // The archive matches the catalog, the executable inside does not.
+        (
+            tampered.clone(),
+            sha(&tampered),
+            1 << 20,
+            "harness executable checksum mismatch",
+        ),
+        (
+            missing.clone(),
+            sha(&missing),
+            1 << 20,
+            "harness archive has no member antigravity",
+        ),
+        (
+            good.clone(),
+            sha(&good),
+            16,
+            "exceeds the 16-byte bundle limit",
+        ),
+    ];
+    for (served, archive_sha, limit, reason) in cases {
+        let fixture = serve(served).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("harnesses");
+        let bundles = HarnessBundles::new(
+            root.clone(),
+            catalog(&fixture.url, &archive_sha, &sha(EXECUTABLE)),
+        )
+        .unwrap();
+        let status = bundles
+            .apply(&want(&[("antigravity", "1.5.25", &archive_sha)], limit))
+            .await;
+        assert_eq!(status.len(), 1);
+        assert!(!status[0].installed, "{reason}");
+        match status[0].waiting.as_ref().unwrap() {
+            HarnessBundleWaiting::HarnessBundleFetchFailed {
+                cli,
+                version,
+                reason: got,
+            } => {
+                assert_eq!((cli.as_str(), version.as_str()), ("antigravity", "1.5.25"));
+                assert!(got.contains(reason), "{got} lacks {reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            contents(&root),
+            (vec![], 0),
+            "{reason}: nothing installed or staged"
+        );
+        assert!(bundles.bin_dir("antigravity", "1.5.25").is_none());
+        assert!(
+            bundles
+                .hold(Uuid::from_u128(1), "antigravity", "1.5.25")
+                .is_err()
+        );
+    }
+}
+
+/// AC3: a version or digest the worker's catalog does not list, or a CLI it does not know,
+/// installs nothing, fetches nothing and reports the mismatch with both versions.
+#[tokio::test]
+async fn a_catalog_mismatch_installs_nothing_and_names_both_versions() {
+    let bytes = archive("antigravity", EXECUTABLE);
+    let digest = sha(&bytes);
+    let fixture = serve(bytes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("harnesses");
+    let bundles = HarnessBundles::new(
+        root.clone(),
+        catalog(&fixture.url, &digest, &sha(EXECUTABLE)),
+    )
+    .unwrap();
+    let other = "f".repeat(64);
+    let status = bundles
+        .apply(&want(
+            &[
+                ("antigravity", "1.5.26", &digest),
+                ("codex", "0.166.0", &other),
+                ("gemini", "0.1.0", &other),
+            ],
+            1 << 20,
+        ))
+        .await;
+    let mismatch = |cli: &str, server: &str, catalog: Option<&str>| HarnessBundleStatus {
+        name: cli.into(),
+        version: server.into(),
+        installed: false,
+        waiting: Some(HarnessBundleWaiting::HarnessBundleCatalogMismatch {
+            cli: cli.into(),
+            server_version: server.into(),
+            catalog_version: catalog.map(Into::into),
+        }),
+    };
+    assert_eq!(
+        status,
+        [
+            mismatch("antigravity", "1.5.26", Some("1.5.25")),
+            mismatch("codex", "0.166.0", Some("0.166.0")),
+            mismatch("gemini", "0.1.0", None),
+        ]
+    );
+    assert_eq!(
+        status[0].waiting.as_ref().unwrap().to_string(),
+        "harness_bundle_catalog_mismatch: antigravity: the server wants 1.5.26, the worker catalog has 1.5.25"
+    );
+    assert_eq!(bundles.report(), status);
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(contents(&root), (vec![], 0));
+}
+
+/// AC4: a bundle no desired harness needs is removed only once no attempt holds it.
+#[tokio::test]
+async fn an_unused_bundle_is_removed_only_when_no_attempt_holds_it() {
+    let bytes = archive("antigravity", EXECUTABLE);
+    let digest = sha(&bytes);
+    let fixture = serve(bytes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("harnesses");
+    let bundles = HarnessBundles::new(
+        root.clone(),
+        catalog(&fixture.url, &digest, &sha(EXECUTABLE)),
+    )
+    .unwrap();
+    let set = want(&[("antigravity", "1.5.25", &digest)], 1 << 20);
+    assert_eq!(
+        bundles.apply(&set).await,
+        [installed("antigravity", "1.5.25")]
+    );
+    let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let bin = bundles.hold(a, "antigravity", "1.5.25").unwrap();
+    assert!(bin.join("agy").is_file());
+    bundles.hold(b, "antigravity", "1.5.25").unwrap();
+    assert!(bundles.hold(a, "antigravity", "1.5.24").is_err());
+
+    let none = want(&[], 1 << 20);
+    assert!(bundles.apply(&none).await.is_empty());
+    assert_eq!(contents(&root).0, ["antigravity-1.5.25"], "held by a and b");
+    bundles.release(a).unwrap();
+    bundles.apply(&none).await;
+    assert_eq!(contents(&root).0, ["antigravity-1.5.25"], "still held by b");
+    assert!(bundles.bin_dir("antigravity", "1.5.25").is_some());
+    bundles.release(b).unwrap();
+    bundles.release(b).unwrap();
+    bundles.apply(&none).await;
+    assert_eq!(contents(&root), (vec![], 0), "removed once unheld");
+    assert!(bundles.hold(a, "antigravity", "1.5.25").is_err());
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+}

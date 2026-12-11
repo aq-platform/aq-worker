@@ -12,6 +12,9 @@ aq-agent-channel = { path = "../aq-agent-channel" }
 aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol" }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 aq-handoff-note = { path = "../aq-handoff-note" }
+aq-harness-catalog = { path = "../aq-harness-catalog", optional = true }
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
 aq-protocol.workspace = true
 aq-machine-load = { path = "../aq-machine-load" }
 aq-opencode-mapper = { path = "../aq-opencode-mapper" }
@@ -37,6 +40,9 @@ zeroize = "1"
 [features]
 # spec 0017 (sandbox environments), off by default; aq-worker's feature turns it on.
 project_environments = []
+# spec 0022 (provider records), off by default: the desired harness set in the control reply,
+# and bundle fetch, verification, install and removal. aq-worker's feature turns it on.
+provider_records = ["dep:aq-harness-catalog", "dep:flate2", "dep:tar"]
 
 [dev-dependencies]
 axum.workspace = true
