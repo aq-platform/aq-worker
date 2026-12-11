@@ -177,3 +177,30 @@ project or node fence, no file permission and no template pin.
   gate and cleanup. On a single-UID sandbox it stands in for the `agent`
   account with an unprivileged child user namespace. That stand-in shares the
   sandbox's host UID, so it demonstrates the scripts, not account separation.
+
+## Launch refusal and provisioning attribution
+
+The worker reads the frozen workspace plan for every launch profile. A required
+`postgres` service on native host, synthetic, or DockerLocal built without
+`project_environments` refuses before harness execution with the typed
+`required_service_unavailable` reason naming the service and backend. No host
+PostgreSQL fallback is attempted. DockerLocal retains its unprivileged setup,
+private tmpfs and runner gate (capability failure 95, startup failure 96).
+
+The node journal logs `workspace service provisioning` with `attempt_id`, the
+sealed `workspace_required`, frozen `services`, selected `backend`, and the
+`postgres` gate flag. The same decision is retained at
+`native_host.intent.provisioning` in the worker's durable attempt journal.
+`not_required` means the plan named no service; `refused` includes the typed
+reason; `pending_gate` means DockerLocal must still prove SQL readiness before
+executing the harness. Host Started alone is not database readiness. The runner's
+`task PostgreSQL ready` output establishes that the gate succeeded.
+
+The pinned Started and launch-closure wire contracts have no extensible metadata
+field. Adding one also changes the schema digests used by the Frozen/Refresh
+contract pins, so an in-place extension would invalidate their negotiation.
+Server-visible refusal and provisioning evidence still require a coordinated,
+versioned contract change with aq-server; local evidence does not satisfy that
+reporting requirement. This blocker was sent to the global supervisor for task
+`fc84cd07-9cb0-43d4-9b2e-cf64bc5484e1` (message `e7809fec`). The wire contracts
+remain unchanged in this partial implementation.
