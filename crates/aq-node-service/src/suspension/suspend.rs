@@ -16,8 +16,8 @@
 //!   stop is journaled so every parking report carries its receipt.
 use super::archive::{SourceArchive, Unsupported};
 use super::credentials::{self, CredentialLayout, ScrubbedSecrets};
-use super::journal::{Bound, Journal};
 use super::{Boundaries, CentralRetention, LifecycleApi, artifact_ref, require, send_exact, text};
+use crate::lifecycle_journal::{Bound, Journal};
 use anyhow::{Context, Result, bail};
 use aq_lifecycle_protocol::{
     ArtifactRef, ArtifactRole, Binding, Checkpoint, CheckpointClaim, Digest, EffectsObservation,
@@ -25,7 +25,7 @@ use aq_lifecycle_protocol::{
     SummaryClaim, SuspensionDisposition, SuspensionIntent, Validate, canonical_digest,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Every durable boundary, in order, at which a crash is recoverable.
@@ -48,14 +48,20 @@ pub const SUSPENSION_BOUNDARIES: &[&str] = &[
     "receipt_recorded:checkpoint",
     "effects_recorded",
     "compute_released",
+    "parking_report_journaled",
     "parking_reported",
 ];
 
 const SOURCE_FILE: &str = "source.archive";
 
-pub use aq_node_service::agent_checkpoint::{
+pub use crate::agent_checkpoint::{
     AGENT_CHECKPOINT_MAX_BYTES, CheckpointRequest, InputFence, InputGate,
 };
+
+/// Worker-owned sibling of the durable checkout, shared with the pane driver.
+pub fn checkpoint_directory(workspace: &Path, attempt: Uuid) -> PathBuf {
+    workspace.with_extension(format!("owner-wait-{attempt}"))
+}
 
 /// The guardian's answer to a writer stop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +97,13 @@ pub trait SuspensionPorts {
         fence: &InputFence,
         pending: &[Uuid],
     ) -> Result<EffectsObservation>;
+    /// Capture source from the writer-stopped workspace.
+    fn capture_source(
+        &mut self,
+        layout: &CredentialLayout,
+    ) -> Result<std::result::Result<SourceArchive, Unsupported>> {
+        SourceArchive::capture(&layout.workspace())
+    }
     /// Release compute after stopped-writer proof. Must be idempotent.
     fn release_compute(&mut self, stop: &StopObservation) -> Result<()>;
     /// Release protected disk under an explicit directive. Must be idempotent.
@@ -129,6 +142,8 @@ struct State {
     uploads: Vec<Upload>,
     effects: Option<EffectsObservation>,
     compute_released: bool,
+    #[serde(default)]
+    pending_parking: Option<ParkingReport>,
     parking: Option<(ParkingReport, Receipt)>,
     disk: Option<(ParkingReport, Receipt)>,
 }
@@ -203,6 +218,48 @@ impl Suspender {
         )?;
         let _guard = self.journal()?.lock()?;
         progress::Suspension::open(self, intent)?.run(ports, aq, retention)
+    }
+
+    /// Continue the original authenticated directive from durable state.
+    pub fn resume(
+        &mut self,
+        ports: &mut impl SuspensionPorts,
+        aq: &mut impl LifecycleApi,
+        retention: &mut impl CentralRetention,
+    ) -> Result<Suspended> {
+        let journal = self.journal()?;
+        let _guard = journal.lock()?;
+        let state: State = journal.load()?.context("suspension intent absent")?;
+        let intent = state.intent;
+        require(
+            intent.binding == self.local,
+            "retained suspension binding changed",
+        )?;
+        progress::Suspension::open(self, &intent)?.run(ports, aq, retention)
+    }
+
+    pub fn input_closed(dir: &std::path::Path) -> Result<bool> {
+        Ok(Journal::new(dir, "suspension")?
+            .load::<State>()?
+            .is_some_and(|s| s.input_fence.is_some()))
+    }
+
+    pub fn verified_receipt(dir: &std::path::Path, binding: &Binding) -> Result<bool> {
+        let Some(state) = Journal::new(dir, "suspension")?.load::<State>()? else {
+            return Ok(false);
+        };
+        let Some((report, receipt)) = state.parking else {
+            return Ok(false);
+        };
+        require(
+            &report.binding == binding,
+            "parking receipt binding changed",
+        )?;
+        report.validate()?;
+        let retained = report.disposition == SuspensionDisposition::RetainedSuspended;
+        let packet = Packet::seal(state.parking_message_id, Message::Parking(report))?;
+        receipt.validate_against(&packet)?;
+        Ok(retained)
     }
 
     /// Release protected disk. Only an explicit directive after a retained

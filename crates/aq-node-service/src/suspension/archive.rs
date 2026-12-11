@@ -97,6 +97,41 @@ impl SourceArchive {
         }))
     }
 
+    pub fn from_sandbox(
+        tree: Vec<aq_sandbox_archive::tar::TreeEntry>,
+        contains_credential: impl Fn(&[u8]) -> bool,
+    ) -> Result<std::result::Result<Self, Unsupported>> {
+        use aq_sandbox_archive::tar::TreeEntry;
+        aq_sandbox_archive::workspace::check_tree(&tree)?;
+        let mut entries = Vec::new();
+        for member in tree {
+            if contains_credential(member.path().as_bytes()) {
+                return Ok(Err(Unsupported("stopped source contains a credential")));
+            }
+            match member {
+                TreeEntry::File { path, mode, data } => {
+                    if contains_credential(&data) {
+                        return Ok(Err(Unsupported("stopped source contains a credential")));
+                    }
+                    entries.push(Entry {
+                        path,
+                        mode,
+                        data: base64::engine::general_purpose::STANDARD.encode(data),
+                    });
+                }
+                TreeEntry::Dir { .. } => {}
+                TreeEntry::Symlink { .. } => {
+                    return Ok(Err(Unsupported("unsupported snapshot content: symlink")));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Ok(Self {
+            format: FORMAT.to_owned(),
+            entries,
+        }))
+    }
+
     pub fn decoded(&self) -> Result<Vec<(&str, Vec<u8>)>> {
         self.entries
             .iter()

@@ -68,11 +68,13 @@ impl NativeSlotBackend {
         let (_merge, pause) = self.merge_pause(ctx.node_id, pause);
         let worker = WorkerConfig::load(&ctx.enrollment)?;
         let cfg = self.native_config(&ctx)?;
-        let mut executor = ClaudeDockerExecutor::configured(&worker)?.with_conversation_outbox(
-            self.conversation_root
-                .as_ref()
-                .map(|root| root.join(ctx.node_id.to_string())),
-        );
+        let mut executor = ClaudeDockerExecutor::configured(&worker)?
+            .with_conversation_outbox(
+                self.conversation_root
+                    .as_ref()
+                    .map(|root| root.join(ctx.node_id.to_string())),
+            )
+            .with_lifecycle(&worker)?;
         executor.observations = self.observations.get(&ctx.node_id).cloned();
         executor.transcript_bound = self.transcript_bound;
         let result = if let Some(session) = session {

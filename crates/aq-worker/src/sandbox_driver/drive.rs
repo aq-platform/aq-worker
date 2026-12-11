@@ -47,20 +47,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         let (stream, pane) = terminal(self.config.docker_local.socket.clone(), attach)
             .await
             .context("sandbox terminal attach")?;
-        let gate = self
-            .config
-            .token_file
-            .parent()
-            .context("sandbox driver directory")?
-            .join("suspension");
-        let gate = self
-            .config
-            .agent_channel
-            .then_some(gate)
-            .filter(|p| p.is_dir())
-            .map(crate::hibernation::InputGate::new)
-            .transpose()?;
-        let relay = match gate {
+        let relay = match self.config.parking_gate()? {
             Some(gate) => {
                 pane::Relay::start_with_admission(stream, pane, login.redact.clone(), move || {
                     gate.admit_input(uuid::Uuid::new_v4())
@@ -70,6 +57,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         };
         let ended = self.wait_for_end(signals).await?;
         let pane_leak = relay.finish().await;
+        self.config.wait_for_parking().await?;
         let mut latest = Vec::new();
         if self.config.harness == DriverHarness::Antigravity && agy_login::is_login(&login.token) {
             let bytes = self

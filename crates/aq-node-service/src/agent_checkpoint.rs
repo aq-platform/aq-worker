@@ -174,6 +174,17 @@ impl HarnessCheckpoint {
         })
     }
 
+    pub fn fence(&self) -> Result<Option<InputFence>> {
+        self.gate.fence()
+    }
+
+    pub fn contains_credential(&self, bytes: &[u8]) -> bool {
+        let logins = self.logins.iter().map(|token| token.as_slice()).collect();
+        aq_handoff_note::Secrets::of_tokens(logins, []).holds(bytes)
+            || aq_agent_channel::holds_claude_token_shape(bytes)
+            || aq_agent_channel::holds_agent_credential(bytes)
+    }
+
     fn exchange(&self, state: &GateState) -> Result<Option<Exchange>> {
         if let Some(exchange) = &state.checkpoint {
             require(
@@ -279,10 +290,8 @@ impl aq_agent_channel::SuspensionEndpoint for HarnessCheckpoint {
                 "checkpoint exceeded the directive budget",
             )?;
             let summary = serde_json::to_vec(&submitted.summary)?;
-            let logins = self.logins.iter().map(|token| token.as_slice()).collect();
             require(
-                !aq_handoff_note::Secrets::of_tokens(logins, []).holds(&summary)
-                    && !aq_agent_channel::holds_claude_token_shape(&summary),
+                !self.contains_credential(&summary),
                 "checkpoint contains a credential",
             )?;
             exchange.submission = Some(submitted);

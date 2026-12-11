@@ -147,7 +147,9 @@ fn assert_missing_agent_summary() {
         .suspend(&suspend_directive(), &mut ports, &mut aq, &mut retention)
         .unwrap_err();
     assert!(error.to_string().contains("cannot park without the harness checkpoint"));
+    assert!(error.to_string().contains("agent did not checkpoint"));
     assert!(ports.pending.is_empty(), "no invented pending ids");
+    assert_eq!((ports.closes, ports.stops, ports.computes), (0, 0, 0));
     assert!(retention.all_bytes().is_empty());
     assert_eq!(aq.sent.len(), 1);
 }

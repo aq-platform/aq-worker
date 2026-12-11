@@ -9,10 +9,12 @@ pub mod enrollment_file;
 pub mod git;
 pub mod invocation;
 pub mod layout;
+pub mod lifecycle;
 pub mod lifecycle_journal;
 pub mod link;
 pub mod os_service;
 pub mod supervisor;
+pub mod suspension;
 pub mod template_allowlist;
 
 pub use config::{AqGitConfig, ManualConfig, ObservationConfig, RetryConfig, ServiceConfig};

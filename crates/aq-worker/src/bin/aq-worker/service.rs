@@ -807,6 +807,9 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
             "the attempt's original input checkpoint",
             " --original-checkpoint",
         ),
+        "owner_wait_parking" => format!(
+            "recovery: resolve the recorded suspension cause for attempt {attempt} and let the service recheck. Escalate persistent failures to the AQ owner with the attempt and reason."
+        ),
         "terminal_retention_pending" | "terminal_detach_failed" => format!(
             "recovery: automatic terminal retention rechecks attempt {attempt}. Run `aq-worker service diagnose-hold --profile {profile} --node {node} --node-id <node-uuid> --slot {slot} --expected-attempt-id {attempt}` and share the original output identity and recorded cause with the AQ owner."
         ),

@@ -30,6 +30,7 @@ impl<'a> Suspension<'a> {
                 uploads: Vec::new(),
                 effects: None,
                 compute_released: false,
+                pending_parking: None,
                 parking: None,
                 disk: None,
             })
@@ -57,6 +58,9 @@ impl<'a> Suspension<'a> {
                 receipt: receipt.clone(),
             });
         }
+        if self.state.pending_parking.is_some() {
+            return self.park(None, aq);
+        }
 
         self.collect_checkpoint(ports, retention)?;
         let checkpoint = self.record_checkpoint(aq)?;
@@ -74,9 +78,10 @@ impl<'a> Suspension<'a> {
                 aq,
             );
         }
-        self.retain_proof(&stop, retention)?;
+        self.retain_proof(&stop, retention)
+            .context("retain stopped-writer proof")?;
         let checkpoint_bytes = serde_json::to_vec(&checkpoint)?;
-        self.snapshot(&checkpoint_bytes)?;
+        self.snapshot(ports, &checkpoint_bytes)?;
         self.scrub()?;
         if let Some(hold) = self.state.hold.clone() {
             return self.park(Some(hold), aq);
@@ -189,11 +194,15 @@ impl<'a> Suspension<'a> {
         )?;
         Ok(())
     }
-    fn snapshot(&mut self, checkpoint_bytes: &[u8]) -> Result<()> {
+    fn snapshot(
+        &mut self,
+        ports: &mut impl SuspensionPorts,
+        checkpoint_bytes: &[u8],
+    ) -> Result<()> {
         if self.state.source.is_none() && self.state.hold.is_none() {
             let secrets = ScrubbedSecrets::capture(&self.owner.layout)?;
             self.state.credential_fingerprints = secrets.fingerprints.clone();
-            match SourceArchive::capture(&self.owner.layout.workspace())? {
+            match ports.capture_source(&self.owner.layout)? {
                 Err(Unsupported(why)) => self.state.hold = Some(why.to_owned()),
                 Ok(archive) => {
                     let leak = archive
@@ -205,7 +214,7 @@ impl<'a> Suspension<'a> {
                         self.state.hold = Some(why.to_owned());
                     } else {
                         let bytes = archive.to_bytes()?;
-                        crate::guardian::durable_replace(
+                        crate::lifecycle_journal::durable_replace(
                             &self.owner.dir.join(SOURCE_FILE),
                             &bytes,
                         )?;
@@ -266,7 +275,7 @@ impl<'a> Suspension<'a> {
                 self.state.effects,
                 Some(EffectsObservation::Reconciled { .. })
             ),
-            "suspension held: pending operations require authoritative reconciliation",
+            "suspension held: reconcile the checkpoint's pending operations before releasing compute",
         )
     }
     fn release_compute(
@@ -314,12 +323,25 @@ impl<'a> Suspension<'a> {
             Digest::of(bytes) == self.state.uploads[index].artifact.digest,
             "retained bytes differ from the journaled artifact",
         )?;
+        let upload = &self.state.uploads[index];
+        if upload.receipt.is_none() {
+            retention
+                .begin_upload(
+                    upload.operation_id,
+                    &upload.artifact,
+                    &role,
+                    &self.owner.local,
+                    upload.total,
+                )
+                .with_context(|| format!("begin retention for {name}"))?;
+        }
         while self.state.uploads[index].offset < self.state.uploads[index].total {
             let upload = &self.state.uploads[index];
             let start = upload.offset as usize;
             let end = (start + self.owner.chunk_bytes).min(bytes.len());
-            let committed =
-                retention.upload_chunk(upload.operation_id, upload.offset, &bytes[start..end])?;
+            let committed = retention
+                .upload_chunk(upload.operation_id, upload.offset, &bytes[start..end])
+                .with_context(|| format!("upload {name} at offset {}", upload.offset))?;
             require(
                 committed == end as u64,
                 "retention acknowledged an unexpected offset",
@@ -329,12 +351,14 @@ impl<'a> Suspension<'a> {
         }
         if self.state.uploads[index].receipt.is_none() {
             let upload = &self.state.uploads[index];
-            let receipt = retention.commit(
-                upload.operation_id,
-                &upload.artifact,
-                role.clone(),
-                &self.owner.local,
-            )?;
+            let receipt = retention
+                .commit(
+                    upload.operation_id,
+                    &upload.artifact,
+                    role.clone(),
+                    &self.owner.local,
+                )
+                .with_context(|| format!("commit retained {name}"))?;
             receipt.validate()?;
             require(
                 receipt.artifact == upload.artifact
@@ -373,10 +397,7 @@ impl<'a> Suspension<'a> {
             Some(reason) => SuspensionDisposition::Held {
                 reason: text(reason)?,
             },
-            None if matches!(effects, EffectsObservation::Reconciled { .. }) => {
-                SuspensionDisposition::RetainedSuspended
-            }
-            None => SuspensionDisposition::StoppedRetaining,
+            None => SuspensionDisposition::RetainedSuspended,
         };
         let local = std::fs::metadata(self.owner.dir.join(SOURCE_FILE)).map_or(0, |m| m.len());
         let report = ParkingReport {
@@ -396,12 +417,21 @@ impl<'a> Suspension<'a> {
     }
 
     fn park(&mut self, hold: Option<String>, aq: &mut impl LifecycleApi) -> Result<Suspended> {
-        let report = self.report(hold)?;
+        if self.state.pending_parking.is_none() {
+            self.state.pending_parking = Some(self.report(hold)?);
+            self.save("parking_report_journaled")?;
+        }
+        let report = self
+            .state
+            .pending_parking
+            .clone()
+            .context("journaled parking report")?;
         let packet = Packet::seal(
             self.state.parking_message_id,
             Message::Parking(report.clone()),
         )?;
         let receipt = send_exact(aq, &packet)?;
+        self.state.pending_parking = None;
         self.state.parking = Some((report.clone(), receipt.clone()));
         self.save("parking_reported")?;
         Ok(Suspended { report, receipt })

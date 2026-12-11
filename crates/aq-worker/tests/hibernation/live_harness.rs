@@ -1,17 +1,19 @@
 use super::*;
 use aq_agent_channel::{AgentChannel, ChannelConfig, CredentialIssuer, IssueFuture, Issued};
 use aq_worker::{
-    artifact_client::{ArtifactClient, ArtifactTransferStatus, BeginArtifact},
+    artifact_client::{ArtifactClient, ArtifactTransferStatus, BeginArtifact, CommitArtifact},
     backend::{self as be, PlacementBackend},
     config::WorkerConfig,
     guardian::{self, GuardianIdentity, LaunchBinding, Operation},
+    hibernation::http::HttpRetention,
 };
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path as RoutePath, State},
+    extract::{Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::{post, put},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
 };
 use serde_json::json;
 use std::{
@@ -53,9 +55,8 @@ struct Central {
     question: Option<Value>,
     opens: usize,
     reads: usize,
-    upload: Option<BeginArtifact>,
-    bytes: Vec<u8>,
-    receipt: Option<RetentionReceipt>,
+    uploads: BTreeMap<Uuid, Upload>,
+    refuse_source: bool,
     begins: usize,
     commits: usize,
     reconciled: bool,
@@ -72,6 +73,7 @@ fn coordinator(store: Store) -> Router {
         .route("/v1/execution/artifacts/begin", post(begin))
         .route("/v1/execution/artifacts/{transfer}/data", put(chunk))
         .route("/v1/execution/artifacts/{transfer}/commit", post(commit))
+        .route("/v1/execution/artifacts/retained/{receipt}", get(fetch))
         .route("/v1/worker/lifecycle/effects", post(effects))
         .with_state(store)
 }
@@ -100,19 +102,25 @@ async fn read_question(State(state): State<Store>, headers: HeaderMap) -> Json<V
     Json(state.question.clone().unwrap())
 }
 
-impl Central {
-    fn status(&self) -> Json<ArtifactTransferStatus> {
+struct Upload {
+    begin: BeginArtifact,
+    bytes: Vec<u8>,
+    chunks: BTreeMap<Uuid, u64>,
+    committed: Option<(Uuid, RetentionReceipt)>,
+}
+impl Upload {
+    fn status(&self, transfer_id: Uuid, offset: u64) -> Json<ArtifactTransferStatus> {
         Json(ArtifactTransferStatus {
-            transfer_id: TRANSFER,
-            offset: self.bytes.len() as u64,
-            bytes: self.upload.as_ref().unwrap().bytes,
-            state: if self.receipt.is_some() {
+            transfer_id,
+            offset,
+            bytes: self.begin.bytes,
+            state: if self.committed.is_some() {
                 "retained"
             } else {
                 "uploading"
             }
             .into(),
-            receipt: self.receipt.clone(),
+            receipt: self.committed.as_ref().map(|(_, receipt)| receipt.clone()),
         })
     }
 }
@@ -123,53 +131,148 @@ async fn begin(
     Json(request): Json<BeginArtifact>,
 ) -> Json<ArtifactTransferStatus> {
     check_auth(&headers, "node");
+    assert_eq!(headers["x-aq-request"], "1");
     assert_eq!(request.attempt_id, predecessor().attempt_id);
-    assert_eq!(request.role, ArtifactRole::Checkpoint);
     let mut state = state.lock().unwrap();
-    state.begins += 1;
-    if let Some(upload) = &state.upload {
-        assert_eq!(upload, &request);
+    let id = state.uploads.iter().find_map(|(id, upload)| {
+        (upload.begin.operation_id == request.operation_id).then_some(*id)
+    });
+    if let Some(id) = id {
+        let upload = &state.uploads[&id];
+        assert_eq!(upload.begin, request);
+        return upload.status(id, 0);
     }
-    state.upload = Some(request);
-    state.status()
+    let id = if request
+        .artifact
+        .id
+        .as_str()
+        .starts_with("hibernation-agent-checkpoint-")
+    {
+        TRANSFER
+    } else {
+        Uuid::new_v4()
+    };
+    let upload = Upload {
+        begin: request,
+        bytes: Vec::new(),
+        chunks: BTreeMap::new(),
+        committed: None,
+    };
+    let status = upload.status(id, 0);
+    assert!(state.uploads.insert(id, upload).is_none());
+    state.begins += 1;
+    status
 }
 
+#[derive(serde::Deserialize)]
+struct Chunk {
+    offset: u64,
+    operation_id: Uuid,
+    digest: Digest,
+}
 async fn chunk(
     State(state): State<Store>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<Uuid>,
+    Query(chunk): Query<Chunk>,
     data: Bytes,
 ) -> Json<ArtifactTransferStatus> {
     check_auth(&headers, "node");
-    assert_eq!(id, TRANSFER);
+    assert_eq!(headers["x-aq-request"], "1");
+    assert_eq!(Digest::of(&data), chunk.digest);
     let mut state = state.lock().unwrap();
-    assert!(state.bytes.is_empty());
-    state.bytes = data.to_vec();
-    state.status()
+    let upload = state.uploads.get_mut(&id).unwrap();
+    let end = chunk.offset + data.len() as u64;
+    if let Some(offset) = upload.chunks.get(&chunk.operation_id) {
+        assert_eq!(*offset, end);
+        assert_eq!(
+            &upload.bytes[chunk.offset as usize..end as usize],
+            data.as_ref()
+        );
+    } else {
+        assert_eq!(upload.bytes.len() as u64, chunk.offset);
+        upload.bytes.extend_from_slice(&data);
+        upload.chunks.insert(chunk.operation_id, end);
+    }
+    upload.status(id, end)
 }
 
 async fn commit(
     State(state): State<Store>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<Uuid>,
-) -> Json<ArtifactTransferStatus> {
+    Json(request): Json<CommitArtifact>,
+) -> Result<Json<ArtifactTransferStatus>, StatusCode> {
     check_auth(&headers, "node");
-    assert_eq!(id, TRANSFER);
+    assert_eq!(headers["x-aq-request"], "1");
     let mut state = state.lock().unwrap();
-    state.commits += 1;
-    let upload = state.upload.as_ref().unwrap();
-    assert_eq!(Digest::of(&state.bytes), upload.artifact.digest);
-    state.receipt = Some(RetentionReceipt {
-        receipt_id: RECEIPT,
+    if state.refuse_source && state.uploads[&id].begin.role == ArtifactRole::Source {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let upload = state.uploads.get_mut(&id).unwrap();
+    if let Some((original, _)) = &upload.committed {
+        assert_eq!(*original, request.operation_id);
+        return Ok(upload.status(id, upload.begin.bytes));
+    }
+    assert_eq!(upload.bytes.len() as u64, upload.begin.bytes);
+    assert_eq!(Digest::of(&upload.bytes), upload.begin.artifact.digest);
+    let receipt = RetentionReceipt {
+        receipt_id: if id == TRANSFER {
+            RECEIPT
+        } else {
+            Uuid::new_v4()
+        },
         owner: Text::new("test-central-archive").unwrap(),
         binding_digest: canonical_digest(&predecessor()).unwrap(),
-        artifact: upload.artifact.clone(),
-        role: upload.role.clone(),
-        bytes: upload.bytes,
+        artifact: upload.begin.artifact.clone(),
+        role: upload.begin.role.clone(),
+        bytes: upload.begin.bytes,
         retained_at_ms: 1,
         retained_until_ms: 2,
-    });
-    state.status()
+    };
+    upload.committed = Some((request.operation_id, receipt));
+    let status = upload.status(id, upload.begin.bytes);
+    state.commits += 1;
+    Ok(status)
+}
+
+#[derive(serde::Deserialize)]
+struct Fetch {
+    attempt_id: Uuid,
+    offset: usize,
+    limit: usize,
+}
+async fn fetch(
+    State(state): State<Store>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<Uuid>,
+    Query(query): Query<Fetch>,
+) -> Result<Response, StatusCode> {
+    check_auth(&headers, "node");
+    assert_eq!(headers["x-aq-request"], "1");
+    assert_eq!(query.attempt_id, predecessor().attempt_id);
+    let state = state.lock().unwrap();
+    let upload = state
+        .uploads
+        .values()
+        .find(|upload| {
+            upload
+                .committed
+                .as_ref()
+                .is_some_and(|(_, receipt)| receipt.receipt_id == id)
+        })
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let end = (query.offset + query.limit).min(upload.bytes.len());
+    Ok((
+        [
+            ("content-type", "application/octet-stream".into()),
+            ("cache-control", "no-store".into()),
+            ("x-aq-artifact-bytes", upload.bytes.len().to_string()),
+            ("x-aq-artifact-offset", query.offset.to_string()),
+        ],
+        upload.bytes[query.offset..end].to_vec(),
+    )
+        .into_response())
 }
 
 async fn effects(
@@ -180,7 +283,7 @@ async fn effects(
     check_auth(&headers, "node");
     let mut state = state.lock().unwrap();
     state.effects_calls += 1;
-    let summary: SummaryClaim = serde_json::from_slice(&state.bytes).unwrap();
+    let summary: SummaryClaim = serde_json::from_slice(&state.uploads[&TRANSFER].bytes).unwrap();
     let checkpoint = Checkpoint {
         claim: CheckpointClaim::Supplied {
             summary_digest: canonical_digest(&summary).unwrap(),
@@ -213,31 +316,6 @@ async fn effects(
         }
     };
     Json(json!({"fence": request["fence"], "observation": observation}))
-}
-
-struct Retention(Store, FakeRetention);
-impl CentralRetention for Retention {
-    fn upload_chunk(&mut self, id: Uuid, offset: u64, bytes: &[u8]) -> Result<u64> {
-        self.1.upload_chunk(id, offset, bytes)
-    }
-
-    fn commit(
-        &mut self,
-        id: Uuid,
-        artifact: &ArtifactRef,
-        role: ArtifactRole,
-        binding: &Binding,
-    ) -> Result<RetentionReceipt> {
-        self.1.commit(id, artifact, role, binding)
-    }
-
-    fn fetch(&self, receipt: &RetentionReceipt) -> Result<Vec<u8>> {
-        let state = self.0.lock().unwrap();
-        if state.receipt.as_ref() == Some(receipt) {
-            return Ok(state.bytes.clone());
-        }
-        self.1.fetch(receipt)
-    }
 }
 
 fn await_observation<T>(mut read: impl FnMut() -> Option<T>) -> T {
@@ -486,20 +564,21 @@ impl Scenario {
         .unwrap()
     }
 
-    fn suspension(&self) -> (Suspender, HttpLifecycleApi, Packet, Retention) {
+    fn suspension(&self) -> (Suspender, HttpLifecycleApi, Packet, HttpRetention) {
         let api = HttpLifecycleApi::new(&self.worker.server_url, &self.worker.credential).unwrap();
         let packet = api
             .directives(self.owner.attempt_id)
             .unwrap()
             .suspend
             .unwrap();
-        let suspender = Suspender::new(&self.node.journal, predecessor(), self.node.layout.clone());
-        (
-            suspender,
-            api,
-            packet,
-            Retention(self.central.clone(), FakeRetention::default()),
-        )
+        let suspender = Suspender::new(&self.node.journal, predecessor(), self.node.layout.clone())
+            .with_chunk_bytes(aq_worker::artifact_client::CHUNK_BYTES);
+        let retention = HttpRetention::new(
+            HttpLifecycleApi::new(&self.worker.server_url, &self.worker.credential).unwrap(),
+            ArtifactClient::from_config(&self.worker).unwrap(),
+            predecessor(),
+        );
+        (suspender, api, packet, retention)
     }
 
     fn sandbox_state(&self, backend: &mut be::FakeBackend) -> be::SandboxState {
@@ -582,13 +661,32 @@ fn live_harness_checkpoint_fences_restarts_and_reconciles_before_release() {
         receipt.binding_digest,
         canonical_digest(&predecessor()).unwrap()
     );
-    let (mut suspender, mut api, replay, _) = s.suspension();
+    let (mut suspender, mut api, replay, mut retention) = s.suspension();
     assert_eq!(packet, replay);
+    s.central.lock().unwrap().refuse_source = true;
     let err = suspender
-        .suspend(&replay, &mut ports, &mut api, &mut retention)
+        .resume(&mut ports, &mut api, &mut retention)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("commit retained source"));
+    assert!(format!("{err:#}").contains("503"));
+    assert_eq!(s.routes.lock().unwrap()["node"].posts, 1);
+    assert_eq!(
+        s.central.lock().unwrap().question.as_ref(),
+        Some(&original_question)
+    );
+    assert_eq!(
+        fs::read_to_string(s.node.layout.workspace().join("untracked.txt")).unwrap(),
+        "new work
+"
+    );
+    s.central.lock().unwrap().refuse_source = false;
+    let (_, mut api, _, mut retention) = s.suspension();
+    let err = suspender
+        .resume(&mut ports, &mut api, &mut retention)
         .unwrap_err();
     assert!(
-        err.to_string().contains("authoritative reconciliation"),
+        err.to_string()
+            .contains("reconcile the checkpoint's pending operations"),
         "{err:#}"
     );
     assert_eq!(
@@ -602,8 +700,16 @@ fn live_harness_checkpoint_fences_restarts_and_reconciles_before_release() {
     );
     assert_eq!(s.routes.lock().unwrap()["node"].posts, 1);
     s.central.lock().unwrap().reconciled = true;
+    let err = suspender
+        .with_boundaries(Boundaries::crash_after("parking_report_journaled"))
+        .resume(&mut ports, &mut api, &mut retention)
+        .unwrap_err();
+    assert!(err.downcast_ref::<Crashed>().is_some(), "{err:#}");
+    assert_eq!(s.routes.lock().unwrap()["node"].posts, 1);
+    assert_eq!(s.central.lock().unwrap().commits, 4);
+    let (mut suspender, mut api, replay, mut retention) = s.suspension();
     let parked = suspender
-        .suspend(&replay, &mut ports, &mut api, &mut retention)
+        .resume(&mut ports, &mut api, &mut retention)
         .unwrap();
     assert_eq!(
         parked.report.disposition,
@@ -631,11 +737,11 @@ fn live_harness_checkpoint_fences_restarts_and_reconciles_before_release() {
             central.commits,
             central.effects_calls
         ),
-        (1, 1, 1, 1, 2)
+        (1, 1, 4, 4, 2)
     );
     assert_eq!(central.question.as_ref(), Some(&original_question));
     assert_eq!(original_question["approval"], "pending");
-    let summary: SummaryClaim = serde_json::from_slice(&central.bytes).unwrap();
+    let summary: SummaryClaim = serde_json::from_slice(&central.uploads[&TRANSFER].bytes).unwrap();
     assert!(summary.text.as_str().contains(&QUESTION.to_string()));
     eprintln!(
         "attempt={} checkpoint={} receipt={} question={} effect={}",
