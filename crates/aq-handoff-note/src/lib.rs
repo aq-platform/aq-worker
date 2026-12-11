@@ -16,6 +16,17 @@ mod stream;
 pub use secret_file::{parse_token, read_private};
 pub use stream::{conclusion, conclusion_of, final_text, proven_success};
 
+/// `println!` for a driver line on the pane, without its panic. The pane may be what
+/// failed (a broken pane write ends the attempt): a line that cannot be written is
+/// dropped, so the driver still reaches its exit marker and claim.
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 /// Review R2-M3, R3-M2: a character the result text keeps. Dropped: control
 /// characters other than tab; every Unicode format (Cf) character (bidi embeddings,
 /// overrides and isolates, zero-width and joiner characters, marks, the soft hyphen,
