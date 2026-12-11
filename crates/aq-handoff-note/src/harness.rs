@@ -113,8 +113,12 @@ pub fn codex_login_tokens(auth: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>> {
 }
 
 /// The access and refresh tokens of an OpenCode ChatGPT login (`auth.json`).
+/// An empty credential store (`{}`, the Ollama route's material) holds none.
 pub fn opencode_login_tokens(auth: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>> {
     let parsed: serde_json::Value = serde_json::from_slice(auth).context("OpenCode login JSON")?;
+    if parsed == serde_json::json!({}) {
+        return Ok(Vec::new());
+    }
     let tokens = ["access", "refresh"].map(|name| {
         parsed["openai"][name]
             .as_str()
@@ -474,7 +478,17 @@ mod tests {
             secrets,
             [token("access").as_bytes(), token("refresh").as_bytes()]
         );
-        assert!(DriverHarness::OpenCode.login_secrets(b"{}").is_err());
+        assert!(
+            DriverHarness::OpenCode
+                .login_secrets(b"{}")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            DriverHarness::OpenCode
+                .login_secrets(br#"{"openai":{}}"#)
+                .is_err()
+        );
         assert_eq!(
             DriverHarness::OpenCode.login_file(),
             Some("/aq/home/opencode/data/opencode/auth.json")

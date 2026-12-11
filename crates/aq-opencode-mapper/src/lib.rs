@@ -37,6 +37,7 @@
 //! - Confinement: OpenCode has no OS sandbox of its own, so only `container`
 //!   mode is qualified; `native` is refused.
 pub mod docker_local;
+pub mod ollama;
 
 use anyhow::{Context, Result, ensure};
 use aq_session_protocol::{

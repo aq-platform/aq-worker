@@ -34,7 +34,7 @@ pub fn validate_docker_local_manifest(manifest: &LaunchManifest) -> Result<()> {
         &manifest.harness,
         &manifest.model,
         mode == ConfinementMode::Container,
-        OpenCodeRoute::Subscription,
+        docker_local::manifest_route(&manifest.model, manifest.credentials.len())?,
     )
     .map(drop)
 }

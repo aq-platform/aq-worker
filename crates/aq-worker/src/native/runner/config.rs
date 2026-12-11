@@ -302,21 +302,27 @@ impl NativeConfig {
         );
         // The closed executor schema and its preflight own validation of the actual pins.
         let wire: serde_json::Value = serde_json::from_slice(bytes)?;
-        for (harness, enabled) in [
+        let settings = &wire["executor"]["settings"];
+        let qualifications = &self.template_harness_qualifications;
+        // OpenCode on Ollama only with a named Ollama endpoint.
+        let ollama = allowlist.opencode && settings["opencode"]["ollama"].is_string();
+        let advertised = [
             ("opencode", allowlist.opencode),
             ("antigravity", allowlist.antigravity),
-        ] {
+            (aq_opencode_mapper::ollama::QUALIFICATION, ollama),
+        ];
+        for (harness, enabled) in advertised {
             ensure!(
-                self.template_harness_qualifications.contains_key(harness) == enabled
+                qualifications.contains_key(harness) == enabled
                     && (!enabled
-                        || (wire["executor"]["settings"][harness].is_object()
+                        || harness == aq_opencode_mapper::ollama::QUALIFICATION
+                        || (settings[harness].is_object()
                             && ad.harnesses.iter().any(|h| h.harness == harness))),
                 "allowlisted {harness} requires matching executor settings and qualification"
             );
         }
         ensure!(
-            self.template_harness_qualifications.len()
-                == usize::from(allowlist.opencode) + usize::from(allowlist.antigravity),
+            qualifications.len() == advertised.iter().filter(|(_, on)| *on).count(),
             "unknown template harness qualification"
         );
         let mut seen = BTreeSet::new();

@@ -239,6 +239,7 @@ fn fixture_driver_config(
         codex_runtime_bundle: None,
         build_cache: None,
         checkpoint_worker: None,
+        ollama: None,
     }
 }
 

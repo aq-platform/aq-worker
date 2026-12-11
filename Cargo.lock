@@ -413,8 +413,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aq-session-protocol",
+ "libc",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
  "zeroize",
 ]
 
