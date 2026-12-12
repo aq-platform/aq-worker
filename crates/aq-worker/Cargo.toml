@@ -62,6 +62,7 @@ async-trait = "0.1"
 
 aq-node-git = { path = "../aq-node-git" }
 aq-environment-builder = { path = "../aq-environment-builder", optional = true }
+aq-harness-catalog = { path = "../aq-harness-catalog", optional = true }
 
 [dev-dependencies]
 aq-harness-catalog = { path = "../aq-harness-catalog" }
@@ -76,9 +77,10 @@ aq-observation-admission = { path = "../../vendor/aq-observation-admission-0.1.0
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
-# Spec 0022, off by default: catalog checks, and the node's desired harness set with bundle
-# fetch, install and removal (aq-node-service). Launch still runs harnesses from the image.
-provider_records = ["aq-node-service/provider_records"]
+# Spec 0022, off by default: catalog checks, the node's desired harness set with bundle fetch,
+# install and removal (aq-node-service), and launches from the installed bundles: the bundle
+# mount, its in-sandbox check and the version 2 recipes.
+provider_records = ["aq-node-service/provider_records", "dep:aq-harness-catalog", "aq-codex-mapper/provider_records", "aq-antigravity-mapper/provider_records", "aq-opencode-mapper/provider_records"]
 # Historical M2/M3 synthetic execution harness; never enabled by production builds.
 synthetic-runtime = []
 # spec 0017 (sandbox environments), off by default

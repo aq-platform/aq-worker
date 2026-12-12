@@ -438,6 +438,20 @@ fn long_phase_admits_docker_local_codex_without_terminal_input() {
     assert!(admit(&claude).is_err());
 }
 
+/// The image recipe the server's vendored admission rows pin: with `provider_records` the
+/// worker runs the catalog's version 2 recipe in its place (spec 0022 §3).
+fn image_recipe(compiled: &ArtifactRef) -> String {
+    let catalog = &aq_harness_catalog::catalog().harnesses;
+    let harness = catalog.iter().find(|h| h.recipe.id == compiled.id.as_str());
+    let harness = harness.unwrap();
+    if cfg!(feature = "provider_records") {
+        assert_eq!(harness.bundle_recipe.digest, compiled.digest.as_str());
+        harness.recipe.digest.clone()
+    } else {
+        compiled.digest.as_str().to_owned()
+    }
+}
+
 #[test]
 fn antigravity_result_profile_and_long_phase_admit_the_same_headless_manifest() {
     use aq_admission::{DOCKER_LOCAL_PROFILES, preparation_refresh_v1::PhasePolicy};
@@ -462,7 +476,10 @@ fn antigravity_result_profile_and_long_phase_admit_the_same_headless_manifest() 
     assert_eq!(row.adapter, selected.id.as_str());
     assert_eq!(row.profile, docker_local::PROFILE);
     assert_eq!(row.recipe_id, adapter.recipe.id.as_str());
-    assert_eq!(row.recipe_digest, Some(adapter.recipe.digest.as_str()));
+    assert_eq!(
+        row.recipe_digest,
+        Some(image_recipe(&adapter.recipe).as_str())
+    );
     let loaded = ResultAdapterDefinition::decode(&adapter.encode().unwrap()).unwrap();
     assert!(loaded.is_antigravity_docker());
     let policy = PhasePolicy {
@@ -497,7 +514,10 @@ fn opencode_result_profile_and_long_phase_admit_the_same_headless_manifest() {
     assert_eq!(row.adapter, offered.harness.adapter.id.as_str());
     assert_eq!(serde_json::to_value(&adapter.profile).unwrap(), row.profile);
     assert_eq!(row.recipe_id, adapter.recipe.id.as_str());
-    assert_eq!(row.recipe_digest, Some(adapter.recipe.digest.as_str()));
+    assert_eq!(
+        row.recipe_digest,
+        Some(image_recipe(&adapter.recipe).as_str())
+    );
 
     let loaded = ResultAdapterDefinition::decode(&adapter.encode().unwrap()).unwrap();
     let policy = PhasePolicy {
@@ -558,18 +578,21 @@ fn compiled_harnesses_match_shared_catalog() {
             harness.result_profile,
             "{name} profile"
         );
+        // Spec 0022 §3: with `provider_records` a node launches from its bundles, under the
+        // catalog's version 2 recipe.
+        let recipe = if cfg!(feature = "provider_records") {
+            &harness.bundle_recipe
+        } else {
+            &harness.recipe
+        };
+        assert_eq!(recipe.id, adapter.recipe.id.as_str(), "{name} recipe id");
         assert_eq!(
-            harness.recipe.id,
-            adapter.recipe.id.as_str(),
-            "{name} recipe id"
-        );
-        assert_eq!(
-            harness.recipe.version,
+            recipe.version,
             adapter.recipe.version.as_str(),
             "{name} recipe version"
         );
         assert_eq!(
-            harness.recipe.digest,
+            recipe.digest,
             adapter.recipe.digest.as_str(),
             "{name} recipe digest"
         );

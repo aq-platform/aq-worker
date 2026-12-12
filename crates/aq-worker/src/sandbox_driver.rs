@@ -110,6 +110,10 @@ pub struct DriverConfig {
     pub build_cache: Option<aq_sandbox_archive::build_cache::SlotCache>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_worker: Option<crate::backend::docker_local::CheckpointWorker>,
+    /// Spec 0022 §3: the attempt's harness bundle, bound read-only and checked in the sandbox.
+    #[cfg(feature = "provider_records")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_bundle: Option<aq_node_service::harness_bundles::BundleMount>,
     /// OpenCode's Ollama route: the endpoint its relay (OpenCode mount only) reaches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
@@ -444,6 +448,12 @@ impl DriverConfig {
         if let Some(worker) = &self.checkpoint_worker {
             harness = worker.guard(&harness)?;
             docker.checkpoint_worker = Some(worker.clone());
+        }
+        // Checked first: no runner step, so no credential read, precedes it.
+        #[cfg(feature = "provider_records")]
+        if let Some(bundle) = &self.harness_bundle {
+            harness = bundle.guard(&harness)?;
+            docker.harness_bundle = Some(bundle.clone());
         }
         docker.runner_command = Some(if self.postgres {
             postgres::command(&harness)

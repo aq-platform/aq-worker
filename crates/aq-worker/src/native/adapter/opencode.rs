@@ -19,7 +19,7 @@ pub fn docker_local_recipe_body() -> String {
 pub fn docker_local_recipe_artifact() -> ArtifactRef {
     ArtifactRef {
         id: Text::new(PROFILE.recipe_id).expect("static id"),
-        version: Text::new("1").expect("static version"),
+        version: Text::new(docker_local::RECIPE_VERSION).expect("static version"),
         digest: Digest::of(docker_local_recipe_body().as_bytes()),
     }
 }

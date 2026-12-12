@@ -145,6 +145,12 @@ impl Nodes {
             native_backend.environments = held.collect();
         }
         native_backend.sessions = std::mem::take(&mut self.sessions);
+        #[cfg(feature = "provider_records")]
+        {
+            let state_root = &config.state_root;
+            native_backend.bundles =
+                aq_node_service::harness_bundles::NodeBundles::open(state_root);
+        }
 
         Ok((Arc::new(native_backend), observation_nodes))
     }

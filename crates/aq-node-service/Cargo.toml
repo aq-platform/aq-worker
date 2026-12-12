@@ -41,7 +41,8 @@ zeroize = "1"
 # spec 0017 (sandbox environments), off by default; aq-worker's feature turns it on.
 project_environments = []
 # spec 0022 (provider records), off by default: the desired harness set in the control reply,
-# and bundle fetch, verification, install and removal. aq-worker's feature turns it on.
+# bundle fetch, verification, install and removal, and the launch mount of an installed bundle
+# with its in-sandbox check. aq-worker's feature turns it on.
 provider_records = ["dep:aq-harness-catalog", "dep:flate2", "dep:tar"]
 
 [dev-dependencies]

@@ -210,6 +210,8 @@ pub fn docker_local_recipe_body() -> String {
         "terminal": "interactive_tty_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    #[cfg(feature = "provider_records")]
+    aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }
@@ -217,7 +219,8 @@ pub fn docker_local_recipe_artifact() -> aq_session_protocol::ArtifactRef {
     aq_session_protocol::ArtifactRef {
         id: aq_session_protocol::Text::new("aq.claude-docker-local-result-local-recipe")
             .expect("static id"),
-        version: aq_session_protocol::Text::new("1").expect("static version"),
+        version: aq_session_protocol::Text::new(aq_codex_mapper::docker_local::RECIPE_VERSION)
+            .expect("static version"),
         digest: aq_session_protocol::Digest::of(docker_local_recipe_body().as_bytes()),
     }
 }
