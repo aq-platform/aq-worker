@@ -238,3 +238,108 @@ original direct Astra and worker-argument replay evidence is retained in
 
 Integration-test Python bytecode caches were moved from
 `packaging/sandbox/__pycache__` to `/tmp/aq-sandbox-pycache` before handoff.
+
+
+## CI prerequisite failure investigation (fourth attempt)
+
+The retained tree starts from task commit
+`4ce98f3d75addc03477803c89b33d8d904744b80`, with the runner's clean integration
+of main `0342db018a654e005098aaa7bbf5714f969b56f8`. The supplied workspace has
+no Git metadata. Source diffs were read against the verified `/aq/main` tree;
+no further production source correction was indicated by the latest CI failure.
+
+Fetched the failing job's public HTML with:
+
+```sh
+curl -fsSL https://github.com/aq-platform/aq-worker/actions/runs/48947789132/job/150547682126 -o /tmp/aq-ci-job.html
+```
+
+Exit 0. The job's annotation identifies **step 5**,
+`sudo apt-get update && sudo apt-get install -y tmux`, as the failing command
+(exit **100**, 2026-12-12 07:36:36–07:36:46 UTC). Step 6 (Docker pull) and
+step 7 (`cargo test --workspace --locked --all-features`) both have conclusion
+`skipped`. Thus this particular failed delivery did not execute Rust tests.
+The individual step-log endpoint returned HTTP 404 (curl exit 22), and the
+page requires sign-in for full logs; the underlying apt error was not available.
+No workflow or unrelated package-installation changes were made.
+
+Independently downloaded and extracted the release again with the commands
+in `session.md`. `sha256sum` confirmed archive
+`bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a` and executable
+`09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e`;
+`stat -c %s` returned `300445368`; the executable's `--version` returned
+`codex-cli 0.177.3`. Each command exited 0.
+
+Recreated `/tmp/aq-codex-update/verify-pins-and-ids.py` as a local verification
+helper. It checks the exact assigned catalog URL/member/hashes/size, the downloaded
+bytes, all five flags in `--help`, unchanged harness adapter/profile and recipe
+IDs/versions against `/aq/main`, both mapper artifact IDs, and immutable admission
+0.3.3 publication bytes. The corrected helper exited 0. Its first invocation
+encountered a KeyError because the interactive artifact uses `profile` instead
+of `recipe`; it was corrected to compare both optional fields before rerunning.
+This helper does not reverify the separate npm helper download; that evidence
+remains from the earlier attempts above.
+
+No new provider call was made. The original real Astra rollout, sanitized
+fixture and direct/worker-argv evidence in `session.md` remain unchanged.
+`command -v docker` and `test -S /var/run/docker.sock || test -S /run/docker.sock`
+each exited 1. Full worker-to-Docker qualification remains unavailable; no
+substitute model would resolve the missing Docker launch path.
+
+
+Fourth-attempt verification used `export CARGO_TARGET_DIR=/tmp/aq-target`.
+Subsequent Python subprocess caches used `PYTHONPYCACHEPREFIX=/tmp/aq-pycache`.
+
+| Exact command | Outcome |
+| --- | --- |
+| `cargo test -p aq-worker --locked --no-default-features --test runtime_bundle --test native_cli` | Exit 0: native_cli 28 passed; runtime_bundle 7 passed, including the version-literal guard |
+| `cargo test -p aq-worker --locked --no-default-features --features provider_records --test runtime_bundle --test native_cli` | Exit 0: native_cli 28 passed; runtime_bundle 7 passed |
+| `cargo test -p aq-observation-engine --locked --test normalizers --test artifacts` | Exit 0: normalizers 29 passed; artifacts 2 passed |
+| `cargo test -p aq-codex-mapper -p aq-harness-catalog --locked --lib` | Exit 0: mapper 19 passed; catalog 1 passed |
+| `cargo test -p aq-admission@0.3.4 --locked --test preparation_refresh` | Exit 0: 14 passed |
+| `python3 scripts/package-admission.py --check` | Exit 0: admission 0.3.4 and catalog 0.1.0 match their deterministic publications |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0: full comparison; printed baseline checkout `/aq/main`, runner main 0342db018a654e005098aaa7bbf5714f969b56f8; 105/105 test binaries and 65,302/65,302 worker library lines |
+| `cargo fmt --all -- --check` | Exit 0 |
+| `test -s docs/operations/harness-cli-update.md` | Exit 0; reviewed the steps against the retained change |
+| `env HOME=/root cargo test --workspace --locked --all-features` | Exit 101: worker binary tests had 105 passed, 1 failed, 2 ignored; failure described below; later test binaries were not reached |
+| `cmp crates/aq-worker/src/bin/aq-worker/service/recover_receipts/tests.rs /aq/main/crates/aq-worker/src/bin/aq-worker/service/recover_receipts/tests.rs` | Exit 0: failing test source is unchanged against main |
+
+The full-suite failure was
+`service::recover_receipts::tests::archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history`,
+at `crates/aq-worker/src/bin/aq-worker/service/recover_receipts/tests.rs:479`:
+`Result::unwrap()` received `Err(history_unavailable)`. This differs from the
+third attempt's missing system-socket failure: this invocation stopped earlier,
+in the worker binary tests. All reached observation artifact and normalizer
+tests passed. No recovery/history source was edited for this CLI task.
+
+
+Final checks in this attempt:
+
+| Exact command | Outcome |
+| --- | --- |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Exit 0 |
+| `env HOME=/root cargo test -p aq-worker --locked --all-features --bin aq-worker service::recover_receipts::tests::archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history` | Exit 0: 1 passed, 107 filtered out |
+
+The archive-history test passes when run alone; the cause of its failure in
+the full suite was not determined. The full suite remains a failed check;
+no broad retry or unrelated source fix was made. CI must still rerun its
+required checks after its failed apt prerequisite.
+
+This attempt changes only this evidence document. The retained production
+change centralizes the accepted Codex version in the catalog, updates image
+and helper pins and recipe digests, extends the rollout parser and real-session
+fixture, and supplies immutable admission 0.3.4/catalog publications and the
+update runbook. Reviewed the retained source diff against `/aq/main` and this
+evidence diff against its pre-edit copy. Build output and downloads stayed
+outside the worktree; no commit or push was performed.
+
+The downstream actions remain: aq-server must re-vendor
+`vendor/aq-harness-catalog` and admission 0.3.4 and refresh Definitions. Operators
+must deploy matching worker, Definitions, image/template and helper bundle,
+restart the node worker, and verify a fresh worker-launched Astra session.
+No server vendoring, image publication, node rollout or full worker-to-Docker
+qualification was performed in this sandbox.
+
+The focused runtime tests created `packaging/sandbox/__pycache__`; it was
+moved to `/tmp/aq-fourth-attempt-sandbox-pycache` before handoff. The final
+worktree contains no target, Python bytecode-cache or pytest-cache directories.
