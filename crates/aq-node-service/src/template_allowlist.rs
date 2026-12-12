@@ -2,7 +2,7 @@
 //! C3b template allowlist, so each `TemplateAdvertisement.digest` is the exact
 //! `InstalledHarness.environment.digest` (64 lowercase hex, no `sha256:`
 //! prefix). Explicit harness versions pin the CLIs in the image; missing or
-//! empty harness versions inherit the node-advertised desired harness set.
+//! empty harness versions inherit the node's installed bundle versions.
 //!
 //! The allowlist is read like aq-server reads it: `{schema_version: 1,
 //! entries: [{name, version, image_digest: "sha256:<hex>", harness_versions,
@@ -13,6 +13,7 @@ use aq_admission_sandbox::Digest;
 use aq_admission_sandbox::sandbox::{HarnessVersion, Money, TemplateAdvertisement};
 use aq_antigravity_mapper::ANTIGRAVITY_CLI_VERSION;
 use aq_opencode_mapper::OPENCODE_CLI_VERSION;
+use aq_protocol::HarnessBundleStatus;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -84,29 +85,91 @@ fn resolve<'a>(entries: &'a [AllowlistEntry], reference: &str) -> Result<&'a All
     }
 }
 
-/// Resolve advertisements from allowlist bytes. Pure, for tests and loading.
+/// The selected template and the image pins, if the entry supplies them.
+#[derive(Debug, PartialEq)]
+struct ResolvedTemplate {
+    digest: Digest,
+    pins: Option<BTreeMap<String, String>>,
+    cold_start_ms: u64,
+    cold_start_cost: (String, u64),
+}
+
+impl ResolvedTemplate {
+    fn advertise(&self, installed: &[HarnessVersion]) -> TemplateAdvertisement {
+        let harnesses = match &self.pins {
+            Some(pins) => pins
+                .iter()
+                .map(|(harness, version)| HarnessVersion {
+                    harness: harness.clone(),
+                    version: version.clone(),
+                })
+                .collect(),
+            None => installed.to_vec(),
+        };
+        TemplateAdvertisement {
+            digest: self.digest.clone(),
+            harnesses,
+            estimated_cold_start_ms: self.cold_start_ms,
+            estimated_cold_start_cost: Money {
+                currency: self.cold_start_cost.0.clone(),
+                micros: self.cold_start_cost.1,
+            },
+        }
+    }
+}
+
+#[cfg(feature = "provider_records")]
+fn installed_versions(report: &[HarnessBundleStatus]) -> Vec<HarnessVersion> {
+    let mut harnesses: Vec<_> = report
+        .iter()
+        .filter(|bundle| bundle.installed)
+        .map(|bundle| HarnessVersion {
+            harness: bundle.name.clone(),
+            version: bundle.version.clone(),
+        })
+        .collect();
+    harnesses.sort_by(|a, b| (&a.harness, &a.version).cmp(&(&b.harness, &b.version)));
+    harnesses
+}
+
+#[cfg(not(feature = "provider_records"))]
+fn installed_versions(_: &[HarnessBundleStatus]) -> Vec<HarnessVersion> {
+    Vec::new()
+}
+
+/// Resolve advertisements from allowlist bytes without a node bundle report.
 pub fn advertisements(
     allowlist: &[u8],
     advertise: &[AdvertisedEnvironment],
     opencode: bool,
     antigravity: bool,
 ) -> Result<Vec<TemplateAdvertisement>> {
-    advertisements_for_node(allowlist, advertise, opencode, antigravity, None)
+    advertisements_for_node(allowlist, advertise, opencode, antigravity, &[])
 }
 
-/// Resolve harness-free templates from the node's desired set in the server control reply.
-/// Before that reply, leave their harnesses empty to advertise node-level inheritance.
-/// Explicit template pins retain the image-based validation and opt-in filtering.
+/// Inherit exact installed bundle versions when provider records are enabled.
 pub fn advertisements_for_node(
     allowlist: &[u8],
     advertise: &[AdvertisedEnvironment],
     opencode: bool,
     antigravity: bool,
-    desired: Option<&aq_protocol::DesiredHarnessSet>,
+    report: &[HarnessBundleStatus],
 ) -> Result<Vec<TemplateAdvertisement>> {
-    if let Some(desired) = desired {
-        desired.validate().map_err(anyhow::Error::msg)?;
-    }
+    let installed = installed_versions(report);
+    Ok(
+        resolve_templates(allowlist, advertise, opencode, antigravity)?
+            .iter()
+            .map(|template| template.advertise(&installed))
+            .collect(),
+    )
+}
+
+fn resolve_templates(
+    allowlist: &[u8],
+    advertise: &[AdvertisedEnvironment],
+    opencode: bool,
+    antigravity: bool,
+) -> Result<Vec<ResolvedTemplate>> {
     let file: AllowlistFile =
         serde_json::from_slice(allowlist).context("invalid template allowlist")?;
     ensure!(
@@ -117,49 +180,41 @@ pub fn advertisements_for_node(
         .iter()
         .map(|selection| {
             let entry = resolve(&file.entries, &selection.environment)?;
-            let inherited = entry.harness_versions.is_empty();
-            let mut harnesses = if inherited {
-                desired
-                    .into_iter()
-                    .flat_map(|set| &set.harnesses)
-                    .map(|h| (h.name.clone(), h.version.clone()))
-                    .collect()
+            let pins = if entry.harness_versions.is_empty() {
+                None
             } else {
-                entry.harness_versions.clone()
-            };
-            if !inherited {
-                harnesses.retain(|harness, _| match harness.as_str() {
+                let mut pins = entry.harness_versions.clone();
+                pins.retain(|harness, _| match harness.as_str() {
                     "opencode" => opencode,
                     "antigravity" => antigravity,
                     _ => true,
                 });
-            }
-            ensure!(
-                inherited || !harnesses.is_empty(),
-                "allowlisted environment {:?} lists no harness versions",
-                selection.environment
-            );
-            for (harness, version) in &harnesses {
                 ensure!(
-                    (inherited || harness != "opencode" || version == OPENCODE_CLI_VERSION)
-                        && (inherited
-                            || harness != "antigravity"
-                            || version == ANTIGRAVITY_CLI_VERSION)
-                        && !version.is_empty()
-                        && version != "latest"
-                        && !version.contains(['*', '^', '~', '>', '<', '='])
-                        && !version.chars().any(char::is_whitespace),
-                    "allowlisted {harness} version {version:?} is not exact or not pinned"
+                    !pins.is_empty(),
+                    "allowlisted environment {:?} lists no harness versions",
+                    selection.environment
                 );
-            }
-            Ok(TemplateAdvertisement {
+                for (harness, version) in &pins {
+                    ensure!(
+                        (harness != "opencode" || version == OPENCODE_CLI_VERSION)
+                            && (harness != "antigravity" || version == ANTIGRAVITY_CLI_VERSION)
+                            && !version.is_empty()
+                            && version != "latest"
+                            && !version.contains(['*', '^', '~', '>', '<', '='])
+                            && !version.chars().any(char::is_whitespace),
+                        "allowlisted {harness} version {version:?} is not exact or not pinned"
+                    );
+                }
+                Some(pins)
+            };
+            Ok(ResolvedTemplate {
                 digest: environment_digest(&entry.image_digest)?,
-                harnesses: harnesses
-                    .into_iter()
-                    .map(|(harness, version)| HarnessVersion { harness, version })
-                    .collect(),
-                estimated_cold_start_ms: selection.estimated_cold_start_ms,
-                estimated_cold_start_cost: selection.estimated_cold_start_cost.clone(),
+                pins,
+                cold_start_ms: selection.estimated_cold_start_ms,
+                cold_start_cost: (
+                    selection.estimated_cold_start_cost.currency.clone(),
+                    selection.estimated_cold_start_cost.micros,
+                ),
             })
         })
         .collect()
@@ -169,15 +224,26 @@ pub fn load(
     config: &TemplateAllowlistConfig,
     config_path: &Path,
 ) -> Result<Vec<TemplateAdvertisement>> {
-    load_for_node(config, config_path, None)
+    load_for_node(config, config_path, &[])
 }
 
-/// Load template advertisements with the desired harness set from node control.
+/// Load template advertisements from the node's installed bundle report.
 pub fn load_for_node(
     config: &TemplateAllowlistConfig,
     config_path: &Path,
-    desired: Option<&aq_protocol::DesiredHarnessSet>,
+    report: &[HarnessBundleStatus],
 ) -> Result<Vec<TemplateAdvertisement>> {
+    let installed = installed_versions(report);
+    Ok(load_templates(config, config_path)?
+        .iter()
+        .map(|template| template.advertise(&installed))
+        .collect())
+}
+
+fn load_templates(
+    config: &TemplateAllowlistConfig,
+    config_path: &Path,
+) -> Result<Vec<ResolvedTemplate>> {
     use std::io::Read;
     let path = if config.path.is_absolute() {
         config.path.clone()
@@ -196,13 +262,106 @@ pub fn load_for_node(
         bytes.len() as u64 <= MAX_ALLOWLIST_BYTES,
         "template allowlist too large"
     );
-    advertisements_for_node(
+    resolve_templates(
         &bytes,
         &config.advertise,
         config.opencode,
         config.antigravity,
-        desired,
     )
+}
+
+/// The native config's allowlist, optionally backed by its running node's snapshot.
+pub struct Loader<'a> {
+    pub config_path: &'a Path,
+    #[cfg(feature = "provider_records")]
+    node: Option<&'a NodeAdvertisements>,
+}
+
+impl<'a> Loader<'a> {
+    pub fn new(config_path: &'a Path) -> Self {
+        Self {
+            config_path,
+            #[cfg(feature = "provider_records")]
+            node: None,
+        }
+    }
+
+    #[cfg(feature = "provider_records")]
+    pub(crate) fn with_node(mut self, node: &'a NodeAdvertisements) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    pub fn launch_template<'t>(
+        &self,
+        config: &TemplateAllowlistConfig,
+        launch_digest: &str,
+        mut configured_digests: impl Iterator<Item = &'t str>,
+    ) -> Result<TemplateAdvertisement> {
+        let ads = self.advertisements(config)?;
+        let [ad] = <[_; 1]>::try_from(ads)
+            .map_err(|_| anyhow::anyhow!("select exactly one docker-local launch template"))?;
+        let digest = format!("sha256:{}", ad.digest.as_str());
+        ensure!(
+            launch_digest == digest && configured_digests.any(|d| d == digest),
+            "allowlisted digest differs from the docker-local launch template"
+        );
+        Ok(ad)
+    }
+
+    fn advertisements(
+        &self,
+        config: &TemplateAllowlistConfig,
+    ) -> Result<Vec<TemplateAdvertisement>> {
+        #[cfg(feature = "provider_records")]
+        if let Some(node) = self.node {
+            return Ok(node.advertisements(load_templates(config, self.config_path)?));
+        }
+        load(config, self.config_path)
+    }
+}
+
+#[cfg(feature = "provider_records")]
+#[derive(Default)]
+pub(crate) struct NodeAdvertisements(std::sync::Mutex<AdvertisementState>);
+
+#[cfg(feature = "provider_records")]
+#[derive(Default)]
+struct AdvertisementState {
+    installed: Vec<HarnessVersion>,
+    templates: Vec<ResolvedTemplate>,
+    advertisements: Vec<TemplateAdvertisement>,
+}
+
+#[cfg(feature = "provider_records")]
+impl NodeAdvertisements {
+    pub(crate) fn refresh(&self, report: impl FnOnce() -> Vec<HarnessBundleStatus>) {
+        let mut state = self.0.lock().unwrap();
+        // Read the report under this lock so a concurrent refresh cannot publish an older one.
+        state.installed = installed_versions(&report());
+        state.derive_advertisements();
+    }
+
+    fn advertisements(&self, templates: Vec<ResolvedTemplate>) -> Vec<TemplateAdvertisement> {
+        let mut state = self.0.lock().unwrap();
+        // Native config loads continue to pick up operator edits to the allowlist.
+        if state.templates != templates {
+            state.templates = templates;
+            state.derive_advertisements();
+        }
+        state.advertisements.clone()
+    }
+}
+
+#[cfg(feature = "provider_records")]
+impl AdvertisementState {
+    fn derive_advertisements(&mut self) {
+        self.advertisements = self
+            .templates
+            .iter()
+            .map(|template| template.advertise(&self.installed))
+            .collect();
+    }
 }
 
 #[cfg(test)]
@@ -274,23 +433,25 @@ mod tests {
     }
 
     #[test]
-    fn harness_free_templates_inherit_node_desired_versions() {
-        let desired = aq_protocol::DesiredHarnessSet {
-            harnesses: vec![
-                aq_protocol::DesiredHarness {
-                    name: "codex".into(),
-                    version: "0.167.0".into(),
-                    bundle_digest: OTHER_DIGEST.into(),
-                },
-                aq_protocol::DesiredHarness {
-                    name: "opencode".into(),
-                    version: "9.0.0".into(),
-                    bundle_digest: CODEX_DIGEST.into(),
-                },
-            ],
-            fetch_timeout_ms: 1000,
-            max_bundle_bytes: 1024,
-        };
+    fn harness_free_templates_inherit_only_installed_node_versions() {
+        let report = [
+            ("opencode", "9.0.0", true),
+            ("claude", "2.1.3", false),
+            ("codex", "0.167.0", true),
+        ]
+        .map(|(name, version, installed)| HarnessBundleStatus {
+            name: name.into(),
+            version: version.into(),
+            installed,
+            waiting: (!installed).then(|| {
+                aq_protocol::HarnessBundleWaiting::HarnessBundleCatalogMismatch {
+                    cli: name.into(),
+                    server_version: version.into(),
+                    catalog_version: None,
+                }
+            }),
+            bundle_digest: installed.then(|| OTHER_DIGEST.into()),
+        });
         for harness_versions in [None, Some(serde_json::json!({}))] {
             let mut doc = serde_json::json!({"schema_version": 1, "entries": [
                 {"name": "t", "version": "1", "image_digest": format!("sha256:{CODEX_DIGEST}")}]});
@@ -301,39 +462,27 @@ mod tests {
             let selection = [select("t")];
             let pending = advertisements(&bytes, &selection, false, false).unwrap();
             assert!(pending[0].harnesses.is_empty());
-            let ads =
-                advertisements_for_node(&bytes, &selection, false, false, Some(&desired)).unwrap();
-            assert_eq!(ads[0].harnesses.len(), 2);
-            assert_eq!(ads[0].harnesses[0].harness, "codex");
-            assert_eq!(ads[0].harnesses[0].version, "0.167.0");
-            assert_eq!(ads[0].harnesses[1].harness, "opencode");
-            assert_eq!(ads[0].harnesses[1].version, "9.0.0");
-            assert_eq!(ads[0].digest.as_str(), CODEX_DIGEST);
-            let empty = aq_protocol::DesiredHarnessSet {
-                harnesses: vec![],
-                ..desired.clone()
-            };
-            let ads =
-                advertisements_for_node(&bytes, &selection, false, false, Some(&empty)).unwrap();
+
+            let ads = advertisements_for_node(&bytes, &selection, false, false, &report).unwrap();
+            #[cfg(feature = "provider_records")]
+            assert_eq!(
+                ads[0]
+                    .harnesses
+                    .iter()
+                    .map(|h| (h.harness.as_str(), h.version.as_str()))
+                    .collect::<Vec<_>>(),
+                [("codex", "0.167.0"), ("opencode", "9.0.0")]
+            );
+            #[cfg(not(feature = "provider_records"))]
             assert!(ads[0].harnesses.is_empty());
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("allowlist.json"), &bytes).unwrap();
-            let config = TemplateAllowlistConfig {
-                path: "allowlist.json".into(),
-                advertise: selection.to_vec(),
-                opencode: false,
-                antigravity: false,
-            };
-            let ads =
-                load_for_node(&config, &dir.path().join("config.json"), Some(&desired)).unwrap();
-            assert_eq!(ads[0].harnesses[0].version, "0.167.0");
+            assert_eq!(ads[0].digest.as_str(), CODEX_DIGEST);
         }
         let ads = advertisements_for_node(
             &allowlist(),
             &[select("codex-tools")],
             false,
             false,
-            Some(&desired),
+            &report,
         )
         .unwrap();
         assert_eq!(ads[0].harnesses[0].version, "0.166.0");

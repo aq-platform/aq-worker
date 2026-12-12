@@ -148,6 +148,7 @@ pub struct HarnessBundles {
     reconcile: Arc<tokio::sync::Mutex<()>>,
     /// `None` until the first reconcile.
     report: Mutex<Option<Vec<HarnessBundleStatus>>>,
+    templates: crate::template_allowlist::NodeAdvertisements,
 }
 
 /// The reconcile guard of `root`, shared by every `HarnessBundles` of this process on it.
@@ -176,13 +177,16 @@ impl HarnessBundles {
             .connect_timeout(Duration::from_secs(30))
             .build()
             .context("build bundle HTTP client")?;
-        Ok(Self {
+        let bundles = Self {
             reconcile: reconcile_guard(&root),
             root,
             catalog,
             http,
             report: Mutex::default(),
-        })
+            templates: Default::default(),
+        };
+        bundles.refresh_template_allowlist();
+        Ok(bundles)
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -205,6 +209,17 @@ impl HarnessBundles {
                 bundle_digest: Some(h.bundle.archive_sha256.clone()),
             })
             .collect()
+    }
+
+    pub(crate) fn refresh_template_allowlist(&self) {
+        self.templates.refresh(|| self.report());
+    }
+
+    pub fn template_allowlist<'a>(
+        &'a self,
+        config_path: &'a Path,
+    ) -> crate::template_allowlist::Loader<'a> {
+        crate::template_allowlist::Loader::new(config_path).with_node(&self.templates)
     }
 
     /// Reconciles unless a reconcile is running (a later poll brings the set again).
@@ -264,6 +279,7 @@ impl HarnessBundles {
             tracing::warn!("harness bundle removal: {e:#}");
         }
         *self.report.lock().unwrap() = Some(statuses.clone());
+        self.refresh_template_allowlist();
         statuses
     }
 
