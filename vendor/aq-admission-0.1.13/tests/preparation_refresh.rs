@@ -361,7 +361,8 @@ fn explicit_interactive_policy_three_has_no_lease_ceiling_and_refuses_zero() {
     assert!(policy.validate_for_manifest(&manifest).is_err());
     manifest.terminal.input_enabled = true;
     manifest.harness.harness = aq_session_protocol::Text::new("codex").unwrap();
-    manifest.harness.cli_version = aq_session_protocol::Text::new("0.166.0").unwrap();
+    manifest.harness.cli_version =
+        aq_session_protocol::Text::new(aq_harness_catalog::CODEX_CLI_VERSION).unwrap();
     assert!(
         policy.validate_for_manifest(&manifest).is_err(),
         "input flag alone is not this factory"

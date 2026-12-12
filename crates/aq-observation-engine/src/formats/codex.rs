@@ -15,7 +15,7 @@ pub(crate) fn normalize(
         return Ok(vec![]);
     }
     identity(state.observed_native_identity)?;
-    // Codex 0.166.0 writes these top-level records without a payload subtype.
+    // Codex writes these top-level records without a payload subtype.
     // Only event_msg/token_count supplies cumulative observations.
     if matches!(kind, "world_state" | "token_usage_record") {
         ensure!(p.is_object(), "auxiliary rollout payload absent");
@@ -35,6 +35,30 @@ pub(crate) fn normalize(
     let turn = p["turn_id"].as_str();
     if kind == "event_msg" {
         match subtype {
+            "item_completed" => {
+                let item = &p["item"];
+                let role = match item["type"].as_str() {
+                    Some("UserMessage") => TextRole::User,
+                    Some("AgentMessage") => TextRole::Assistant,
+                    _ => return Ok(vec![]),
+                };
+                let id = text(&item["id"])?;
+                let content = item["content"]
+                    .as_array()
+                    .context("completed message content absent")?;
+                let mut drafts = vec![];
+                for (index, part) in content.iter().enumerate() {
+                    if matches!(part["type"].as_str(), Some("text" | "Text")) {
+                        ensure!(part["text"].is_string(), "completed message text absent");
+                        drafts.push(content_draft(
+                            format!("visible-item:{id}:{index}"),
+                            role.clone(),
+                            &part["text"],
+                        )?);
+                    }
+                }
+                Ok(drafts)
+            }
             "token_count" => {
                 let info = &p["info"];
                 if info.is_null() {

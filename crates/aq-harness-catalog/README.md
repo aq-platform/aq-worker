@@ -2,17 +2,24 @@
 
 `harness-catalog.json` is the shared source for the four executor harnesses.
 The crate depends only on serde and serde_json and builds independently of the
-worker workspace. `catalog()` exposes typed records and harness, route and
-observation lookups. Gemini has no executor and is deliberately absent.
+worker workspace. Its build script derives `CODEX_CLI_VERSION` from the Codex
+entry, shared by the mapper and admission policies. `catalog()` exposes typed
+records and harness, route and observation lookups. Gemini has no executor and is deliberately absent.
 
-To vendor into aq-server, copy this complete crate directory into
+`python3 scripts/package-admission.py` publishes a deterministic companion
+archive and hash manifest under `protocol/releases/aq-harness-catalog-0.1.0.*`.
+Keep published versions immutable; future catalog changes need a new package
+version, matching admission dependency and publication-script entry.
+
+To vendor into aq-server, extract that complete crate archive into
 `vendor/aq-harness-catalog-0.1.0`, then use a version-pinned path dependency (or
 crates.io patch), as for aq-admission. Keep the JSON in the vendored copy: it is
 embedded by `include_str!`. No workspace-inherited manifest fields or worker
 crates are needed. Server catalog/compiled-recipe checks belong in aq-server.
 Update the vendored copy with each worker catalog release.
 
-For a CLI update, edit the catalog and sandbox pins together. CI's
+For a CLI update, follow the [runbook](../../docs/operations/harness-cli-update.md)
+and edit the catalog and sandbox pins together. CI's
 `runtime_bundle` test verifies every harness pin field against the catalog;
 `native_cli` tests verify compiled versions, adapter ids, profiles and recipe
 references for all four harnesses. Without `provider_records` the compiled

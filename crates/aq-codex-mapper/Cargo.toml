@@ -6,7 +6,7 @@ publish.workspace = true
 description = "Pure closed Codex recipe metadata without worker or execution authority"
 
 [dependencies]
-aq-harness-catalog = { path = "../aq-harness-catalog", optional = true }
+aq-harness-catalog = { path = "../aq-harness-catalog" }
 aq-session-protocol.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -15,4 +15,4 @@ toml.workspace = true
 
 [features]
 # Spec 0022 §3 (provider records), off by default: the recipe of a launch from a harness bundle.
-provider_records = ["dep:aq-harness-catalog"]
+provider_records = []

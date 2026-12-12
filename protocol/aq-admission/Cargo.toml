@@ -1,7 +1,7 @@
 [package]
 edition = "2024"
 name = "aq-admission"
-version = "0.3.3"
+version = "0.3.4"
 build = false
 publish = false
 autolib = false
@@ -201,3 +201,6 @@ path = "tests/sandbox.rs"
 [[example]]
 name = "export_sandbox"
 path = "examples/export_sandbox.rs"
+
+[dependencies.aq-harness-catalog]
+version = "=0.1.0"

@@ -3,7 +3,7 @@
 This is the supported packaging entrypoint for the current worker's native
 interactive runner. It builds worker, session host and the result-capable agent
 client from one committed aq-worker tree and the locked Cargo dependency closure.
-It installs aq-git 0.1.0 at `f3660a89`, Git 2.56.0, the actual Codex 0.166.0 musl
+It installs aq-git 0.1.0 at `f3660a89`, Git 2.56.0, the actual Codex 0.177.3 musl
 ELF and its tool-execution companions, tmux 3.4 with the pinned VS16 padding patch, Git HTTPS helpers, CA certificates, ncurses terminfo, bash,
 bubblewrap, Python, procps, ripgrep and tini. Only `linux/amd64` is supported.
 
@@ -30,12 +30,13 @@ tmux is built with one committed source patch,
 inputs directory, and refuses a different digest. `tmux -V` still reports `tmux 3.4`,
 which the session host requires. The reason is the VS16 width model in
 [docs/operations/terminal-stream.md](../../docs/operations/terminal-stream.md#emoji-with-vs16-ufe0f).
-- `codex`: the extracted x86_64 Linux musl executable from Codex 0.166.0, not an
+- `codex`: the extracted x86_64 Linux musl executable from Codex 0.177.3, not an
   npm wrapper or a system shim. Its ELF hash and size must match pins.json.
 - `codex-code-mode-host`, `codex-path/rg`, and `codex-resources/bwrap`: from the
-  **same** Codex 0.166.0 package. All three have exact size and SHA256 pins.
+  **same** Codex 0.177.3 package. All three have exact size and SHA256 pins.
 
-The npm platform package `@openai/codex-linux-x64@0.166.0` contains
+The npm platform alias `@openai/codex-linux-x64` resolves to
+`@openai/codex@0.177.3-linux-x64`. That package contains
 `vendor/x86_64-unknown-linux-musl/` with `codex-package.json` layoutVersion 1.
 Copy `bin/codex` and `bin/codex-code-mode-host` to the input directory's top level,
 and retain the relative paths of `codex-path/rg` and `codex-resources/bwrap`.

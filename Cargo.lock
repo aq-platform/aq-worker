@@ -96,6 +96,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "aq-admission"
 version = "0.1.13"
 dependencies = [
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
  "schemars",
@@ -107,8 +108,9 @@ dependencies = [
 
 [[package]]
 name = "aq-admission"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
  "schemars",
@@ -331,9 +333,10 @@ name = "aq-node-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aq-admission 0.3.3",
+ "aq-admission 0.3.4",
  "aq-agent-channel",
  "aq-antigravity-mapper",
+ "aq-codex-mapper",
  "aq-handoff-note",
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
@@ -524,6 +527,7 @@ name = "aq-session-host"
 version = "0.1.7"
 dependencies = [
  "anyhow",
+ "aq-codex-mapper",
  "aq-protocol",
  "aq-responses-transport",
  "aq-session-protocol",
@@ -616,7 +620,7 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "aq-admission 0.1.13",
- "aq-admission 0.3.3",
+ "aq-admission 0.3.4",
  "aq-agent-channel",
  "aq-agent-client",
  "aq-agent-result-local",
@@ -666,6 +670,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
  "tokio-tungstenite",

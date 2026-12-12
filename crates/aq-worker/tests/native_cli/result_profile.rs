@@ -209,7 +209,7 @@ pub(super) fn manifest(claude: bool) -> LaunchManifest {
     manifest.model.spending_budget = None;
     if !claude {
         manifest.harness.harness = Text::new("codex").unwrap();
-        manifest.harness.cli_version = Text::new("0.166.0").unwrap();
+        manifest.harness.cli_version = Text::new(aq_codex_mapper::CODEX_CLI_VERSION).unwrap();
         manifest.model.provider = Text::new("openai").unwrap();
         manifest.model.reasoning = Text::new("low").unwrap();
         return manifest;
@@ -381,6 +381,9 @@ fn codex_docker_local_profile_selects_container_codex_manifests_only() {
     value.environment = codex.harness.environment.clone();
     codex.harness.adapter = value.artifact().unwrap();
     value.validate_manifest(&codex).unwrap();
+    let mut previous = codex.clone();
+    previous.harness.cli_version = Text::new("0.166.0").unwrap();
+    assert!(value.validate_manifest(&previous).is_err());
 
     let mut native = manifest(false);
     native.harness.adapter = codex.harness.adapter.clone();
@@ -414,7 +417,7 @@ fn long_phase_admits_docker_local_codex_without_terminal_input() {
     ))
     .unwrap();
     value["harness"]["harness"] = "codex".into();
-    value["harness"]["cli_version"] = "0.166.0".into();
+    value["harness"]["cli_version"] = aq_codex_mapper::CODEX_CLI_VERSION.into();
     value["harness"]["adapter"]["id"] = "aq.codex-docker-result-local-adapter".into();
     value["harness"]["required_capabilities"] = serde_json::json!([
         {"id": "aq.harness.startup-context", "version": 1},
@@ -431,8 +434,10 @@ fn long_phase_admits_docker_local_codex_without_terminal_input() {
     input["terminal"]["input_enabled"] = true.into();
     assert!(admit(&input).is_err());
     let mut version = value.clone();
-    version["harness"]["cli_version"] = "0.167.0".into();
-    assert!(admit(&version).is_err());
+    for rejected in ["0.166.0", "0.167.0"] {
+        version["harness"]["cli_version"] = rejected.into();
+        assert!(admit(&version).is_err());
+    }
     let mut claude = value.clone();
     claude["harness"]["adapter"]["id"] = "aq.claude-result-local-adapter".into();
     assert!(admit(&claude).is_err());

@@ -234,7 +234,7 @@ async fn an_installed_bundle_reports_its_verified_digest_and_a_waiting_one_none(
         .apply(&want(
             &[
                 ("antigravity", "1.5.25", &digest),
-                ("codex", "0.166.0", &"b".repeat(64)),
+                ("codex", aq_codex_mapper::CODEX_CLI_VERSION, &"b".repeat(64)),
             ],
             1 << 20,
         ))
@@ -354,7 +354,7 @@ async fn a_catalog_mismatch_installs_nothing_and_names_both_versions() {
         .apply(&want(
             &[
                 ("antigravity", "1.5.26", &digest),
-                ("codex", "0.166.0", &other),
+                ("codex", aq_codex_mapper::CODEX_CLI_VERSION, &other),
                 ("gemini", "0.1.0", &other),
             ],
             1 << 20,
@@ -375,7 +375,11 @@ async fn a_catalog_mismatch_installs_nothing_and_names_both_versions() {
         status,
         [
             mismatch("antigravity", "1.5.26", Some("1.5.25")),
-            mismatch("codex", "0.166.0", Some("0.166.0")),
+            mismatch(
+                "codex",
+                aq_codex_mapper::CODEX_CLI_VERSION,
+                Some(aq_codex_mapper::CODEX_CLI_VERSION)
+            ),
             mismatch("gemini", "0.1.0", None),
         ]
     );

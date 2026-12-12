@@ -16,7 +16,7 @@ mod tests {
             serde_json::json!({"schema_version": 1, "entries": [{
                 "name": "codex-tools", "version": "1",
                 "image_digest": format!("sha256:{CODEX_DIGEST}"),
-                "harness_versions": {"codex": "0.166.0"}
+                "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION}
             }]})
             .to_string(),
         )
@@ -44,7 +44,7 @@ mod tests {
         let template = &config.node.templates[0];
         assert_eq!(template.digest.as_str(), CODEX_DIGEST);
         assert_eq!(template.harnesses[0].harness, "codex");
-        assert_eq!(template.harnesses[0].version, "0.166.0");
+        assert!(template.harnesses[0].version == aq_codex_mapper::CODEX_CLI_VERSION);
         BackendAdvertisement {
             kind: BackendKind::DockerLocal,
             capabilities: vec![],

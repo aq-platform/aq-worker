@@ -1,4 +1,4 @@
-//! Pure closed Codex 0.166 recipe metadata. Mapping grants no execution,
+//! Pure closed Codex recipe metadata. Mapping grants no execution,
 //! installation, policy, secret, renderer or runtime qualification.
 use anyhow::{Context, Result, ensure};
 use aq_session_protocol::{HarnessSettings, ModelSettings};
@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CODEX_CLI_VERSION: &str = "0.166.0";
+pub use aq_harness_catalog::CODEX_CLI_VERSION;
 
 /// Resolved metadata only; the caller owns selection, policy and authority joins.
 #[derive(Clone, Copy)]

@@ -5,6 +5,7 @@ members = ["crates/aq-harness-catalog", "crates/aq-manual-session", "protocol/aq
 exclude = [".aq", "vendor/aq-admission-0.1.13", "vendor/aq-phase-terminal-protocol-0.1.3", "vendor/aq-admission-0.1.12", "vendor/aq-phase-terminal-protocol-0.1.2", "vendor/aq-admission-0.1.10", "vendor/aq-phase-terminal-protocol-0.1.1", "vendor/aq-phase-terminal-protocol-0.1.0", "vendor/aq-admission-0.1.9", "vendor/aq-admission-0.1.7", "vendor/aq-admission-0.1.6", "vendor/aq-agent-api-0.1.0", "vendor/aq-terminal-relay-protocol-0.1.0", "vendor/aq-terminal-relay-0.1.0", "vendor/aq-session-api-0.1.0"]
 
 [patch.crates-io]
+aq-harness-catalog = { path = "crates/aq-harness-catalog" }
 aq-admission = { path = "vendor/aq-admission-0.1.13" }
 aq-lifecycle-protocol = { path = "crates/aq-lifecycle-protocol" }
 aq-session-protocol = { path = "crates/aq-session-protocol" }

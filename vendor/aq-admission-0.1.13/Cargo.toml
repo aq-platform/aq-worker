@@ -204,3 +204,6 @@ features = [
     "serde",
     "v5",
 ]
+
+[dependencies.aq-harness-catalog]
+version = "=0.1.0"

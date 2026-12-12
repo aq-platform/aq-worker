@@ -39,11 +39,11 @@ pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [
     // (`codex_recipe` in `aq-worker ms1-definitions`).
     DockerLocalProfile {
         harness: "codex",
-        cli_version: "0.166.0",
+        cli_version: aq_harness_catalog::CODEX_CLI_VERSION,
         adapter: "aq.codex-docker-result-local-adapter",
         profile: "codex-0.166-docker-local-result-local-v1",
         recipe_id: "aq.codex-docker-local-result-local-recipe",
-        recipe_digest: Some("453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9"),
+        recipe_digest: Some("78a73f84885dc2831af173eca344c269e8191025055b89c00c3d352d4d19564c"),
     },
     // aq-worker Antigravity mapper (`antigravity_recipe` in `aq-worker ms1-definitions`).
     DockerLocalProfile {
