@@ -6,7 +6,12 @@ worker workspace. Its build script derives `CODEX_CLI_VERSION` from the Codex
 entry, shared by the mapper and admission policies. `catalog()` exposes typed
 records and harness, route and observation lookups. Gemini has no executor and is deliberately absent.
 
-To vendor into aq-server, copy this complete crate directory into
+`python3 scripts/package-admission.py` publishes a deterministic companion
+archive and hash manifest under `protocol/releases/aq-harness-catalog-0.1.0.*`.
+Keep published versions immutable; future catalog changes need a new package
+version, matching admission dependency and publication-script entry.
+
+To vendor into aq-server, extract that complete crate archive into
 `vendor/aq-harness-catalog-0.1.0`, then use a version-pinned path dependency (or
 crates.io patch), as for aq-admission. Keep the JSON in the vendored copy: it is
 embedded by `include_str!`. No workspace-inherited manifest fields or worker

@@ -51,7 +51,7 @@ notification evidence and the missing full worker/Docker check are recorded in
 [session.md](session.md). No Docker image, server vendoring or node deployment
 was performed in this workspace.
 
-## Required-check repair and retained-tree revalidation
+## Earlier repair attempt (publication approach superseded below)
 
 The retained delivery failed `python3 scripts/package-admission.py --check`
 with `publication drift: aq-admission-0.3.3.tar.gz` (exit 1). The admission
@@ -91,3 +91,150 @@ The live session evidence above is retained from the original attempt; this
 repair attempt independently checked the release executable but did not run
 another provider session. Full worker-to-Docker qualification, server vendoring,
 image publication and node rollout remain unperformed here.
+
+
+## Publication and observation artifact repair (third attempt)
+
+The earlier 0.3.3 regeneration described above was superseded: published
+0.3.3 must not change. Both its archive and JSON manifest now match runner main
+`0342db018a654e005098aaa7bbf5714f969b56f8` byte-for-byte. The admission crate,
+workspace consumers, lockfile and publication script now select **0.3.4**.
+The new companion catalog publication is **aq-harness-catalog 0.1.0**.
+Admission (including vendored 0.1.12/0.1.13) references the catalog by exact
+version only; the consumer root resolves it using `[patch.crates-io]`.
+No extracted package manifest needs hand editing.
+
+Reproduced the retained failure with
+`cargo test -p aq-observation-engine --locked --test artifacts`: exit 101,
+1 passed / 1 failed, `capabilities.json drift`. Regenerated using the crate's
+`cargo run -p aq-observation-engine --example export` (exit 0; also refreshed
+the lockfile for admission 0.3.4). Only the Codex parser digest and dependent
+normalized event hashes changed. Synthetic provenance and qualification claims
+remain unchanged. The real fixture and live session evidence were retained;
+this attempt did not repeat a provider call.
+
+`python3 scripts/package-admission.py` generated the new admission and catalog
+archive/hash manifests. `python3 scripts/package-admission.py --check` passed.
+Admission archive SHA-256:
+`a6e2379b7ce45c6983748092105b3565f0fc22ac0f0e4a54fc1822ecca2049ae`.
+Catalog archive SHA-256:
+`9334f41567897b89c75dbe335ab556bd5f439ce32c35de73e4d74e418e12bbe8`.
+
+Standalone proof used this setup from the repository root (Python 3.11):
+
+```sh
+python3 - <<'PYSETUP'
+from pathlib import Path
+import shutil, tarfile
+root = Path('/tmp/aq-admission-standalone')
+(root / 'vendor').mkdir(parents=True, exist_ok=True)
+for name in ['aq-admission-0.3.4', 'aq-harness-catalog-0.1.0']:
+    with tarfile.open(f'protocol/releases/{name}.tar.gz') as archive:
+        archive.extractall(root / 'vendor')
+for name in ['aq-lifecycle-protocol', 'aq-session-protocol']:
+    shutil.copytree(Path('crates') / name, root / 'vendor' / name,
+                    dirs_exist_ok=True)
+(root / 'src').mkdir(exist_ok=True)
+(root / 'src/lib.rs').write_text('pub use aq_admission::*;\n')
+(root / 'Cargo.toml').write_text('''[package]
+name = "admission-standalone-check"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+aq-admission = { path = "vendor/aq-admission-0.3.4", version = "=0.3.4" }
+[patch.crates-io]
+aq-harness-catalog = { path = "vendor/aq-harness-catalog-0.1.0" }
+aq-lifecycle-protocol = { path = "vendor/aq-lifecycle-protocol" }
+aq-session-protocol = { path = "vendor/aq-session-protocol" }
+''')
+PYSETUP
+export CARGO_TARGET_DIR=/tmp/aq-standalone-target
+cargo check --manifest-path /tmp/aq-admission-standalone/Cargo.toml
+```
+
+Result: exit 0, `Finished dev profile` in 55.32s; all AQ crate paths in the
+compiler output are below `/tmp/aq-admission-standalone/vendor/`. Lifecycle
+and session sources are the already-existing independent protocol crates,
+copied unchanged. A second check added unchanged copies of the modified
+vendored 0.1.12 and 0.1.13 sources as `aq-admission-old12` and
+`aq-admission-old13` exact-version path dependencies to this consumer:
+
+```sh
+python3 - <<'PYOLD'
+from pathlib import Path
+import shutil
+root = Path('/tmp/aq-admission-standalone')
+for version in ['0.1.12', '0.1.13']:
+    name = f'aq-admission-{version}'
+    shutil.copytree(Path('vendor') / name, root / 'vendor' / name,
+                    dirs_exist_ok=True)
+p = root / 'Cargo.toml'
+p.write_text(p.read_text().replace('[patch.crates-io]', '''aq-admission-old12 = { package = "aq-admission", path = "vendor/aq-admission-0.1.12", version = "=0.1.12" }
+aq-admission-old13 = { package = "aq-admission", path = "vendor/aq-admission-0.1.13", version = "=0.1.13" }
+[patch.crates-io]'''))
+PYOLD
+export CARGO_TARGET_DIR=/tmp/aq-standalone-target
+cargo check --manifest-path /tmp/aq-admission-standalone/Cargo.toml
+```
+
+Result: exit 0, `Finished dev profile` in 16.74s, including all three
+admission versions and the shared catalog in the temporary vendor tree.
+
+The new docker-local image recipe digest is
+`78a73f84885dc2831af173eca344c269e8191025055b89c00c3d352d4d19564c`
+(previous `453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9`); the bundle recipe digest is
+`eded195b6b01b2120f168a5a8a77ab9e0907f3a8e9135c635fcb476b67f78ee4`.
+Profile and recipe IDs stay unchanged. aq-server must re-vendor
+`vendor/aq-harness-catalog` and admission **0.3.4**, update root dependency
+patches and Definitions, and run its conformance checks. Operators must deploy
+a rebuilt sandbox image/template or verified desired bundle, matching worker,
+helpers and Definitions, restart the worker and check a new session. No server
+vendoring, image publication, node rollout, or worker-to-Docker live session
+was performed here; Docker and both conventional sockets are unavailable.
+
+Third-attempt focused and lint results (`CARGO_TARGET_DIR=/tmp/aq-target`):
+
+| Exact command | Outcome |
+| --- | --- |
+| `cargo test -p aq-worker --locked --no-default-features --test runtime_bundle --test native_cli` | exit 0; 28 passed / 0 ignored, 7 passed / 0 ignored |
+| `cargo test -p aq-worker --locked --no-default-features --features provider_records --test runtime_bundle --test native_cli` | exit 0; 28 passed / 0 ignored, 7 passed / 0 ignored |
+| `cargo test -p aq-observation-engine --locked --test normalizers --test artifacts` | exit 0; 2 passed / 0 ignored, 29 passed / 0 ignored |
+| `cargo test -p aq-codex-mapper -p aq-harness-catalog --locked --lib` | exit 0; 19 passed / 0 ignored, 1 passed / 0 ignored |
+| `cargo test -p aq-admission@0.3.4 --locked --test preparation_refresh` | exit 0; 14 passed / 0 ignored |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | exit 0 |
+| `cargo check --locked -p aq-worker --bin aq-worker --features project_environments` | exit 0 |
+| `python3 /tmp/aq-codex-update/verify-pins-and-ids.py` | Exit 0: exact assigned release URL/pins, independently downloaded archive and executable hashes, length, version, required flags, unchanged catalog and mapper IDs vs `/aq/main` |
+| `python3 -B -m unittest discover -s scripts/tests -p test_build_budget.py -v` | Exit 0: 10 passed |
+| `python3 -B -m unittest discover -s scripts/tests -p test_ci_push_policy.py -v` | Exit 0: 12 passed |
+| `cmp protocol/releases/aq-admission-0.3.3.json /aq/main/protocol/releases/aq-admission-0.3.3.json` | Exit 0: byte-identical |
+| `cmp protocol/releases/aq-admission-0.3.3.tar.gz /aq/main/protocol/releases/aq-admission-0.3.3.tar.gz` | Exit 0: byte-identical |
+| `cmp protocol/execution-v2.schema.json crates/aq-worker-protocol/fixtures/execution-v2.schema.json` | Exit 0 |
+| `cmp protocol/conformance-v2.json crates/aq-worker-protocol/fixtures/conformance-v2.json` | Exit 0 |
+| `cargo fmt --all -- --check` | Exit 0 |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0: full comparison at runner main 0342db018a654e005098aaa7bbf5714f969b56f8, baseline checkout `/aq/main`, 105/105 binaries, 65,302/65,302 worker lib lines |
+| `cargo test --workspace --locked --all-features` | Exit 101: all reached observation tests passed; later worker binary host-terminal test failed with `host home absent` because this sandbox omits HOME |
+| `env HOME=/root cargo test -p aq-worker --locked --all-features --bin aq-worker host_terminal::tests::real_host_shell_survives_detach_resizes_and_ends_only_its_own_socket` | Exit 0: 1 passed, with the existing account's configured home (not a source change) |
+| `env HOME=/root cargo test --workspace --locked --all-features` | Exit 101: host-terminal test now passes; later `docker_local_backend::refuses_socket_not_owned_by_current_user` cannot find a required root-owned system socket (94 passed, 1 failed, 5 ignored in that binary) |
+| `command -v docker` | Exit 1: no Docker executable |
+| `test -S /var/run/docker.sock \|\| test -S /run/docker.sock` | Exit 1: neither Docker socket exists |
+| `test -s docs/operations/harness-cli-update.md` | Exit 0 |
+
+The full-suite retry used `/root`, the existing account's configured home from
+`pwd.getpwuid(os.getuid()).pw_dir`, solely to restore its normal HOME setting.
+The remaining failure probes `/run/dbus/system_bus_socket`,
+`/run/systemd/private`, `/run/systemd/notify` and `/run/udev/control`; none of
+the required root-owned sockets exists in this isolated sandbox. No source or
+system socket was changed for these unrelated environment requirements.
+The full workspace suite therefore did **not** pass, and binaries after its
+Docker admission failure were not reached by that invocation. All focused
+Codex checks above completed successfully. No further broad rerun was made.
+
+Reviewed the source and generated artifact diffs against saved pre-edit copies,
+and checked restored publication bytes against `/aq/main`; this supplied tree
+has no `.git` directory. Build output stayed under `/tmp`, and no commit or
+push was performed. Full worker-to-Docker qualification remains unavailable;
+original direct Astra and worker-argument replay evidence is retained in
+`session.md`, not represented as a full worker launch.
+
+Integration-test Python bytecode caches were moved from
+`packaging/sandbox/__pycache__` to `/tmp/aq-sandbox-pycache` before handoff.
