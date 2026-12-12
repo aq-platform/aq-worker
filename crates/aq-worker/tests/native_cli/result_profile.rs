@@ -401,6 +401,34 @@ fn codex_docker_local_profile_selects_container_codex_manifests_only() {
     assert!(value.validate_manifest(&interactive).is_err());
 }
 
+#[cfg(feature = "provider_records")]
+#[test]
+fn provider_records_worker_accepts_current_claude_and_codex_image_definitions() {
+    use aq_worker::native::result::ResultInstallationPins;
+
+    for (harness, profile) in [
+        ("claude", ResultAdapterKind::Claude2318DockerLocalV1),
+        ("codex", ResultAdapterKind::Codex0166DockerLocalV1),
+    ] {
+        let mut value = definition();
+        value.profile = profile;
+        let recipe = &aq_harness_catalog::catalog()
+            .harness(harness)
+            .unwrap()
+            .recipe;
+        value.recipe = serde_json::from_value(serde_json::to_value(recipe).unwrap()).unwrap();
+        assert_eq!(value.recipe.version.as_str(), "1");
+        assert_eq!(value.recipe_artifact().version.as_str(), "2");
+        let loaded = ResultAdapterDefinition::decode(&value.encode().unwrap()).unwrap();
+        let adapter = loaded.artifact().unwrap();
+        ResultInstallationPins::of(&adapter, &loaded, loaded.permission_digest.clone())
+            .validate()
+            .unwrap();
+        value.recipe.digest = Digest::of(b"unexpected image recipe");
+        assert!(ResultAdapterDefinition::decode(&value.encode().unwrap()).is_err());
+    }
+}
+
 /// The long phase admits a docker-local harness only as its exact table row:
 /// Codex 0.166 under the docker adapter, without terminal input, in a container.
 #[test]

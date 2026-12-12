@@ -75,6 +75,14 @@ pub enum ServiceCmd {
     RecoverReceipts(recover_receipts::RecoverReceipts),
     #[command(hide = true)]
     ReceiptRecoveryContract,
+    /// Verify this worker's digest and checkpoint command in a pinned sandbox image.
+    #[cfg(feature = "provider_records")]
+    CheckSandboxWorker {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        image: String,
+    },
     /// Read the current hold and journal identity for one slot of an enrolled node.
     DiagnoseHold(recover_checkout::diagnose::DiagnoseHold),
     /// Destroy the stopped sandbox an attempt of this slot preserved (its work was never
@@ -119,6 +127,26 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::RecoverReceipts(request) => request.run().await,
         ServiceCmd::ReceiptRecoveryContract => {
             println!("{}", recover_receipts::INVENTORY_CONTRACT);
+            Ok(())
+        }
+        #[cfg(feature = "provider_records")]
+        ServiceCmd::CheckSandboxWorker { socket, image } => {
+            use aq_sandbox_archive::docker_engine::{Api, UnixSocketTransport, validate_socket};
+            let (_, digest) = image
+                .rsplit_once('@')
+                .context("sandbox image must be pinned")?;
+            aq_worker::backend::TemplateDigest::parse(digest)?;
+            validate_socket(&socket).map_err(anyhow::Error::msg)?;
+            let worker = aq_worker::native::launch::claude_docker::own_driver()?
+                .0
+                .checkpoint_worker();
+            let api = Api::new(
+                UnixSocketTransport::new(socket),
+                "/v1.44",
+                std::time::Duration::from_secs(15),
+            );
+            worker.probe(&api, &image).await?;
+            println!("sandbox checkpoint worker self-check passed");
             Ok(())
         }
         ServiceCmd::DiagnoseHold(diagnose) => diagnose.run(),
