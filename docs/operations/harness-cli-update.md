@@ -24,7 +24,11 @@ records still use the historical IDs, including `codex-0.166-*`.
    digests with `aq-worker ms1-definitions`, once without and once with
    `provider_records`. Update catalog `recipe` / `bundle_recipe` digests and
    the Codex image recipe digest in vendored admission's docker-local table.
-   Keep IDs and recipe versions unchanged. The fixed native/interactive
+   Keep IDs and recipe versions unchanged. If the shared admission policy or
+   its manifest changes, update the protocol source and regenerate its checked-in
+   archive and hash manifest with `python3 scripts/package-admission.py`. CI
+   compares those publication bytes against the source; changing only the source
+   leaves the publication stale. The fixed native/interactive
    recipe artifacts contain stable IDs rather than independent CLI pins;
    update their descriptions if needed, preserving the IDs.
 4. Run a real session through the worker's docker-local path, using the new
@@ -44,7 +48,9 @@ records still use the historical IDs, including `codex-0.166-*`.
    cargo test -p aq-worker --locked --no-default-features --features provider_records --test runtime_bundle --test native_cli
    cargo test -p aq-observation-engine --locked --test normalizers
    cargo test -p aq-codex-mapper -p aq-harness-catalog --locked --lib
+   python3 scripts/package-admission.py --check
    cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
    python3 scripts/build-budget.py --base-dir /aq/main
    ```
 
@@ -60,6 +66,8 @@ records still use the historical IDs, including `codex-0.166-*`.
    Include `build.rs`, `Cargo.toml`, sources and JSON. Refresh the server's
    compiled recipe/adapter Definitions and admission metadata from the same
    worker revision; advance Definition revisions where bodies changed.
+   Re-vendor the changed admission source/archive as well, preserving its new
+   catalog dependency and adjusting its path to the server's vendored catalog.
    Run the server's catalog/compiled-recipe checks before deployment.
 7. An **operator** must build/publish the replacement sandbox runtime and
    template by immutable digest, scan and allowlist the template with the new

@@ -50,3 +50,44 @@ Live provider commands, version output, sanitized first rollout records,
 notification evidence and the missing full worker/Docker check are recorded in
 [session.md](session.md). No Docker image, server vendoring or node deployment
 was performed in this workspace.
+
+## Required-check repair and retained-tree revalidation
+
+The retained delivery failed `python3 scripts/package-admission.py --check`
+with `publication drift: aq-admission-0.3.3.tar.gz` (exit 1). The admission
+source had switched its policy to the catalog constant, but the deterministic
+publication still contained the previous policy. Running
+`python3 scripts/package-admission.py` regenerated the archive and receipt;
+`python3 scripts/package-admission.py --check` then passed (exit 0), with
+archive SHA-256 `3b6b48d7af2fc7e64e5fae8aa06a9ca3d99911a196141f34a79dfd0921e92d19`.
+The runbook now includes regeneration, the publication drift check, workspace
+Clippy and the downstream admission catalog dependency.
+
+Revalidation used `export CARGO_TARGET_DIR=/tmp/aq-target`, kept downloads
+under `/tmp/aq-codex-update`, and compared against runner main
+`0342db018a654e005098aaa7bbf5714f969b56f8` at `/aq/main`.
+
+| Exact command | Result in this repair attempt |
+| --- | --- |
+| `cargo test -p aq-worker --locked --no-default-features --test runtime_bundle --test native_cli` | PASS: native_cli 28, runtime_bundle 7; exit 0 |
+| `cargo test -p aq-worker --locked --no-default-features --features provider_records --test runtime_bundle --test native_cli` | PASS: native_cli 28, runtime_bundle 7; exit 0 |
+| `python3 /tmp/aq-codex-update/verify-pins-and-ids.py` | PASS: independently downloaded release and npm helper hashes/sizes, version, all five recipe flags, and unchanged catalog/profile/recipe IDs against `/aq/main`; exit 0 |
+| `cargo fmt --all -- --check` | PASS; exit 0 |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | PASS: full comparison with checkout `/aq/main`, 105 integration test binaries, 65,302 worker library lines; exit 0 |
+| `python3 -B -m unittest discover -s scripts/tests -p test_build_budget.py -v` | PASS: 10; exit 0 |
+| `python3 -B -m unittest discover -s scripts/tests -p test_ci_push_policy.py -v` | PASS: 12; exit 0 |
+| `cmp protocol/execution-v2.schema.json crates/aq-worker-protocol/fixtures/execution-v2.schema.json` | PASS; exit 0 |
+| `cmp protocol/conformance-v2.json crates/aq-worker-protocol/fixtures/conformance-v2.json` | PASS; exit 0 |
+| `cargo test -p aq-observation-engine --locked --test normalizers` | PASS: 29, including the retained real session fixture; exit 0 |
+| `cargo test -p aq-codex-mapper -p aq-harness-catalog --locked --lib` | PASS: mapper 19, catalog 1; exit 0 |
+| `cargo test -p aq-admission@0.3.3 --locked --test preparation_refresh` | PASS: 14; exit 0 |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | PASS; exit 0 |
+| `cargo check --locked -p aq-worker --bin aq-worker --features project_environments` | PASS; exit 0 |
+| `test -s docs/operations/harness-cli-update.md` | PASS; exit 0 |
+| `command -v docker` | Exit 1: Docker executable unavailable |
+| `test -S /var/run/docker.sock \|\| test -S /run/docker.sock` | Exit 1: neither Docker socket available |
+
+The live session evidence above is retained from the original attempt; this
+repair attempt independently checked the release executable but did not run
+another provider session. Full worker-to-Docker qualification, server vendoring,
+image publication and node rollout remain unperformed here.

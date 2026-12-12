@@ -1,7 +1,7 @@
 {
   "archive": "aq-admission-0.3.3.tar.gz",
   "files": {
-    "Cargo.toml": "2dae11e9bbf6996bfb0f29ecb041e2a67b9ed27fd85aad078c41b8c47b5ed2c6",
+    "Cargo.toml": "928eb9438aeb9e212e2cf641b55decd5be291d961da67888e739bc7b3b325c07",
     "PREPARATION_V2.md": "5da9e9fe35efeefc34d1286a55cdb0dfbeb59f4c78184f4392505b05417def38",
     "README.md": "c585761e227714c7eb5a69bb1c583e50174c2be3d17136a701c5079f984ac901",
     "SCOPED_PRESENCE.md": "9d7e8670e296880817a465067130d00740adb53369e6c7aa36e33511bddb1524",
@@ -76,7 +76,7 @@
     "src/placement.rs": "ab3cc6910854bf825acfe1ced1f91e2ebb24303f09d3d1324f7f21f273bf9a23",
     "src/preparation_refresh_v1.rs": "fb8a879baf07fce1aab2239e564a5fb9b75535205ad22dbbb653b3e42455c08c",
     "src/preparation_refresh_v1/facts.rs": "ad2e992a03784e3bc3d9fa81984711272614d8cc5f027145614fe2109c201b83",
-    "src/preparation_shared.rs": "e4c6395fea460c5193aba3dc39a90eee04893c49086a387e5bc82c2bfb2b48a6",
+    "src/preparation_shared.rs": "8ba035bf5d5f9f4a8bc051bfd630def0c31127b5d8451268f0ac89458c606a90",
     "src/preparation_v2.rs": "c5e2bc7202828b33bd147289df2d75426f7aa445f8358ecabbf5ce4b10ead669",
     "src/preparation_v2/facts.rs": "4e6253631c11b76c70ea317bc9893eb8f775c95a0d0e905456de7d53650fc01e",
     "src/result_record.rs": "0901be32558ecb0cfc0aa6fecffa0a62502b96513cca33f14a95fcda394601d5",
@@ -101,7 +101,7 @@
     "tests/granted_closure_common.rs": "8c4d2729e530bbd9429e29f8af24f5f2d2d259acbac7cf386e5d7aca8b7ecfd2",
     "tests/outcome.rs": "476f6d8d33c881759948079c83fff4b71a6a45d3d2553be9c04e502a5d332107",
     "tests/placement.rs": "63754549e9d2b140ceac40e736c70db60d69c07f1c10bb806f25c89952a4ba30",
-    "tests/preparation_refresh.rs": "48ce963a184403af1a8f98f3ace5f1f760d78c6f1cc1eaec481203eb9c4a8dde",
+    "tests/preparation_refresh.rs": "182eaf488c9b7e41e40554990604aa270d9a331347ce7993d91e1f3bbc1118f8",
     "tests/preparation_refresh_common.rs": "69597060b9f59517f82fcda5db11a7c58c7ef5c7f3ed37d1194cab638d2802f1",
     "tests/preparation_v2.rs": "b2923837572c0d7806044e5a6c16d81a3cd716862628e4f20a4f7e19e0771a86",
     "tests/preparation_v2_baseline.rs": "ca27ca584b124fd727949527020ff49298fbfe6c06c5465b8504265dd7c076f1",
@@ -124,7 +124,7 @@
   },
   "owner": "aq-worker",
   "package": "aq-admission",
-  "sha256": "ec148478bb1590f5cbe3fc973fa647c68ce6db954827ab22828e0cdf4558b8d0",
+  "sha256": "3b6b48d7af2fc7e64e5fae8aa06a9ca3d99911a196141f34a79dfd0921e92d19",
   "source_path": "protocol/aq-admission",
   "version": "0.3.3"
 }
