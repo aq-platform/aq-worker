@@ -1733,7 +1733,6 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
     import runpy
     resolve = runpy.run_path(str(ROOT / "packaging/sandbox/catalog_pins.py"))["resolve"]
     pins = resolve(json.loads((ROOT / "packaging/sandbox/pins.json").read_text()), json.loads((ROOT / "crates/aq-harness-catalog/harness-catalog.json").read_text()))["inputs"]
-    assert (pins["opencode"]["version"], pins["antigravity"]["version"]) == ("1.18.35", "1.5.25")
     gateway = tmp_path / "gateway"
     gateway.mkdir()
     source = ImageRegistry(tmp_path)
@@ -1749,12 +1748,12 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         nginx = tmp_path / "nginx"
         nginx.write_text(f'#!/bin/sh\necho "$@" >> {source.calls}\n')
         nginx.chmod(0o755)
-        harnesses = {"codex": "0.166.0", "claude": "2.1.318", "opencode": "1.18.35", "antigravity": "1.5.25"}
+        harnesses = {name: pins[name]["version"] for name in ("codex", "claude", "opencode", "antigravity")}
         allowlist = tmp_path / "allowlist.json"
         allowlist.write_text(json.dumps({"schema_version": 1, "entries": [
-            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": "0.166.0"}},
+            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": harnesses["codex"]}},
             {"name": "aq-tools", "version": "2", "image_digest": new_digest, "harness_versions": harnesses},
-            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "1.5.24"}},
+            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "mismatched-version"}},
             {"name": "aq-tools", "version": "4", "image_digest": no_blob_digest, "harness_versions": harnesses},
             {"name": "aq-tools", "version": "5", "image_digest": no_manifest_digest, "harness_versions": harnesses},
             {"name": "aq-tools", "version": "6", "image_digest": old_digest, "harness_versions": harnesses},
@@ -1791,8 +1790,8 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         before = sorted((gateway / "install").iterdir())
         manifest.write_text("kept")
         refusals = [
-            ("aq-tools@3", new, "does not carry antigravity 1.5.25"),
-            ("aq-tools@1", old, "does not carry opencode 1.18.35"),
+            ("aq-tools@3", new, re.escape(f'does not carry antigravity {harnesses["antigravity"]}')),
+            ("aq-tools@1", old, re.escape(f'does not carry opencode {harnesses["opencode"]}')),
             ("aq-tools@6", old, "already names"),
             ("aq-tools@2", old, "by its allowlisted digest"),
             ("aq-tools@9", new, "no single entry aq-tools@9"),

@@ -25,6 +25,31 @@ def load(name):
 
 
 class HarnessTools(unittest.TestCase):
+    def test_worker_image_expected_versions_use_catalog_offline(self):
+        workflow = (ROOT / '.github/workflows/worker-image.yml').read_text()
+        lookups = re.findall(r'^\s+(expected\w*)=\$\((.*)\)$', workflow, re.MULTILINE)
+        expected_harnesses = {'expected': 'opencode', 'expected_agy': 'antigravity',
+                              'expected_opencode': 'opencode'}
+        self.assertCountEqual([name for name, _ in lookups], expected_harnesses)
+        catalog = json.loads((ROOT / 'crates/aq-harness-catalog/harness-catalog.json').read_text())
+        versions = {h['name']: h['cli_version'] for h in catalog['harnesses']}
+        for name, command in lookups:
+            with self.subTest(lookup=name):
+                result = subprocess.run(['bash', '-o', 'pipefail', '-c', command], cwd=ROOT,
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), versions[expected_harnesses[name]])
+
+    def test_worker_image_paths_include_harness_stage_inputs(self):
+        workflow = (ROOT / '.github/workflows/worker-image.yml').read_text()
+        paths = workflow.split('    paths:\n', 1)[1].split('  workflow_dispatch:', 1)[0]
+        paths = {line.strip()[2:] for line in paths.splitlines() if line.strip().startswith('- ')}
+        dockerfile = (ROOT / 'packaging/worker/Dockerfile').read_text()
+        stage = dockerfile.split(' AS harnesses\n', 1)[1].split('\nFROM ', 1)[0]
+        inputs = re.findall(r'^COPY (\S+) ', stage, re.MULTILINE)
+        self.assertTrue(inputs)
+        self.assertTrue(set(inputs) <= paths, f'missing PR paths: {set(inputs) - paths}')
+
     def test_worker_harness_stage_materializes_catalog_pins_offline(self):
         dockerfile = (ROOT / 'packaging/worker/Dockerfile').read_text()
         stage = dockerfile.split(' AS harnesses\n', 1)[1].split('\nFROM ', 1)[0]
