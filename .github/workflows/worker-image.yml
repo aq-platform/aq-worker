@@ -20,6 +20,8 @@ on:
       - packaging/worker/Dockerfile
       - packaging/worker/install-harness.py
       - packaging/sandbox/pins.json
+      - packaging/sandbox/catalog_pins.py
+      - crates/aq-harness-catalog/harness-catalog.json
       - .github/workflows/worker-image.yml
   workflow_dispatch:
 
@@ -85,11 +87,11 @@ jobs:
           version=$(docker run --rm --network none -e HOME=/tmp \
             -e OPENCODE_DISABLE_AUTOUPDATE=1 -e npm_config_offline=true \
             --entrypoint /opt/aq/bin/opencode aq-worker:default-features --version)
-          expected=$(python3 -c 'import json; print(json.load(open("packaging/sandbox/pins.json"))["inputs"]["opencode"]["version"])')
+          expected=$(python3 packaging/sandbox/catalog_pins.py packaging/sandbox/pins.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["inputs"]["opencode"]["version"])')
           test "$version" = "$expected"
           agy=$(docker run --rm --network none -e HOME=/tmp -e AGY_CLI_DISABLE_AUTO_UPDATE=true \
             --entrypoint /opt/aq/harnesses/antigravity/agy aq-worker:default-features --version)
-          expected_agy=$(python3 -c 'import json; print(json.load(open("packaging/sandbox/pins.json"))["inputs"]["antigravity"]["version"])')
+          expected_agy=$(python3 packaging/sandbox/catalog_pins.py packaging/sandbox/pins.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["inputs"]["antigravity"]["version"])')
           test "$agy" = "$expected_agy"
           echo "Default-feature image agy --version (network disabled): $agy" >>"$GITHUB_STEP_SUMMARY"
           echo "Default-feature image /opt/aq/bin/opencode --version (network disabled): $version" >>"$GITHUB_STEP_SUMMARY"
@@ -131,7 +133,7 @@ jobs:
           opencode_version=$(docker run --rm --network none -e HOME=/tmp \
             -e OPENCODE_DISABLE_AUTOUPDATE=1 -e npm_config_offline=true \
             --entrypoint /opt/aq/bin/opencode "$image" --version)
-          expected_opencode=$(python3 -c 'import json; print(json.load(open("packaging/sandbox/pins.json"))["inputs"]["opencode"]["version"])')
+          expected_opencode=$(python3 packaging/sandbox/catalog_pins.py packaging/sandbox/pins.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["inputs"]["opencode"]["version"])')
           test "$opencode_version" = "$expected_opencode"
           id=$(docker create "$image")
           docker cp "$id:/usr/local/bin/aq-worker" aq-worker
