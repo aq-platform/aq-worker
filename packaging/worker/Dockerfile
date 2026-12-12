@@ -8,7 +8,11 @@ FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY packaging/sandbox/pins.json /inputs/pins.json
+COPY packaging/sandbox/catalog_pins.py /inputs/packaging/sandbox/catalog_pins.py
+COPY crates/aq-harness-catalog/harness-catalog.json /inputs/crates/aq-harness-catalog/harness-catalog.json
 COPY packaging/worker/install-harness.py /inputs/install-harness.py
+RUN python3 /inputs/packaging/sandbox/catalog_pins.py /inputs/pins.json > /inputs/resolved-pins.json \
+    && mv /inputs/resolved-pins.json /inputs/pins.json
 RUN test "$(uname -m)" = x86_64 \
     && python3 /inputs/install-harness.py /inputs/pins.json opencode /opt/aq/bin/opencode \
     && python3 /inputs/install-harness.py /inputs/pins.json antigravity /opt/aq/harnesses/antigravity/agy \
