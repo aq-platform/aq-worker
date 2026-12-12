@@ -89,7 +89,7 @@ exit "$rc"
 "#;
 
 /// Result adapter profile id of this recipe.
-pub const PROFILE: &str = "codex-0.166-docker-local-result-local-v1";
+pub const PROFILE: &str = "codex-docker-local-result-local-v1";
 
 /// The recipe version: [`aq_harness_catalog::BUNDLE_RECIPE_VERSION`] with `provider_records`.
 #[cfg(not(feature = "provider_records"))]

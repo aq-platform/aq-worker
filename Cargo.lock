@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "aq-admission"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "aq-harness-catalog"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -333,7 +333,7 @@ name = "aq-node-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aq-admission 0.3.4",
+ "aq-admission 0.3.5",
  "aq-agent-channel",
  "aq-antigravity-mapper",
  "aq-codex-mapper",
@@ -372,6 +372,7 @@ name = "aq-observation"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "fs2",
  "libc",
@@ -399,6 +400,7 @@ name = "aq-observation-engine"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-observation",
  "schemars",
@@ -491,6 +493,7 @@ dependencies = [
  "aq-agent-channel",
  "aq-codex-mapper",
  "aq-handoff-note",
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-machine-load",
  "aq-node-git",
@@ -620,7 +623,7 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "aq-admission 0.1.13",
- "aq-admission 0.3.4",
+ "aq-admission 0.3.5",
  "aq-agent-channel",
  "aq-agent-client",
  "aq-agent-result-local",

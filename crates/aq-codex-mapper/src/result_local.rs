@@ -4,7 +4,7 @@
 use super::*;
 use std::path::Component;
 
-pub const RESULT_LOCAL_RECIPE_ID: &str = "codex-0.166-result-local-v1";
+pub const RESULT_LOCAL_RECIPE_ID: &str = "codex-result-local-v1";
 pub const RESULT_LOCAL_RECIPE_DEFINITION: &[u8] =
     include_bytes!("../artifacts/result-local-v1.json");
 /// Exact public recipe declaration bytes, not runtime qualification or authority.

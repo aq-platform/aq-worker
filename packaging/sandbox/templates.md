@@ -292,7 +292,7 @@ An allowlisted `antigravity` version is advertised when the block sets
 `"antigravity": true` and the version is 1.5.25. Configure the docker-local
 executor's `antigravity` settings with `executable` set to
 `/opt/aq/harnesses/antigravity/agy` and its `adapter`, `environment` and
-`composite_definition` pins for the `antigravity-1.5.25-docker-local-result-local-v1`
+`composite_definition` pins for the `antigravity-docker-local-result-local-v1`
 profile. Each attempt needs one leased Google API key. The node driver reads
 the key from its private 0600 file and serves the Gemini API proxy over the
 attempt's Unix socket. The container runs with loopback networking and the CLI

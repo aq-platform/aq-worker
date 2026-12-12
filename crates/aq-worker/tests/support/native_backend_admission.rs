@@ -22,7 +22,7 @@ async fn a_lost_sandbox_daemon_during_hydration_prevents_the_grant_request() {
     std::fs::create_dir(root.join("journal")).unwrap();
     let pin = serde_json::json!({"artifact": config.adapter, "path": root.join("pin")});
     config.executor = Some(serde_json::from_value(serde_json::json!({
-        "kind": "claude-2.1.318-docker-local-result-local-v1",
+        "kind": "claude-docker-local-result-local-v1",
         "composite_definition": root.join("definition"),
         "settings": {
             "environment": config.renderer,

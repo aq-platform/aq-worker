@@ -95,6 +95,15 @@ fn contents(root: &Path) -> (Vec<String>, usize) {
 }
 fn installed(name: &str, version: &str, digest: &str) -> HarnessBundleStatus {
     HarnessBundleStatus {
+        runnable_models: aq_harness_catalog::catalog()
+            .harness(name)
+            .and_then(|h| h.runnable_models(version)),
+        unsupported_models: Some(
+            aq_harness_catalog::catalog()
+                .harness(name)
+                .map(|h| h.unsupported_models(version))
+                .unwrap_or_default(),
+        ),
         name: name.into(),
         version: version.into(),
         installed: true,
@@ -361,6 +370,8 @@ async fn a_catalog_mismatch_installs_nothing_and_names_both_versions() {
         ))
         .await;
     let mismatch = |cli: &str, server: &str, catalog: Option<&str>| HarnessBundleStatus {
+        runnable_models: None,
+        unsupported_models: None,
         name: cli.into(),
         version: server.into(),
         installed: false,
@@ -610,4 +621,41 @@ async fn the_node_advertises_its_installed_bundles_before_the_first_reconcile() 
     );
     assert!(restarted.apply(&want(&[], 1 << 20)).await.is_empty());
     assert!(restarted.report().is_empty(), "the reconciled (empty) set");
+}
+
+#[tokio::test]
+async fn model_capabilities_follow_verified_installation_and_restart() {
+    for version in ["0.166.0", aq_harness_catalog::CODEX_CLI_VERSION] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = aq_harness_catalog::catalog().clone();
+        let h = catalog
+            .harnesses
+            .iter_mut()
+            .find(|h| h.name == "codex")
+            .unwrap();
+        let bytes = archive(&h.bundle.member, b"fixture CLI");
+        let fixture = serve(bytes.clone()).await;
+        h.cli_version = version.into();
+        h.bundle.url = fixture.url.clone();
+        h.bundle.archive_sha256 = sha(&bytes);
+        h.bundle.binary_sha256 = sha(b"fixture CLI");
+        let digest = h.bundle.archive_sha256.clone();
+        let expected_denials = h.unsupported_models(version);
+        let bundles = HarnessBundles::new(dir.path().to_owned(), catalog.clone()).unwrap();
+        assert!(bundles.report().is_empty());
+        let report = bundles
+            .apply(&want(&[("codex", version, &digest)], 1 << 20))
+            .await;
+        assert!(report[0].installed);
+        assert_eq!(report[0].runnable_models, None);
+        assert_eq!(report[0].unsupported_models, Some(expected_denials));
+        let restarted = HarnessBundles::new(dir.path().to_owned(), catalog).unwrap();
+        assert_eq!(restarted.report(), report);
+        let mismatch = bundles
+            .apply(&want(&[("codex", version, &"a".repeat(64))], 1 << 20))
+            .await;
+        assert!(!mismatch[0].installed);
+        assert!(mismatch[0].unsupported_models.is_none());
+        assert!(mismatch[0].runnable_models.is_none());
+    }
 }

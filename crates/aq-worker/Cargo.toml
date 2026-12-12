@@ -9,7 +9,7 @@ aq-manual-session = { path = "../aq-manual-session", version = "=0.1.0" }
 aq-observation = { path = "../aq-observation", version = "=0.1.0" }
 aq-observation-engine = { path = "../aq-observation-engine", version = "=0.0.1" }
 aq-observation-store = { path = "../aq-observation-store", version = "=0.0.5" }
-aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.4" }
+aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.5" }
 aq-agent-client = { path = "../aq-agent-client", version = "=0.1.0" }
 aq-agent-channel = { path = "../aq-agent-channel", version = "=0.1.0" }
 aq-machine-load = { path = "../aq-machine-load", version = "=0.1.0" }
@@ -62,7 +62,7 @@ async-trait = "0.1"
 
 aq-node-git = { path = "../aq-node-git" }
 aq-environment-builder = { path = "../aq-environment-builder", optional = true }
-aq-harness-catalog = { path = "../aq-harness-catalog", optional = true }
+aq-harness-catalog = { path = "../aq-harness-catalog" }
 
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }
@@ -81,7 +81,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # Spec 0022, off by default: catalog checks, the node's desired harness set with bundle fetch,
 # install and removal (aq-node-service), and launches from the installed bundles: the bundle
 # mount, its in-sandbox check and the version 2 recipes.
-provider_records = ["aq-node-service/provider_records", "dep:aq-harness-catalog", "aq-codex-mapper/provider_records", "aq-antigravity-mapper/provider_records", "aq-opencode-mapper/provider_records"]
+provider_records = ["aq-node-service/provider_records", "aq-codex-mapper/provider_records", "aq-antigravity-mapper/provider_records", "aq-opencode-mapper/provider_records"]
 # Historical M2/M3 synthetic execution harness; never enabled by production builds.
 synthetic-runtime = []
 # spec 0017 (sandbox environments), off by default

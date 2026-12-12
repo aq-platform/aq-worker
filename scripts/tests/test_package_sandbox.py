@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -64,7 +65,7 @@ class SandboxPackaging(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.inputs = self.root / 'inputs'
         self.inputs.mkdir()
-        self.pins = json.loads((ROOT / 'packaging/sandbox/pins.json').read_text())
+        self.pins = runpy.run_path(str(ROOT / 'packaging/sandbox/catalog_pins.py'))['resolve'](json.loads((ROOT / 'packaging/sandbox/pins.json').read_text()), json.loads((ROOT / 'crates/aq-harness-catalog/harness-catalog.json').read_text()))
         for name, pin in self.pins['inputs'].items():
             content = name.encode()
             (self.inputs / name).write_bytes(content)
@@ -77,6 +78,7 @@ class SandboxPackaging(unittest.TestCase):
             target = repo / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, target)
+        shutil.copytree(ROOT / 'crates/aq-harness-catalog', repo / 'crates/aq-harness-catalog')
         shutil.copytree(ROOT / 'packaging/sandbox', repo / 'packaging/sandbox')
         shutil.copytree(ROOT / 'packaging/tmux', repo / 'packaging/tmux')
         (repo / 'packaging/native-runtime').mkdir()

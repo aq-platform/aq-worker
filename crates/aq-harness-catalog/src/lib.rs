@@ -1,9 +1,9 @@
 //! Pinned public metadata shared by the worker and the server.
 //! No executor, filesystem access, credentials or worker dependencies.
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
-// Accepted Codex version, generated from the single catalog entry at build time.
+// Accepted harness versions, generated from the single catalog entry at build time.
 include!(concat!(env!("OUT_DIR"), "/codex_version.rs"));
 
 pub const CATALOG_JSON: &str = include_str!("../harness-catalog.json");
@@ -31,6 +31,8 @@ pub struct Catalog {
 pub struct Harness {
     pub name: String,
     pub cli_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_feed: Option<ReleaseFeed>,
     pub bundle: Bundle,
     pub runtime_dependency: Option<RuntimeDependency>,
     pub adapter_id: String,
@@ -44,6 +46,17 @@ pub struct Harness {
     pub reasoning_levels: Vec<String>,
     pub required_capabilities: Vec<Capability>,
     pub observations: Vec<Observation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseFeed {
+    pub kind: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,6 +128,9 @@ pub enum Transport {
 pub struct ModelConstraints {
     /// `None` leaves model selection to the provider; `Some` is a fixed list.
     pub allowed_models: Option<Vec<String>>,
+    /// Exact model IDs requiring a minimum stable CLI. Missing entries have no known floor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub minimum_cli_versions: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,6 +154,56 @@ impl Catalog {
 }
 
 impl Harness {
+    /// Conservative for malformed or prerelease versions; only numeric stable triples qualify.
+    pub fn supports_model(&self, installed_version: &str, model: &str) -> bool {
+        if self
+            .model_constraints
+            .allowed_models
+            .as_ref()
+            .is_some_and(|models| !models.iter().any(|m| m == model))
+        {
+            return false;
+        }
+        self.model_constraints
+            .minimum_cli_versions
+            .get(model)
+            .is_none_or(|minimum| {
+                fn stable(value: &str) -> Option<[u64; 3]> {
+                    let parts: Vec<_> = value
+                        .split('.')
+                        .map(str::parse::<u64>)
+                        .collect::<Result<_, _>>()
+                        .ok()?;
+                    parts.try_into().ok()
+                }
+                stable(installed_version)
+                    .zip(stable(minimum))
+                    .is_some_and(|(actual, floor)| actual >= floor)
+            })
+    }
+    /// None means provider-selected models; an explicit list is exhaustive.
+    pub fn runnable_models(&self, installed_version: &str) -> Option<Vec<String>> {
+        self.model_constraints
+            .allowed_models
+            .as_ref()
+            .map(|models| {
+                models
+                    .iter()
+                    .filter(|model| self.supports_model(installed_version, model))
+                    .cloned()
+                    .collect()
+            })
+    }
+    /// Floors that this installed CLI does not meet, including provider-selected models.
+    pub fn unsupported_models(&self, installed_version: &str) -> Vec<String> {
+        self.model_constraints
+            .minimum_cli_versions
+            .keys()
+            .filter(|model| !self.supports_model(installed_version, model))
+            .cloned()
+            .collect()
+    }
+
     pub fn route(&self, provider: &str, credential_kind: &str) -> Option<&Route> {
         self.routes
             .iter()
@@ -235,6 +301,25 @@ mod tests {
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         }));
         assert_eq!(models.iter().collect::<BTreeSet<_>>().len(), models.len());
+    }
+
+    #[test]
+    fn model_minimum_cli_versions_are_numeric_and_enforced() {
+        let codex = catalog().harness("codex").unwrap();
+        assert!(!codex.supports_model("0.166.0", "gpt-6.3-astra"));
+        assert!(codex.supports_model(CODEX_CLI_VERSION, "gpt-6.3-astra"));
+        assert!(codex.supports_model("0.178.0", "gpt-6.3-astra"));
+        assert!(!codex.supports_model("0.177.3-beta", "gpt-6.3-astra"));
+        assert!(codex.runnable_models(CODEX_CLI_VERSION).is_none());
+        assert_eq!(codex.unsupported_models("0.166.0"), ["gpt-6.3-astra"]);
+        let agy = catalog().harness("antigravity").unwrap();
+        assert!(!agy.supports_model(&agy.cli_version, "unknown-model"));
+        for h in &catalog().harnesses {
+            for id in [&h.result_profile, &h.recipe.id, &h.bundle_recipe.id] {
+                assert!(!id.split('-').any(|part| part.contains('.')
+                    && part.chars().next().is_some_and(|c| c.is_ascii_digit())));
+            }
+        }
     }
 
     fn assert_digest(value: &str) {

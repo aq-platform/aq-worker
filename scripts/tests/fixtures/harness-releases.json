@@ -1,0 +1,1128 @@
+{
+  "claude": {
+    "dist-tags": {
+      "latest": "2.1.346"
+    },
+    "versions": {
+      "2.1.346": {
+        "dist": {
+          "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz"
+        }
+      }
+    }
+  },
+  "codex": [
+    {
+      "tag_name": "rust-v0.177.3",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.1",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.1",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.178.0-alpha.3",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.178.0-alpha.3/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.178.0-alpha.2",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.178.0-alpha.2/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.178.0-alpha.1",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.178.0-alpha.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0-alpha.7",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0-alpha.7/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0-alpha.6",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0-alpha.6/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0-alpha.5",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0-alpha.5/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0-alpha.4",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0-alpha.4/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0-alpha.2.1",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0-alpha.2.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0-alpha.3",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0-alpha.3/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0-alpha.2",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0-alpha.2/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.177.0-alpha.1",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.177.0-alpha.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.45",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.45/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.10.1",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.10.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.44",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.44/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.43",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.43/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.42",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.42/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.41",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.41/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.40",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.40/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.39",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.39/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.28.1",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.28.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.38",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.38/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.37",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.37/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.36",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.36/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.35",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.35/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.34",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.34/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.33",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.33/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.32",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.32/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.31",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.31/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.30",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.30/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.29",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.29/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.28",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.28/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.27",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.27/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.26",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.26/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.25",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.25/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.24",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.24/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.23",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.23/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.22",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.22/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.21",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.21/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.20",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.20/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.19",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.19/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.18",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.18/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.17",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.17/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.16",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.16/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.15",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.15/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.14",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.14/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.174.0",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.9",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.9/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.8",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.8/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.7",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.7/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.6",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.6/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.5",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.5/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.4",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.4/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.3",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.3/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.2",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.2/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.13",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.13/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.12",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.12/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.11",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.11/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.10",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.10/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.176.0-alpha.1",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.176.0-alpha.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.28",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.28/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.27",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.27/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.26",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.26/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.25",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.25/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.24",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.24/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.23",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.23/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.22",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.22/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.21",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.21/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.20",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.20/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.19",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.19/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.18",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.18/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.17",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.17/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.16",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.16/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.15",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.15/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.14",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.14/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.173.0",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.9",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.9/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.8",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.8/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.7",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.7/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.6",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.6/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.5",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.5/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.4",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.4/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.3",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.3/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.2",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.2/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.13",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.13/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.12",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.12/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.10",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.10/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.175.0-alpha.1",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.175.0-alpha.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.174.0-alpha.17",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0-alpha.17/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.174.0-alpha.16",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0-alpha.16/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.174.0-alpha.15",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0-alpha.15/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.174.0-alpha.14",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0-alpha.14/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.174.0-alpha.13",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0-alpha.13/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.174.0-alpha.12",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0-alpha.12/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.174.0-alpha.11",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0-alpha.11/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    {
+      "tag_name": "rust-v0.173.0-alpha.4.1",
+      "draft": false,
+      "prerelease": true,
+      "assets": [
+        {
+          "name": "codex-x86_64-unknown-linux-musl.tar.gz",
+          "browser_download_url": "https://github.com/openai/codex/releases/download/rust-v0.173.0-alpha.4.1/codex-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    }
+  ],
+  "opencode": {
+    "dist-tags": {
+      "latest": "1.19.6"
+    },
+    "versions": {
+      "1.19.6": {
+        "dist": {
+          "tarball": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz"
+        }
+      }
+    }
+  }
+}

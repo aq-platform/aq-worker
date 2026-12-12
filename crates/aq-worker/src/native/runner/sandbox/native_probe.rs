@@ -273,7 +273,7 @@ impl fmt::Display for Verdict {
     }
 }
 
-/// What Claude Code 2.1.318 prints on stderr when its sandbox cannot start and
+/// What Claude Code prints on stderr when its sandbox cannot start and
 /// it runs commands unsandboxed despite `allowUnsandboxedCommands: false`.
 const CLAUDE_SANDBOX_DISABLED: &[&str] = &["Sandbox disabled", "WITHOUT sandboxing"];
 

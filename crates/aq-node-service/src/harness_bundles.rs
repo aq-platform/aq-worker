@@ -201,6 +201,8 @@ impl HarnessBundles {
         (self.catalog.harnesses.iter())
             .filter(|h| self.installed(h))
             .map(|h| HarnessBundleStatus {
+                runnable_models: h.runnable_models(&h.cli_version),
+                unsupported_models: Some(h.unsupported_models(&h.cli_version)),
                 name: h.name.clone(),
                 version: h.cli_version.clone(),
                 installed: true,
@@ -268,6 +270,16 @@ impl HarnessBundles {
                 tracing::warn!("harness bundle waiting: {waiting}");
             }
             statuses.push(HarnessBundleStatus {
+                runnable_models: self
+                    .catalog
+                    .harness(&want.name)
+                    .filter(|_| waiting.is_none())
+                    .and_then(|h| h.runnable_models(&want.version)),
+                unsupported_models: self
+                    .catalog
+                    .harness(&want.name)
+                    .filter(|_| waiting.is_none())
+                    .map(|h| h.unsupported_models(&want.version)),
                 name: want.name.clone(),
                 version: want.version.clone(),
                 installed: waiting.is_none(),

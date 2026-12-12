@@ -102,7 +102,7 @@ fn result_client_manifest_is_closed_distinct_and_bounded() {
     for mode in 0..3 {
         let mut changed = value.clone();
         match mode {
-            0 => changed["profile"] = serde_json::json!("codex-0.166-named-readonly-exec-stdin-v1"),
+            0 => changed["profile"] = serde_json::json!("codex-named-readonly-exec-stdin-v1"),
             1 => changed["environment_qualified"] = serde_json::json!(true),
             _ => {
                 changed.as_object_mut().unwrap().remove("contract");

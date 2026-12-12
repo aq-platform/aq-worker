@@ -40,16 +40,16 @@ pub struct CodexSettings {
 #[derive(Clone, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum ExecutorConfig {
-    #[serde(rename = "codex-0.166-exec-stdin-v1")]
+    #[serde(rename = "codex-exec-stdin-v1")]
     Codex { settings: CodexSettings },
     /// Operator-selected trusted-node profile. This does not promise isolation
     /// from other processes running as the worker UID.
-    #[serde(rename = "codex-0.166-trusted-node-named-readonly-v1")]
+    #[serde(rename = "codex-trusted-node-named-readonly-v1")]
     TrustedNodeNamedReadonly {
         settings: CodexSettings,
         environment: ArtifactRef,
     },
-    #[serde(rename = "codex-0.166-trusted-node-named-readonly-result-local-v1")]
+    #[serde(rename = "codex-trusted-node-named-readonly-result-local-v1")]
     TrustedNodeNamedReadonlyResultLocal {
         settings: CodexSettings,
         environment: ArtifactRef,
@@ -58,12 +58,12 @@ pub enum ExecutorConfig {
         composite_definition: PathBuf,
     },
     /// MS1: Claude Code in a docker-local sandbox (`runner::claude_docker`).
-    #[serde(rename = "claude-2.1.318-docker-local-result-local-v1")]
+    #[serde(rename = "claude-docker-local-result-local-v1")]
     ClaudeDockerLocalResultLocal {
         settings: Box<super::claude_docker::ClaudeDockerSettings>,
         composite_definition: PathBuf,
     },
-    #[serde(rename = "codex-0.166-chatgpt-interactive-result-local-v1")]
+    #[serde(rename = "codex-chatgpt-interactive-result-local-v1")]
     ChatgptInteractiveResultLocal {
         settings: CodexSettings,
         environment: ArtifactRef,

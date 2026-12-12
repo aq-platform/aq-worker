@@ -30,7 +30,7 @@ pub use aq_observation_engine::ANTIGRAVITY_TRANSCRIPT_FILE as TRANSCRIPT_FILE;
 pub const SOCKET: &str = "gemini.sock";
 pub const AUTHORITY: &str = "127.0.0.1:18775";
 pub const RUNNER: &str = "exec /opt/aq/bin/aq-worker antigravity-sandbox";
-pub const PROFILE: &str = "antigravity-1.5.25-docker-local-result-local-v1";
+pub const PROFILE: &str = "antigravity-docker-local-result-local-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -332,7 +332,7 @@ fn a_template_with_or_without_the_old_permissions_digest_loads() {
     let pinned = |id: &str, path: &str| serde_json::json!({"artifact": artifact(id), "path": path});
     let template = "sha256:057ae952da10fff6c0812a4b8e41b09f0f34c2ba310763976357a786536b3950";
     let old = serde_json::json!({
-        "kind": "claude-2.1.318-docker-local-result-local-v1",
+        "kind": "claude-docker-local-result-local-v1",
         "composite_definition": "/var/lib/aq/composite.json",
         "settings": {
             "environment": artifact("environment"),

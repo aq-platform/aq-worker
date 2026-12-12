@@ -15,7 +15,7 @@ pub enum Format {
     ClaudeV1Jsonl9a9b8e8,
     GeminiRecording6814e00,
     OpenCodeSessionDto6c24ec9,
-    // Antigravity CLI 1.5.25 stream-json stdout; the native session key is
+    // Antigravity CLI stream-json stdout; the native session key is
     // the stream's `conversation_id`.
     AntigravityStreamJson1525,
 }
@@ -75,7 +75,7 @@ impl Source {
                 include_bytes!("formats/opencode.rs").as_slice(),
             ),
             Format::AntigravityStreamJson1525 => (
-                "antigravity-stream-json-1.5.25",
+                aq_harness_catalog::ANTIGRAVITY_PARSER_ID,
                 include_bytes!("formats/antigravity.rs").as_slice(),
             ),
         };

@@ -50,7 +50,7 @@ use std::{
 };
 
 /// The OpenCode CLI version this recipe was qualified against.
-pub const OPENCODE_CLI_VERSION: &str = "1.18.35";
+pub const OPENCODE_CLI_VERSION: &str = aq_harness_catalog::OPENCODE_CLI_VERSION;
 /// Config file inside the private home.
 pub const CONFIG_FILE: &str = "opencode.json";
 /// Credential file, relative to the private home (`$XDG_DATA_HOME/opencode`).

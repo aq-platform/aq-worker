@@ -9,8 +9,20 @@ const GEMINI_CLI_VERSION: &str = aq_worker::native::adapter::gemini::GEMINI_CLI_
 
 /// A CLI bump must change the catalog, never create another production version pin.
 #[test]
-fn codex_version_has_no_independent_source_literal() {
+fn harness_versions_and_profile_ids_have_no_independent_source_literal() {
     use syn::visit::{self, Visit};
+    fn assert_version_free_ids(value: &str) {
+        for name in ["codex", "claude", "opencode", "antigravity"] {
+            for suffix in value.split(&format!("{name}-")).skip(1) {
+                let part = suffix.split('-').next().unwrap();
+                assert!(
+                    !(part.contains('.')
+                        && part.chars().next().is_some_and(|c| c.is_ascii_digit())),
+                    "version in harness identifier: {value}"
+                );
+            }
+        }
+    }
     struct Versions;
     impl<'ast> Visit<'ast> for Versions {
         fn visit_item(&mut self, item: &'ast syn::Item) {
@@ -28,19 +40,31 @@ fn codex_version_has_no_independent_source_literal() {
         }
         fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
             let value = literal.value();
-            for version in [aq_codex_mapper::CODEX_CLI_VERSION, "0.166.0"] {
+            assert_version_free_ids(&value);
+            for version in aq_harness_catalog::catalog()
+                .harnesses
+                .iter()
+                .map(|h| h.cli_version.as_str())
+                .chain(["0.166.0"])
+            {
                 assert!(
                     !value.contains(version),
-                    "independent Codex version pin: {value}"
+                    "independent harness version pin: {value}"
                 );
             }
         }
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             let tokens = mac.tokens.to_string();
-            for version in [aq_codex_mapper::CODEX_CLI_VERSION, "0.166.0"] {
+            assert_version_free_ids(&tokens);
+            for version in aq_harness_catalog::catalog()
+                .harnesses
+                .iter()
+                .map(|h| h.cli_version.as_str())
+                .chain(["0.166.0"])
+            {
                 assert!(
                     !tokens.contains(version),
-                    "independent Codex version in macro: {tokens}"
+                    "independent harness version in macro: {tokens}"
                 );
             }
         }
@@ -51,7 +75,7 @@ fn codex_version_has_no_independent_source_literal() {
             if path.is_dir() {
                 if !matches!(
                     path.file_name().unwrap().to_str().unwrap(),
-                    "tests" | "codex_process_scenarios"
+                    "tests" | "codex_process_scenarios" | "e0-qual" | "qualification"
                 ) {
                     check(&path);
                 }
@@ -65,15 +89,26 @@ fn codex_version_has_no_independent_source_literal() {
                 .starts_with("test_")
             {
                 let source = fs::read_to_string(&path).unwrap();
-                for version in [aq_codex_mapper::CODEX_CLI_VERSION, "0.166.0"] {
+                assert_version_free_ids(&source);
+                for version in aq_harness_catalog::catalog()
+                    .harnesses
+                    .iter()
+                    .map(|h| h.cli_version.as_str())
+                    .chain(["0.166.0"])
+                {
                     assert!(
                         !source.contains(version),
-                        "independent Codex version in {}",
+                        "independent harness version in {}",
                         path.display()
                     );
                 }
             } else if path.extension().is_some_and(|ext| ext == "rs")
                 && path.file_name().unwrap() != "tests.rs"
+                && !path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("_tests.rs")
             {
                 let source = fs::read_to_string(&path).unwrap();
                 let parsed =
@@ -107,22 +142,19 @@ fn codex_native_runtime_pins_match_the_catalog() {
     let pins: Value =
         serde_json::from_str(include_str!("../../../packaging/native-runtime/pins.json")).unwrap();
     let codex = aq_harness_catalog::catalog().harness("codex").unwrap();
+    assert_eq!(codex.cli_version, aq_codex_mapper::CODEX_CLI_VERSION);
     for name in [
         "codex",
         "codex-code-mode-host",
         "codex-path/rg",
         "codex-resources/bwrap",
     ] {
-        assert_eq!(pins["inputs"][name]["version"], codex.cli_version, "{name}");
+        assert!(pins["inputs"][name].get("version").is_none());
+        assert_eq!(pins["inputs"][name]["version_catalog"], "codex", "{name}");
     }
-    assert_eq!(
-        pins["inputs"]["codex"]["sha256"],
-        codex.bundle.binary_sha256
-    );
-    assert_eq!(
-        pins["inputs"]["codex"]["bytes"],
-        codex.bundle.installed_size_bytes
-    );
+    assert_eq!(pins["inputs"]["codex"]["catalog_binary"], "codex");
+    assert!(pins["inputs"]["codex"].get("sha256").is_none());
+    assert!(pins["inputs"]["codex"].get("bytes").is_none());
 }
 
 fn lowercase_hex(value: &Value, length: usize) -> bool {
@@ -396,10 +428,7 @@ fn assert_artifact_digests(root: &Path, manifest: &Value) {
 #[test]
 fn runtime_bundle_lists_pinned_harness_versions() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let pins: Value = serde_json::from_slice(
-        &fs::read(repo.join("packaging/sandbox/pins.json")).expect("sandbox pins"),
-    )
-    .unwrap();
+    let pins = resolved_sandbox_pins();
     assert_harness_pins(&pins);
     assert_agent_pin(&pins);
     let bundle = tempfile::tempdir().unwrap();
@@ -543,11 +572,16 @@ mod opencode_advertisement {
 /// The legacy image installer consumes pins.json; CI refuses catalog drift.
 #[test]
 fn harness_pins_match_shared_catalog() {
-    let pins: Value =
-        serde_json::from_str(include_str!("../../../packaging/sandbox/pins.json")).unwrap();
+    let pins = resolved_sandbox_pins();
     for harness in &aq_harness_catalog::catalog().harnesses {
         let bundle = &harness.bundle;
         assert_eq!(pins["platform"], bundle.platform);
+        let raw: Value =
+            serde_json::from_str(include_str!("../../../packaging/sandbox/pins.json")).unwrap();
+        assert_eq!(
+            raw["inputs"][&harness.name],
+            serde_json::json!({"catalog_harness": harness.name})
+        );
         let pin = &pins["inputs"][&harness.name];
         assert_eq!(
             pin,
@@ -562,4 +596,20 @@ fn harness_pins_match_shared_catalog() {
             harness.name
         );
     }
+}
+
+fn resolved_sandbox_pins() -> Value {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(root.join("packaging/sandbox/catalog_pins.py"))
+        .arg(root.join("packaging/sandbox/pins.json"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
 }
