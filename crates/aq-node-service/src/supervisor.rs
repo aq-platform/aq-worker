@@ -274,7 +274,7 @@ pub struct Supervisor<B: SlotBackend, C: ControlSource> {
     recovery_slots: Arc<Mutex<aq_machine_load::slot_availability::SlotHistory>>,
     /// Spec 0022: the node's harness bundles; `run` opens them under the state root when unset.
     #[cfg(feature = "provider_records")]
-    bundles: Option<Arc<crate::harness_bundles::HarnessBundles>>,
+    bundles: Option<crate::harness_bundles::NodeBundles>,
 }
 struct Shared<B: SlotBackend, C: ControlSource> {
     sup: Supervisor<B, C>,
@@ -305,14 +305,15 @@ impl<B: SlotBackend, C: ControlSource> Supervisor<B, C> {
             bundles: None,
         }
     }
-    /// Uses `bundles` for the desired harness set instead of the state root's (tests).
+    /// Shares this node's bundles and template advertisements with its slot backend.
     #[cfg(feature = "provider_records")]
-    pub fn with_harness_bundles(
-        mut self,
-        bundles: Arc<crate::harness_bundles::HarnessBundles>,
-    ) -> Self {
+    pub fn with_harness_bundles(mut self, bundles: crate::harness_bundles::NodeBundles) -> Self {
         self.bundles = Some(bundles);
         self
+    }
+    #[cfg(feature = "provider_records")]
+    fn harness_bundles(&self) -> Option<&Arc<crate::harness_bundles::HarnessBundles>> {
+        self.bundles.as_ref()?.0.as_ref()
     }
     pub fn with_slot_history(
         mut self,
@@ -333,7 +334,7 @@ impl<B: SlotBackend, C: ControlSource> Supervisor<B, C> {
         #[cfg(feature = "provider_records")]
         if self.bundles.is_none() {
             let state_root = &self.layout.state_root;
-            self.bundles = crate::harness_bundles::NodeBundles::open(state_root).0;
+            self.bundles = Some(crate::harness_bundles::NodeBundles::open(state_root));
         }
         let initial = if self.layout.node.is_some() {
             1

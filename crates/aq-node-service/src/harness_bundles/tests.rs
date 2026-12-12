@@ -103,6 +103,77 @@ fn installed(name: &str, version: &str, digest: &str) -> HarnessBundleStatus {
     }
 }
 
+#[tokio::test]
+async fn successive_bundle_reconciles_refresh_the_native_allowlist() {
+    use crate::template_allowlist::TemplateAllowlistConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("harnesses");
+    let catalog = aq_harness_catalog::catalog().clone();
+    for name in ["antigravity", "codex"] {
+        let entry = catalog.harness(name).unwrap();
+        let bundle = root.join(format!("{name}-{}", entry.cli_version));
+        std::fs::create_dir_all(bundle.join("bin")).unwrap();
+        std::fs::write(bundle.join("bin").join(executable_name(name)), b"stub").unwrap();
+        std::fs::write(
+            bundle.join(MANIFEST),
+            serde_json::to_vec(&Manifest::of(entry)).unwrap(),
+        )
+        .unwrap();
+    }
+    let bundles = HarnessBundles::new(root, catalog).unwrap();
+    let digest = format!("sha256:{}", "1".repeat(64));
+    std::fs::write(
+        dir.path().join("allowlist.json"),
+        serde_json::json!({"schema_version": 1, "entries": [
+            {"name": "t", "version": "1", "image_digest": digest}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let config: TemplateAllowlistConfig = serde_json::from_value(serde_json::json!({
+        "path": "allowlist.json",
+        "advertise": [{"environment": "t", "estimated_cold_start_ms": 1,
+                       "estimated_cold_start_cost": {"currency": "USD", "micros": 0}}]
+    }))
+    .unwrap();
+    let config_path = dir.path().join("native.json");
+    let loader = bundles.template_allowlist(&config_path);
+    let advertised = || {
+        loader
+            .launch_template(&config, &digest, std::iter::once(digest.as_str()))
+            .unwrap()
+            .harnesses
+            .into_iter()
+            .map(|h| (h.harness, h.version))
+            .collect::<Vec<_>>()
+    };
+    let antigravity = bundles.catalog.harness("antigravity").unwrap();
+    let codex = bundles.catalog.harness("codex").unwrap();
+    let codex_version = (codex.name.clone(), codex.cli_version.clone());
+    assert_eq!(
+        advertised(),
+        [
+            (antigravity.name.clone(), antigravity.cli_version.clone()),
+            codex_version.clone()
+        ]
+    );
+
+    let keep_codex = want(
+        &[(
+            &codex.name,
+            &codex.cli_version,
+            &codex.bundle.archive_sha256,
+        )],
+        1 << 20,
+    );
+    bundles.apply_if_idle(&keep_codex).await.unwrap();
+    assert_eq!(advertised(), [codex_version]);
+
+    bundles.apply_if_idle(&want(&[], 1 << 20)).await.unwrap();
+    assert!(advertised().is_empty());
+}
+
 /// AC1: wanted antigravity 1.5.25 is fetched, verified and installed by a running node; the
 /// next poll with the same set fetches nothing and changes nothing.
 #[tokio::test]
