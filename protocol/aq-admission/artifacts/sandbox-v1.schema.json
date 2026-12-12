@@ -1084,11 +1084,11 @@
           "type": "integer"
         },
         "harnesses": {
+          "description": "Empty means harnesses and versions come from the node-level advertised set.",
           "items": {
             "$ref": "#/$defs/HarnessVersion"
           },
           "maxItems": 32,
-          "minItems": 1,
           "type": "array"
         }
       },

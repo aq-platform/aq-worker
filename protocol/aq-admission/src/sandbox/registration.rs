@@ -52,7 +52,8 @@ pub struct HarnessVersion {
 #[serde(deny_unknown_fields)]
 pub struct TemplateAdvertisement {
     pub digest: Digest,
-    #[schemars(length(min = 1, max = 32))]
+    /// Empty means harnesses and versions come from the node-level advertised set.
+    #[schemars(length(max = 32))]
     pub harnesses: Vec<HarnessVersion>,
     pub estimated_cold_start_ms: u64,
     pub estimated_cold_start_cost: Money,
@@ -93,7 +94,6 @@ impl BackendAdvertisement {
         for template in &self.templates {
             check(
                 digests.insert(template.digest.as_str())
-                    && !template.harnesses.is_empty()
                     && template.harnesses.len() <= 32
                     && template.estimated_cold_start_ms <= 86_400_000,
                 ContractError::InvalidShape,
