@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "aq-admission"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aq-lifecycle-protocol",
  "aq-session-protocol",
@@ -331,7 +331,7 @@ name = "aq-node-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aq-admission 0.3.2",
+ "aq-admission 0.3.3",
  "aq-agent-channel",
  "aq-antigravity-mapper",
  "aq-handoff-note",
@@ -616,7 +616,7 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "aq-admission 0.1.13",
- "aq-admission 0.3.2",
+ "aq-admission 0.3.3",
  "aq-agent-channel",
  "aq-agent-client",
  "aq-agent-result-local",

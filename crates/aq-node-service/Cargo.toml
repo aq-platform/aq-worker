@@ -6,7 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.2" }
+aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.3" }
 aq-antigravity-mapper = { path = "../aq-antigravity-mapper" }
 aq-agent-channel = { path = "../aq-agent-channel" }
 aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol" }
