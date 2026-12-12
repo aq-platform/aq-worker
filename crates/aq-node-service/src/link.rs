@@ -632,6 +632,7 @@ mod tests {
             version: "1.5.25".into(),
             installed: true,
             waiting: None,
+            bundle_digest: Some("a".repeat(64)),
         }];
         let (old, bodies, server) = serve(2).await;
         old.set_harness_report(report.clone());
@@ -654,6 +655,43 @@ mod tests {
         let sent = bodies.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["harnesses"], serde_json::to_value(&report).unwrap());
+        assert_eq!(sent[0]["harnesses"][0]["bundle_digest"], "a".repeat(64));
+    }
+    /// Provider records 8b: without `provider_records` the node asks with the slots schema and
+    /// its control request carries no harness report, so no `bundle_digest` byte reaches the
+    /// server even if a report holding one was set.
+    #[cfg(not(feature = "provider_records"))]
+    #[tokio::test]
+    async fn the_default_build_sends_no_harness_report() {
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let log = bodies.clone();
+        let app = Router::new().route(
+            "/v1/worker/control",
+            post(move |Json(body): Json<serde_json::Value>| {
+                log.lock().unwrap().push(body);
+                async {
+                    Json(
+                        serde_json::json!({"schema_version": 2, "machine_key": "desk",
+                        "desired": "running", "generation": 1, "handoff": [], "slots": 2}),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let link = ServerLink::new(&origin, "c", None).unwrap();
+        link.set_harness_report(vec![aq_protocol::HarnessBundleStatus {
+            name: "antigravity".into(),
+            version: "1.5.25".into(),
+            installed: true,
+            waiting: None,
+            bundle_digest: Some("a".repeat(64)),
+        }]);
+        link.control().await.unwrap();
+        server.abort();
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent, [serde_json::json!({"schema_version": 2})]);
     }
     #[test]
     fn refuses_plain_http_off_loopback() {
