@@ -24,7 +24,7 @@ pub fn capabilities(source: &Source) -> Value {
             "scoped_public_message",
         ),
         Format::AntigravityStreamJson1525 => (
-            "antigravity-stream-json-1.5.25",
+            aq_harness_catalog::ANTIGRAVITY_PARSER_ID,
             "antigravity",
             "native_step_call",
         ),

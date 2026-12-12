@@ -14,16 +14,16 @@
       },
       "runtime_dependency": null,
       "adapter_id": "aq.claude-result-local-adapter",
-      "result_profile": "claude-2.1.318-docker-local-result-local-v1",
+      "result_profile": "claude-docker-local-result-local-v1",
       "recipe": {
         "id": "aq.claude-docker-local-result-local-recipe",
         "version": "1",
-        "digest": "16f60ca10678169804096f15c0c98f0e935f6ba53784d3086fc7bcf55f633524"
+        "digest": "972038fd5b294628a3667d0c67c8aa431e899a03547db9972519f33c6e5b96ae"
       },
       "bundle_recipe": {
         "id": "aq.claude-docker-local-result-local-recipe",
         "version": "2",
-        "digest": "a93d5598c5df0b5a601a0ec505f6c9221607e792804985c27cd87e4fd5bbdede"
+        "digest": "91b4ad9c51ff6623acdf3ff01624aea0ee6ab9b7f92323cff641224f9dabe416"
       },
       "routes": [
         {
@@ -58,10 +58,14 @@
           "parser": {
             "id": "claude-v1-9a9b8e8",
             "version": "0.1.0",
-            "digest": "e57cf961dd608587509b2c7aa2d59a6750a8adbe76f16723f9c21c2cff5a4c9b"
+            "digest": "e7cb8e36705698ae6d310383d686485b41bef21833e1dda3abe48e98a785a4c0"
           }
         }
-      ]
+      ],
+      "release_feed": {
+        "kind": "npm",
+        "url": "https://registry.npmjs.org/@anthropic-ai%2fclaude-code-linux-x64"
+      }
     },
     {
       "name": "codex",
@@ -76,16 +80,16 @@
       },
       "runtime_dependency": null,
       "adapter_id": "aq.codex-docker-result-local-adapter",
-      "result_profile": "codex-0.166-docker-local-result-local-v1",
+      "result_profile": "codex-docker-local-result-local-v1",
       "recipe": {
         "id": "aq.codex-docker-local-result-local-recipe",
         "version": "1",
-        "digest": "78a73f84885dc2831af173eca344c269e8191025055b89c00c3d352d4d19564c"
+        "digest": "05bbccef4776ce81fa09bd79c38f8df0d43c61ce67abe7811923f192cd4ce197"
       },
       "bundle_recipe": {
         "id": "aq.codex-docker-local-result-local-recipe",
         "version": "2",
-        "digest": "eded195b6b01b2120f168a5a8a77ab9e0907f3a8e9135c635fcb476b67f78ee4"
+        "digest": "6604d3207a452cb450f9782482ad852ccbe81c27b578c78bf33b380f1d6cc481"
       },
       "routes": [
         {
@@ -96,7 +100,10 @@
         }
       ],
       "model_constraints": {
-        "allowed_models": null
+        "allowed_models": null,
+        "minimum_cli_versions": {
+          "gpt-6.3-astra": "0.177.3"
+        }
       },
       "reasoning_levels": [
         "default",
@@ -117,10 +124,16 @@
           "parser": {
             "id": "codex-rollout-67f0994",
             "version": "0.1.0",
-            "digest": "61ead4e257430a761c5a2e18b8d27674d0eb3d30193f63e93acb78c83d24da05"
+            "digest": "2177da32dd84fec201e499845abcfab098357e15eb31140d0aab15738cc81595"
           }
         }
-      ]
+      ],
+      "release_feed": {
+        "kind": "github",
+        "url": "https://api.github.com/repos/openai/codex/releases?per_page=100",
+        "tag_prefix": "rust-v",
+        "asset": "codex-x86_64-unknown-linux-musl.tar.gz"
+      }
     },
     {
       "name": "opencode",
@@ -135,16 +148,16 @@
       },
       "runtime_dependency": null,
       "adapter_id": "aq.opencode-result-local-adapter",
-      "result_profile": "opencode-1.18.35-docker-local-result-local-v1",
+      "result_profile": "opencode-docker-local-result-local-v1",
       "recipe": {
         "id": "aq.opencode-docker-local-result-local-recipe",
         "version": "1",
-        "digest": "e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93"
+        "digest": "2a8c0a3ea607043f7620bbd3b84bc285abef8d640a52469387a70e5eeb71d845"
       },
       "bundle_recipe": {
         "id": "aq.opencode-docker-local-result-local-recipe",
         "version": "2",
-        "digest": "fbff1819e913e4a5f6b05d97bfe755d9701560675210d214ad53801b62f986ac"
+        "digest": "3ed7b3ac9e8651ca9917f18388943be8482bcfcbfc01d9e0839a70c38ff4ad34"
       },
       "routes": [
         {
@@ -185,7 +198,7 @@
           "parser": {
             "id": "opencode-session-dto-6c24ec9",
             "version": "0.1.0",
-            "digest": "3370386a06d850a590d2c29e4c83f394ea10b94edc2a01c525de5af0b9a83643"
+            "digest": "13d08883e33990d6536dea3b857a8c3cc6f4491b0799c76d6b73c47e83359f8b"
           }
         },
         {
@@ -194,10 +207,14 @@
           "parser": {
             "id": "opencode-session-dto-6c24ec9",
             "version": "0.1.0",
-            "digest": "3370386a06d850a590d2c29e4c83f394ea10b94edc2a01c525de5af0b9a83643"
+            "digest": "13d08883e33990d6536dea3b857a8c3cc6f4491b0799c76d6b73c47e83359f8b"
           }
         }
-      ]
+      ],
+      "release_feed": {
+        "kind": "npm",
+        "url": "https://registry.npmjs.org/opencode-linux-x64"
+      }
     },
     {
       "name": "antigravity",
@@ -212,16 +229,16 @@
       },
       "runtime_dependency": null,
       "adapter_id": "aq.antigravity-docker-result-local-adapter",
-      "result_profile": "antigravity-1.5.25-docker-local-result-local-v1",
+      "result_profile": "antigravity-docker-local-result-local-v1",
       "recipe": {
         "id": "aq.antigravity-docker-local-result-local-recipe",
         "version": "1",
-        "digest": "0acc4454c29ef147888de8f57b85f435cb2525d3bb7655df39f5ecb9b9710453"
+        "digest": "22f29d392bd899e3e20c47410601e967f63851ce6a5e65b2a387cdb8546c3279"
       },
       "bundle_recipe": {
         "id": "aq.antigravity-docker-local-result-local-recipe",
         "version": "2",
-        "digest": "6c68009d72e86cc4cb517034f598b745a9b994f3f9b30ba5297151abc0303ebe"
+        "digest": "f414c3014c6334f05a8b5c6867eb735bf9d73555c5928f430167ecaa2a488873"
       },
       "routes": [
         {
@@ -282,7 +299,7 @@
           "parser": {
             "id": "antigravity-stream-json-1.5.25",
             "version": "0.1.0",
-            "digest": "9a1e4a37f9bebe4b4506f4c3958b403e930cea85c4229378e7307952e35abacb"
+            "digest": "c4d6318ab08b98703edcd464a7fb571e93a1644c3bed192e51da3ba0b7a9266e"
           }
         }
       ]

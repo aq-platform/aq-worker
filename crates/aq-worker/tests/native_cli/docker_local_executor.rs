@@ -21,7 +21,7 @@ fn executor(codex: Option<Value>) -> Value {
     let pinned = |id: &str, path: &str| json!({"artifact": artifact(id), "path": path});
     let template = format!("sha256:{}", "5".repeat(64));
     let mut wire = json!({
-        "kind": "claude-2.1.318-docker-local-result-local-v1",
+        "kind": "claude-docker-local-result-local-v1",
         "composite_definition": "/var/lib/aq/composite.json",
         "settings": {
             "environment": artifact("environment"),

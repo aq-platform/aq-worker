@@ -148,7 +148,7 @@ impl PhasePolicy {
                 && manifest.harness.harness.as_str() == "codex"
                 && manifest.harness.cli_version.as_str() == aq_harness_catalog::CODEX_CLI_VERSION
                 && manifest.harness.adapter.id.as_str() == "aq.codex-result-local-adapter";
-            // MS1: Claude Code 2.1.318 driven in a docker-local sandbox; no
+            // MS1: Claude Code driven in a docker-local sandbox; no
             // terminal input, container confinement.
             let declares = |id: &str| {
                 manifest
@@ -159,7 +159,7 @@ impl PhasePolicy {
             };
             let claude = !manifest.terminal.input_enabled
                 && manifest.harness.harness.as_str() == "claude"
-                && manifest.harness.cli_version.as_str() == "2.1.318"
+                && manifest.harness.cli_version.as_str() == aq_harness_catalog::CLAUDE_CLI_VERSION
                 && manifest.harness.adapter.id.as_str() == "aq.claude-result-local-adapter"
                 && declares(aq_session_protocol::CONTAINER_CONFINEMENT_CAPABILITY)
                 && !declares(aq_session_protocol::NATIVE_CONFINEMENT_CAPABILITY);

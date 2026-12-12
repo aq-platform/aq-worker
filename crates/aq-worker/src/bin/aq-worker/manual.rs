@@ -97,7 +97,7 @@ impl std::error::Error for LoginRefused {}
 /// written back as the next stored version. A newer stored version (ours was superseded,
 /// or another copy refreshed and so ended the token ours holds) is installed over the
 /// sandbox's `auth.json`: Codex re-reads that file before it refreshes and after a 401
-/// (codex-rs `login/src/auth/manager.rs`, 0.166), so the running agent keeps working.
+/// (codex-rs `login/src/auth/manager.rs`), so the running agent keeps working.
 /// `install` is false at stop, when only the write-back matters.
 struct SessionLoginStore<'a>(&'a ServerLink);
 impl aq_manual_session::LoginStore for SessionLoginStore<'_> {

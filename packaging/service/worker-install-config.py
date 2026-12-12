@@ -35,8 +35,8 @@ MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
 TEMPLATE_ALLOWLIST = "template-allowlist.json"
 TEMPLATE_HARNESSES = {
-    "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
-    "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
+    "opencode": ("aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+    "antigravity": ("aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
 }
 
 
@@ -112,7 +112,7 @@ def artifact_ref(value):
 
 
 def template_executor_pins(config, native, definitions, harness, selection):
-    version, adapter_id, executable = TEMPLATE_HARNESSES[harness]
+    adapter_id, executable = TEMPLATE_HARNESSES[harness]
     adapter = selection.get("adapter")
     if not artifact_ref(adapter) or adapter["id"] != adapter_id:
         raise ValueError(f"Supply the pinned result adapter reference for {harness}.")
@@ -123,7 +123,7 @@ def template_executor_pins(config, native, definitions, harness, selection):
     definition = json.loads(raw)
     recipe = definitions.get(harness + "_recipe")
     environment = definition.get("environment")
-    profile = f"{harness}-{version}-docker-local-result-local-v1"
+    profile = f"{harness}-docker-local-result-local-v1"
     canonical = json.dumps(definition, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     if (not recipe or definition.get("recipe") != {key: recipe[key] for key in ("id", "version", "digest")}
             or definition.get("profile") != profile or definition.get("runtime") != native["runtime"]["runtime"]
@@ -157,14 +157,14 @@ def configure_template_harnesses(package, config, native, entry):
             or digest != entry["digest"] or digest != settings["host"]["template"]
             or not entry["image"].endswith("@" + digest)):
         raise ValueError("The selected harnesses must match the bundle's allowlisted launch image digest.")
+    definitions = json.loads(subprocess.run([str(package / "aq-worker"), "ms1-definitions"],
+                                          check=True, timeout=20, capture_output=True).stdout)
     for harness, selection in selected.items():
-        version = TEMPLATE_HARNESSES[harness][0]
+        version = json.loads(definitions[harness + "_recipe"]["body"])["cli_version"]
         if qualified["harness_versions"].get(harness) != version:
             raise ValueError(f"The allowlisted {harness} version must be {version}.")
         if not isinstance(selection, dict) or not artifact_ref(selection.get("qualification")):
             raise ValueError(f"Supply the scheduler's harness qualification reference for {harness}.")
-    definitions = json.loads(subprocess.run([str(package / "aq-worker"), "ms1-definitions"],
-                                          check=True, timeout=20, capture_output=True).stdout)
     qualifications = {}
     for harness, selection in selected.items():
         settings[harness] = template_executor_pins(config, native, definitions, harness, selection)

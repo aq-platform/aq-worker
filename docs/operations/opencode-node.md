@@ -32,7 +32,7 @@ beside `codex` and `claude`.
 ## Turning it on for a node
 
 For a native service node, add `executor.settings.opencode` to the
-`claude-2.1.318-docker-local-result-local-v1` executor in `native.json`.
+`claude-docker-local-result-local-v1` executor in `native.json`.
 
 | Key | Installer value |
 | --- | --- |
@@ -42,7 +42,7 @@ For a native service node, add `executor.settings.opencode` to the
 | `executable` | `/opt/aq/bin/opencode` in the pinned template image. |
 
 The adapter Definition uses schema version 1 and profile
-`opencode-1.18.35-docker-local-result-local-v1`. Its `runtime` must equal
+`opencode-docker-local-result-local-v1`. Its `runtime` must equal
 `native.json`'s `runtime.runtime`. It carries `environment`, the
 `client_manifest` ref (ID `aq.agent-result-client-installation`), the
 `client_executable` ref, a `permission_digest`, and `reserved_client_bytes`

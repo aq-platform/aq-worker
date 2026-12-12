@@ -698,3 +698,16 @@ fn ms1_definitions_retains_the_compiled_recipe_bytes() {
     assert_eq!(actual, expected);
     assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
 }
+
+#[test]
+fn version_bearing_profile_ids_have_no_compatibility_aliases() {
+    for (harness, version) in [
+        ("codex", "0.166"),
+        ("claude", "2.1.318"),
+        ("opencode", "1.18.35"),
+        ("antigravity", "1.5.25"),
+    ] {
+        let old = format!("{harness}-{version}-docker-local-result-local-v1");
+        assert!(serde_json::from_value::<ResultAdapterKind>(serde_json::json!(old)).is_err());
+    }
+}

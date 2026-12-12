@@ -14,7 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub const ANTIGRAVITY_CLI_VERSION: &str = "1.5.25";
+pub const ANTIGRAVITY_CLI_VERSION: &str = aq_harness_catalog::ANTIGRAVITY_CLI_VERSION;
 pub const EXECUTABLE: &str = "/opt/aq/harnesses/antigravity/agy";
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const SETTINGS_JSON: &[u8] = br#"{"modelProvider":"gemini","permissions":{"allow":["command(*)"],"deny":["write_file(/tmp)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;

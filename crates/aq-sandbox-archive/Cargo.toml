@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+aq-harness-catalog = { path = "../aq-harness-catalog" }
 anyhow.workspace = true
 bytes = "1"
 libc.workspace = true

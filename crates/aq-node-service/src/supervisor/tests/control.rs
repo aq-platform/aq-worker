@@ -183,6 +183,8 @@ async fn a_desired_set_is_applied_and_reported_by_the_control_loop() {
     assert_eq!(
         last,
         [aq_protocol::HarnessBundleStatus {
+            runnable_models: None,
+            unsupported_models: None,
             name: "antigravity".into(),
             version: "1.5.26".into(),
             installed: false,

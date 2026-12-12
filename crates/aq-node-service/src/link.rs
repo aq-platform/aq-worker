@@ -628,6 +628,8 @@ mod tests {
             (ServerLink::new(&origin, "c", None).unwrap(), bodies, server)
         };
         let report = vec![aq_protocol::HarnessBundleStatus {
+            runnable_models: None,
+            unsupported_models: None,
             name: "antigravity".into(),
             version: "1.5.25".into(),
             installed: true,
@@ -682,6 +684,8 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let link = ServerLink::new(&origin, "c", None).unwrap();
         link.set_harness_report(vec![aq_protocol::HarnessBundleStatus {
+            runnable_models: None,
+            unsupported_models: None,
             name: "antigravity".into(),
             version: "1.5.25".into(),
             installed: true,

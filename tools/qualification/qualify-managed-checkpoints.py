@@ -21,7 +21,7 @@ from managed_checkpoint_agent import EXECUTABLE, GREEN_MESSAGE, RED_MESSAGE, ROU
 
 BRANCH = "refs/heads/main"
 FETCHED = "refs/qualification/published"
-PROFILE = "claude-2.1.318-docker-local-result-local-v1"
+PROFILE = "claude-docker-local-result-local-v1"
 GIT_ENV = {
     "PATH": os.environ.get("PATH", os.defpath), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file",

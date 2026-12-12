@@ -1,4 +1,4 @@
-//! MS1 executor: Claude Code 2.1.318 in a docker-local sandbox, driven from the
+//! MS1 executor: Claude Code in a docker-local sandbox, driven from the
 //! node through the existing native pipeline (grant, Started/Stopped, result
 //! channel, source capture and report are unchanged).
 use super::*;

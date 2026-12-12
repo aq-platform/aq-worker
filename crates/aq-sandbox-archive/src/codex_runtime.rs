@@ -17,11 +17,12 @@ pub fn bundle(path: &Path) -> Result<Vec<TreeEntry>> {
     };
     let pins: serde_json::Value =
         serde_json::from_str(include_str!("../../../packaging/native-runtime/pins.json"))?;
-    let digest = pins["inputs"]["codex"]["sha256"].as_str();
-    let mut entries = vec![file(
-        "codex-digest",
-        digest.context("Codex executable pin")?.into(),
-    )];
+    let digest = &aq_harness_catalog::catalog()
+        .harness("codex")
+        .expect("catalog Codex")
+        .bundle
+        .binary_sha256;
+    let mut entries = vec![file("codex-digest", digest.as_bytes().to_vec())];
     for name in [
         "codex-runtime",
         "codex-runtime/codex-path",

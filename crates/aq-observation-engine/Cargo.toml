@@ -5,6 +5,7 @@ edition="2024"
 publish=false
 description="Candidate bounded row-view transcript normalization; not runtime adoption"
 [dependencies]
+aq-harness-catalog = {path="../aq-harness-catalog"}
 aq-lifecycle-protocol={path="../aq-lifecycle-protocol",version="=0.1.0"}
 anyhow="1"
 serde={version="1",features=["derive"]}

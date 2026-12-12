@@ -15,7 +15,7 @@ STATE = Path('/var/lib/aq-qualification/state')
 IMAGE = Path('/opt/aq-qualification')
 MINIMUM_FREE = 11005853696
 MAX_PACKET = 131072
-RESULT_PROFILE = 'codex-0.166-trusted-node-named-readonly-result-local-v1'
+RESULT_PROFILE = 'codex-trusted-node-named-readonly-result-local-v1'
 
 
 def require(condition, message):
@@ -77,7 +77,7 @@ def validate_config_packet(value, kind):
     if kind == RESULT_PROFILE:
         required |= {'client_manifest', 'composite_definition'}
     else:
-        require(kind == 'codex-0.166-trusted-node-named-readonly-v1', 'explicit named runner profile')
+        require(kind == 'codex-trusted-node-named-readonly-v1', 'explicit named runner profile')
     require(set(value) == required and value['schema_version'] == 1
             and value['operation'] == 'configure', 'closed configure packet')
 

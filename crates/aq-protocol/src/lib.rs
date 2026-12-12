@@ -257,6 +257,13 @@ impl DesiredHarnessSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessBundleStatus {
+    /// Exhaustive runnable model list, or None for provider-selected models.
+    /// Missing on old workers: servers must treat capability as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runnable_models: Option<Vec<String>>,
+    /// Known models this CLI cannot run. Empty only when model capabilities are reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_models: Option<Vec<String>>,
     pub name: String,
     pub version: String,
     pub installed: bool,
@@ -578,7 +585,7 @@ mod tests {
         let f: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/machine-v1.json")).unwrap();
         let o = f.as_object().unwrap();
-        assert_eq!(o.len(), 11);
+        assert_eq!(o.len(), 12);
         rt::<ControlResponse>(&o["control_response_slots"]);
         let old: ControlResponse = serde_json::from_value(o["control_response"].clone()).unwrap();
         assert_eq!((old.slots, old.node_slots()), (None, 1));
@@ -590,6 +597,20 @@ mod tests {
         rt::<ControlRequest>(&o["control_request"]);
         rt::<ControlRequest>(&o["control_request_harnesses"]);
         rt::<ControlRequest>(&o["control_request_harness_digests"]);
+        rt::<ControlRequest>(&o["control_request_harness_models"]);
+        let models: ControlRequest =
+            serde_json::from_value(o["control_request_harness_models"].clone()).unwrap();
+        assert_eq!(
+            models.harnesses[0].runnable_models.as_deref(),
+            Some(["gemini-4-neon-high".into()].as_slice())
+        );
+        assert_eq!(
+            models.harnesses[1].unsupported_models.as_deref(),
+            Some(["gpt-6.3-astra".into()].as_slice())
+        );
+        assert!(models.harnesses[2].runnable_models.is_none());
+        assert_eq!(models.harnesses[2].unsupported_models, Some(vec![]));
+
         rt::<ControlResponse>(&o["control_response_harnesses"]);
         let wanted: ControlResponse =
             serde_json::from_value(o["control_response_harnesses"].clone()).unwrap();

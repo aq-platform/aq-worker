@@ -18,7 +18,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "91b8cd31117a8b00afe6de4ca0d42a600243b0986721d726f737fa2e64bcbab3",
+        "digest": "5d59c8ee1e7674a548971fc859d215f41ffd26ff39b0cf33dbe7b5e5e6b31a0c",
         "id": "codex-rollout-67f0994",
         "version": "0.0.1-engine"
       },
@@ -45,7 +45,7 @@
         "cache_write"
       ],
       "parser": {
-        "digest": "6f8896b857a6b84b1149a36db5223a3f16766f762408dc0c2bb5491ba752fb04",
+        "digest": "b166876daf59f1971bb92f98a06e5da4cd69d34dc152c7e9a36314ea9d95614d",
         "id": "claude-v1-9a9b8e8",
         "version": "0.0.1-engine"
       },
@@ -72,7 +72,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "5e8293399a5dfc3ff586aa745a06a33dac12a65834259b7c42b95c4cb42720a3",
+        "digest": "a427bd1f4f8305518d276bae8969e953005eb8e4468ff12b2ab8cfdbdc91d1b3",
         "id": "gemini-recording-6814e00",
         "version": "0.0.1-engine"
       },
@@ -100,7 +100,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "887e2f456329c4585c983f10ed9cef920d68813603e05e7768d549d106542328",
+        "digest": "6443d04307de7a6b9921310f7f75f95c3caaef66bf9526efc9170015d15e13f7",
         "id": "opencode-session-dto-6c24ec9",
         "version": "0.0.1-engine"
       },
@@ -127,7 +127,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "ea4446c69a4479c38c3573eeae5cf0c73bdb707a9adae03675ad19f3f049bbea",
+        "digest": "cbd26f21fec43be8c7c7c2f3035de9638507157f8150d8249c4556d0837d8121",
         "id": "antigravity-stream-json-1.5.25",
         "version": "0.0.1-engine"
       },

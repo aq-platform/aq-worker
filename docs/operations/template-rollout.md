@@ -150,7 +150,7 @@ harness using the binary passed to restage.
   | {id, version, digest}'
 /path/to/aq-worker ms1-definitions | jq -e '
   .antigravity_recipe | select(.id == "aq.antigravity-docker-local-result-local-recipe"
-    and (.body | fromjson | .profile) == "antigravity-1.5.25-docker-local-result-local-v1")
+    and (.body | fromjson | .profile) == "antigravity-docker-local-result-local-v1")
   | {id, version, digest}'
 ```
 

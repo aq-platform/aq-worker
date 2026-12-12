@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-aq-harness-catalog = { path = "../aq-harness-catalog", optional = true }
+aq-harness-catalog = { path = "../aq-harness-catalog" }
 anyhow.workspace = true
 aq-agent-channel = { path = "../aq-agent-channel" }
 aq-session-protocol.workspace = true
@@ -21,4 +21,4 @@ zeroize = "1"
 
 [features]
 # Spec 0022 §3 (provider records), off by default: the recipe of a launch from a harness bundle.
-provider_records = ["dep:aq-harness-catalog"]
+provider_records = []

@@ -36,6 +36,34 @@
       {"name": "codex", "version": "0.167.0", "installed": false, "waiting": {"code": "harness_bundle_fetch_failed", "cli": "codex", "version": "0.167.0", "reason": "archive digest mismatch"}}
     ]
   },
+  "control_request_harness_models": {
+    "schema_version": 3,
+    "harnesses": [
+      {
+        "name": "antigravity",
+        "version": "1.5.25",
+        "installed": true,
+        "runnable_models": [
+          "gemini-4-neon-high"
+        ],
+        "unsupported_models": []
+      },
+      {
+        "name": "codex",
+        "version": "0.166.0",
+        "installed": true,
+        "unsupported_models": [
+          "gpt-6.3-astra"
+        ]
+      },
+      {
+        "name": "opencode",
+        "version": "1.18.35",
+        "installed": true,
+        "unsupported_models": []
+      }
+    ]
+  },
   "control_response_harnesses": {
     "schema_version": 3, "machine_key": "desktop", "desired": "running", "generation": 4, "handoff": [], "slots": 2,
     "limits": {"sandbox_headroom_bytes": 34359738368, "build_cache_keys_kept": 2},

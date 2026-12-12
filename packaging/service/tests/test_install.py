@@ -1092,9 +1092,9 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     for harness in enabled:
         version, adapter_id, _ = settings[harness]
         recipe = ref(f"aq.{harness}-docker-local-result-local-recipe")
-        definition_refs[harness + "_recipe"] = {**recipe, "body": "{}"}
+        definition_refs[harness + "_recipe"] = {**recipe, "body": json.dumps({"cli_version": version})}
         definition = {
-            "schema_version": 1, "profile": f"{harness}-{version}-docker-local-result-local-v1",
+            "schema_version": 1, "profile": f"{harness}-docker-local-result-local-v1",
             "recipe": recipe, "contract": definition_refs["contract"],
             "environment": ref("test-environment"), "runtime": native["runtime"]["runtime"],
             "client_manifest": ref("aq.agent-result-client-installation"), "client_executable": ref("test-client"),
@@ -1730,7 +1730,9 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
     prepare = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(prepare)
     monkeypatch.setattr(prepare, "GATEWAY_RETRY_SECS", 0)
-    pins = json.loads((ROOT / "packaging/sandbox/pins.json").read_text())["inputs"]
+    import runpy
+    resolve = runpy.run_path(str(ROOT / "packaging/sandbox/catalog_pins.py"))["resolve"]
+    pins = resolve(json.loads((ROOT / "packaging/sandbox/pins.json").read_text()), json.loads((ROOT / "crates/aq-harness-catalog/harness-catalog.json").read_text()))["inputs"]
     assert (pins["opencode"]["version"], pins["antigravity"]["version"]) == ("1.18.35", "1.5.25")
     gateway = tmp_path / "gateway"
     gateway.mkdir()

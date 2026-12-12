@@ -443,6 +443,8 @@ mod tests {
             ("codex", "0.167.0", true),
         ]
         .map(|(name, version, installed)| HarnessBundleStatus {
+            runnable_models: None,
+            unsupported_models: None,
             name: name.into(),
             version: version.into(),
             installed,
