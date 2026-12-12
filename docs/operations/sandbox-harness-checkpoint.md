@@ -28,6 +28,22 @@ Claude and Codex containers use the same bind and repeat the check before
 launching the harness. A readiness failure logs the attempt ID and records a
 slot readiness reason visible in `aq-worker service status`.
 
+## Provider-records sandbox smoke, 2026-12-12
+
+The `ci-image` build used `project_environments,provider_records`. The worker
+SHA-256 was `e807888ec857da675a06c12e99fc373133403fc087ae9371f903aa6ad6d3ca6b`.
+The Codex 0.177.3, Antigravity 1.5.25 and OpenCode 1.18.35 vendor archives and
+extracted executables matched the catalog's SHA-256 pins. In the task's sandbox,
+the checkpoint guard used a temporary executable path and passed the candidate's
+digest and `harness-checkpoint --help` checks. The bundle guard passed for both
+agent processes. Codex emitted `turn.started` and Antigravity emitted `init`
+against an unused loopback endpoint.
+
+This records process startup in the task sandbox with temporary paths. The
+worker and bundle bind mounts and the full node launch remain unverified here
+because the task sandbox has no dedicated daemon socket. Capture that output
+using [the provider-records rollout smoke](install-service.md#deploy-the-provider-records-worker).
+
 ## Post-release check on both nodes
 
 1. On desktop `863c386e` and laptop `54cc300b`, record the active worker's

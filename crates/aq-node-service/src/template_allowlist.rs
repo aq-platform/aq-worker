@@ -22,6 +22,19 @@ use std::{
 
 const MAX_ALLOWLIST_BYTES: u64 = 16 * 1024 * 1024;
 
+/// A provider-records worker can still use installed image-recipe Definitions
+/// from the same catalog. Compare the complete reference, including its digest.
+pub fn supports_docker_recipe(selected: &aq_admission_sandbox::ArtifactRef) -> bool {
+    let matches = |recipe: &aq_harness_catalog::ArtifactRef| {
+        selected.id.as_str() == recipe.id
+            && selected.version.as_str() == recipe.version
+            && selected.digest.as_str() == recipe.digest
+    };
+    aq_harness_catalog::catalog().harnesses.iter().any(|h| {
+        matches(&h.recipe) || cfg!(feature = "provider_records") && matches(&h.bundle_recipe)
+    })
+}
+
 /// Operator selection of allowlisted templates to advertise on this node.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

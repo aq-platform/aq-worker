@@ -26,7 +26,7 @@ pub struct PinnedFile {
     pub artifact: ArtifactRef,
 }
 impl PinnedFile {
-    pub(crate) fn checkpoint_worker(&self) -> crate::backend::docker_local::CheckpointWorker {
+    pub fn checkpoint_worker(&self) -> crate::backend::docker_local::CheckpointWorker {
         crate::backend::docker_local::CheckpointWorker {
             source: self.path.clone(),
             digest: self.artifact.digest.as_str().to_owned(),

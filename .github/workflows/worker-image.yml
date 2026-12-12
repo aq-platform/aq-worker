@@ -16,12 +16,16 @@ on:
       - scripts/install-ms1-worker-deploy.sh
       - scripts/tests/test_ms1_worker_deploy.py
       - scripts/tests/test_package_sandbox.py
+      - scripts/check-worker-image-recipes.py
       - packaging/service/tests/test_install.py
+      - packaging/service/worker-install-config.py
       - packaging/worker/Dockerfile
       - packaging/worker/install-harness.py
       - packaging/sandbox/pins.json
       - packaging/sandbox/catalog_pins.py
       - crates/aq-harness-catalog/harness-catalog.json
+      - crates/aq-worker/src/bin/aq-worker/native_commands.rs
+      - crates/aq-worker/src/bin/aq-worker/service.rs
       - .github/workflows/worker-image.yml
   workflow_dispatch:
 
@@ -37,7 +41,7 @@ concurrency:
 env:
   IMAGE: ghcr.io/aq-platform/aq-worker
   # The compile-time epic flags the aq-ms1 workers run with.
-  CARGO_FEATURES: project_environments
+  CARGO_FEATURES: project_environments,provider_records
 
 jobs:
   deploy-script:
@@ -52,7 +56,7 @@ jobs:
         run: |
           python3 -B -m unittest scripts.tests.test_package_sandbox.NativeHarnessInstallation
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
-          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py packaging/service/tests/test_install.py -k 'ms1 or receiver_update_applies'
+          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py packaging/service/tests/test_install.py -k 'ms1 or receiver_update_applies or hosted_installer_and_receiver_apply'
 
   image:
     name: build and publish
@@ -117,9 +121,10 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            io.aq-platform.worker.provider-records=true
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
 
-      - name: Check the worker and move :main if this is still main's head
+      - name: Check the published worker and move :main if this is still main's head
         env:
           GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.worker.outputs.digest }}
@@ -143,6 +148,9 @@ jobs:
             echo "::error::the worker reports '$version', not revision $GITHUB_SHA"
             exit 1
           fi
+          ./aq-worker ms1-definitions >"$RUNNER_TEMP/worker-definitions.json"
+          python3 -B scripts/check-worker-image-recipes.py "$RUNNER_TEMP/worker-definitions.json"
+          ./aq-worker service check-sandbox-worker --help >/dev/null
           sha256sum aq-worker >aq-worker.sha256
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           if [ "$head" = "$GITHUB_SHA" ]; then

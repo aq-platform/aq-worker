@@ -184,6 +184,35 @@ def test_publishes_then_updates_each_hosted_machine_once(cfg):
     assert host.manifest["worker_revision"] == NEW
 
 
+@pytest.mark.parametrize("passed", [False, True])
+def test_provider_records_rollout_requires_checkpoint_probe_receipt(cfg, monkeypatch, passed):
+    d, host = deployer(cfg)
+    info = host.image(PINNED)
+    info["Config"]["Labels"][wd.PROVIDER_RECORDS] = "true"
+    monkeypatch.setattr(host, "image", lambda _ref: info)
+    request = host.request_update
+    image = "worker.example/owner/template@sha256:" + "3" * 64
+
+    def update(node, operation, installer):
+        request(node, operation, installer)
+        if installer == NEW_INSTALLER and passed:
+            worker = host.ledger[operation]["result"]["details"]["worker"]
+            worker.update(sandbox_checkpoint_worker="passed", image=image)
+
+    monkeypatch.setattr(host, "request_update", update)
+    if passed:
+        d.apply()
+        assert host.manifest["worker_revision"] == NEW
+        for rollout in d.load()["deployments"].values():
+            assert rollout["sandbox_checkpoint_worker"] == {"status": "passed", "image": image}
+    else:
+        with pytest.raises(wd.Failure, match="lacks a passing sandbox checkpoint worker self-check"):
+            d.apply()
+        assert host.manifest["worker_revision"] == OLD
+        assert versions(host, "laptop") == {"0.5.1+" + OLD}
+        assert host.machines["laptop"]["control"]["desired"] == "running"
+
+
 def test_rerun_is_a_no_op(cfg):
     d, host = deployer(cfg)
     d.apply()

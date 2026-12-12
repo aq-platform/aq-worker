@@ -403,6 +403,40 @@ async fn a_catalog_mismatch_installs_nothing_and_names_both_versions() {
     assert_eq!(contents(&root), (vec![], 0));
 }
 
+#[tokio::test]
+async fn previous_server_codex_catalog_reports_waiting_without_downloading() {
+    let fixture = serve(Vec::new()).await;
+    let mut catalog = aq_harness_catalog::catalog().clone();
+    let codex = catalog
+        .harnesses
+        .iter_mut()
+        .find(|h| h.name == "codex")
+        .unwrap();
+    assert_eq!(codex.cli_version, "0.177.3");
+    codex.bundle.url = fixture.url.clone();
+    let state = tempfile::tempdir().unwrap();
+    let bundles = HarnessBundles::new(state.path().join("harnesses"), catalog).unwrap();
+    let report = bundles
+        .apply(&want(&[("codex", "0.166.0", &"a".repeat(64))], 1 << 30))
+        .await;
+    assert_eq!(bundles.report(), report);
+    let [codex] = report.as_slice() else {
+        panic!("unexpected report: {report:?}")
+    };
+    assert_eq!(
+        (codex.name.as_str(), codex.version.as_str()),
+        ("codex", "0.166.0")
+    );
+    assert!(!codex.installed);
+    assert_eq!(codex.bundle_digest, None);
+    assert_eq!(
+        codex.waiting.as_ref().unwrap().to_string(),
+        "harness_bundle_catalog_mismatch: codex: the server wants 0.166.0, the worker catalog has 0.177.3"
+    );
+    assert!(bundles.launch(Uuid::new_v4(), "codex", "0.166.0").is_none());
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+}
+
 /// AC4: a bundle no desired harness needs is removed only once no attempt holds it.
 #[tokio::test]
 async fn an_unused_bundle_is_removed_only_when_no_attempt_holds_it() {
