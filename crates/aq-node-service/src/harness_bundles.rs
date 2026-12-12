@@ -201,6 +201,8 @@ impl HarnessBundles {
                 version: h.cli_version.clone(),
                 installed: true,
                 waiting: None,
+                // `installed` checked the manifest equals this entry, digest included.
+                bundle_digest: Some(h.bundle.archive_sha256.clone()),
             })
             .collect()
     }
@@ -226,20 +228,26 @@ impl HarnessBundles {
         }
         let mut statuses = Vec::with_capacity(desired.harnesses.len());
         for want in &desired.harnesses {
+            // An installed bundle's manifest equals the catalog entry's (`installed`, or the
+            // install that just wrote it), so its verified archive digest is the entry's.
             let waiting = match self.catalog_entry(&want.name, &want.version, &want.bundle_digest) {
-                Err(mismatch) => Some(mismatch),
-                Ok(harness) if self.installed(harness) => None,
+                Err(mismatch) => Err(mismatch),
+                Ok(harness) if self.installed(harness) => Ok(harness),
                 Ok(harness) => match self.install(harness, desired).await {
                     Ok(()) => {
                         tracing::info!("harness bundle {} {} installed", want.name, want.version);
-                        None
+                        Ok(harness)
                     }
-                    Err(e) => Some(HarnessBundleWaiting::HarnessBundleFetchFailed {
+                    Err(e) => Err(HarnessBundleWaiting::HarnessBundleFetchFailed {
                         cli: want.name.clone(),
                         version: want.version.clone(),
                         reason: bounded(&format!("{e:#}")),
                     }),
                 },
+            };
+            let (bundle_digest, waiting) = match waiting {
+                Ok(harness) => (Some(harness.bundle.archive_sha256.clone()), None),
+                Err(waiting) => (None, Some(waiting)),
             };
             if let Some(waiting) = &waiting {
                 tracing::warn!("harness bundle waiting: {waiting}");
@@ -249,6 +257,7 @@ impl HarnessBundles {
                 version: want.version.clone(),
                 installed: waiting.is_none(),
                 waiting,
+                bundle_digest,
             });
         }
         if let Err(e) = self.remove_unneeded(&statuses) {

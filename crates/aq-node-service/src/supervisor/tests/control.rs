@@ -193,6 +193,7 @@ async fn a_desired_set_is_applied_and_reported_by_the_control_loop() {
                     catalog_version: Some("1.5.25".into()),
                 }
             ),
+            bundle_digest: None,
         }]
     );
     let root = rig.layout.state_root.join("harnesses");

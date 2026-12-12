@@ -29,6 +29,13 @@
       {"name": "codex", "version": "0.167.0", "installed": false, "waiting": {"code": "harness_bundle_catalog_mismatch", "cli": "codex", "server_version": "0.167.0", "catalog_version": "0.166.0"}}
     ]
   },
+  "control_request_harness_digests": {
+    "schema_version": 3,
+    "harnesses": [
+      {"name": "antigravity", "version": "1.5.25", "installed": true, "bundle_digest": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210"},
+      {"name": "codex", "version": "0.167.0", "installed": false, "waiting": {"code": "harness_bundle_fetch_failed", "cli": "codex", "version": "0.167.0", "reason": "archive digest mismatch"}}
+    ]
+  },
   "control_response_harnesses": {
     "schema_version": 3, "machine_key": "desktop", "desired": "running", "generation": 4, "handoff": [], "slots": 2,
     "limits": {"sandbox_headroom_bytes": 34359738368, "build_cache_keys_kept": 2},

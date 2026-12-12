@@ -93,12 +93,13 @@ fn contents(root: &Path) -> (Vec<String>, usize) {
     let staged = std::fs::read_dir(root.join(STAGING)).map_or(0, |d| d.count());
     (names, staged)
 }
-fn installed(name: &str, version: &str) -> HarnessBundleStatus {
+fn installed(name: &str, version: &str, digest: &str) -> HarnessBundleStatus {
     HarnessBundleStatus {
         name: name.into(),
         version: version.into(),
         installed: true,
         waiting: None,
+        bundle_digest: Some(digest.into()),
     }
 }
 
@@ -119,7 +120,7 @@ async fn installs_the_wanted_bundle_once_and_a_second_poll_does_nothing() {
     let set = want(&[("antigravity", "1.5.25", &digest)], 1 << 20);
     assert!(bundles.report().is_empty());
     let first = bundles.apply_if_idle(&set).await.unwrap();
-    assert_eq!(first, [installed("antigravity", "1.5.25")]);
+    assert_eq!(first, [installed("antigravity", "1.5.25", &digest)]);
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
     let bin = bundles.bin_dir("antigravity", "1.5.25").unwrap();
     assert_eq!(bin, root.join("antigravity-1.5.25/bin"));
@@ -141,6 +142,47 @@ async fn installs_the_wanted_bundle_once_and_a_second_poll_does_nothing() {
     let unchanged = std::fs::metadata(&executable).unwrap().modified().unwrap();
     assert_eq!(unchanged, modified);
     assert_eq!(contents(&root), (vec!["antigravity-1.5.25".into()], 0));
+}
+
+/// Provider records 8b AC2: an installed bundle reports the archive digest it was verified as
+/// (its manifest's, the desired one), in the reconcile report and in the restarted node's
+/// advertisement; a waiting one reports none.
+#[tokio::test]
+async fn an_installed_bundle_reports_its_verified_digest_and_a_waiting_one_none() {
+    let bytes = archive("antigravity", EXECUTABLE);
+    let digest = sha(&bytes);
+    let fixture = serve(bytes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("harnesses");
+    let bundles = HarnessBundles::new(
+        root.clone(),
+        catalog(&fixture.url, &digest, &sha(EXECUTABLE)),
+    )
+    .unwrap();
+    let status = bundles
+        .apply(&want(
+            &[
+                ("antigravity", "1.5.25", &digest),
+                ("codex", "0.166.0", &"b".repeat(64)),
+            ],
+            1 << 20,
+        ))
+        .await;
+    let manifest = read_manifest(&root.join("antigravity-1.5.25")).unwrap();
+    assert_eq!(manifest.archive_sha256, digest);
+    assert!(status[0].installed);
+    assert_eq!(status[0].bundle_digest.as_deref(), Some(digest.as_str()));
+    assert!(!status[1].installed && status[1].waiting.is_some());
+    assert_eq!(status[1].bundle_digest, None);
+    let wire = serde_json::to_value(&status).unwrap();
+    assert_eq!(wire[0]["bundle_digest"], digest.as_str());
+    assert!(wire[1].get("bundle_digest").is_none(), "absent, not null");
+
+    let restarted = HarnessBundles::new(root, bundles.catalog.clone()).unwrap();
+    assert_eq!(
+        restarted.report(),
+        [installed("antigravity", "1.5.25", &digest)]
+    );
 }
 
 /// AC2: a corrupted archive, a corrupted executable, a missing member or an archive over the
@@ -195,6 +237,7 @@ async fn a_corrupted_archive_or_binary_is_refused_without_a_partial_install() {
             .await;
         assert_eq!(status.len(), 1);
         assert!(!status[0].installed, "{reason}");
+        assert_eq!(status[0].bundle_digest, None, "{reason}");
         match status[0].waiting.as_ref().unwrap() {
             HarnessBundleWaiting::HarnessBundleFetchFailed {
                 cli,
@@ -255,6 +298,7 @@ async fn a_catalog_mismatch_installs_nothing_and_names_both_versions() {
             server_version: server.into(),
             catalog_version: catalog.map(Into::into),
         }),
+        bundle_digest: None,
     };
     assert_eq!(
         status,
@@ -289,7 +333,7 @@ async fn an_unused_bundle_is_removed_only_when_no_attempt_holds_it() {
     let set = want(&[("antigravity", "1.5.25", &digest)], 1 << 20);
     assert_eq!(
         bundles.apply(&set).await,
-        [installed("antigravity", "1.5.25")]
+        [installed("antigravity", "1.5.25", &digest)]
     );
     let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
     let bin = bundles.hold(a, "antigravity", "1.5.25").unwrap();
@@ -484,7 +528,10 @@ async fn the_node_advertises_its_installed_bundles_before_the_first_reconcile() 
     let version = |name: &str| catalog.harness(name).unwrap().cli_version.clone();
     assert_eq!(
         advertised,
-        ["antigravity", "claude", "codex", "opencode"].map(|n| installed(n, &version(n)))
+        ["antigravity", "claude", "codex", "opencode"].map(|n| {
+            let digest = &bundles.catalog.harness(n).unwrap().bundle.archive_sha256;
+            installed(n, &version(n), digest)
+        })
     );
     assert!(restarted.apply(&want(&[], 1 << 20)).await.is_empty());
     assert!(restarted.report().is_empty(), "the reconciled (empty) set");

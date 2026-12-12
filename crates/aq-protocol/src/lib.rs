@@ -262,6 +262,11 @@ pub struct HarnessBundleStatus {
     pub installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<HarnessBundleWaiting>,
+    /// The installed bundle archive's SHA-256 (64 lowercase hex), as the node verified it: the
+    /// catalog's `bundle.archive_sha256`, comparable with `DesiredHarness::bundle_digest`.
+    /// Present only for an installed bundle; absent while waiting and from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_digest: Option<String>,
 }
 /// Why a desired harness bundle is not installed. The machine is the reporting node's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,7 +578,7 @@ mod tests {
         let f: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/machine-v1.json")).unwrap();
         let o = f.as_object().unwrap();
-        assert_eq!(o.len(), 10);
+        assert_eq!(o.len(), 11);
         rt::<ControlResponse>(&o["control_response_slots"]);
         let old: ControlResponse = serde_json::from_value(o["control_response"].clone()).unwrap();
         assert_eq!((old.slots, old.node_slots()), (None, 1));
@@ -584,6 +589,7 @@ mod tests {
         rt::<SlotsResponse>(&o["slots_response"]);
         rt::<ControlRequest>(&o["control_request"]);
         rt::<ControlRequest>(&o["control_request_harnesses"]);
+        rt::<ControlRequest>(&o["control_request_harness_digests"]);
         rt::<ControlResponse>(&o["control_response_harnesses"]);
         let wanted: ControlResponse =
             serde_json::from_value(o["control_response_harnesses"].clone()).unwrap();
@@ -591,6 +597,20 @@ mod tests {
         assert_eq!(wanted.schema_version, NODE_HARNESSES_SCHEMA_VERSION);
         assert_eq!(set.validate(), Ok(()));
         assert_eq!(set.harnesses[0].name, "antigravity");
+        // An installed bundle reports the digest it was verified as: the desired one.
+        let digests: ControlRequest =
+            serde_json::from_value(o["control_request_harness_digests"].clone()).unwrap();
+        assert_eq!(
+            (
+                digests.schema_version,
+                digests.harnesses[0].bundle_digest.as_deref()
+            ),
+            (
+                NODE_HARNESSES_SCHEMA_VERSION,
+                set.harnesses[0].bundle_digest.as_str().into()
+            )
+        );
+        assert_eq!(digests.harnesses[1].bundle_digest, None);
         // Older replies carry no desired set: the node runs its harnesses from the image.
         assert_eq!((old.harnesses, new.harnesses), (None, None));
         let report: ControlRequest =
