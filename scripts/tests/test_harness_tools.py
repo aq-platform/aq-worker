@@ -5,6 +5,9 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -22,6 +25,36 @@ def load(name):
 
 
 class HarnessTools(unittest.TestCase):
+    def test_worker_harness_stage_materializes_catalog_pins_offline(self):
+        dockerfile = (ROOT / 'packaging/worker/Dockerfile').read_text()
+        stage = dockerfile.split(' AS harnesses\n', 1)[1].split('\nFROM ', 1)[0]
+        instructions = stage.replace('\\\n', '').splitlines()
+        harnesses = re.findall(r'python3 /inputs/install-harness.py /inputs/pins.json (\S+)', stage)
+        self.assertTrue(harnesses, 'test must cover the worker harness installs')
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = Path(tmp) / 'inputs'
+            for instruction in instructions:
+                if instruction.startswith('COPY '):
+                    _, source, destination = shlex.split(instruction)
+                    destination = Path(tmp) / destination.lstrip('/')
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(ROOT / source, destination)
+                elif instruction.startswith('RUN ') and 'install-harness.py' in instruction:
+                    break  # Pins must be complete before the first download.
+                elif instruction.startswith('RUN ') and 'catalog_pins.py' in instruction:
+                    subprocess.run(instruction[4:].replace('/inputs/', str(inputs) + '/'),
+                                   shell=True, check=True)
+            pins = json.loads((inputs / 'pins.json').read_text())['inputs']
+            catalog = json.loads((ROOT / 'crates/aq-harness-catalog/harness-catalog.json').read_text())
+            for name in harnesses:
+                with self.subTest(harness=name):
+                    harness = next(h for h in catalog['harnesses'] if h['name'] == name)
+                    bundle = harness['bundle']
+                    self.assertEqual(pins[name], dict(
+                        version=harness['cli_version'], url=bundle['url'],
+                        archive_member=bundle['member'], archive_sha256=bundle['archive_sha256'],
+                        sha256=bundle['binary_sha256']))
+
     def test_recorded_listing_and_pasteable_pins_without_mutation(self):
         check = load('harness-release-check')
         catalog = json.loads(check.CATALOG.read_text())
