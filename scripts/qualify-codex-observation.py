@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a release-engine replay with a host-private Codex 0.166.0 rollout."""
+"""Compare a release-engine replay with a host-private Codex rollout."""
 
 import argparse
 import hashlib
@@ -11,7 +11,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-CLI_VERSION = "0.166.0"
+CLI_VERSION = next(h["cli_version"] for h in json.loads(
+    (Path(__file__).resolve().parents[1] / "crates/aq-harness-catalog/harness-catalog.json").read_text()
+)["harnesses"] if h["name"] == "codex")
 MAX_TRANSCRIPT = 32 << 20
 FIELDS = {
     "input": "input_tokens",
@@ -87,7 +89,7 @@ def expected_usage(data):
         if sample is None:
             sample = offset, row
     if versions != {CLI_VERSION} or len(models) != 1 or len(usage) < 2:
-        raise ValueError("expected a single-model CLI 0.166.0 rollout with at least two distinct totals")
+        raise ValueError(f"expected a single-model CLI {CLI_VERSION} rollout with at least two distinct totals")
     return sorted(models), usage, deltas, duplicates, sample
 
 
@@ -124,7 +126,7 @@ def probes(program, data, sample, expected):
 def qualify(args):
     cli_version = subprocess.check_output([args.codex, "--version"], text=True).strip()
     if cli_version != f"codex-cli {CLI_VERSION}":
-        raise ValueError("installed CLI must report codex-cli 0.166.0")
+        raise ValueError(f"installed CLI must report codex-cli {CLI_VERSION}")
     with args.codex.open("rb") as binary:
         cli_sha = hashlib.file_digest(binary, "sha256").hexdigest()
     with args.rollout.open("rb") as file:

@@ -15,6 +15,7 @@ import tempfile
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+CLI_VERSION = json.loads((ROOT / "scripts/e0-qual/pins.json").read_text())["worker_i0"]["programs"]["codex"]["version"]
 IMAGE = "sha256:0b7defe69f3e4cfde180f1de332cdae169aa16ac71805875770c4537ce9ddc7d"
 PROFILE = ROOT / "tools/qualification/seccomp/codex-bwrap-amd64.json"
 BASE = ROOT / "vendor/docker-seccomp/default.json"
@@ -55,7 +56,7 @@ if sys.argv[1] == 'metadata':
     for executable in ['/opt/aq-runtime/codex', '/usr/bin/bwrap']:
         completed = subprocess.run([executable, '--version'], capture_output=True, text=True, check=True)
         versions[executable] = {'version': completed.stdout.strip(), 'sha256': hashlib.sha256(pathlib.Path(executable).read_bytes()).hexdigest()}
-    assert versions['/opt/aq-runtime/codex']['version'] == 'codex-cli 0.166.0', versions
+    assert versions['/opt/aq-runtime/codex']['version'] == 'codex-cli ' + sys.argv[3], versions
     try:
         pathlib.Path('/etc/aq-codex-probe').write_text('unexpected write')
     except OSError as error:
@@ -121,7 +122,7 @@ class Qualification:
         command = self.OPTIONS + ['--name', container]
         if policy:
             command += ['--security-opt', 'seccomp=' + str(policy)]
-        command += ['--entrypoint', 'python3', self.image, '-c', SETUP, mode, CANARY]
+        command += ['--entrypoint', 'python3', self.image, '-c', SETUP, mode, CANARY, CLI_VERSION]
         try:
             result = execute(command)
         except subprocess.TimeoutExpired:

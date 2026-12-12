@@ -65,14 +65,14 @@
     },
     {
       "name": "codex",
-      "cli_version": "0.166.0",
+      "cli_version": "0.177.3",
       "bundle": {
         "platform": "linux/amd64",
-        "url": "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-x86_64-unknown-linux-musl.tar.gz",
-        "archive_sha256": "a0bf572d2f93f056c6712a6da348e96078dc84f3885fd7be67807ef389cb3978",
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz",
+        "archive_sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a",
         "member": "codex-x86_64-unknown-linux-musl",
-        "binary_sha256": "b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8",
-        "installed_size_bytes": 319346888
+        "binary_sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e",
+        "installed_size_bytes": 300445368
       },
       "runtime_dependency": null,
       "adapter_id": "aq.codex-docker-result-local-adapter",
@@ -80,12 +80,12 @@
       "recipe": {
         "id": "aq.codex-docker-local-result-local-recipe",
         "version": "1",
-        "digest": "453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9"
+        "digest": "78a73f84885dc2831af173eca344c269e8191025055b89c00c3d352d4d19564c"
       },
       "bundle_recipe": {
         "id": "aq.codex-docker-local-result-local-recipe",
         "version": "2",
-        "digest": "5cdcd45db9c1859d206cae3499f8ac244f88b639fb2cf1768e3809dcb3f6fae8"
+        "digest": "eded195b6b01b2120f168a5a8a77ab9e0907f3a8e9135c635fcb476b67f78ee4"
       },
       "routes": [
         {

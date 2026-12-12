@@ -30,3 +30,6 @@ test-support = []
 name = "aq-session-capsule-candidate"
 path = "src/bin/aq-session-capsule-candidate.rs"
 required-features = ["test-support"]
+
+[dev-dependencies.aq-codex-mapper]
+path = "../aq-codex-mapper"

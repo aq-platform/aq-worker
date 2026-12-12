@@ -10,7 +10,7 @@ security updates advance the snapshot/base pins and rebuild the OS explicitly.
 
 `aq-sandbox-runtime` is a scratch transport image containing only `/opt/aq`.
 It has no entrypoint and cannot execute by itself. It carries `aq-worker`, its
-`aq-session-host` dependency, published aq-git 0.2.0, the qualified Codex 0.166.0
+`aq-session-host` dependency, published aq-git 0.2.0, the qualified Codex 0.177.3
 native executable, the Claude Code 2.1.318 native executable, the OpenCode 1.18.35 native
 executable, a private
 Node 22.16.0 distribution and `/opt/aq/bin/aq`, the v2 CLI the sandboxed agent

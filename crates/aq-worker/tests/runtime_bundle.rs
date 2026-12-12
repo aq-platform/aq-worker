@@ -7,6 +7,124 @@ use std::{fs, path::Path, process::Command};
 const CLAUDE_CLI_VERSION: &str = "2.1.318";
 const GEMINI_CLI_VERSION: &str = aq_worker::native::adapter::gemini::GEMINI_CLI_VERSION;
 
+/// A CLI bump must change the catalog, never create another production version pin.
+#[test]
+fn codex_version_has_no_independent_source_literal() {
+    use syn::visit::{self, Visit};
+    struct Versions;
+    impl<'ast> Visit<'ast> for Versions {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            // Unit test modules may deliberately name rejected and historical versions.
+            if let syn::Item::Mod(module) = item
+                && module.attrs.iter().any(|a| {
+                    a.path().is_ident("cfg")
+                        && a.parse_args::<syn::Path>()
+                            .is_ok_and(|p| p.is_ident("test"))
+                })
+            {
+                return;
+            }
+            visit::visit_item(self, item);
+        }
+        fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+            let value = literal.value();
+            for version in [aq_codex_mapper::CODEX_CLI_VERSION, "0.166.0"] {
+                assert!(
+                    !value.contains(version),
+                    "independent Codex version pin: {value}"
+                );
+            }
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let tokens = mac.tokens.to_string();
+            for version in [aq_codex_mapper::CODEX_CLI_VERSION, "0.166.0"] {
+                assert!(
+                    !tokens.contains(version),
+                    "independent Codex version in macro: {tokens}"
+                );
+            }
+        }
+    }
+    fn check(path: &Path) {
+        for entry in fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if !matches!(
+                    path.file_name().unwrap().to_str().unwrap(),
+                    "tests" | "codex_process_scenarios"
+                ) {
+                    check(&path);
+                }
+            } else if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("py" | "sh")
+            ) && !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("test_")
+            {
+                let source = fs::read_to_string(&path).unwrap();
+                for version in [aq_codex_mapper::CODEX_CLI_VERSION, "0.166.0"] {
+                    assert!(
+                        !source.contains(version),
+                        "independent Codex version in {}",
+                        path.display()
+                    );
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path.file_name().unwrap() != "tests.rs"
+            {
+                let source = fs::read_to_string(&path).unwrap();
+                let parsed =
+                    syn::parse_file(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                Versions.visit_file(&parsed);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for directory in [
+        "crates",
+        "protocol",
+        "vendor",
+        "scripts",
+        "tools",
+        "packaging",
+    ] {
+        check(&root.join(directory));
+    }
+    assert_eq!(
+        aq_codex_mapper::CODEX_CLI_VERSION,
+        aq_harness_catalog::catalog()
+            .harness("codex")
+            .unwrap()
+            .cli_version
+    );
+}
+
+#[test]
+fn codex_native_runtime_pins_match_the_catalog() {
+    let pins: Value =
+        serde_json::from_str(include_str!("../../../packaging/native-runtime/pins.json")).unwrap();
+    let codex = aq_harness_catalog::catalog().harness("codex").unwrap();
+    for name in [
+        "codex",
+        "codex-code-mode-host",
+        "codex-path/rg",
+        "codex-resources/bwrap",
+    ] {
+        assert_eq!(pins["inputs"][name]["version"], codex.cli_version, "{name}");
+    }
+    assert_eq!(
+        pins["inputs"]["codex"]["sha256"],
+        codex.bundle.binary_sha256
+    );
+    assert_eq!(
+        pins["inputs"]["codex"]["bytes"],
+        codex.bundle.installed_size_bytes
+    );
+}
+
 fn lowercase_hex(value: &Value, length: usize) -> bool {
     value.as_str().is_some_and(|s| {
         s.len() == length
@@ -316,12 +434,12 @@ mod opencode_advertisement {
         let digest = |c: &str| format!("sha256:{}", c.repeat(64));
         serde_json::to_vec(&json!({"schema_version": 1, "entries": [
             {"name": "docker-local", "version": "1", "image_digest": digest("1"),
-             "harness_versions": {"codex": "0.166.0", "claude": "2.1.318",
+             "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": "2.1.318",
                                   "opencode": opencode_version}},
             {"name": "opencode-only", "version": "1", "image_digest": digest("2"),
              "harness_versions": {"opencode": opencode_version}},
             {"name": "codex-claude", "version": "1", "image_digest": digest("3"),
-             "harness_versions": {"codex": "0.166.0", "claude": "2.1.318"}}]}))
+             "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": "2.1.318"}}]}))
         .unwrap()
     }
 
@@ -343,13 +461,16 @@ mod opencode_advertisement {
     fn opencode_is_advertised_only_when_the_node_configures_it() {
         assert_eq!(OPENCODE_CLI_VERSION, "1.18.35");
         let list = allowlist(OPENCODE_CLI_VERSION);
-        let without = pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")]);
+        let without = pairs(&[
+            ("claude", "2.1.318"),
+            ("codex", aq_codex_mapper::CODEX_CLI_VERSION),
+        ]);
         assert_eq!(advertised(&list, "docker-local", false), without);
         assert_eq!(
             advertised(&list, "docker-local", true),
             pairs(&[
                 ("claude", "2.1.318"),
-                ("codex", "0.166.0"),
+                ("codex", aq_codex_mapper::CODEX_CLI_VERSION),
                 ("opencode", "1.18.35")
             ])
         );
@@ -384,7 +505,10 @@ mod opencode_advertisement {
             let selected = [select("docker-local")];
             assert_eq!(
                 advertised(&bytes, "docker-local", false),
-                pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")])
+                pairs(&[
+                    ("claude", "2.1.318"),
+                    ("codex", aq_codex_mapper::CODEX_CLI_VERSION)
+                ])
             );
             let enabled = advertisements(&bytes, &selected, false, true);
             if version == "1.5.25" {
@@ -408,7 +532,10 @@ mod opencode_advertisement {
         // Unconfigured, the mismatched pin is never advertised and the rest still is.
         assert_eq!(
             advertised(&list, "docker-local", false),
-            pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")])
+            pairs(&[
+                ("claude", "2.1.318"),
+                ("codex", aq_codex_mapper::CODEX_CLI_VERSION)
+            ])
         );
     }
 }

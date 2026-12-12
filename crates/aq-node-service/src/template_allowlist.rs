@@ -379,13 +379,13 @@ mod tests {
                  "image_digest": format!("sha256:{CODEX_DIGEST}"),
                  "image_reference": format!("registry.example/aq/template@sha256:{CODEX_DIGEST}"),
                  "provenance": {"image_digest": format!("sha256:{CODEX_DIGEST}"),
-                                "harness_versions": {"codex": "0.166.0"},
+                                "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION},
                                 "builder_identity": "desktop-1"},
-                 "harness_versions": {"codex": "0.166.0"},
+                 "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION},
                  "materializations": {}},
                 {"name": "multi", "version": "1",
                  "image_digest": format!("sha256:{OTHER_DIGEST}"),
-                 "harness_versions": {"codex": "0.166.0", "claude": "2.1.3"}},
+                 "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": "2.1.3"}},
                 {"name": "multi", "version": "2",
                  "image_digest": format!("sha256:{CODEX_DIGEST}"),
                  "harness_versions": {"codex": "0.167.0"}}
@@ -420,13 +420,16 @@ mod tests {
                 .map(|h| (h.harness.clone(), h.version.clone()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(versions(&ads[0]), [("codex".into(), "0.166.0".into())]);
+        assert_eq!(
+            versions(&ads[0]),
+            [("codex".into(), aq_codex_mapper::CODEX_CLI_VERSION.into())]
+        );
         assert_eq!(ads[1].digest.as_str(), OTHER_DIGEST);
         assert_eq!(
             versions(&ads[1]),
             [
                 ("claude".into(), "2.1.3".into()),
-                ("codex".into(), "0.166.0".into())
+                ("codex".into(), aq_codex_mapper::CODEX_CLI_VERSION.into())
             ]
         );
         assert_eq!(ads[1].estimated_cold_start_ms, 1500);
@@ -485,7 +488,10 @@ mod tests {
             &report,
         )
         .unwrap();
-        assert_eq!(ads[0].harnesses[0].version, "0.166.0");
+        assert_eq!(
+            ads[0].harnesses[0].version,
+            aq_codex_mapper::CODEX_CLI_VERSION
+        );
     }
 
     #[test]
@@ -533,7 +539,7 @@ mod tests {
         ] {
             let doc = serde_json::json!({"schema_version": 1, "entries": [
                 {"name": "t", "version": "1", "image_digest": digest,
-                 "harness_versions": {"codex": "0.166.0"}}]});
+                 "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION}}]});
             assert!(refused(&serde_json::to_vec(&doc).unwrap(), "t"), "{digest}");
         }
         let doc = serde_json::json!({"schema_version": 2, "entries": []});

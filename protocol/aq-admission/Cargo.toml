@@ -201,3 +201,7 @@ path = "tests/sandbox.rs"
 [[example]]
 name = "export_sandbox"
 path = "examples/export_sandbox.rs"
+
+[dependencies.aq-harness-catalog]
+path = "../../crates/aq-harness-catalog"
+version = "=0.1.0"

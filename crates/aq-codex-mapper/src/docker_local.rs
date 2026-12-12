@@ -124,7 +124,7 @@ pub fn recipe_artifact() -> aq_session_protocol::ArtifactRef {
         digest: aq_session_protocol::Digest::of(recipe_body().as_bytes()),
     }
 }
-/// Manifest settings this recipe accepts: Codex 0.166 on an OpenAI model, container
+/// Manifest settings this recipe accepts: catalog-pinned Codex on an OpenAI model, container
 /// confinement, no terminal input, a reasoning effort the mapper knows.
 pub fn validate_manifest(m: &aq_session_protocol::LaunchManifest) -> Result<()> {
     let settings = Settings {

@@ -27,29 +27,29 @@
       "sha256": "551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa"
     },
     "codex-code-mode-host": {
-      "version": "0.166.0",
+      "version": "0.177.3",
       "target": "x86_64-unknown-linux-musl",
       "source_path": "bin/codex-code-mode-host",
-      "bytes": 77997328,
-      "sha256": "657f4e902726e05867c937b583049d5997e057f8cd0ab40450633c9c9ef8d630"
+      "bytes": 58931736,
+      "sha256": "3ce2ec422fe8b673d2ca02e5248c317429c8366bd85fa7f279c89a6d4612412a"
     },
     "codex-path/rg": {
-      "version": "0.166.0",
+      "version": "0.177.3",
       "target": "x86_64-unknown-linux-musl",
-      "bytes": 5408904,
-      "sha256": "e62198eb19b136b88c330af83647b5a962cb99b6b1f066758568f12de1974849"
+      "bytes": 5220648,
+      "sha256": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613"
     },
     "codex-resources/bwrap": {
-      "version": "0.166.0",
+      "version": "0.177.3",
       "target": "x86_64-unknown-linux-musl",
-      "bytes": 529776,
-      "sha256": "77360cb751ccedc5971391444ac86a8a33c15b04d6b4a6fe45f5d25496e62c4c"
+      "bytes": 492984,
+      "sha256": "da9054d94cd60449bc998be430706ccd9d3fb8a1fcde0df86cbf134150e2848a"
     },
     "codex": {
-      "version": "0.166.0",
+      "version": "0.177.3",
       "target": "x86_64-unknown-linux-musl",
-      "bytes": 319346888,
-      "sha256": "b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8"
+      "bytes": 300445368,
+      "sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e"
     }
   }
 }

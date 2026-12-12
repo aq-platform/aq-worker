@@ -49,3 +49,6 @@ provider_records = ["dep:aq-harness-catalog", "dep:flate2", "dep:tar"]
 axum.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[dev-dependencies.aq-codex-mapper]
+path = "../aq-codex-mapper"

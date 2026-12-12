@@ -4,7 +4,7 @@ Manual sessions keep the installed sandbox template and native qualification
 unchanged. If that template contains only the Codex CLI, configure the optional
 `manual.codex.runtime_bundle` directory on that worker instance. It supplies
 `codex-code-mode-host`, `codex-path/rg`, and `codex-resources/bwrap` from the
-same Codex 0.166.0 package as the installed executable.
+same catalog-pinned Codex package as the installed executable.
 
 The launcher bounds and hashes each helper against the checked-in native-runtime
 pins before sandbox creation. Nonsecret helper files enter through the sandbox's

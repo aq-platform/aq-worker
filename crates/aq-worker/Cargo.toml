@@ -65,6 +65,7 @@ aq-environment-builder = { path = "../aq-environment-builder", optional = true }
 aq-harness-catalog = { path = "../aq-harness-catalog", optional = true }
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 aq-harness-catalog = { path = "../aq-harness-catalog" }
 aq-node-git = { path = "../aq-node-git", features = ["test-support"] }
 # Lets plain `cargo test` integration tests reach conformance and the test clock.
