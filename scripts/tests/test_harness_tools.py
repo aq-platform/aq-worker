@@ -25,6 +25,45 @@ def load(name):
 
 
 class HarnessTools(unittest.TestCase):
+    def test_restore_verified_bundle_and_refuse_corruption_or_holds(self):
+        spec = importlib.util.spec_from_file_location(
+            'restore', ROOT / 'packaging/worker/restore-harness.py')
+        restore = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(restore)
+        payload = b'#!/bin/sh\necho "$AGY_CLI_DISABLE_AUTO_UPDATE"\n'
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w:gz') as package:
+            member = tarfile.TarInfo('agy')
+            member.size = len(payload)
+            package.addfile(member, io.BytesIO(payload))
+        contents = archive.getvalue()
+        harness = {'name': 'antigravity', 'cli_version': 'fixture', 'bundle': {
+            'member': 'agy', 'archive_sha256': hashlib.sha256(contents).hexdigest(),
+            'binary_sha256': hashlib.sha256(payload).hexdigest()}}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = restore.restore(root, harness, io.BytesIO(contents))
+            self.assertTrue(all(path.stat().st_mode & 0o222 == 0
+                                for path in [target, *target.rglob('*')]))
+            output = subprocess.check_output([target / 'bin/agy'], env={}, text=True)
+            self.assertEqual(output.strip(), 'true')
+            binary = target / 'bin/agy.payload'
+            binary.chmod(0o755)
+            binary.write_bytes(b'damaged executable')
+            restore.restore(root, harness, io.BytesIO(contents))
+            self.assertEqual(binary.read_bytes(), payload)
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o555)
+            hold = root / '.holds' / target.name / 'attempt'
+            hold.parent.mkdir(parents=True)
+            hold.touch()
+            with self.assertRaisesRegex(ValueError, 'held by an attempt'):
+                restore.restore(root, harness, io.BytesIO(contents))
+            hold.unlink()
+            with self.assertRaisesRegex(ValueError, 'archive checksum mismatch'):
+                restore.restore(root, harness, io.BytesIO(b'corrupted'))
+            self.assertEqual(binary.read_bytes(), payload)
+            restore.remove_bundle(target)
+
     def test_worker_image_expected_versions_use_catalog_offline(self):
         workflow = (ROOT / '.github/workflows/worker-image.yml').read_text()
         lookups = re.findall(r'^\s+(expected\w*)=\$\((.*)\)$', workflow, re.MULTILINE)

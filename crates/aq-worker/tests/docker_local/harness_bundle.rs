@@ -6,7 +6,12 @@
 #[tokio::test]
 async fn sandbox_driver_binds_the_harness_bundle_and_checks_it_before_the_runner() {
     use aq_node_service::harness_bundles::BundleMount;
+    use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
+    let payload = bin.path().join("codex.payload");
+    std::fs::write(&payload, CODEX_FIXTURE).unwrap();
+    std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     let mount = BundleMount {
         name: "codex".into(),
         version: aq_codex_mapper::CODEX_CLI_VERSION.into(),
@@ -36,16 +41,24 @@ async fn sandbox_driver_binds_the_harness_bundle_and_checks_it_before_the_runner
         container.layer["/aq/in/executable"].data,
         b"/opt/aq/harnesses/codex/codex"
     );
+    let arguments = std::str::from_utf8(&container.layer["/aq/in/args"].data).unwrap();
+    assert!(
+        arguments
+            .lines()
+            .any(|arg| arg == "check_for_update_on_startup=false")
+    );
+    std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
     let sandbox = tempfile::tempdir().unwrap();
     let root = sandbox.path();
     let mut command = stage_codex_container_command(&container, root, &run.auth);
-    let executable = root.join("harnesses/codex/codex");
-    std::fs::write(&executable, b"unexpected bundle bytes").unwrap();
+    let mounted_payload = root.join("harnesses/codex/codex.payload");
+    std::fs::write(&mounted_payload, b"unexpected bundle bytes").unwrap();
     let rejected = command.output().unwrap();
     assert_eq!(rejected.status.code(), Some(aq_node_service::harness_bundles::BUNDLE_DIGEST_MISMATCH));
     assert_eq!(std::fs::read(root.join("private/material")).unwrap(), run.auth);
     assert!(!root.join("home/codex/auth.json").exists());
-    std::fs::write(executable, CODEX_FIXTURE).unwrap();
+    std::fs::write(mounted_payload, CODEX_FIXTURE).unwrap();
     assert_codex_fixture_ran(command, root, &run.auth);
 }
 
@@ -64,7 +77,11 @@ async fn sandbox_driver_without_a_harness_bundle_runs_the_image_cli() {
     let name = run.docker.container_names().remove(0);
     let container = run.docker.container(&name).unwrap();
     let mounts = container.body["HostConfig"]["Mounts"].as_array().unwrap();
-    assert!(mounts.iter().all(|m| m["Target"] != "/opt/aq/harnesses/codex"));
+    assert!(
+        mounts
+            .iter()
+            .all(|m| m["Target"] != "/opt/aq/harnesses/codex")
+    );
     assert_eq!(
         container.layer["/aq/in/executable"].data,
         b"/opt/aq/bin/codex"
@@ -123,4 +140,50 @@ fn assert_codex_fixture_ran(mut command: std::process::Command, root: &std::path
     let prompt = std::fs::read_to_string(root.join("in/prompt")).unwrap();
     let received = std::fs::read_to_string(root.join("work/received-args")).unwrap();
     assert_eq!(received, format!("{args}{}\n", prompt.trim_end_matches('\n')));
+}
+
+#[cfg(feature = "provider_records")]
+#[tokio::test]
+async fn sandbox_driver_refuses_a_mismatched_harness_bundle_before_connecting() {
+    use aq_handoff_note::driver_exit_success;
+    use aq_node_service::harness_bundles::BundleMount;
+    use aq_worker::sandbox_driver::{Pane, run_with};
+
+    let fixture = harness().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    write_private_fixture(&token, &codex_login().0);
+    std::fs::write(dir.path().join("context-0.bin"), "unused prompt").unwrap();
+    std::fs::write(dir.path().join("codex.payload"), b"different bytes").unwrap();
+    let expected = format!("{:x}", Sha256::digest(b"verified bytes"));
+    let actual = format!("{:x}", Sha256::digest(b"different bytes"));
+    let mut config =
+        fixture_driver_config(fixture.backend.config().clone(), dir.path().into(), token);
+    config.harness_bundle = Some(BundleMount {
+        name: "codex".into(),
+        version: aq_codex_mapper::CODEX_CLI_VERSION.into(),
+        source: dir.path().into(),
+        executable: "codex".into(),
+        binary_sha256: expected.clone(),
+    });
+    let path = dir.path().join("driver.json");
+    write_private_fixture(&path, &serde_json::to_vec(&config).unwrap());
+    let error = run_with(
+        &path,
+        Some(dir.path()),
+        |docker| DockerLocalBackend::connect(docker, fixture.docker.clone()),
+        |_, _| async {
+            Err::<(tokio::io::DuplexStream, Pane), _>(anyhow::anyhow!("unexpected terminal"))
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains(&format!(
+        "harness bundle codex digest mismatch: expected {expected}, actual {actual}"
+    )));
+    assert!(fixture.docker.requests().is_empty());
+    assert_eq!(
+        driver_exit_success(&dir.path().join("exit.json")),
+        Some(false)
+    );
 }
