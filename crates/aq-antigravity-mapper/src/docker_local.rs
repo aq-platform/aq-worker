@@ -4,7 +4,7 @@ use crate::{
     validate_settings,
 };
 use anyhow::{Context, Result, ensure};
-use aq_observation_engine::AgyError;
+use aq_observation_engine::{ANTIGRAVITY_LOGIN_OBSERVATIONS, AgyError};
 use aq_session_protocol::{ArtifactRef, Digest, HarnessSettings, ModelSettings, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -296,7 +296,7 @@ async fn run_cli(
         env.insert("PATH".into(), path);
     }
     let prompt = fs::read_to_string(input.join("prompt"))?;
-    let mut stream = Transcript::new(transcript, login.is_some())?;
+    let mut stream = Transcript::new(transcript, paths.private_home, login.as_ref())?;
     let mut child = Command::new(executable)
         .args(args.lines())
         .env_clear()
@@ -325,10 +325,10 @@ async fn run_cli(
         while let Some(line) = stdout.next_line().await? {
             // Keep the terminal event until stderr drains so AGY_ERROR arrives with it.
             let event = serde_json::from_str::<Value>(&line).ok();
-            if let Some(event) = event.filter(|e| e["event"] == "result") {
-                terminal = Some(event);
+            if event.as_ref().is_some_and(|e| e["event"] == "result") {
+                terminal = event;
             } else {
-                stream.line(&line)?;
+                stream.line(&line, event.as_ref())?;
             }
         }
         Ok::<_, std::io::Error>(terminal)
@@ -336,7 +336,12 @@ async fn run_cli(
     let diagnostics = async {
         let mut error = None;
         while let Some(line) = stderr.next_line().await? {
-            eprintln!("{line}");
+            if login
+                .as_ref()
+                .is_none_or(|original| safe_line(paths.private_home, original, &line))
+            {
+                eprintln!("{line}");
+            }
             if let Some(status) = AgyError::from_stderr(line.as_bytes()) {
                 error = Some(status);
             }
@@ -350,9 +355,9 @@ async fn run_cli(
         if let Some(error) = error {
             event["aq_agy_error"] = serde_json::to_value(error)?;
         }
-        stream.line(&event.to_string())?;
+        stream.line(&event.to_string(), Some(event))?;
     }
-    let published = stream.publish(transcript, paths.private_home, login);
+    let published = stream.publish(transcript);
     if let Some(event) = terminal {
         let result = &event["result"];
         let marker = if result["status"] == "SUCCESS" {
@@ -380,49 +385,90 @@ async fn run_cli(
     Ok(rc)
 }
 
-enum Transcript {
+enum Transcript<'a> {
     Live(fs::File),
     // Keep login output private until the final on-disk tokens can be checked.
-    Pending(Zeroizing<String>),
+    Pending {
+        buf: Zeroizing<String>,
+        observations: fs::File,
+        deferred: Option<usize>,
+        original: &'a login::Login,
+        home: &'a Path,
+    },
 }
 
-impl Transcript {
-    fn open(directory: &Path) -> std::io::Result<fs::File> {
+impl<'a> Transcript<'a> {
+    fn open(directory: &Path, name: &str) -> std::io::Result<fs::File> {
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(directory.join(TRANSCRIPT_FILE))
+            .open(directory.join(name))
     }
 
-    fn new(directory: &Path, login: bool) -> Result<Self> {
-        if login {
-            Ok(Self::Pending(Zeroizing::default()))
+    fn new(directory: &Path, home: &'a Path, login: Option<&'a login::Login>) -> Result<Self> {
+        if let Some(original) = login {
+            Ok(Self::Pending {
+                buf: Zeroizing::default(),
+                observations: Self::open(directory, ANTIGRAVITY_LOGIN_OBSERVATIONS)?,
+                deferred: None,
+                original,
+                home,
+            })
         } else {
-            Ok(Self::Live(Self::open(directory)?))
+            Ok(Self::Live(Self::open(directory, TRANSCRIPT_FILE)?))
         }
     }
 
-    fn line(&mut self, line: &str) -> std::io::Result<()> {
+    fn line(&mut self, line: &str, event: Option<&Value>) -> std::io::Result<()> {
         match self {
             Self::Live(file) => writeln!(file, "{line}"),
-            Self::Pending(buf) => {
+            Self::Pending {
+                buf,
+                observations,
+                deferred,
+                original,
+                home,
+            } => {
                 if buf.len() + line.len() + 1 > 8 * 1024 * 1024 {
                     return Err(std::io::Error::other(
                         "Antigravity login transcript exceeded 8 MiB",
                     ));
                 }
+                let start = buf.len();
                 buf.push_str(line);
                 buf.push('\n');
+                if let Some(record) = event.and_then(observation_record) {
+                    // A refresh can temporarily leave an unreadable login. Keep
+                    // the cursor in the bounded private buffer until we can
+                    // check the entire pending prefix against both logins.
+                    let Ok(current) = crate::home::read_login(home) else {
+                        deferred.get_or_insert(start);
+                        return Ok(());
+                    };
+                    let markers = [original.markers(), current.markers()].concat();
+                    let from = deferred.take().unwrap_or(start);
+                    write_observations(observations, &buf[from..start], Some(record), &markers)?;
+                }
                 Ok(())
             }
         }
     }
 
-    fn publish(self, directory: &Path, home: &Path, original: Option<login::Login>) -> Result<()> {
-        if let (Self::Pending(buf), Some(original)) = (self, original) {
+    fn publish(self, directory: &Path) -> Result<()> {
+        if let Self::Pending {
+            buf,
+            original,
+            home,
+            mut observations,
+            deferred,
+        } = self
+        {
             let current = crate::home::read_login(home)?;
-            let tokens = [original.tokens(), current.tokens()].concat();
+            let tokens = [original.markers(), current.markers()].concat();
+            if let Some(from) = deferred {
+                write_observations(&mut observations, &buf[from..], None, &tokens)?;
+            }
             ensure!(
                 !tokens.iter().any(|token| buf.contains(token))
                     && !buf
@@ -431,10 +477,106 @@ impl Transcript {
                         .any(|value| json_holds_token(&value, &tokens)),
                 "Antigravity transcript withheld because it contained a login secret"
             );
-            Self::open(directory)?.write_all(buf.as_bytes())?;
+            Self::open(directory, TRANSCRIPT_FILE)?.write_all(buf.as_bytes())?;
         }
         Ok(())
     }
+}
+
+fn write_observations(
+    file: &mut impl Write,
+    deferred: &str,
+    latest: Option<String>,
+    markers: &[&str],
+) -> std::io::Result<()> {
+    let earlier = deferred
+        .lines()
+        .filter_map(|line| observation_record(&serde_json::from_str(line).ok()?));
+    for record in earlier.chain(latest) {
+        if !markers.iter().any(|marker| record.contains(marker)) {
+            writeln!(file, "{record}")?;
+        }
+    }
+    Ok(())
+}
+
+// Keep prompt, text deltas, tool arguments/output and all free-form diagnostics
+// out of the live file. Only the existing parser interprets steps and charges.
+fn observation_record(event: &Value) -> Option<String> {
+    fn identifier(value: &Value) -> Option<&str> {
+        value.as_str().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    }
+    fn usage(row: &Value) -> Option<Value> {
+        let usage = row.get("usage")?.as_object()?;
+        let mut counters = json!({});
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "thinking_tokens",
+            "cache_read_tokens",
+        ] {
+            if let Some(n) = usage.get(key).and_then(Value::as_u64) {
+                counters[key] = n.into();
+            }
+        }
+        Some(counters)
+    }
+
+    let record = match event["event"].as_str()? {
+        "init" => json!({
+            "event":"init", "conversation_id":identifier(&event["conversation_id"])?,
+            "init":{"model":identifier(&event["init"]["model"])}
+        }),
+        "step_update" => {
+            let step = &event["step_update"];
+            let kind = identifier(&step["step_type"])?;
+            let state = identifier(&step["state"])?;
+            if state == "ACTIVE" && kind == "agent_response" {
+                return None;
+            }
+            let mut row = json!({
+                "conversation_id":identifier(&step["conversation_id"])?,
+                "step_index":step["step_index"].as_u64()?,
+                "step_type":kind, "state":state, "usage":usage(step),
+            });
+            if kind == "tool" {
+                row["tool_name"] = identifier(&step["tool_name"])
+                    .or_else(|| identifier(&step["tool_info"]["name"]))?
+                    .into();
+            }
+            json!({"event":"step_update", "step_update":row})
+        }
+        "result" => {
+            let result = &event["result"];
+            let error = &event["aq_agy_error"];
+            json!({"event":"result", "result":{
+                "conversation_id":identifier(&result["conversation_id"])?,
+                "status":identifier(&result["status"])?,
+                "finished_reason":identifier(&result["finished_reason"]),
+                "usage":usage(result),
+            }, "aq_agy_error":{
+                "status":identifier(&error["status"]), "retryable":error["retryable"].as_bool()
+            }})
+        }
+        _ => return None,
+    };
+    Some(record.to_string())
+}
+
+// Withhold output when a refresh is in progress and the current file cannot be checked.
+fn safe_line(home: &Path, original: &login::Login, line: &str) -> bool {
+    crate::home::read_login(home).is_ok_and(|current| {
+        original
+            .markers()
+            .into_iter()
+            .chain(current.markers())
+            .all(|marker| !line.contains(marker))
+    })
 }
 
 fn json_holds_token(value: &Value, tokens: &[&str]) -> bool {
@@ -461,4 +603,32 @@ pub fn validate_environment<'a>(names: impl IntoIterator<Item = &'a str>) -> Res
         );
     }
     Ok(())
+}
+
+#[test]
+fn login_refresh_drains_private_records_in_order_and_filters_new_markers() {
+    let marker = ["generated", "during", "refresh"].join("-");
+    let init = json!({"event":"init","conversation_id":"session","init":{"model":"model"}});
+    let step = |index, name: &str| {
+        json!({
+            "event":"step_update", "step_update":{
+                "conversation_id":"session", "step_type":"tool", "state":"DONE",
+                "step_index":index, "tool_name":name, "tool_info":{"output":marker}
+            }
+        })
+    };
+    let deferred = format!("{init}\n{}\n{}\n", step(1, &marker), step(2, "write_file"));
+    let latest = observation_record(&step(3, "read_file"));
+    let mut file = Vec::new();
+    write_observations(&mut file, &deferred, latest, &[&marker]).unwrap();
+    let rows = String::from_utf8(file).unwrap();
+    assert!(!rows.contains(&marker));
+    let rows: Vec<Value> = rows
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], init);
+    assert_eq!(rows[1]["step_update"]["step_index"], 2);
+    assert_eq!(rows[2]["step_update"]["step_index"], 3);
 }

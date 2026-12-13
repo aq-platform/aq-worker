@@ -840,3 +840,49 @@ fn antigravity_launch_observes_exact_stdout_under_google_and_uses_stderr_status(
     drop(handles);
     node.shutdown();
 }
+
+#[test]
+fn antigravity_late_registration_keeps_the_login_stream_after_publication() {
+    use aq_admission::observation_source;
+    use aq_observation_engine::{ANTIGRAVITY_LOGIN_OBSERVATIONS, ANTIGRAVITY_TRANSCRIPT_FILE};
+
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let (node, observations, _) = start(&temp, 6, &server);
+    let mount = transcripts(&temp, "login");
+    let source = SourceSpec::of_launch(
+        spec(101, 6, &mount, "").binding,
+        &[observation_source::module(&entry()).unwrap().0],
+        "antigravity",
+        mount.clone(),
+        "google",
+        "leased",
+    )
+    .unwrap()
+    .unwrap();
+    let enrolled = source.source().unwrap();
+    server.state().enrolled.insert(enrolled.source_id, enrolled);
+    let stream = include_str!(
+        "../../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/02-text-pinned-model.stream.jsonl"
+    );
+    let live = mount.join(ANTIGRAVITY_LOGIN_OBSERVATIONS);
+    for line in stream.lines() {
+        let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(step) = row["step_update"].as_object_mut() {
+            step.remove("text_delta");
+        }
+        if let Some(result) = row["result"].as_object_mut() {
+            result.remove("response");
+        }
+        append(&live, format!("{row}\n").as_bytes());
+    }
+    append(&mount.join(ANTIGRAVITY_TRANSCRIPT_FILE), stream.as_bytes());
+    let _handle = observations.register(source).unwrap();
+    wait("the login stream", || server.state().events.len() >= 3);
+    node.shutdown();
+    assert_eq!(sequences(&server), [1, 2, 3]);
+    assert_eq!(
+        server.state().events.iter().map(kind).collect::<Vec<_>>(),
+        ["turn_boundary", "usage", "turn_boundary"]
+    );
+}
