@@ -803,3 +803,143 @@ fn salvage_of_unstarted_launch_is_not_started() {
 include!("../../../../tests/support/recovery_dependency_link.rs");
 #[path = "../../../../tests/support/recovery_source.rs"]
 mod source_retention;
+
+#[tokio::test]
+async fn refused_postgres_closure_sends_unavailable_for_both_profiles() {
+    use crate::native::launch::services::{Backend, Provisioning};
+    use aq_node_git::workspaces::{Service, Workspaces};
+    for refresh in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = terminal_attempt(refresh, false);
+        let h = a.native_host.as_mut().unwrap();
+        h.running = None;
+        h.terminal = None;
+        h.refresh_terminal = None;
+        h.start_intended = false;
+        h.intent.host_root = dir.path().into();
+        h.intent.provisioning = Some(Provisioning::decide_for_test(
+            true,
+            Workspaces {
+                workspaces: vec![],
+                services: vec![Service::Postgres],
+            },
+            Backend::NativeHost,
+            true,
+        ));
+        let marker = dir.path().join("harness-ran");
+        let launch = || -> Result<()> {
+            h.intent
+                .provisioning
+                .as_ref()
+                .unwrap()
+                .require_available_for_test()?;
+            std::fs::write(&marker, "ran")?;
+            Ok(())
+        };
+        assert!(launch().is_err());
+        assert!(!marker.exists());
+        let evidence = crate::native::launch::services::evidence(h, false)
+            .await
+            .unwrap();
+        let state = crate::native::journal::State {
+            format: 1,
+            identity: aq_admission::transport::WorkerIdentity {
+                node_id: Uuid::from_u128(1),
+                boot_id: Uuid::from_u128(2),
+            },
+            kernel_boot_id: Uuid::from_u128(3),
+            revision: 7,
+            attempts: Default::default(),
+        };
+        let request = closure_request(&a, 8, &state, Uuid::new_v4()).unwrap();
+        let frozen = serde_json::to_value(&request).unwrap()["envelope"].clone();
+        let expected = frozen.clone();
+        let seen = Arc::new(AtomicU32::new(0));
+        let calls = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/worker/profiled-v2/launch-closure",
+            post(move |Json(mut body): Json<Value>| {
+                let expected = expected.clone();
+                let calls = calls.clone();
+                async move {
+                    let evidence = body
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("service_provisioning")
+                        .unwrap();
+                    assert_eq!(evidence["backend"], "native");
+                    assert_eq!(evidence["workspace_required"], true);
+                    assert_eq!(evidence["services"][0]["status"], "unavailable");
+                    assert_eq!(
+                        evidence["services"][0]["reason"],
+                        "required_service_unavailable"
+                    );
+                    assert_eq!(body, expected);
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::CONFLICT
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NativeClient::from_config(&worker(&url, Uuid::from_u128(1))).unwrap();
+        assert!(
+            client
+                .with_service_provisioning(evidence)
+                .launch_closure(&request)
+                .await
+                .is_err()
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert!(!marker.exists());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn provisioning_recovery_uses_retained_gate_success_and_never_assumes_running_is_ready() {
+    use crate::native::launch::services::{Backend, Provisioning};
+    use aq_node_git::workspaces::{Service, Workspaces};
+    let dir = tempfile::tempdir().unwrap();
+    let mut attempt = terminal_attempt(false, false);
+    let host = attempt.native_host.as_mut().unwrap();
+    host.intent.host_root = dir.path().into();
+    host.intent.provisioning = Some(Provisioning::decide_for_test(
+        true,
+        Workspaces {
+            workspaces: vec![],
+            services: vec![Service::Postgres],
+        },
+        Backend::DockerLocal,
+        true,
+    ));
+    let evidence = crate::native::launch::services::evidence(host, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.services[0].status, "unavailable");
+    let driver = crate::native::launch::claude_driver_dir(dir.path(), host.intent.launch_id);
+    std::fs::create_dir(&driver).unwrap();
+    std::fs::write(
+        driver.join("postgres-gate.json"),
+        serde_json::to_vec(&aq_sandbox_archive::task_postgres::GateOutcome::observed(
+            b"0\n",
+            b"PostgreSQL 17.7\n",
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    // Round-trip the journal and read its evidence after restart, with no live backend.
+    let attempt: Attempt = serde_json::from_slice(&serde_json::to_vec(&attempt).unwrap()).unwrap();
+    let evidence =
+        crate::native::launch::services::evidence(attempt.native_host.as_ref().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(evidence.services[0].status, "provided");
+    assert_eq!(
+        evidence.services[0].version.as_deref(),
+        Some("PostgreSQL 17.7")
+    );
+}

@@ -41,6 +41,8 @@ async fn replay_terminal(
     profile: TerminalProfile,
     retain: &mut impl FnMut(Receipt) -> Result<()>,
 ) -> Result<()> {
+    let client = client
+        .with_service_provisioning(crate::native::launch::services::evidence(host, false).await?);
     match profile {
         TerminalProfile::Frozen => {
             let terminal = host.terminal.as_ref().unwrap();

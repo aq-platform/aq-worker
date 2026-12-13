@@ -19,7 +19,18 @@ macro_rules! report_terminal {
                 if let Some(receipt) = h.started.receipt {
                     return Ok(receipt);
                 }
-                let receipt = self.client.$http_started(&h.started.request).await?;
+                let snapshot = self.snapshot().await?;
+                let host = snapshot
+                    .attempts
+                    .get(&id)
+                    .and_then(|a| a.native_host.as_ref())
+                    .context("Started host history absent")?;
+                let evidence = crate::native::launch::services::evidence(host, true).await?;
+                let receipt = self
+                    .client
+                    .with_service_provisioning(evidence)
+                    .$http_started(&h.started.request)
+                    .await?;
                 let saved = receipt.clone();
                 self.storage(move |owner| owner.journal.$ack_started(id, saved))
                     .await?;

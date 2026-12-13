@@ -411,8 +411,13 @@ impl InputPipeline {
             !host.entry.stop.load(Ordering::SeqCst),
             "native Started safety fenced"
         );
+        let evidence = services::evidence(&history, true).await?;
         let request = history.running.context("actual Running absent")?.request;
-        let receipt = self.client.started(&request).await?;
+        let receipt = self
+            .client
+            .with_service_provisioning(evidence)
+            .started(&request)
+            .await?;
         let saved = receipt.clone();
         let entry = host.entry.clone();
         self.storage(move |owner| {

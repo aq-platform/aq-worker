@@ -74,3 +74,25 @@ mod tests {
         );
     }
 }
+
+/// Retained by the node-side driver after observing the fixed gate's marker.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GateOutcome {
+    pub provided: bool,
+    pub version: Option<String>,
+}
+pub const GATE_STATUS: &str = "/run/aq-postgres/gate-status";
+pub const VERSION: &str = "/run/aq-postgres/version";
+impl GateOutcome {
+    pub fn observed(status: &[u8], version: &[u8]) -> Self {
+        let version = std::str::from_utf8(version)
+            .ok()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control))
+            .map(str::to_owned);
+        Self {
+            provided: status == b"0\n",
+            version,
+        }
+    }
+}

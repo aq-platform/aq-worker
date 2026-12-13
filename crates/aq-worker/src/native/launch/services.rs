@@ -134,3 +134,90 @@ impl Provisioning {
         self.log(attempt_id)
     }
 }
+
+/// Additive bd9a1c5e evidence, deliberately outside the frozen protocol DTOs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceProvisioning {
+    pub workspace_required: bool,
+    pub backend: String,
+    pub services: Vec<ServiceOutcome>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceOutcome {
+    pub service: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+impl Provisioning {
+    /// Only an observed successful gate may turn PendingGate into provided.
+    pub fn evidence(
+        &self,
+        gate: Option<&aq_sandbox_archive::task_postgres::GateOutcome>,
+    ) -> Option<ServiceProvisioning> {
+        if self.services.is_empty() && !self.workspace_required {
+            return None;
+        }
+        let provided = self.postgres_gate && gate.is_some_and(|g| g.provided);
+        Some(ServiceProvisioning {
+            workspace_required: self.workspace_required,
+            backend: match self.backend {
+                Backend::NativeHost => "native",
+                Backend::Synthetic => "synthetic",
+                Backend::DockerLocal => "docker_local",
+            }
+            .into(),
+            services: self
+                .services
+                .iter()
+                .map(|service| match service {
+                    Service::Postgres => ServiceOutcome {
+                        service: "postgres".into(),
+                        status: if provided { "provided" } else { "unavailable" }.into(),
+                        reason: (!provided).then(|| "required_service_unavailable".into()),
+                        detail: (!provided)
+                            .then(|| "required PostgreSQL service was unavailable".into()),
+                        version: gate.filter(|_| provided).and_then(|g| g.version.clone()),
+                    },
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Read the driver's retained final gate observation, including on recovery.
+/// Host Running by itself only proves that the Docker driver started.
+pub(crate) async fn evidence(
+    history: &crate::native::journal::launch::NativeHostHistory,
+    wait: bool,
+) -> Result<Option<ServiceProvisioning>> {
+    let Some(plan) = &history.intent.provisioning else {
+        return Ok(None);
+    };
+    let dir = super::claude_driver_dir(&history.intent.host_root, history.intent.launch_id);
+    let path = dir.join("postgres-gate.json");
+    loop {
+        match std::fs::read(&path) {
+            Ok(bytes) => return Ok(plan.evidence(Some(&serde_json::from_slice(&bytes)?))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if !wait
+            || !plan.postgres_gate
+            || history.stopped.is_some()
+            || dir.join("exit.json").exists()
+            || super::boot_ns()?
+                >= history
+                    .intent
+                    .deadline_ns
+                    .min(history.intent.hard_deadline_ns)
+        {
+            return Ok(plan.evidence(None));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}

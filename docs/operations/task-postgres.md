@@ -197,20 +197,42 @@ reason; `pending_gate` means DockerLocal must still prove SQL readiness before
 executing the harness. Host Started alone is not database readiness. The runner's
 `task PostgreSQL ready` output establishes that the gate succeeded.
 
-The pinned Started and launch-closure wire contracts have no extensible metadata
-field. Adding one also changes the schema digests used by the Frozen/Refresh
-contract pins, so an in-place extension would invalidate their negotiation.
-Server-visible refusal and provisioning evidence belong to the coordinated
-server contract change (aq-server `bd9a1c5e`) and worker follow-up `bd802fa2`.
-For this task, the supervisor approved structured journal evidence; no new fields
-are emitted on the wire and contract schema digests and Frozen/Refresh pins stay
-unchanged. A local launch refusal reaches the existing executor failure path.
+The frozen Started and launch-closure DTOs and their contract digests stay
+unchanged. The coordinated server contract (aq-server `bd9a1c5e`) accepts
+provisioning evidence alongside those DTOs, as described below. A local launch
+refusal reaches the existing executor failure and granted-closure paths.
 
 The retained local shape is `{workspace_required, services, backend,
 postgres_gate, postgres: {outcome, refusal?}}`, where `outcome` is `not_required`,
 `pending_gate` or `refused`. A refusal is
 `{reason: "required_service_unavailable", service: {service: "postgres"}, backend}`.
-The proposed future wire entry `{service, status, reason?, detail?, version?}`
+The additive wire entry `{service, status, reason?, detail?, version?}`
 needs surrounding `workspace_required` and `backend` context to distinguish a
 missing sealed requirement from an unsupported launch path. `pending_gate`
 must not be translated to `provided` before runner readiness evidence exists.
+
+### Server provisioning receipts (bd9a1c5e / fc84cd07)
+
+The bd9a1c5e server change (PR #679, merge 05b0869d) is deployed in
+ee480b65. Worker emission builds on fc84cd07's frozen-plan decision. The
+contract pinned by supervisor comment 09669046 is
+[worker-service-provisioning/v1](https://github.com/aq-platform/aq-server/blob/ee480b65b1221bd24c708286ee071a7c6782af4c/protocol/worker-service-provisioning/v1/README.md).
+The test golden is its schema example, reproduced in that comment.
+
+Started and granted launch-closure carry optional top-level
+`service_provisioning` with `workspace_required`, `backend` and `services`.
+For profiled-v2 it is a sibling of `original`. The deployed server removes
+this member before frozen DTO decoding and digest verification, preserving
+receipt and replay identity with the frozen protocol versions.
+No service and `workspace_required=false` omits the member (absent means none).
+A required workspace without services sends an empty services array.
+
+A refused service reports `status=unavailable` and
+`reason=required_service_unavailable`, including on the granted closure.
+Docker driver Running alone does not establish service readiness. The fixed
+pre-harness gate marks its successful observation; the driver retains that
+result outside the sandbox in `postgres-gate.json`. Only this observation
+reports `provided`, with the PostgreSQL version when available. Missing or
+failed gate evidence reports unavailable. Recovery reads the same retained
+result. Placement, offer sealing, database UID and single-UID refusal rules
+are unchanged.

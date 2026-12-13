@@ -901,3 +901,155 @@ mod service_decisions;
 mod service_launch;
 
 use aq_worker::{config, native, source};
+
+#[tokio::test]
+async fn service_provisioning_is_top_level_on_both_started_and_closure_profiles() {
+    use aq_node_git::workspaces::{Service, Workspaces};
+    use aq_worker::native::launch::services::{Backend, Provisioning};
+    let evidence = Provisioning::decide_for_test(
+        true,
+        Workspaces {
+            workspaces: vec![],
+            services: vec![Service::Postgres],
+        },
+        Backend::DockerLocal,
+        true,
+    )
+    .evidence(None)
+    .unwrap();
+    let golden: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/service-provisioning.json")).unwrap();
+    let frozen: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../vendor/aq-phase-terminal-protocol-0.1.3/artifacts/fixtures.json"
+    ))
+    .unwrap();
+    let refresh: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../vendor/aq-phase-terminal-protocol-0.1.3/artifacts/refresh-v1/fixtures.json"
+    ))
+    .unwrap();
+    let replies = [frozen.clone(), refresh.clone()]
+        .into_iter()
+        .flat_map(|f| {
+            [
+                (f["started_request"].clone(), f["started_receipt"].clone()),
+                (
+                    f["closure_requests"][0].clone(),
+                    f["closure_receipts"][0].clone(),
+                ),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    let router = Router::new().route(
+        "/v1/worker/profiled-v2/{kind}",
+        post(
+            move |axum::extract::Path(kind): axum::extract::Path<String>,
+                  Json(mut body): Json<serde_json::Value>| {
+                let capture = capture.clone();
+                let golden = golden.clone();
+                let replies = replies.clone();
+                async move {
+                    assert_eq!(
+                        body.as_object_mut()
+                            .unwrap()
+                            .remove("service_provisioning")
+                            .unwrap(),
+                        golden["service_provisioning"]
+                    );
+                    assert!(body["original"].get("service_provisioning").is_none());
+                    let receipt = replies.iter().find(|(q, _)| *q == body).unwrap().1.clone();
+                    capture.lock().unwrap().push((kind, body));
+                    ([("aq-phase-terminal-api-version", "1")], Json(receipt))
+                }
+            },
+        ),
+    );
+    let server = Server::new(router).await;
+    // The published fixtures use node 1.
+    let mut config = server.config.clone();
+    config.node_id = Uuid::from_u128(1);
+    let client = NativeClient::from_config(&config)
+        .unwrap()
+        .with_service_provisioning(Some(evidence));
+    let q: aq_phase_terminal_protocol::StartedRequest =
+        serde_json::from_value(frozen["started_request"].clone()).unwrap();
+    let digest = q.digest().unwrap();
+    assert!(client.phase_terminal_started(&q).await.is_ok());
+    assert_eq!(q.digest().unwrap(), digest);
+    let q: aq_phase_terminal_protocol::ClosureRequest =
+        serde_json::from_value(frozen["closure_requests"][0].clone()).unwrap();
+    assert!(client.phase_terminal_closure(&q).await.is_ok());
+    let q: aq_phase_terminal_protocol::refresh_v1::StartedRequest =
+        serde_json::from_value(refresh["started_request"].clone()).unwrap();
+    assert!(client.refresh_terminal_started(&q).await.is_ok());
+    let q: aq_phase_terminal_protocol::refresh_v1::ClosureRequest =
+        serde_json::from_value(refresh["closure_requests"][0].clone()).unwrap();
+    assert!(client.refresh_terminal_closure(&q).await.is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[0].1, frozen["started_request"]);
+    assert_eq!(seen[1].1, frozen["closure_requests"][0]);
+    assert_eq!(seen[2].1, refresh["started_request"]);
+    assert_eq!(seen[3].1, refresh["closure_requests"][0]);
+}
+
+#[tokio::test]
+async fn service_provisioning_on_profiled_started_and_no_service_omission() {
+    use aq_node_git::workspaces::{Service, Workspaces};
+    use aq_worker::native::launch::services::{Backend, Provisioning};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    let server = Server::new(Router::new().route(
+        "/v1/worker/profiled/started",
+        post(move |Json(mut body): Json<serde_json::Value>| {
+            let capture = capture.clone();
+            async move {
+                capture
+                    .lock()
+                    .unwrap()
+                    .push(body.as_object_mut().unwrap().remove("service_provisioning"));
+                let q: started::Request = serde_json::from_value(body).unwrap();
+                Json(started_receipt(&q))
+            }
+        }),
+    ))
+    .await;
+    let client = server.client();
+    let decision = Provisioning::decide_for_test(
+        true,
+        Workspaces {
+            workspaces: vec![],
+            services: vec![Service::Postgres],
+        },
+        Backend::DockerLocal,
+        true,
+    );
+    let gate =
+        aq_sandbox_archive::task_postgres::GateOutcome::observed(b"0\n", b"PostgreSQL 17.7\n");
+    let request = started_request();
+    let digest = request.digest().unwrap();
+    client
+        .with_service_provisioning(decision.evidence(Some(&gate)))
+        .started(&request)
+        .await
+        .unwrap();
+    let none =
+        Provisioning::decide_for_test(false, Workspaces::default(), Backend::DockerLocal, true);
+    client
+        .with_service_provisioning(none.evidence(None))
+        .started(&request)
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[0].as_ref().unwrap()["services"][0]["status"],
+        "provided"
+    );
+    assert_eq!(
+        seen[0].as_ref().unwrap()["services"][0]["version"],
+        "PostgreSQL 17.7"
+    );
+    assert!(seen[1].is_none());
+    assert_eq!(request.digest().unwrap(), digest);
+}
