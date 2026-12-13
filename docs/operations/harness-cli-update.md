@@ -81,3 +81,21 @@ Historical stored records and release archives remain historical evidence.
    [the inventory contract](../api/harness-inventory.md). Verify a fresh
    worker-launched session on the upgraded node. Retain the prior immutable image
    and bundle for rollback.
+
+To restore a damaged node bundle, drain attempts using it, then run from the
+matching worker source release as the worker service account:
+
+```sh
+python3 -B packaging/worker/restore-harness.py --state-root /path/to/worker-state antigravity
+```
+
+The command uses the release catalog and verified archive/member installer; it
+refuses active holds and verifies the download before replacing the bundle.
+Use `claude`, `codex`, or `opencode` for the other bundled CLIs. Restart the
+worker after restoration. Startup logs report writable entries. Files and
+directories have no write permission bits; mutable holds are under
+`harnesses/.holds`, outside the bundle. The installed entry point applies the
+CLI's update suppression even when invoked directly on the host. `.payload`
+files are internal implementation files; invoke the named entry point.
+Owners and privileged administrators can still change Unix permissions; this
+protection prevents ordinary writes and CLI updates, not administrative repair.

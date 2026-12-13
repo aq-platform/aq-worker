@@ -214,7 +214,10 @@ where
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut signals = drive::Signals { term, hup };
-    let (mut docker, request, cache, workspace_budget) = config.sandbox_request()?;
+    let (mut docker, request, cache, workspace_budget) =
+        config.sandbox_request().inspect_err(|error| {
+            submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
+        })?;
     let _forwarding = (config.harness == DriverHarness::Antigravity)
         .then(|| {
             docker.antigravity_login_egress = agy_login::is_login(&login.token);

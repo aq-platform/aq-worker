@@ -8,12 +8,17 @@
 async fn sandbox_driver_binds_the_harness_bundle_and_checks_it_before_the_runner() {
     use aq_node_service::harness_bundles::BundleMount;
     let bin = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    use sha2::{Digest, Sha256};
+    std::fs::write(bin.path().join("codex.payload"), b"fixture").unwrap();
+    std::fs::set_permissions(bin.path().join("codex.payload"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     let mount = BundleMount {
         name: "codex".into(),
         version: aq_codex_mapper::CODEX_CLI_VERSION.into(),
         source: bin.path().to_owned(),
         executable: "codex".into(),
-        binary_sha256: "a".repeat(64),
+        binary_sha256: format!("{:x}", Sha256::digest(b"fixture")),
     };
     let run = run_driver(
         "Done.\nChanges: fixture-output; Checks: none; Limits: none",
