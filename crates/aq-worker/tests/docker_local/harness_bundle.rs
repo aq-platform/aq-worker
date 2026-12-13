@@ -34,16 +34,15 @@ async fn sandbox_driver_binds_the_harness_bundle_and_checks_it_before_the_runner
         "Target": "/opt/aq/harnesses/codex", "ReadOnly": true});
     assert_eq!(mounts.iter().filter(|m| **m == bundle).count(), 1);
     let command = container.body["Cmd"][2].as_str().unwrap();
-    let check = mount.guard("").unwrap();
-    assert!(command.starts_with(&check), "{command}");
-    assert!(command.ends_with(aq_worker::sandbox_driver::CODEX_RUNNER));
+    let runner = aq_sandbox_archive::cli_error::capture(aq_worker::sandbox_driver::CODEX_RUNNER, true);
+    assert_eq!(command, mount.guard(&runner).unwrap());
     assert_eq!(
         container.layer["/aq/in/executable"].data,
         b"/opt/aq/harnesses/codex/codex"
     );
 }
 
-/// Without a bundle the create body and the runner are exactly the image launch's.
+/// Without a bundle the diagnostic wrapper runs the image's own CLI.
 #[cfg(feature = "provider_records")]
 #[tokio::test]
 async fn sandbox_driver_without_a_harness_bundle_runs_the_image_cli() {
@@ -61,7 +60,7 @@ async fn sandbox_driver_without_a_harness_bundle_runs_the_image_cli() {
     assert!(mounts.iter().all(|m| m["Target"] != "/opt/aq/harnesses/codex"));
     assert_eq!(
         container.body["Cmd"][2].as_str().unwrap(),
-        aq_worker::sandbox_driver::CODEX_RUNNER
+        aq_sandbox_archive::cli_error::capture(aq_worker::sandbox_driver::CODEX_RUNNER, true)
     );
     assert_eq!(
         container.layer["/aq/in/executable"].data,

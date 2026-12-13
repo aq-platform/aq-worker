@@ -651,7 +651,7 @@ fn opencode_runner_preserves_structured_errors_and_stderr_failures() {
         std::fs::write(root.join("diagnostic"), if structured { "less useful stderr" } else { &text }).unwrap();
         let fake = format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo fixture; exit 0; }}\ncat {r}/events.jsonl\ncat {r}/diagnostic >&2\nexit {rc}\n", r=root.display());
         let runner = stage_opencode_runner(&root, &auth, &fake);
-        let runner = aq_sandbox_archive::cli_error::capture(&runner)
+        let runner = aq_sandbox_archive::cli_error::capture(&runner, true)
             .replace("/aq/", &format!("{}/", root.display()));
         let out = run_staged_runner(&runner).stderr(std::process::Stdio::piped()).output().unwrap();
         assert_eq!(out.status.code(), Some(rc));

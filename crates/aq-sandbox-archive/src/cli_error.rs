@@ -6,9 +6,10 @@ use zeroize::Zeroizing;
 pub const STDERR_FILE: &str = "/aq/out/cli-stderr";
 pub const ERROR_BYTES: usize = 256;
 
-/// Keep stdout attached to the terminal. Drain stderr while retaining only its
-/// tail, and wait for that drain before the container reports its exit status.
-pub fn capture(runner: &str) -> String {
+/// Keep stdout attached to the terminal and wait for the stderr tail before
+/// returning the exit status. Antigravity keeps its CLI stderr private because
+/// it may contain login tokens refreshed during the turn.
+pub fn capture(runner: &str, forward_stderr: bool) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
     // Publish a live tail too: interactive StopFailure hooks can end the turn
     // before the CLI exits. Atomic replacement keeps readers off partial writes.
@@ -24,9 +25,11 @@ while True:
     with open(path + ".tmp", "wb") as output:
         output.write(tail)
     os.replace(path + ".tmp", path)
-    sys.stderr.buffer.write(chunk)
-    sys.stderr.buffer.flush()
-"#
+    if {forward}:
+        sys.stderr.buffer.write(chunk)
+        sys.stderr.buffer.flush()
+"#,
+        forward = u8::from(forward_stderr),
     );
     format!(
         "umask 077\nmkdir -p /aq/out\nexec 3> >(python3 -c {})\naq_stderr_pid=$!\nbash -c {} 2>&3 3>&-\naq_cli_rc=$?\nexec 3>&-\nwait \"$aq_stderr_pid\"\nexit \"$aq_cli_rc\"",
@@ -237,25 +240,28 @@ mod tests {
     fn capture_preserves_exit_stdout_and_only_a_bounded_stderr_tail() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("stderr");
-        let script = capture("printf 'normal stdout'; printf '%20000s' '' >&2; printf 'invalid model selection' >&2; exit 2")
+        for forward_stderr in [true, false] {
+            let script = capture(
+                "printf 'normal stdout'; printf '%20000s' '' >&2; printf 'invalid model selection' >&2; exit 2",
+                forward_stderr,
+            )
             .replace("mkdir -p /aq/out", "true")
             .replace(STDERR_FILE, path.to_str().unwrap());
-        let output = std::process::Command::new("bash")
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert_eq!(output.stdout, b"normal stdout");
-        assert_eq!(output.stderr.len(), 20000 + "invalid model selection".len());
-        let stderr = std::fs::read(path).unwrap();
-        assert_eq!(stderr.len(), 16384);
-        assert!(stderr.ends_with(b"invalid model selection"));
-        let error = failure_stream(b"", &stderr, Some(2), &[]).unwrap();
-        // The diagnostic keeps the tail's message after whitespace folding.
-        assert!(
-            final_text(&error)
-                .unwrap()
-                .contains("invalid model selection")
-        );
+            let output = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert_eq!(output.stdout, b"normal stdout");
+            assert_eq!(
+                output.stderr.len(),
+                usize::from(forward_stderr) * (20000 + "invalid model selection".len())
+            );
+            let stderr = std::fs::read(&path).unwrap();
+            assert_eq!(stderr.len(), 16384);
+            assert!(stderr.ends_with(b"invalid model selection"));
+            let error = failure_stream(b"", &stderr, Some(2), &[]).unwrap();
+            assert_eq!(final_text(&error).as_deref(), Some("invalid model selection"));
+        }
     }
 }
