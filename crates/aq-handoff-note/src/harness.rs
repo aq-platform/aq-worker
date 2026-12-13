@@ -266,13 +266,46 @@ pub fn claude_interactive(arguments: &mut Vec<String>, settings: &[u8]) -> Resul
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
+/// A checked runner may refuse before a CLI starts or reads its login. Report
+/// its digest diagnostic through the same driver path that claims other failures.
+pub fn checked_stop_stream(
+    marker: Option<&[u8]>,
+    harness: DriverHarness,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(value) =
+        marker.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+    else {
+        return Ok(None);
+    };
+    if value["type"] == "aq-harness-bundle-digest-mismatch" {
+        let sha =
+            |digest: &str| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+        if let (Some(expected), Some(actual)) =
+            (value["expected"].as_str(), value["actual"].as_str())
+            && sha(expected)
+            && sha(actual)
+            && expected != actual
+        {
+            anyhow::bail!(
+                "harness bundle {} digest mismatch: expected {expected}, actual {actual}; restore using packaging/worker/restore-harness.py",
+                harness.label()
+            );
+        }
+        return Ok(None);
+    }
+    Ok(stop_marker_stream(&value))
+}
+
 /// The final-result stream of an interactive turn, from the stop hook's JSON:
 /// Claude's `Stop`/`StopFailure` hook input, Codex's `notify` payload or OpenCode's
 /// last `text` or `error` event (`OPENCODE_RUNNER`). One
 /// `result` event in the shape `proven_success` and `conclusion` read; a failed
 /// turn is an error result. None: no (whole) marker yet.
 pub fn stop_stream(marker: &[u8]) -> Option<Vec<u8>> {
-    let hook: serde_json::Value = serde_json::from_slice(marker).ok()?;
+    stop_marker_stream(&serde_json::from_slice(marker).ok()?)
+}
+
+fn stop_marker_stream(hook: &serde_json::Value) -> Option<Vec<u8>> {
     let opencode = hook["type"]
         .as_str()
         .filter(|t| matches!(*t, "text" | "error"));

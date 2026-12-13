@@ -490,7 +490,13 @@ async fn install_stubs(root: &Path) -> (HarnessBundles, Vec<(String, Vec<u8>)>, 
     let mut catalog = aq_harness_catalog::catalog().clone();
     let (mut stubs, mut fixtures, mut set) = (vec![], vec![], vec![]);
     for h in &mut catalog.harnesses {
-        let stub = format!("#!/bin/sh\necho \"{} stub $*\"\n", h.name).into_bytes();
+        let setting = match h.name.as_str() {
+            "antigravity" => "$AGY_CLI_DISABLE_AUTO_UPDATE ",
+            "claude" => "$DISABLE_AUTOUPDATER ",
+            "opencode" => "$OPENCODE_DISABLE_AUTOUPDATE ",
+            _ => "",
+        };
+        let stub = format!("#!/bin/sh\necho \"{} stub {setting}$*\"\n", h.name).into_bytes();
         let bytes = archive(&h.bundle.member, &stub);
         let fixture = serve(bytes.clone()).await;
         (h.bundle.url, h.bundle.archive_sha256) = (fixture.url.clone(), sha(&bytes));
@@ -534,6 +540,10 @@ fn run_guarded(mount: &BundleMount, sandbox: &Path) -> (i32, String, bool) {
         read.display()
     );
     let script = mount.guard_at(root.to_str().unwrap(), &runner).unwrap();
+    let script = script.replace(
+        aq_handoff_note::harness::STOP_MARKER,
+        sandbox.join("stop.json").to_str().unwrap(),
+    );
     let output = std::process::Command::new("/bin/bash")
         .args(["-c", &script])
         .env_clear()
@@ -567,9 +577,16 @@ async fn every_harness_launches_from_its_bundle_mount_with_no_cli_on_the_image()
             mount.executable_path(),
             format!("/opt/aq/harnesses/{name}/{executable}")
         );
+        assert_eq!(mount.launch_path(false), mount.executable_path());
+        if name == "codex" {
+            assert_eq!(
+                mount.launch_path(true),
+                "/opt/aq/harnesses/codex/codex.payload"
+            );
+        }
         let guarded = mount.guard("exec runner").unwrap();
         assert!(guarded.starts_with(&format!(
-            "bundle_executable='/opt/aq/harnesses/{name}/{executable}.payload'\nbundle_sha256={}\n",
+            "bundle_executable='/opt/aq/harnesses/{name}/{executable}'\nbundle_sha256={}\n",
             sha(stub)
         )));
         assert!(guarded.ends_with("\nexec runner"));
@@ -581,10 +598,11 @@ async fn every_harness_launches_from_its_bundle_mount_with_no_cli_on_the_image()
                 0,
                 format!(
                     "{name} stub {}--version\n",
-                    if name == "codex" {
-                        "-c check_for_update_on_startup=false "
-                    } else {
-                        ""
+                    match name.as_str() {
+                        "antigravity" => "true ",
+                        "claude" | "opencode" => "1 ",
+                        "codex" => "-c check_for_update_on_startup=false ",
+                        _ => unreachable!("unexpected harness {name}"),
                     }
                 )
                 .as_str(),
@@ -622,7 +640,7 @@ async fn a_bundle_changed_after_install_is_refused_before_the_credential_is_read
         let last = bytes.len() - 2;
         bytes[last] ^= 0x01;
         std::fs::write(&executable, &bytes).unwrap();
-        // The node still lists it as installed: only the sandbox check sees the change.
+        // Inventory still shows the installed bundle. Both launch checks see the changed bytes.
         assert!(bundles.bin_dir(name, version).is_some());
         let sandbox = dir.path().join(format!("sandbox-{name}"));
         let (code, output, read) = run_guarded(&mount, &sandbox);
@@ -646,6 +664,22 @@ async fn a_bundle_changed_after_install_is_refused_before_the_credential_is_read
                 && error.contains(&sha(&bytes)),
             "{error}"
         );
+        let marker = std::fs::read(sandbox.join("stop.json")).unwrap();
+        use aq_handoff_note::harness::{DriverHarness, checked_stop_stream};
+        let harness = match name {
+            "antigravity" => DriverHarness::Antigravity,
+            "claude" => DriverHarness::Claude,
+            "codex" => DriverHarness::Codex,
+            "opencode" => DriverHarness::OpenCode,
+            _ => unreachable!(),
+        };
+        let error = checked_stop_stream(Some(&marker), harness).unwrap_err();
+        let claim =
+            aq_handoff_note::preserved_claim(&error, "fixture", &sandbox.join("driver.json"))
+                .unwrap();
+        assert!(claim.contains(harness.label()));
+        assert!(claim.contains(&mount.binary_sha256));
+        assert!(claim.contains(&sha(&bytes)));
         assert!(!read, "{name}: the credential was read");
 
         std::fs::set_permissions(&mount.source, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -745,7 +779,7 @@ fn host_launchers_force_update_suppression() {
     ] {
         let executable = executable_name(name);
         let path = dir.path().join(executable);
-        write_synced(&path, launcher(name, executable).unwrap().as_bytes(), 0o555).unwrap();
+        write_synced(&path, launcher(name).unwrap().as_bytes(), 0o555).unwrap();
         let stub = if variable.is_empty() {
             "#!/bin/sh\necho \"$*\"\n".to_string()
         } else {
@@ -757,13 +791,17 @@ fn host_launchers_force_update_suppression() {
             0o555,
         )
         .unwrap();
-        let output = std::process::Command::new(path)
-            .arg("--version")
-            .env_clear()
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+        let link = dir.path().join(format!("{executable}-link"));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        for entry in [path, link] {
+            let output = std::process::Command::new(entry)
+                .arg("--version")
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+        }
     }
 }
 

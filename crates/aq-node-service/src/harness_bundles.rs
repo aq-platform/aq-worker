@@ -8,8 +8,8 @@
 //! the set no longer needs is removed once no attempt holds it.
 //!
 //! Layout under the root (`<state_root>/harnesses`):
-//! - `<name>-<version>/bin/<executable>`: the executable, as the image has it under
-//!   `/opt/aq/harnesses/<name>/`; a launch binds `bin` read-only there ([`BundleMount`]);
+//! - `<name>-<version>/bin/<executable>`: the launcher, with the verified binary beside it
+//!   as `<executable>.payload`; a launch binds `bin` read-only ([`BundleMount`]);
 //! - `<name>-<version>/bundle.json`: what was verified; written before the rename that installs;
 //! - `.holds/<name>-<version>/<attempt>`: mutable attempt holds outside sealed bundles;
 //! - `.staging/`: downloads and extractions in progress, never read as installed;
@@ -73,9 +73,11 @@ pub const SANDBOX_ROOT: &str = "/opt/aq/harnesses";
 pub const BUNDLE_MISSING: i32 = 84;
 pub const BUNDLE_DIGEST_MISMATCH: i32 = 85;
 const CHECK: &str = r#"
+bundle_payload="$bundle_executable.payload"
+digest=
 check_harness_bundle() {
-    [ -f "$bundle_executable" ] && [ ! -L "$bundle_executable" ] || return 84
-    digest=$(/usr/bin/sha256sum -- "$bundle_executable") || return 85
+    [ -f "$bundle_payload" ] && [ ! -L "$bundle_payload" ] || return 84
+    digest=$(/usr/bin/sha256sum -- "$bundle_payload") || return 85
     [ "${digest%% *}" = "$bundle_sha256" ] || return 85
 }
 check_harness_bundle || {
@@ -84,7 +86,14 @@ check_harness_bundle || {
         84) reason=sandbox_harness_bundle_missing ;;
         *) reason=sandbox_harness_bundle_digest_mismatch ;;
     esac
-    echo "aq-runner: harness bundle $bundle_executable refused before any credential was read: $reason; expected $bundle_sha256 actual ${digest%% *}; restore using packaging/worker/restore-harness.py" >&2
+    actual=${digest%% *}
+    echo "aq-runner: harness bundle $bundle_executable refused before any credential was read: $reason; expected $bundle_sha256 actual ${actual:-unavailable}; restore using packaging/worker/restore-harness.py" >&2
+    if [[ "$actual" =~ ^[0-9a-f]{64}$ ]]; then
+        (umask 077; mkdir -p -- "${bundle_stop%/*}" &&
+            printf '{"type":"aq-harness-bundle-digest-mismatch","expected":"%s","actual":"%s"}\n' \
+                "$bundle_sha256" "$actual" > "$bundle_stop.tmp" &&
+            mv -- "$bundle_stop.tmp" "$bundle_stop")
+    fi
     exit "$rc"
 }
 "#;
@@ -111,6 +120,15 @@ impl BundleMount {
     pub fn executable_path(&self) -> String {
         format!("{}/{}", self.target(), self.executable)
     }
+    /// Codex helper staging verifies and copies the binary itself. Those runners
+    /// disable startup updates in their own Codex configuration.
+    pub fn launch_path(&self, codex_helpers: bool) -> String {
+        let mut path = self.executable_path();
+        if self.name == "codex" && codex_helpers {
+            path.push_str(".payload");
+        }
+        path
+    }
     pub fn mount(&self) -> serde_json::Value {
         serde_json::json!({
             "Type": "bind", "Source": self.source, "Target": self.target(), "ReadOnly": true,
@@ -118,18 +136,19 @@ impl BundleMount {
     }
     /// `runner` behind the in-sandbox check of the mounted executable.
     pub fn guard(&self, runner: &str) -> Result<String> {
+        let guarded = self.guard_at(SANDBOX_ROOT, runner)?;
         let path = self.source.join(format!("{}.payload", self.executable));
-        let mut file = std::fs::File::open(&path)
-            .with_context(|| format!("read harness bundle {} at {}", self.name, path.display()))?;
+        let file_context = || format!("read harness bundle {} at {}", self.name, path.display());
+        ensure!(
+            std::fs::symlink_metadata(&path)
+                .with_context(file_context)?
+                .is_file(),
+            "{}: expected a regular file",
+            file_context()
+        );
+        let mut file = std::fs::File::open(&path).with_context(file_context)?;
         let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 65536];
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-        }
+        std::io::copy(&mut file, &mut hasher).with_context(file_context)?;
         let actual = hex(hasher);
         ensure!(
             actual == self.binary_sha256,
@@ -139,7 +158,7 @@ impl BundleMount {
             actual
         );
         verify_read_only(&self.source)?;
-        self.guard_at(SANDBOX_ROOT, runner)
+        Ok(guarded)
     }
     fn guard_at(&self, root: &str, runner: &str) -> Result<String> {
         ensure!(
@@ -152,9 +171,10 @@ impl BundleMount {
             "harness bundle mount of {} is malformed",
             self.name
         );
-        let executable = format!("{root}/{}/{}.payload", self.name, self.executable);
+        let executable = format!("{root}/{}/{}", self.name, self.executable);
+        let stop = aq_handoff_note::harness::STOP_MARKER;
         Ok(format!(
-            "bundle_executable='{executable}'\nbundle_sha256={}\n{CHECK}\n{runner}",
+            "bundle_executable='{executable}'\nbundle_sha256={}\nbundle_stop='{stop}'\n{CHECK}\n{runner}",
             self.binary_sha256
         ))
     }
@@ -205,19 +225,27 @@ impl HarnessBundles {
             report: Mutex::default(),
             templates: Default::default(),
         };
-        for h in &bundles.catalog.harnesses {
-            let dir = bundles.bundle_dir(&h.name, &h.cli_version);
-            if dir.exists()
-                && let Err(error) = verify_read_only(&dir)
-            {
-                tracing::warn!("harness bundle {}: {error:#}", h.name);
-            }
+        if let Err(error) = bundles.check_permissions_on_startup()
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(root = %bundles.root.display(), "could not list harness bundles: {error}");
         }
         bundles.refresh_template_allowlist();
         Ok(bundles)
     }
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    fn check_permissions_on_startup(&self) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with('.')
+                && let Err(error) = verify_read_only(&entry.path())
+            {
+                tracing::warn!(bundle = %entry.path().display(), "{error:#}");
+            }
+        }
+        Ok(())
     }
     /// The node's harness advertisement: the state of each desired harness after the last
     /// reconcile; before the first, the bundles installed here (a restarted node advertises what
@@ -378,11 +406,10 @@ impl HarnessBundles {
     fn prepare(&self) -> Result<()> {
         private_dir(&self.root)?;
         let staging = self.root.join(STAGING);
-        match std::fs::remove_dir_all(&staging) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("clear {}", staging.display()));
-            }
-            _ => {}
+        if staging.exists() {
+            unseal(&staging)?;
+            std::fs::remove_dir_all(&staging)
+                .with_context(|| format!("clear {}", staging.display()))?;
         }
         private_dir(&staging)
     }
@@ -393,7 +420,9 @@ impl HarnessBundles {
         let stage = self.root.join(STAGING).join(Uuid::new_v4().to_string());
         private_dir(&stage)?;
         let result = self.install_staged(harness, limits, &stage).await;
-        if let Err(e) = std::fs::remove_dir_all(&stage) {
+        if let Err(e) = unseal(&stage)
+            .and_then(|()| std::fs::remove_dir_all(&stage).context("delete staging directory"))
+        {
             tracing::warn!("remove {}: {e}", stage.display());
         }
         result
@@ -714,7 +743,7 @@ fn extract(
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555))?;
         write_synced(
             &bin.join(&manifest.executable),
-            launcher(&manifest.name, &manifest.executable)?.as_bytes(),
+            launcher(&manifest.name)?.as_bytes(),
             0o555,
         )?;
         return Ok(());
@@ -795,7 +824,7 @@ fn holds_dir(dir: &Path) -> PathBuf {
         .join(HOLDS)
         .join(dir.file_name().unwrap())
 }
-fn launcher(name: &str, executable: &str) -> Result<String> {
+fn launcher(name: &str) -> Result<String> {
     let setting = match name {
         "antigravity" => "export AGY_CLI_DISABLE_AUTO_UPDATE=true\n",
         "claude" => "export DISABLE_AUTOUPDATER=1\n",
@@ -809,7 +838,7 @@ fn launcher(name: &str, executable: &str) -> Result<String> {
         ""
     };
     Ok(format!(
-        "#!/bin/sh\n{setting}exec \"$(dirname -- \"$0\")/{executable}.payload\"{flags} \"$@\"\n"
+        "#!/bin/sh\n{setting}launcher=$(/usr/bin/readlink -f -- \"$0\") || exit 1\nexec \"$launcher.payload\"{flags} \"$@\"\n"
     ))
 }
 fn seal(path: &Path) -> Result<()> {

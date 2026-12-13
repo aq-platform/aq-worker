@@ -36,7 +36,7 @@ use anyhow::{Context, Result, bail, ensure};
 use aq_antigravity_mapper::{docker_local as antigravity, login as agy_login};
 use aq_handoff_note::Secrets;
 pub use aq_handoff_note::harness::{CHANNEL_NOTE, CLAUDE_RUNNER as RUNNER, RUNNER_NOTE};
-use aq_handoff_note::harness::{STOP_MARKER, stop_stream};
+use aq_handoff_note::harness::{STOP_MARKER, checked_stop_stream};
 pub use aq_handoff_note::{
     CopyBackIncomplete, HANDOFF_MARKER, HandoffMarker, PRESERVED_MARKER, conclusion, conclusion_of,
     fold_claim, handoff_note, holds_secret, holds_token, parse_token, proven_success,
@@ -206,16 +206,14 @@ where
 {
     let (config, mut login) = read_launch(config_path)?;
     let prompt = read_prompt(session)?;
-    println!(
-        "aq-sandbox-harness: attempt {} template {}",
-        config.owner.attempt_id,
-        config.template.as_str()
-    );
+    let (attempt, template) = (config.owner.attempt_id, config.template.as_str());
+    println!("aq-sandbox-harness: attempt {attempt} template {template}");
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut signals = drive::Signals { term, hup };
     let (mut docker, request, cache, workspace_budget) =
         config.sandbox_request().inspect_err(|error| {
+            write_exit(config_path, false);
             submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
         })?;
     let _forwarding = (config.harness == DriverHarness::Antigravity)
@@ -276,8 +274,7 @@ where
     drop(login);
     drove.write_transcript(config_path, &config);
     let stopped = backend.stop(&sandbox).await;
-    // The node destroys the stopped sandbox once it sees the claim: the host stop may kill
-    // this driver right after the claim, and an unclaimed attempt keeps its sandbox for salvage.
+    // A claim lets the node destroy the stopped sandbox; without one it is kept for salvage.
     let code = drove.claim(config_path, &config, note);
     println!(
         "aq-sandbox-harness: sandbox {} stopped={}; changed: {}",

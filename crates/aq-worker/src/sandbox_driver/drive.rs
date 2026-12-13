@@ -230,16 +230,16 @@ impl<T: DockerTransport> Drive<'_, T> {
                 let _ = backend.stop(sandbox).await;
                 break (RunnerExit::Signalled, Vec::new());
             }
-            // The harness's stop hook: the turn ended and this is its final message.
-            // The interactive harness does not exit by itself, so the turn's end is
-            // the attempt's end.
-            let turn = backend.read_file(sandbox, STOP_MARKER).await;
-            if let Some(stream) = turn.ok().as_deref().and_then(stop_stream) {
+            // The stop hook can end a turn while the CLI stays up. Check exit first so any
+            // marker written just before the runner exited is available when we read it.
+            let exit = backend.runner_exit(sandbox).await;
+            let turn = backend.read_file(sandbox, STOP_MARKER).await.ok();
+            if let Some(stream) = checked_stop_stream(turn.as_deref(), config.harness)? {
                 let _ = backend.stop(sandbox).await;
                 break (RunnerExit::Exited(0), stream);
             }
             // The harness left by itself (owner exit, crash): no final message.
-            if let Ok(exit) = backend.runner_exit(sandbox).await {
+            if let Ok(exit) = exit {
                 break (exit, Vec::new());
             }
             if now_ms() >= config.hard_deadline_ms {

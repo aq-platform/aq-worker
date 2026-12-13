@@ -47,7 +47,12 @@ class HarnessTools(unittest.TestCase):
                                 for path in [target, *target.rglob('*')]))
             output = subprocess.check_output([target / 'bin/agy'], env={}, text=True)
             self.assertEqual(output.strip(), 'true')
+            binary = target / 'bin/agy.payload'
+            binary.chmod(0o755)
+            binary.write_bytes(b'damaged executable')
             restore.restore(root, harness, io.BytesIO(contents))
+            self.assertEqual(binary.read_bytes(), payload)
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o555)
             hold = root / '.holds' / target.name / 'attempt'
             hold.parent.mkdir(parents=True)
             hold.touch()
@@ -56,7 +61,7 @@ class HarnessTools(unittest.TestCase):
             hold.unlink()
             with self.assertRaisesRegex(ValueError, 'archive checksum mismatch'):
                 restore.restore(root, harness, io.BytesIO(b'corrupted'))
-            self.assertEqual((target / 'bin/agy.payload').read_bytes(), payload)
+            self.assertEqual(binary.read_bytes(), payload)
             restore.remove_bundle(target)
 
     def test_worker_image_expected_versions_use_catalog_offline(self):

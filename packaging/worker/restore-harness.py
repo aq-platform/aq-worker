@@ -11,7 +11,7 @@ import tempfile
 from urllib.request import urlopen
 
 
-def launcher(name, executable):
+def launcher(name):
     settings = {
         'antigravity': 'export AGY_CLI_DISABLE_AUTO_UPDATE=true\n',
         'claude': 'export DISABLE_AUTOUPDATER=1\n',
@@ -20,7 +20,8 @@ def launcher(name, executable):
     }
     flags = ' -c check_for_update_on_startup=false' if name == 'codex' else ''
     return (f'#!/bin/sh\n{settings[name]}'
-            f'exec "$(dirname -- "$0")/{executable}.payload"{flags} "$@"\n')
+            'launcher=$(/usr/bin/readlink -f -- "$0") || exit 1\n'
+            f'exec "$launcher.payload"{flags} "$@"\n')
 
 
 def remove_bundle(path):
@@ -37,7 +38,7 @@ def restore(root, harness, archive):
     spec.loader.exec_module(installer)
     name, version, bundle = harness['name'], harness['cli_version'], harness['bundle']
     executable = 'agy' if name == 'antigravity' else name
-    script = launcher(name, executable)
+    script = launcher(name)
     root.mkdir(parents=True, exist_ok=True)
     target = root / f'{name}-{version}'
     with tempfile.TemporaryDirectory(dir=root, prefix='.restore-') as temporary:
