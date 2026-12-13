@@ -29,32 +29,16 @@
       "sha256": "3feca63cffa5065566f2c604fd00d4ad92e1bc367c62ec69bedd42c2b37f35d2"
     },
     "codex": {
-      "version": "0.166.0",
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.166.0/codex-x86_64-unknown-linux-musl.tar.gz",
-      "archive_sha256": "a0bf572d2f93f056c6712a6da348e96078dc84f3885fd7be67807ef389cb3978",
-      "archive_member": "codex-x86_64-unknown-linux-musl",
-      "sha256": "b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8"
+      "catalog_harness": "codex"
     },
     "claude": {
-      "version": "2.1.318",
-      "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.318.tgz",
-      "archive_sha256": "2a4d5e3bd0f5bd2959bb1955bd99ea97f57af162681991dcae00fee82f9d554f",
-      "archive_member": "package/claude",
-      "sha256": "708c77b204db30086ff6f1ed34577bda03e1be74ced80557cbf7b54249ebf0bd"
+      "catalog_harness": "claude"
     },
     "opencode": {
-      "version": "1.18.35",
-      "url": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.18.35.tgz",
-      "archive_sha256": "e5c8997d5d0024d9686a849f20d462766d83646e74d9751dfb172715f2216133",
-      "archive_member": "package/bin/opencode",
-      "sha256": "77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa"
+      "catalog_harness": "opencode"
     },
     "antigravity": {
-      "version": "1.5.25",
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz",
-      "archive_sha256": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210",
-      "archive_member": "antigravity",
-      "sha256": "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449"
+      "catalog_harness": "antigravity"
     },
     "gemini.tgz": {
       "version": "0.67.0",

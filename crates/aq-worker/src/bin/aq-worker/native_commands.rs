@@ -91,6 +91,18 @@ pub(super) fn check(path: PathBuf, native_config: PathBuf) -> ExitCode {
     let result = (|| -> anyhow::Result<()> {
         let config = aq_worker::native::runner::NativeConfig::load(&native_config)?;
         config.validate()?;
+        #[cfg(feature = "provider_records")]
+        if let Some(aq_worker::native::runner::ExecutorConfig::ClaudeDockerLocalResultLocal {
+            settings,
+            ..
+        }) = &config.executor
+            && let Some(path) = settings
+                .codex
+                .as_ref()
+                .and_then(|codex| codex.runtime_bundle.as_deref())
+        {
+            aq_sandbox_archive::codex_runtime::bundle(path)?;
+        }
         if claude_docker(&config) {
             let mut executor =
                 aq_worker::native::runner::ClaudeDockerExecutor::configured(&worker)?;

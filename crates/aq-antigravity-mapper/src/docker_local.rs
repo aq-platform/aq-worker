@@ -30,7 +30,7 @@ pub use aq_observation_engine::ANTIGRAVITY_TRANSCRIPT_FILE as TRANSCRIPT_FILE;
 pub const SOCKET: &str = "gemini.sock";
 pub const AUTHORITY: &str = "127.0.0.1:18775";
 pub const RUNNER: &str = "exec /opt/aq/bin/aq-worker antigravity-sandbox";
-pub const PROFILE: &str = "antigravity-1.5.25-docker-local-result-local-v1";
+pub const PROFILE: &str = "antigravity-docker-local-result-local-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +57,11 @@ impl AntigravityDockerHost {
     }
 }
 
+/// The recipe version: [`aq_harness_catalog::BUNDLE_RECIPE_VERSION`] with `provider_records`.
+#[cfg(not(feature = "provider_records"))]
+pub const RECIPE_VERSION: &str = "1";
+#[cfg(feature = "provider_records")]
+pub const RECIPE_VERSION: &str = aq_harness_catalog::BUNDLE_RECIPE_VERSION;
 /// The canonical public Definition body emitted by `aq-worker ms1-definitions`.
 pub fn recipe_body() -> String {
     let mut value = json!({
@@ -70,6 +75,8 @@ pub fn recipe_body() -> String {
         "terminal": "headless_stream_json_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    #[cfg(feature = "provider_records")]
+    aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }
@@ -77,7 +84,7 @@ pub fn recipe_body() -> String {
 pub fn recipe_artifact() -> ArtifactRef {
     ArtifactRef {
         id: Text::new("aq.antigravity-docker-local-result-local-recipe").expect("static id"),
-        version: Text::new("1").expect("static version"),
+        version: Text::new(RECIPE_VERSION).expect("static version"),
         digest: Digest::of(recipe_body().as_bytes()),
     }
 }

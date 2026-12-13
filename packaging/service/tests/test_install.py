@@ -1056,7 +1056,8 @@ def with_template_image(package, image):
 
 
 @pytest.mark.parametrize("enabled", [(), ("opencode",), ("antigravity",), ("opencode", "antigravity")])
-def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled):
+@pytest.mark.parametrize("provider_records", [False, True])
+def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled, provider_records):
     helper = login_helper()
     package, config, _ = hosted_profile(tmp_path, "a" * 64)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -1092,9 +1093,15 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     for harness in enabled:
         version, adapter_id, _ = settings[harness]
         recipe = ref(f"aq.{harness}-docker-local-result-local-recipe")
-        definition_refs[harness + "_recipe"] = {**recipe, "body": "{}"}
+        compiled = recipe
+        recipe_body = {"cli_version": version}
+        if provider_records:
+            recipe["digest"] = hashlib.sha256(json.dumps(recipe_body, separators=(",", ":")).encode()).hexdigest()
+            compiled = {**recipe, "version": "2", "digest": hashlib.sha256(harness.encode()).hexdigest()}
+            recipe_body["harness_bundle"] = "node_bundle_read_only_mount_sha256_checked_else_image_v1"
+        definition_refs[harness + "_recipe"] = {**compiled, "body": json.dumps(recipe_body)}
         definition = {
-            "schema_version": 1, "profile": f"{harness}-{version}-docker-local-result-local-v1",
+            "schema_version": 1, "profile": f"{harness}-docker-local-result-local-v1",
             "recipe": recipe, "contract": definition_refs["contract"],
             "environment": ref("test-environment"), "runtime": native["runtime"]["runtime"],
             "client_manifest": ref("aq.agent-result-client-installation"), "client_executable": ref("test-client"),
@@ -1163,7 +1170,8 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     assert helper.bundle_template(config, package, origin)[1].encode() == original
 
 
-def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider_records", [False, True])
+def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first(tmp_path, monkeypatch, provider_records):
     """LW2 (2026-11-28): a hosted update replaced the worker but kept the template of its first
     install, so it launched an older image than its environment names."""
     import io
@@ -1210,11 +1218,22 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     monkeypatch.setattr(helper.urllib.request, "build_opener", lambda *_args: Opener())
     pinned = "worker.example/owner/rust-node@sha256:" + "1" * 64
     commands, images, pull_fails = [], set(), [True]
+    probe_fails = provider_records
+    installed_worker = "old worker"
     def run(argv, **_kwargs):
         argv = [str(a) for a in argv]
         commands.append(argv)
         if argv[-1] == "--version":
             return subprocess.CompletedProcess(argv, 0, "aq-worker 0.6.0\n", "")
+        if argv[-1] == "ms1-definitions":
+            definitions = {"recipe": {"version": "2", "body": json.dumps({"harness_bundle": "fixture"})}} if provider_records else {}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(definitions), "")
+        if "check-sandbox-worker" in argv:
+            assert pinned in images and argv[-2:] == ["--image", pinned]
+            assert (runtime / "aq-worker").read_text() == installed_worker
+            assert any("check-native" in command for command in commands)
+            if probe_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "sandbox_checkpoint_worker_command_unavailable")
         if argv[-3:-1] == ["image", "exists"]:
             return subprocess.CompletedProcess(argv, 0 if argv[-1] in images else 1, "", "")
         if argv[-2] == "pull":
@@ -1235,6 +1254,14 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     dropin = tmp_path / "xdg-config/systemd/user/aq-node@config.service.d/60-worktree-umask.conf"
     assert "[Service]\nUMask=0022\n" in dropin.read_text()
     assert ["systemctl", "--user", "daemon-reload"] in commands
+    if provider_records:
+        report = helper.run_diagnostic(config, job)
+        assert "sandbox_checkpoint_worker_command_unavailable" in report["details"]["worker"]["error"]
+        assert (runtime / "aq-worker").read_text() == "old worker"
+        assert "rust@sha256:" in native.read_text()
+        assert not any("restart" in c for c in commands)
+        probe_fails = False
+        images.clear()  # the next successful receipt exercises the pull path, too
 
     # Worktrees a worker under the login umask 0002 created (2026-11-28): group-writable.
     state = tmp_path / "state/agent-q/service/config"
@@ -1264,6 +1291,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert all(d.stat().st_mode & 0o777 == 0o755 for d in (worktree, worktree.parent, worktree.parent.parent))
     reload = commands.index(["systemctl", "--user", "daemon-reload"])
     assert worker["image"] == pinned and worker["image_pulled"] and worker["version"] == "aq-worker 0.6.0"
+    assert worker.get("sandbox_checkpoint_worker") == ("passed" if provider_records else None)
     updated = json.loads(native.read_text())
     entry, = updated["executor"]["settings"]["host"]["docker_local"]["templates"]
     assert entry == {"image": pinned, "digest": "sha256:" + "1" * 64}
@@ -1287,6 +1315,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     # An image already present is not pulled again.
     monkeypatch.setattr(helper, "__file__", str(target))
     commands.clear()
+    installed_worker = (newer / "aq-worker").read_text()
     again = helper.run_diagnostic(config, job)["details"]["worker"]
     assert again["image_pulled"] is False
     assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
@@ -1730,8 +1759,9 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
     prepare = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(prepare)
     monkeypatch.setattr(prepare, "GATEWAY_RETRY_SECS", 0)
-    pins = json.loads((ROOT / "packaging/sandbox/pins.json").read_text())["inputs"]
-    assert (pins["opencode"]["version"], pins["antigravity"]["version"]) == ("1.18.35", "1.5.25")
+    import runpy
+    resolve = runpy.run_path(str(ROOT / "packaging/sandbox/catalog_pins.py"))["resolve"]
+    pins = resolve(json.loads((ROOT / "packaging/sandbox/pins.json").read_text()), json.loads((ROOT / "crates/aq-harness-catalog/harness-catalog.json").read_text()))["inputs"]
     gateway = tmp_path / "gateway"
     gateway.mkdir()
     source = ImageRegistry(tmp_path)
@@ -1747,12 +1777,12 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         nginx = tmp_path / "nginx"
         nginx.write_text(f'#!/bin/sh\necho "$@" >> {source.calls}\n')
         nginx.chmod(0o755)
-        harnesses = {"codex": "0.166.0", "claude": "2.1.318", "opencode": "1.18.35", "antigravity": "1.5.25"}
+        harnesses = {name: pins[name]["version"] for name in ("codex", "claude", "opencode", "antigravity")}
         allowlist = tmp_path / "allowlist.json"
         allowlist.write_text(json.dumps({"schema_version": 1, "entries": [
-            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": "0.166.0"}},
+            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": harnesses["codex"]}},
             {"name": "aq-tools", "version": "2", "image_digest": new_digest, "harness_versions": harnesses},
-            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "1.5.24"}},
+            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "mismatched-version"}},
             {"name": "aq-tools", "version": "4", "image_digest": no_blob_digest, "harness_versions": harnesses},
             {"name": "aq-tools", "version": "5", "image_digest": no_manifest_digest, "harness_versions": harnesses},
             {"name": "aq-tools", "version": "6", "image_digest": old_digest, "harness_versions": harnesses},
@@ -1789,8 +1819,8 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         before = sorted((gateway / "install").iterdir())
         manifest.write_text("kept")
         refusals = [
-            ("aq-tools@3", new, "does not carry antigravity 1.5.25"),
-            ("aq-tools@1", old, "does not carry opencode 1.18.35"),
+            ("aq-tools@3", new, re.escape(f'does not carry antigravity {harnesses["antigravity"]}')),
+            ("aq-tools@1", old, re.escape(f'does not carry opencode {harnesses["opencode"]}')),
             ("aq-tools@6", old, "already names"),
             ("aq-tools@2", old, "by its allowlisted digest"),
             ("aq-tools@9", new, "no single entry aq-tools@9"),

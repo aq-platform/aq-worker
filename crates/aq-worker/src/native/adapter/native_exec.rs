@@ -4,7 +4,7 @@ use aq_session_host::observed::{MAX_NATIVE_EXEC_BYTES, NativeExecImage, NativeEx
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum NativeExecKind {
-    #[serde(rename = "codex-0.166-exec-stdin-v1")]
+    #[serde(rename = "codex-exec-stdin-v1")]
     Codex0166ExecStdinV1,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

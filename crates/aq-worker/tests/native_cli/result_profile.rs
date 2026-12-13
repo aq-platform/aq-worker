@@ -209,7 +209,7 @@ pub(super) fn manifest(claude: bool) -> LaunchManifest {
     manifest.model.spending_budget = None;
     if !claude {
         manifest.harness.harness = Text::new("codex").unwrap();
-        manifest.harness.cli_version = Text::new("0.166.0").unwrap();
+        manifest.harness.cli_version = Text::new(aq_codex_mapper::CODEX_CLI_VERSION).unwrap();
         manifest.model.provider = Text::new("openai").unwrap();
         manifest.model.reasoning = Text::new("low").unwrap();
         return manifest;
@@ -381,6 +381,9 @@ fn codex_docker_local_profile_selects_container_codex_manifests_only() {
     value.environment = codex.harness.environment.clone();
     codex.harness.adapter = value.artifact().unwrap();
     value.validate_manifest(&codex).unwrap();
+    let mut previous = codex.clone();
+    previous.harness.cli_version = Text::new("0.166.0").unwrap();
+    assert!(value.validate_manifest(&previous).is_err());
 
     let mut native = manifest(false);
     native.harness.adapter = codex.harness.adapter.clone();
@@ -396,6 +399,34 @@ fn codex_docker_local_profile_selects_container_codex_manifests_only() {
     let mut interactive = codex.clone();
     interactive.terminal.input_enabled = true;
     assert!(value.validate_manifest(&interactive).is_err());
+}
+
+#[cfg(feature = "provider_records")]
+#[test]
+fn provider_records_worker_accepts_current_claude_and_codex_image_definitions() {
+    use aq_worker::native::result::ResultInstallationPins;
+
+    for (harness, profile) in [
+        ("claude", ResultAdapterKind::Claude2318DockerLocalV1),
+        ("codex", ResultAdapterKind::Codex0166DockerLocalV1),
+    ] {
+        let mut value = definition();
+        value.profile = profile;
+        let recipe = &aq_harness_catalog::catalog()
+            .harness(harness)
+            .unwrap()
+            .recipe;
+        value.recipe = serde_json::from_value(serde_json::to_value(recipe).unwrap()).unwrap();
+        assert_eq!(value.recipe.version.as_str(), "1");
+        assert_eq!(value.recipe_artifact().version.as_str(), "2");
+        let loaded = ResultAdapterDefinition::decode(&value.encode().unwrap()).unwrap();
+        let adapter = loaded.artifact().unwrap();
+        ResultInstallationPins::of(&adapter, &loaded, loaded.permission_digest.clone())
+            .validate()
+            .unwrap();
+        value.recipe.digest = Digest::of(b"unexpected image recipe");
+        assert!(ResultAdapterDefinition::decode(&value.encode().unwrap()).is_err());
+    }
 }
 
 /// The long phase admits a docker-local harness only as its exact table row:
@@ -414,7 +445,7 @@ fn long_phase_admits_docker_local_codex_without_terminal_input() {
     ))
     .unwrap();
     value["harness"]["harness"] = "codex".into();
-    value["harness"]["cli_version"] = "0.166.0".into();
+    value["harness"]["cli_version"] = aq_codex_mapper::CODEX_CLI_VERSION.into();
     value["harness"]["adapter"]["id"] = "aq.codex-docker-result-local-adapter".into();
     value["harness"]["required_capabilities"] = serde_json::json!([
         {"id": "aq.harness.startup-context", "version": 1},
@@ -431,11 +462,27 @@ fn long_phase_admits_docker_local_codex_without_terminal_input() {
     input["terminal"]["input_enabled"] = true.into();
     assert!(admit(&input).is_err());
     let mut version = value.clone();
-    version["harness"]["cli_version"] = "0.167.0".into();
-    assert!(admit(&version).is_err());
+    for rejected in ["0.166.0", "0.167.0"] {
+        version["harness"]["cli_version"] = rejected.into();
+        assert!(admit(&version).is_err());
+    }
     let mut claude = value.clone();
     claude["harness"]["adapter"]["id"] = "aq.claude-result-local-adapter".into();
     assert!(admit(&claude).is_err());
+}
+
+/// The image recipe the server's vendored admission rows pin: with `provider_records` the
+/// worker runs the catalog's version 2 recipe in its place (spec 0022 §3).
+fn image_recipe(compiled: &ArtifactRef) -> String {
+    let catalog = &aq_harness_catalog::catalog().harnesses;
+    let harness = catalog.iter().find(|h| h.recipe.id == compiled.id.as_str());
+    let harness = harness.unwrap();
+    if cfg!(feature = "provider_records") {
+        assert_eq!(harness.bundle_recipe.digest, compiled.digest.as_str());
+        harness.recipe.digest.clone()
+    } else {
+        compiled.digest.as_str().to_owned()
+    }
 }
 
 #[test]
@@ -462,7 +509,10 @@ fn antigravity_result_profile_and_long_phase_admit_the_same_headless_manifest() 
     assert_eq!(row.adapter, selected.id.as_str());
     assert_eq!(row.profile, docker_local::PROFILE);
     assert_eq!(row.recipe_id, adapter.recipe.id.as_str());
-    assert_eq!(row.recipe_digest, Some(adapter.recipe.digest.as_str()));
+    assert_eq!(
+        row.recipe_digest,
+        Some(image_recipe(&adapter.recipe).as_str())
+    );
     let loaded = ResultAdapterDefinition::decode(&adapter.encode().unwrap()).unwrap();
     assert!(loaded.is_antigravity_docker());
     let policy = PhasePolicy {
@@ -497,7 +547,10 @@ fn opencode_result_profile_and_long_phase_admit_the_same_headless_manifest() {
     assert_eq!(row.adapter, offered.harness.adapter.id.as_str());
     assert_eq!(serde_json::to_value(&adapter.profile).unwrap(), row.profile);
     assert_eq!(row.recipe_id, adapter.recipe.id.as_str());
-    assert_eq!(row.recipe_digest, Some(adapter.recipe.digest.as_str()));
+    assert_eq!(
+        row.recipe_digest,
+        Some(image_recipe(&adapter.recipe).as_str())
+    );
 
     let loaded = ResultAdapterDefinition::decode(&adapter.encode().unwrap()).unwrap();
     let policy = PhasePolicy {
@@ -514,4 +567,175 @@ fn opencode_result_profile_and_long_phase_admit_the_same_headless_manifest() {
     offered.terminal.input_enabled = true;
     assert!(loaded.validate_manifest(&offered).is_err());
     assert!(policy.validate_for_manifest(&offered).is_err());
+}
+
+/// Each row uses the real mapper constant, recipe hash and compiled adapter id.
+/// A change to any of those must be released with the shared catalog.
+#[test]
+fn compiled_harnesses_match_shared_catalog() {
+    use aq_worker::native::adapter::{antigravity, claude, codex, opencode};
+    for (name, version, profile) in [
+        (
+            "claude",
+            claude::CLAUDE_CLI_VERSION,
+            ResultAdapterKind::Claude2318DockerLocalV1,
+        ),
+        (
+            "codex",
+            codex::CODEX_CLI_VERSION,
+            ResultAdapterKind::Codex0166DockerLocalV1,
+        ),
+        (
+            "opencode",
+            opencode::OPENCODE_CLI_VERSION,
+            ResultAdapterKind::OpenCode11835DockerLocalV1,
+        ),
+        (
+            "antigravity",
+            antigravity::ANTIGRAVITY_CLI_VERSION,
+            ResultAdapterKind::Antigravity1525DockerLocalV1,
+        ),
+    ] {
+        let harness = aq_harness_catalog::catalog().harness(name).unwrap();
+        let mut adapter = definition();
+        adapter.profile = profile;
+        adapter.recipe = adapter.recipe_artifact();
+        assert_eq!(harness.cli_version, version, "{name} version");
+        assert_eq!(
+            harness.adapter_id,
+            adapter.artifact().unwrap().id.as_str(),
+            "{name} adapter"
+        );
+        assert_eq!(
+            serde_json::to_value(&adapter.profile).unwrap(),
+            harness.result_profile,
+            "{name} profile"
+        );
+        // Spec 0022 §3: with `provider_records` a node launches from its bundles, under the
+        // catalog's version 2 recipe.
+        let recipe = if cfg!(feature = "provider_records") {
+            &harness.bundle_recipe
+        } else {
+            &harness.recipe
+        };
+        assert_eq!(recipe.id, adapter.recipe.id.as_str(), "{name} recipe id");
+        assert_eq!(
+            recipe.version,
+            adapter.recipe.version.as_str(),
+            "{name} recipe version"
+        );
+        assert_eq!(
+            recipe.digest,
+            adapter.recipe.digest.as_str(),
+            "{name} recipe digest"
+        );
+    }
+}
+
+#[test]
+fn catalog_observation_parsers_match_compiled_sources() {
+    use aq_observation::{
+        Format, Source,
+        lifecycle::{Binding, SessionIdentity},
+    };
+    for (name, format) in [
+        ("claude", Format::ClaudeV1Jsonl9a9b8e8),
+        ("codex", Format::CodexRollout67f0994),
+        ("opencode", Format::OpenCodeSessionDto6c24ec9),
+        ("antigravity", Format::AntigravityStreamJson1525),
+    ] {
+        for observation in &aq_harness_catalog::catalog()
+            .harness(name)
+            .unwrap()
+            .observations
+        {
+            let id = uuid::Uuid::from_u128(1);
+            let source = Source {
+                binding: Binding {
+                    project_id: id,
+                    task_id: id,
+                    lineage_id: id,
+                    attempt_id: id,
+                    attempt_generation: 1,
+                    session: SessionIdentity::Central {
+                        authority_id: id,
+                        session_id: id,
+                        generation: 1,
+                    },
+                },
+                source_id: id,
+                generation: 1,
+                native_session_key: Text::new("catalog-test").unwrap(),
+                format: format.clone(),
+                provider: Text::new(&observation.provider).unwrap(),
+                account_reference: Text::new("catalog-test").unwrap(),
+                registered_session_key: None,
+            };
+            assert_eq!(
+                serde_json::to_value(&format).unwrap(),
+                observation.source,
+                "{name} source"
+            );
+            assert_eq!(
+                serde_json::to_value(source.parser()).unwrap(),
+                serde_json::to_value(&observation.parser).unwrap(),
+                "{name} parser"
+            );
+        }
+    }
+}
+
+#[test]
+fn ms1_definitions_retains_the_compiled_recipe_bytes() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_aq-worker"))
+        .arg("ms1-definitions")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    use aq_worker::native::adapter::{claude, opencode};
+    let mut expected = serde_json::json!({
+        "contract": aq_agent_result_local::artifact(),
+        "startup": aq_agent_result_local::startup_artifact(),
+    });
+    for (key, recipe, body) in [
+        (
+            "recipe",
+            claude::docker_local_recipe_artifact(),
+            claude::docker_local_recipe_body(),
+        ),
+        (
+            "codex_recipe",
+            aq_codex_mapper::docker_local::recipe_artifact(),
+            aq_codex_mapper::docker_local::recipe_body(),
+        ),
+        (
+            "opencode_recipe",
+            opencode::docker_local_recipe_artifact(),
+            opencode::docker_local_recipe_body(),
+        ),
+        (
+            "antigravity_recipe",
+            aq_antigravity_mapper::docker_local::recipe_artifact(),
+            aq_antigravity_mapper::docker_local::recipe_body(),
+        ),
+    ] {
+        expected[key] = serde_json::json!({"id": recipe.id, "version": recipe.version, "digest": recipe.digest, "body": body});
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
+}
+
+#[test]
+fn version_bearing_profile_ids_have_no_compatibility_aliases() {
+    for (harness, version) in [
+        ("codex", "0.166"),
+        ("claude", "2.1.318"),
+        ("opencode", "1.18.35"),
+        ("antigravity", "1.5.25"),
+    ] {
+        let old = format!("{harness}-{version}-docker-local-result-local-v1");
+        assert!(serde_json::from_value::<ResultAdapterKind>(serde_json::json!(old)).is_err());
+    }
 }

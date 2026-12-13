@@ -75,6 +75,14 @@ pub enum ServiceCmd {
     RecoverReceipts(recover_receipts::RecoverReceipts),
     #[command(hide = true)]
     ReceiptRecoveryContract,
+    /// Verify this worker's digest and checkpoint command in a pinned sandbox image.
+    #[cfg(feature = "provider_records")]
+    CheckSandboxWorker {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        image: String,
+    },
     /// Read the current hold and journal identity for one slot of an enrolled node.
     DiagnoseHold(recover_checkout::diagnose::DiagnoseHold),
     /// Destroy the stopped sandbox an attempt of this slot preserved (its work was never
@@ -121,6 +129,26 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
             println!("{}", recover_receipts::INVENTORY_CONTRACT);
             Ok(())
         }
+        #[cfg(feature = "provider_records")]
+        ServiceCmd::CheckSandboxWorker { socket, image } => {
+            use aq_sandbox_archive::docker_engine::{Api, UnixSocketTransport, validate_socket};
+            let (_, digest) = image
+                .rsplit_once('@')
+                .context("sandbox image must be pinned")?;
+            aq_worker::backend::TemplateDigest::parse(digest)?;
+            validate_socket(&socket).map_err(anyhow::Error::msg)?;
+            let worker = aq_worker::native::launch::claude_docker::own_driver()?
+                .0
+                .checkpoint_worker();
+            let api = Api::new(
+                UnixSocketTransport::new(socket),
+                "/v1.44",
+                std::time::Duration::from_secs(15),
+            );
+            worker.probe(&api, &image).await?;
+            println!("sandbox checkpoint worker self-check passed");
+            Ok(())
+        }
         ServiceCmd::DiagnoseHold(diagnose) => diagnose.run(),
         ServiceCmd::ReleaseSandbox(release) => release.run().await,
     }
@@ -145,6 +173,10 @@ pub struct NativeSlotBackend {
     /// Spec 0017: each node's pulled admitted environments, shared by its slots.
     #[cfg(feature = "project_environments")]
     environments: std::collections::BTreeMap<Uuid, aq_environment_builder::node::Held>,
+    /// Each supervisor shares its report and template advertisements with its slots.
+    /// Installs, holds and removals meet on disk under `<state_root>/harnesses`.
+    #[cfg(feature = "provider_records")]
+    bundles: std::collections::BTreeMap<Uuid, aq_node_service::harness_bundles::NodeBundles>,
     /// The sandbox daemon's storage roots, read once for every node and slot of this service
     /// (they share the template's daemon), not on each admission check.
     daemon: aq_sandbox_archive::docker_engine::DaemonCache,
@@ -266,11 +298,24 @@ impl NativeSlotBackend {
             transcript_bound: None,
             #[cfg(feature = "project_environments")]
             environments: Default::default(),
+            #[cfg(feature = "provider_records")]
+            bundles: Default::default(),
             daemon: Default::default(),
         }
     }
+    fn load_native_config(&self, _node: Uuid) -> Result<NativeConfig> {
+        #[cfg(feature = "provider_records")]
+        if let Some(bundles) = self
+            .bundles
+            .get(&_node)
+            .and_then(|bundles| bundles.0.as_ref())
+        {
+            return NativeConfig::load_for_node(bundles.template_allowlist(&self.template));
+        }
+        NativeConfig::load(&self.template)
+    }
     fn native_config(&self, ctx: &SlotContext) -> Result<NativeConfig> {
-        let mut cfg = slot_native_config(&self.template, ctx)?;
+        let mut cfg = configure_slot(self.load_native_config(ctx.node_id)?, ctx)?;
         // The node's Settings, live: a change applies at the slot's next admission check.
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(node)) =
             (&mut cfg.executor, self.sessions.get(&ctx.node_id))
@@ -281,6 +326,14 @@ impl NativeSlotBackend {
             }
             settings.host.docker_local.node_limits = limits;
             settings.host.docker_local.daemon = self.daemon.clone();
+        }
+        // Spec 0022: a bundle installed since the last cycle is used at this one, no restart.
+        #[cfg(feature = "provider_records")]
+        if let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &mut cfg.executor
+        {
+            settings.host.docker_local.harness_bundles =
+                self.bundles.get(&ctx.node_id).cloned().unwrap_or_default();
         }
         #[cfg(feature = "project_environments")]
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(held)) =
@@ -326,7 +379,9 @@ fn registration_host_root(executor: &mut Option<ExecutorConfig>, ctx: &SlotConte
 /// The native template, pointed at the slot's state (journal, Git) and runtime directory
 /// (aq-git's socket, the session host root). The renderer is the template's own.
 fn slot_native_config(template: &Path, ctx: &SlotContext) -> Result<NativeConfig> {
-    let mut cfg = NativeConfig::load(template)?;
+    configure_slot(NativeConfig::load(template)?, ctx)
+}
+fn configure_slot(mut cfg: NativeConfig, ctx: &SlotContext) -> Result<NativeConfig> {
     cfg.capacity.slots = 1;
     cfg.state_dir = ctx.state_dir.clone();
     cfg.git_socket = ctx.git_socket.clone();
@@ -396,7 +451,8 @@ impl SlotBackend for NativeSlotBackend {
             .register_current(|operation_id, slots| async move {
                 let worker = WorkerConfig::load(&ctx.enrollment)?;
                 let template = self.template.display();
-                let mut config = NativeConfig::load(&self.template)
+                let mut config = self
+                    .load_native_config(ctx.node_id)
                     .with_context(|| format!("native template {template}"))?;
                 registration_host_root(&mut config.executor, &ctx)?;
                 ClaudeDockerExecutor::configured(&worker)?

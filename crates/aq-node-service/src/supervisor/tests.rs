@@ -215,9 +215,14 @@ struct FakeControl {
     /// Each notice with the slot it was posted for.
     handoffs: Mutex<Vec<(u32, HandoffNotice)>>,
     hang_handoffs: Mutex<bool>,
+    /// Each bundle report handed over for the next control request.
+    reports: Mutex<Vec<Vec<aq_protocol::HarnessBundleStatus>>>,
 }
 #[async_trait::async_trait]
 impl ControlSource for FakeControl {
+    fn report_harnesses(&self, report: Vec<aq_protocol::HarnessBundleStatus>) {
+        self.reports.lock().unwrap().push(report);
+    }
     async fn control(&self) -> Result<ControlResponse> {
         self.polls.lock().unwrap().push(Instant::now());
         let mut q = self.replies.lock().unwrap();
@@ -275,6 +280,7 @@ fn control(replies: Vec<Result<ControlResponse, (u16, bool)>>) -> Arc<FakeContro
         polls: Mutex::default(),
         handoffs: Mutex::default(),
         hang_handoffs: Mutex::default(),
+        reports: Mutex::default(),
     })
 }
 fn reply(
@@ -290,6 +296,7 @@ fn reply(
         qualification,
         slots: None,
         limits: None,
+        harnesses: None,
     })
 }
 fn wall() -> u64 {

@@ -35,8 +35,8 @@ MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
 TEMPLATE_ALLOWLIST = "template-allowlist.json"
 TEMPLATE_HARNESSES = {
-    "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
-    "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
+    "opencode": ("aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+    "antigravity": ("aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
 }
 
 
@@ -111,8 +111,12 @@ def artifact_ref(value):
             and re.fullmatch(r"[a-f0-9]{64}", value["digest"]))
 
 
+def bundle_recipe(recipe):
+    return recipe and recipe["version"] == "2" and "harness_bundle" in json.loads(recipe["body"])
+
+
 def template_executor_pins(config, native, definitions, harness, selection):
-    version, adapter_id, executable = TEMPLATE_HARNESSES[harness]
+    adapter_id, executable = TEMPLATE_HARNESSES[harness]
     adapter = selection.get("adapter")
     if not artifact_ref(adapter) or adapter["id"] != adapter_id:
         raise ValueError(f"Supply the pinned result adapter reference for {harness}.")
@@ -122,10 +126,17 @@ def template_executor_pins(config, native, definitions, harness, selection):
     raw = path.read_bytes()
     definition = json.loads(raw)
     recipe = definitions.get(harness + "_recipe")
+    recipes = [{key: recipe[key] for key in ("id", "version", "digest")}] if recipe else []
+    if bundle_recipe(recipe):
+        # Catalog recipe v2 adds one field to the canonical v1 image recipe.
+        body = json.loads(recipe["body"])
+        del body["harness_bundle"]
+        image_recipe = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        recipes.append({"id": recipe["id"], "version": "1", "digest": hashlib.sha256(image_recipe).hexdigest()})
     environment = definition.get("environment")
-    profile = f"{harness}-{version}-docker-local-result-local-v1"
+    profile = f"{harness}-docker-local-result-local-v1"
     canonical = json.dumps(definition, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    if (not recipe or definition.get("recipe") != {key: recipe[key] for key in ("id", "version", "digest")}
+    if (definition.get("recipe") not in recipes
             or definition.get("profile") != profile or definition.get("runtime") != native["runtime"]["runtime"]
             or definition.get("contract") != definitions["contract"]
             or not artifact_ref(environment)
@@ -157,14 +168,14 @@ def configure_template_harnesses(package, config, native, entry):
             or digest != entry["digest"] or digest != settings["host"]["template"]
             or not entry["image"].endswith("@" + digest)):
         raise ValueError("The selected harnesses must match the bundle's allowlisted launch image digest.")
+    definitions = json.loads(subprocess.run([str(package / "aq-worker"), "ms1-definitions"],
+                                          check=True, timeout=20, capture_output=True).stdout)
     for harness, selection in selected.items():
-        version = TEMPLATE_HARNESSES[harness][0]
+        version = json.loads(definitions[harness + "_recipe"]["body"])["cli_version"]
         if qualified["harness_versions"].get(harness) != version:
             raise ValueError(f"The allowlisted {harness} version must be {version}.")
         if not isinstance(selection, dict) or not artifact_ref(selection.get("qualification")):
             raise ValueError(f"Supply the scheduler's harness qualification reference for {harness}.")
-    definitions = json.loads(subprocess.run([str(package / "aq-worker"), "ms1-definitions"],
-                                          check=True, timeout=20, capture_output=True).stdout)
     qualifications = {}
     for harness, selection in selected.items():
         settings[harness] = template_executor_pins(config, native, definitions, harness, selection)
@@ -721,6 +732,22 @@ def worker_binary_update(config, installer, origin):
         path, native, image, socket = bundle_template(config, package, origin)
         # Nothing is replaced until the image the new template names is on this machine.
         pulled = pull_template_image(config, socket, image)
+        definitions = json.loads(subprocess.run([str(fresh), "ms1-definitions"],
+                                                check=True, timeout=20, capture_output=True).stdout)
+        checkpoint_worker = None
+        if bundle_recipe(definitions.get("recipe")):
+            staged_native = Path(work) / "native.json"
+            atomic_text(staged_native, native)
+            for command, description, seconds in [
+                (["--config", str(config / "slots/1/worker.toml"), "check-native",
+                  "--native-config", str(staged_native)], "candidate native config", 20),
+                (["service", "check-sandbox-worker", "--socket", str(socket), "--image", image],
+                 "sandbox checkpoint worker self-check", 60),
+            ]:
+                check = subprocess.run([str(fresh), *command], capture_output=True, text=True, timeout=seconds)
+                if check.returncode:
+                    raise ValueError(description + " failed: " + (check.stderr.strip()[-512:] or "no worker diagnostic"))
+            checkpoint_worker = "passed"
         os.replace(fresh, worker)
         atomic_text(path, native)
     atomic_text(config / "hosted-install.json", json.dumps({"origin": origin, "bundle_sha256": digest}) + "\n")
@@ -728,6 +755,7 @@ def worker_binary_update(config, installer, origin):
     tightened = tighten_slot_worktrees(config)
     subprocess.run(["systemctl", "--user", "restart", "--no-block", "aq-node@" + config.name + ".service"], check=True, timeout=20, capture_output=True)
     return {"version": version, "bundle_sha256": digest, "image": image, "image_pulled": pulled, "restarted": True, "released_slots": released,
+            **({"sandbox_checkpoint_worker": checkpoint_worker} if checkpoint_worker else {}),
             "umask_dropin_installed": umask_dropin, "tightened_worktree_dirs": tightened}
 
 

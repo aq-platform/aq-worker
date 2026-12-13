@@ -27,10 +27,28 @@ pub(super) fn available(config: &ServiceConfig) -> Vec<&'static str> {
     }
     out
 }
+/// Spec 0022 §3: the node's installed bundle of the session's CLI, at the compiled catalog's
+/// version, held for the session. `None` runs the image's CLI.
+#[cfg(feature = "provider_records")]
+pub(super) fn bundle(
+    docker: &aq_worker::backend::docker_local::DockerLocalConfig,
+    spec: &Value,
+    session: uuid::Uuid,
+) -> Option<aq_node_service::harness_bundles::BundleMount> {
+    let name = match spec["provider"].as_str()? {
+        "anthropic" => "claude",
+        "openai" => "codex",
+        _ => return None,
+    };
+    let version = &aq_harness_catalog::catalog().harness(name)?.cli_version;
+    docker.harness_bundles.launch(session, name, version)
+}
+/// `executable` replaces the configured CLI (a bundle's).
 pub(super) fn plan(
     config: &ServiceConfig,
     settings: &ClaudeDockerSettings,
     spec: &Value,
+    executable: Option<PathBuf>,
 ) -> Result<Plan> {
     let model = validated_model(spec)?;
     let effort = spec["reasoning"].as_str().unwrap_or("default");
@@ -69,6 +87,7 @@ pub(super) fn plan(
         }
         _ => anyhow::bail!("interactive provider is not installed"),
     };
+    let exe = executable.unwrap_or(exe);
     let mut entries = vec![
         file("model", model.as_bytes()),
         file("effort", effort.as_bytes()),

@@ -397,7 +397,7 @@ impl Inputs {
         if codex {
             let m = &mut offered.offered.offer.manifest;
             m.harness.harness = aq_session_protocol::Text::new("codex").unwrap();
-            m.harness.cli_version = aq_session_protocol::Text::new("0.166.0").unwrap();
+            m.harness.cli_version = aq_session_protocol::Text::new(aq_codex_mapper::CODEX_CLI_VERSION).unwrap();
             m.model.provider = aq_session_protocol::Text::new("openai").unwrap();
             m.model.model = aq_session_protocol::Text::new("gpt-5.1-codex-mini").unwrap();
             m.model.reasoning = aq_session_protocol::Text::new("medium").unwrap();

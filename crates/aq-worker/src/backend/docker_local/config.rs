@@ -103,6 +103,14 @@ pub struct DockerLocalConfig {
     pub cache_binds: Vec<String>,
     #[serde(skip)]
     pub(crate) checkpoint_worker: Option<CheckpointWorker>,
+    /// Spec 0022 §3: the node's harness bundles (set by the service), and the one a launch
+    /// binds read-only at `/opt/aq/harnesses/<name>` (set per attempt).
+    #[cfg(feature = "provider_records")]
+    #[serde(skip)]
+    pub harness_bundles: aq_node_service::harness_bundles::NodeBundles,
+    #[cfg(feature = "provider_records")]
+    #[serde(skip)]
+    pub harness_bundle: Option<aq_node_service::harness_bundles::BundleMount>,
     /// Operator-owned mapping for projects mounted from a containerized worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_bind_paths: Option<WorkspaceBindPaths>,
@@ -162,6 +170,10 @@ impl DockerLocalConfig {
             transcript: None,
             cache_binds: Vec::new(),
             checkpoint_worker: None,
+            #[cfg(feature = "provider_records")]
+            harness_bundles: Default::default(),
+            #[cfg(feature = "provider_records")]
+            harness_bundle: None,
             workspace_bind_paths: None,
             readonly_projects: BTreeMap::new(),
             #[cfg(feature = "project_environments")]

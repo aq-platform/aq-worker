@@ -86,3 +86,10 @@ The worker's long-phase admission table admits OpenCode 1.18.35 under
 confinement. The row pins the public recipe from `aq-worker ms1-definitions`.
 Server result startup needs the same row for the OpenCode subscription route.
 The wire schema and transport contracts keep their existing digests.
+
+## Catalog 0.1.2 dependency
+
+Advance the active legacy vendor's exact aq-harness-catalog dependency from
+0.1.1 to 0.1.2 so it resolves with the workspace catalog release. No admission
+source, CLI pin, wire schema or contract digest changes. The catalog adds
+route-specific Antigravity model lists and per-model quota pools.

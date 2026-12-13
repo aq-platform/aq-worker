@@ -118,7 +118,11 @@ impl ResultAdapterDefinition {
             self.schema_version == 1
                 && self.encode()?.len() <= MAX_MANIFEST
                 && self.contract == aq_agent_result_local::artifact()
-                && self.recipe == self.recipe_artifact()
+                && (self.recipe == self.recipe_artifact()
+                    || self.recipe.id == self.recipe_artifact().id
+                        && aq_node_service::template_allowlist::supports_docker_recipe(
+                            &self.recipe
+                        ))
                 && self.reserved_client_bytes == MAX_RESULT_CLIENT_INSTALLATION_BYTES
                 && self.client_manifest.id.as_str() == "aq.agent-result-client-installation",
             "unsupported result adapter contract/recipe/install reservation"

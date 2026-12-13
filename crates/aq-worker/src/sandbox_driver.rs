@@ -42,7 +42,7 @@ pub use aq_handoff_note::{
     fold_claim, handoff_note, holds_secret, holds_token, parse_token, proven_success,
     read_handoff_marker,
 };
-use aq_handoff_note::{final_message, now_ms, preserved_claim, read_private, write_exit};
+use aq_handoff_note::{final_message, now_ms, preserved_claim, read_private, say, write_exit};
 pub use aq_sandbox_archive::pane::{self, Pane};
 use aq_sandbox_archive::task_postgres as postgres;
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,13 @@ pub struct DriverConfig {
     pub build_cache: Option<aq_sandbox_archive::build_cache::SlotCache>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_worker: Option<crate::backend::docker_local::CheckpointWorker>,
+    /// Spec 0022 §3: the attempt's harness bundle, bound read-only and checked in the sandbox.
+    #[cfg(feature = "provider_records")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_bundle: Option<aq_node_service::harness_bundles::BundleMount>,
+    /// OpenCode's Ollama route: the endpoint its relay (OpenCode mount only) reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
 }
 
 impl DriverConfig {
@@ -243,7 +250,8 @@ where
             )
         })
         .transpose()?;
-
+    let relay = |e| aq_opencode_mapper::ollama::NodeRelay::start(docker.transcript.as_ref(), e);
+    let _ollama = config.ollama.map(relay).transpose()?;
     let mut backend = connect(docker).await.context("connect sandbox daemon")?;
     let sandbox = match backend.create(&request).await {
         Ok(s) => s,
@@ -332,8 +340,8 @@ fn submit_claim(config: &DriverConfig, text: String) {
         Ok(client.submit(input)?.exit_code)
     })();
     match result {
-        Ok(code) => println!("aq-sandbox-harness: result claim submitted (exit {code})"),
-        Err(error) => println!("aq-sandbox-harness: result claim refused: {error:#}"),
+        Ok(code) => say!("aq-sandbox-harness: result claim submitted (exit {code})"),
+        Err(error) => say!("aq-sandbox-harness: result claim refused: {error:#}"),
     }
 }
 
@@ -430,7 +438,7 @@ fn read_launch(config_path: &Path) -> Result<(DriverConfig, Login)> {
         DriverHarness::Antigravity => antigravity::read_credential(raw)?,
         harness => {
             if harness == DriverHarness::OpenCode {
-                crate::native::adapter::opencode::validate_chatgpt_auth_json(&raw)?;
+                aq_opencode_mapper::docker_local::validate_material(&raw, config.ollama.is_some())?;
             } else {
                 aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&raw)?;
             }
@@ -461,10 +469,17 @@ impl DriverConfig {
         if self.harness == DriverHarness::Antigravity {
             docker.loopback_only = true;
         }
-        let mut harness = runner(self.harness).to_owned();
+        let mut harness =
+            aq_opencode_mapper::ollama::with_bridge(runner(self.harness), self.ollama.is_some());
         if let Some(worker) = &self.checkpoint_worker {
             harness = worker.guard(&harness)?;
             docker.checkpoint_worker = Some(worker.clone());
+        }
+        // Checked first: no runner step, so no credential read, precedes it.
+        #[cfg(feature = "provider_records")]
+        if let Some(bundle) = &self.harness_bundle {
+            harness = bundle.guard(&harness)?;
+            docker.harness_bundle = Some(bundle.clone());
         }
         docker.runner_command = Some(if self.postgres {
             postgres::command(&harness)

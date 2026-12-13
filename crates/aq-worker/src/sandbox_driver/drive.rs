@@ -47,7 +47,24 @@ impl<T: DockerTransport> Drive<'_, T> {
         let (stream, pane) = terminal(self.config.docker_local.socket.clone(), attach)
             .await
             .context("sandbox terminal attach")?;
+<<<<<<< HEAD
         let relay = match self.config.parking_gate()? {
+=======
+        let gate = self
+            .config
+            .token_file
+            .parent()
+            .context("sandbox driver directory")?
+            .join("suspension");
+        let gate = self
+            .config
+            .agent_channel
+            .then_some(gate)
+            .filter(|p| p.is_dir())
+            .map(crate::hibernation::InputGate::new)
+            .transpose()?;
+        let mut relay = match gate {
+>>>>>>> refs/remotes/central/main
             Some(gate) => {
                 pane::Relay::start_with_admission(stream, pane, login.redact.clone(), move || {
                     gate.admit_input(uuid::Uuid::new_v4())
@@ -55,7 +72,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             }
             None => pane::Relay::start(stream, pane, login.redact.clone()),
         };
-        let ended = self.wait_for_end(signals).await?;
+        let ended = relay.guard(self.wait_for_end(signals)).await?;
         let pane_leak = relay.finish().await;
         self.config.wait_for_parking().await?;
         let mut latest = Vec::new();
@@ -82,7 +99,7 @@ impl<T: DockerTransport> Drive<'_, T> {
     ) -> Result<i32> {
         // Keep the disk: stop and preserve, never destroy unretained work.
         let stopped = self.backend.stop(self.sandbox).await;
-        println!(
+        say!(
             "aq-sandbox-harness: preserved sandbox {} after error: {error:#} (stop confirmed: {})",
             self.sandbox.backend_id,
             stopped.is_confirmed()
@@ -108,7 +125,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         }
         // The marker precedes the claim: the node never destroys a preserved sandbox.
         let Some(claim) = preserved_claim(&error, &self.sandbox.backend_id, config_path) else {
-            println!(
+            say!(
                 "aq-sandbox-harness: no claim (incomplete copy-back or no preserved marker); salvage copies the preserved sandbox again"
             );
             return Ok(5);

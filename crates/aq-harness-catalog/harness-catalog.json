@@ -1,0 +1,402 @@
+{
+  "schema_version": 1,
+  "harnesses": [
+    {
+      "name": "claude",
+      "cli_version": "2.1.318",
+      "bundle": {
+        "platform": "linux/amd64",
+        "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.318.tgz",
+        "archive_sha256": "2a4d5e3bd0f5bd2959bb1955bd99ea97f57af162681991dcae00fee82f9d554f",
+        "member": "package/claude",
+        "binary_sha256": "708c77b204db30086ff6f1ed34577bda03e1be74ced80557cbf7b54249ebf0bd",
+        "installed_size_bytes": 337814032
+      },
+      "runtime_dependency": null,
+      "adapter_id": "aq.claude-result-local-adapter",
+      "result_profile": "claude-docker-local-result-local-v1",
+      "recipe": {
+        "id": "aq.claude-docker-local-result-local-recipe",
+        "version": "1",
+        "digest": "972038fd5b294628a3667d0c67c8aa431e899a03547db9972519f33c6e5b96ae"
+      },
+      "bundle_recipe": {
+        "id": "aq.claude-docker-local-result-local-recipe",
+        "version": "2",
+        "digest": "91b4ad9c51ff6623acdf3ff01624aea0ee6ab9b7f92323cff641224f9dabe416"
+      },
+      "routes": [
+        {
+          "provider": "anthropic",
+          "credential_kind": "claude_oauth_token",
+          "transport": "anthropic_subscription",
+          "local_endpoint": null
+        }
+      ],
+      "model_constraints": {
+        "allowed_models": null
+      },
+      "reasoning_levels": [
+        "default",
+        "off",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "required_capabilities": [
+        {
+          "id": "aq.harness.container-confinement",
+          "version": 1
+        }
+      ],
+      "observations": [
+        {
+          "provider": "anthropic",
+          "source": "claude_v1_jsonl9a9b8e8",
+          "parser": {
+            "id": "claude-v1-9a9b8e8",
+            "version": "0.1.0",
+            "digest": "e7cb8e36705698ae6d310383d686485b41bef21833e1dda3abe48e98a785a4c0"
+          }
+        }
+      ],
+      "release_feed": {
+        "kind": "npm",
+        "url": "https://registry.npmjs.org/@anthropic-ai%2fclaude-code-linux-x64"
+      }
+    },
+    {
+      "name": "codex",
+      "cli_version": "0.177.3",
+      "bundle": {
+        "platform": "linux/amd64",
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz",
+        "archive_sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a",
+        "member": "codex-x86_64-unknown-linux-musl",
+        "binary_sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e",
+        "installed_size_bytes": 300445368
+      },
+      "runtime_dependency": null,
+      "adapter_id": "aq.codex-docker-result-local-adapter",
+      "result_profile": "codex-docker-local-result-local-v1",
+      "recipe": {
+        "id": "aq.codex-docker-local-result-local-recipe",
+        "version": "1",
+        "digest": "05bbccef4776ce81fa09bd79c38f8df0d43c61ce67abe7811923f192cd4ce197"
+      },
+      "bundle_recipe": {
+        "id": "aq.codex-docker-local-result-local-recipe",
+        "version": "2",
+        "digest": "6604d3207a452cb450f9782482ad852ccbe81c27b578c78bf33b380f1d6cc481"
+      },
+      "routes": [
+        {
+          "provider": "openai",
+          "credential_kind": "codex_chatgpt_auth",
+          "transport": "openai_subscription",
+          "local_endpoint": null
+        }
+      ],
+      "model_constraints": {
+        "allowed_models": null,
+        "minimum_cli_versions": {
+          "gpt-6.3-astra": "0.177.3"
+        }
+      },
+      "reasoning_levels": [
+        "default",
+        "low",
+        "medium",
+        "high"
+      ],
+      "required_capabilities": [
+        {
+          "id": "aq.harness.container-confinement",
+          "version": 1
+        }
+      ],
+      "observations": [
+        {
+          "provider": "openai",
+          "source": "codex_rollout67f0994",
+          "parser": {
+            "id": "codex-rollout-67f0994",
+            "version": "0.1.0",
+            "digest": "2177da32dd84fec201e499845abcfab098357e15eb31140d0aab15738cc81595"
+          }
+        }
+      ],
+      "release_feed": {
+        "kind": "github",
+        "url": "https://api.github.com/repos/openai/codex/releases?per_page=100",
+        "tag_prefix": "rust-v",
+        "asset": "codex-x86_64-unknown-linux-musl.tar.gz"
+      }
+    },
+    {
+      "name": "opencode",
+      "cli_version": "1.18.35",
+      "bundle": {
+        "platform": "linux/amd64",
+        "url": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.18.35.tgz",
+        "archive_sha256": "e5c8997d5d0024d9686a849f20d462766d83646e74d9751dfb172715f2216133",
+        "member": "package/bin/opencode",
+        "binary_sha256": "77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa",
+        "installed_size_bytes": 185690240
+      },
+      "runtime_dependency": null,
+      "adapter_id": "aq.opencode-result-local-adapter",
+      "result_profile": "opencode-docker-local-result-local-v1",
+      "recipe": {
+        "id": "aq.opencode-docker-local-result-local-recipe",
+        "version": "1",
+        "digest": "2a8c0a3ea607043f7620bbd3b84bc285abef8d640a52469387a70e5eeb71d845"
+      },
+      "bundle_recipe": {
+        "id": "aq.opencode-docker-local-result-local-recipe",
+        "version": "2",
+        "digest": "3ed7b3ac9e8651ca9917f18388943be8482bcfcbfc01d9e0839a70c38ff4ad34"
+      },
+      "routes": [
+        {
+          "provider": "openai",
+          "credential_kind": "opencode_chatgpt_auth",
+          "transport": "openai_subscription",
+          "local_endpoint": null
+        },
+        {
+          "provider": "ollama",
+          "credential_kind": "none",
+          "transport": "local_openai_compatible",
+          "local_endpoint": {
+            "url_template": "http://{host}:{port}/v1",
+            "address_scope": "loopback_or_link_local"
+          }
+        }
+      ],
+      "model_constraints": {
+        "allowed_models": null
+      },
+      "reasoning_levels": [
+        "default",
+        "low",
+        "medium",
+        "high"
+      ],
+      "required_capabilities": [
+        {
+          "id": "aq.harness.container-confinement",
+          "version": 1
+        }
+      ],
+      "observations": [
+        {
+          "provider": "openai",
+          "source": "open_code_session_dto6c24ec9",
+          "parser": {
+            "id": "opencode-session-dto-6c24ec9",
+            "version": "0.1.0",
+            "digest": "13d08883e33990d6536dea3b857a8c3cc6f4491b0799c76d6b73c47e83359f8b"
+          }
+        },
+        {
+          "provider": "ollama",
+          "source": "open_code_session_dto6c24ec9",
+          "parser": {
+            "id": "opencode-session-dto-6c24ec9",
+            "version": "0.1.0",
+            "digest": "13d08883e33990d6536dea3b857a8c3cc6f4491b0799c76d6b73c47e83359f8b"
+          }
+        }
+      ],
+      "release_feed": {
+        "kind": "npm",
+        "url": "https://registry.npmjs.org/opencode-linux-x64"
+      }
+    },
+    {
+      "name": "antigravity",
+      "cli_version": "1.5.25",
+      "bundle": {
+        "platform": "linux/amd64",
+        "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz",
+        "archive_sha256": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210",
+        "member": "antigravity",
+        "binary_sha256": "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449",
+        "installed_size_bytes": 318768104
+      },
+      "runtime_dependency": null,
+      "adapter_id": "aq.antigravity-docker-result-local-adapter",
+      "result_profile": "antigravity-docker-local-result-local-v1",
+      "recipe": {
+        "id": "aq.antigravity-docker-local-result-local-recipe",
+        "version": "1",
+        "digest": "22f29d392bd899e3e20c47410601e967f63851ce6a5e65b2a387cdb8546c3279"
+      },
+      "bundle_recipe": {
+        "id": "aq.antigravity-docker-local-result-local-recipe",
+        "version": "2",
+        "digest": "f414c3014c6334f05a8b5c6867eb735bf9d73555c5928f430167ecaa2a488873"
+      },
+      "routes": [
+        {
+          "provider": "google",
+          "credential_kind": "api_key",
+          "transport": "gemini_api_proxy",
+          "local_endpoint": null,
+          "allowed_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-low",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-low",
+            "gemini-4-argon-high",
+            "gemini-4-argon-medium",
+            "gemini-4-argon-low",
+            "gemini-3.8-flash-high",
+            "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-low",
+            "gemini-3.7-flash-high",
+            "gemini-3.7-flash-medium",
+            "gemini-3.7-flash-low",
+            "gemini-3.6-flash-high",
+            "gemini-3.6-flash-medium",
+            "gemini-3.6-flash-low",
+            "gemini-3.1-pro-high",
+            "gemini-3.1-pro-low"
+          ]
+        },
+        {
+          "provider": "google",
+          "credential_kind": "antigravity_oauth_token",
+          "transport": "google_login_egress",
+          "local_endpoint": null,
+          "allowed_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-low",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-low",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-argon",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-low",
+            "claude-sonnet-5-5-medium",
+            "claude-sonnet-5-5-high"
+          ]
+        }
+      ],
+      "model_constraints": {
+        "allowed_models": [
+          "gemini-4-neon-high",
+          "gemini-4-neon-xhigh",
+          "gemini-4-neon-medium",
+          "gemini-4-neon-low",
+          "gemini-4-carbon-high",
+          "gemini-4-carbon-medium",
+          "gemini-4-carbon-low",
+          "gemini-4-hydrogen-high",
+          "gemini-4-hydrogen-xhigh",
+          "gemini-4-hydrogen-medium",
+          "gemini-4-hydrogen-low",
+          "gemini-4-argon-high",
+          "gemini-4-argon-medium",
+          "gemini-4-argon-low",
+          "gemini-3.8-flash-high",
+          "gemini-3.8-flash-medium",
+          "gemini-3.8-flash-low",
+          "gemini-3.7-flash-high",
+          "gemini-3.7-flash-medium",
+          "gemini-3.7-flash-low",
+          "gemini-3.6-flash-high",
+          "gemini-3.6-flash-medium",
+          "gemini-3.6-flash-low",
+          "gemini-3.1-pro-high",
+          "gemini-3.1-pro-low",
+          "gemini-pro-orchestrator-neon",
+          "gemini-pro-orchestrator",
+          "gemini-pro-orchestrator-argon",
+          "claude-opus-5-5-low",
+          "claude-opus-5-5-medium",
+          "claude-opus-5-5-high",
+          "claude-sonnet-5-5-low",
+          "claude-sonnet-5-5-medium",
+          "claude-sonnet-5-5-high"
+        ],
+        "quota_pools": {
+          "gemini-4-neon-high": "Gemini Models",
+          "gemini-4-neon-xhigh": "Gemini Models",
+          "gemini-4-neon-medium": "Gemini Models",
+          "gemini-4-neon-low": "Gemini Models",
+          "gemini-4-carbon-high": "Gemini Models",
+          "gemini-4-carbon-medium": "Gemini Models",
+          "gemini-4-carbon-low": "Gemini Models",
+          "gemini-4-hydrogen-high": "Gemini Models",
+          "gemini-4-hydrogen-xhigh": "Gemini Models",
+          "gemini-4-hydrogen-medium": "Gemini Models",
+          "gemini-4-hydrogen-low": "Gemini Models",
+          "gemini-4-argon-high": "Gemini Models",
+          "gemini-4-argon-medium": "Gemini Models",
+          "gemini-4-argon-low": "Gemini Models",
+          "gemini-3.8-flash-high": "Gemini Models",
+          "gemini-3.8-flash-medium": "Gemini Models",
+          "gemini-3.8-flash-low": "Gemini Models",
+          "gemini-3.7-flash-high": "Gemini Models",
+          "gemini-3.7-flash-medium": "Gemini Models",
+          "gemini-3.7-flash-low": "Gemini Models",
+          "gemini-3.6-flash-high": "Gemini Models",
+          "gemini-3.6-flash-medium": "Gemini Models",
+          "gemini-3.6-flash-low": "Gemini Models",
+          "gemini-3.1-pro-high": "Gemini Models",
+          "gemini-3.1-pro-low": "Gemini Models",
+          "gemini-pro-orchestrator-neon": "Gemini Models",
+          "gemini-pro-orchestrator": "Gemini Models",
+          "gemini-pro-orchestrator-argon": "Gemini Models",
+          "claude-opus-5-5-low": "Claude and GPT models",
+          "claude-opus-5-5-medium": "Claude and GPT models",
+          "claude-opus-5-5-high": "Claude and GPT models",
+          "claude-sonnet-5-5-low": "Claude and GPT models",
+          "claude-sonnet-5-5-medium": "Claude and GPT models",
+          "claude-sonnet-5-5-high": "Claude and GPT models"
+        }
+      },
+      "reasoning_levels": [
+        "default"
+      ],
+      "required_capabilities": [
+        {
+          "id": "aq.harness.container-confinement",
+          "version": 1
+        }
+      ],
+      "observations": [
+        {
+          "provider": "google",
+          "source": "antigravity_stream_json1525",
+          "parser": {
+            "id": "antigravity-stream-json-1.5.25",
+            "version": "0.1.0",
+            "digest": "c4d6318ab08b98703edcd464a7fb571e93a1644c3bed192e51da3ba0b7a9266e"
+          }
+        }
+      ]
+    }
+  ]
+}

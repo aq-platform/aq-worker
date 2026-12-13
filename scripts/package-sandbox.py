@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Export isolated sandbox image contexts from a committed worker revision."""
 import argparse
+import runpy
 import hashlib
 import json
 import os
@@ -117,7 +118,9 @@ def package(revision, inputs, destination, *, pins=None):
         raise ValueError('destination already exists; use a fresh context directory')
     revision = git('rev-parse', '--verify', revision + '^{commit}').decode().strip()
     read = lambda path: git('show', revision + ':' + path)
-    committed_pins = json.loads(read(PACKAGE + 'pins.json'))
+    resolver = runpy.run_path(str(ROOT / 'packaging/sandbox/catalog_pins.py'))['resolve']
+    catalog = json.loads(read('crates/aq-harness-catalog/harness-catalog.json'))
+    committed_pins = resolver(json.loads(read(PACKAGE + 'pins.json')), catalog)
     runtime_inputs = tuple(name for name in RUNTIME_INPUTS
                            if name != 'antigravity' or name in committed_pins['inputs'])
     pins = pins if pins is not None else committed_pins

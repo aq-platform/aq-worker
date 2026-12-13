@@ -216,6 +216,14 @@ impl Admission {
         // and durable evidence. Its guardian enforces the original execution caps.
         executor.execute(pipeline.clone(), grant, shutdown).await?;
         check_completed(&config, &pipeline, id).await?;
+        // Spec 0022 §3: the stopped attempt no longer holds its harness bundle.
+        #[cfg(feature = "provider_records")]
+        if let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal {
+            settings, ..
+        }) = &config.executor
+        {
+            settings.host.docker_local.harness_bundles.release(id);
+        }
         if let Some(h) = &heartbeat {
             h.check()?;
         }
