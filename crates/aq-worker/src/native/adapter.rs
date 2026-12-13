@@ -1,6 +1,6 @@
 //! Installed input boundary only: no harness implementation or launch authority.
 use super::materials::InstalledMaterial;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use aq_admission::MaterialReceipt;
 use aq_session_protocol::{ArtifactRef, Digest, LaunchBinding, Validate};
 use serde::{Deserialize, Serialize};
@@ -75,7 +75,9 @@ impl PinnedFile {
         ensure!(
             pin.path.is_absolute()
                 && pin.path.as_os_str().len() <= 2048
-                && std::fs::canonicalize(&pin.path)? == pin.path,
+                && std::fs::canonicalize(&pin.path)
+                    .with_context(|| format!("installed adapter path {}", pin.path.display()))?
+                    == pin.path,
             "installed adapter path"
         );
         let file = OpenOptions::new()

@@ -122,7 +122,10 @@ impl ClaudeDockerHostProfile {
             pin.artifact.id.validate()?;
             pin.artifact.version.validate()?;
             ensure!(
-                pin.path.is_absolute() && std::fs::canonicalize(&pin.path)? == pin.path,
+                pin.path.is_absolute()
+                    && std::fs::canonicalize(&pin.path)
+                        .with_context(|| format!("pinned program {}", pin.path.display()))?
+                        == pin.path,
                 "pinned program path canonical"
             );
         }

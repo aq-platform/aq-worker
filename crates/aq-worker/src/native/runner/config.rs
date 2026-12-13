@@ -159,7 +159,11 @@ fn validate_private_metadata(path: &Path, before: &Metadata, maximum: usize) -> 
 }
 pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     ensure!(
-        path.is_absolute() && path.canonicalize()? == path,
+        path.is_absolute()
+            && path
+                .canonicalize()
+                .with_context(|| format!("native configuration {}", path.display()))?
+                == path,
         "native configuration must be canonical"
     );
     let file = OpenOptions::new()
@@ -367,7 +371,10 @@ impl NativeConfig {
     fn validate_storage(&self) -> Result<()> {
         ensure!(
             self.state_dir.is_absolute()
-                && self.state_dir.canonicalize()? == self.state_dir
+                && self.state_dir.canonicalize().with_context(|| format!(
+                    "native state directory {}",
+                    self.state_dir.display()
+                ))? == self.state_dir
                 && self.git_root.starts_with(&self.state_dir)
                 && self.git_root != self.state_dir
                 && self.git_socket.is_absolute(),

@@ -304,6 +304,14 @@ def manual_settings(package, podman, slots, claude_token):
     return "\n" + "\n".join(lines) + "\n"
 
 
+def configure_native_directories(config):
+    # Both the template check and running worker require private native roots.
+    for name in ("state", "host"):
+        directory = config / name
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+
+
 def configure(package, config, origin, podman, slots, digest, claude_token=None):
     """`claude_token` is a Claude subscription token file found on this machine at install time
     (none when it arrives later through Push Claude token)."""
@@ -317,11 +325,7 @@ def configure(package, config, origin, podman, slots, digest, claude_token=None)
     if metadata["manual_sessions"] and not manual and claude_token is not None:
         atomic_text(service, contents.rstrip() + manual_settings(package, podman, slots, claude_token))
         manual = True
-    # Without this directory the worker fails every attempt with "No such file or directory"
-    # and never reports its capabilities.
-    state = config / "state"
-    state.mkdir(mode=0o700, exist_ok=True)
-    state.chmod(0o700)
+    configure_native_directories(config)
     staged = config / "native.json.update"
     if staged.exists():
         staged.replace(config / "native.json")
@@ -738,6 +742,7 @@ def worker_binary_update(config, installer, origin):
         if bundle_recipe(definitions.get("recipe")):
             staged_native = Path(work) / "native.json"
             atomic_text(staged_native, native)
+            configure_native_directories(config)
             for command, description, seconds in [
                 (["--config", str(config / "slots/1/worker.toml"), "check-native",
                   "--native-config", str(staged_native)], "candidate native config", 20),

@@ -19,7 +19,9 @@ impl RootGuard {
         ensure!(
             path.is_absolute()
                 && path.as_os_str().len() <= 2048
-                && std::fs::canonicalize(path)? == path,
+                && std::fs::canonicalize(path)
+                    .with_context(|| format!("native host root {}", path.display()))?
+                    == path,
             "native host root must be canonical"
         );
         let file = OpenOptions::new()
