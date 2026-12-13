@@ -48,6 +48,10 @@ waited 60 s and reported a generic startup failure (96).
 
 ## Operator steps (production; the host operator owns each one)
 
+For the AQ Server project default that requests both PostgreSQL and Git
+history, also qualify the same node and boot for
+[native Git Home and the DockerLocal bind mapping](sandbox-git-source.md#qualify-the-worker-profile).
+
 Run these on the chosen host as the worker's Linux user. The steps change no
 project or node fence, no file permission and no template pin.
 
@@ -72,20 +76,22 @@ project or node fence, no file permission and no template pin.
    build. Otherwise publish a bundle built with that feature
    (`.github/workflows/worker-image.yml` sets it for the image).
 3. **Fresh credentials.** The earlier multi-UID canary's node identity is
-   retired, so do not reuse it. Enroll the node with a new single-use code from
-   **Add or update machine**, through `aq-install.sh`, or through
-   `aq-worker service enroll` with `--reconfigure`. Allowing the node for the
-   project is the server's existing node/project fence. Change it only through
-   the server's own setting. Keep the new worker drained through the server's
-   existing control until preflight succeeds; enrollment can make a machine
-   eligible automatically on projects with `allow_enrolled_nodes = true`.
+   retired, so do not reuse it. For a new node, enroll with a single-use code
+   from **Add or update machine**, through `aq-install.sh`, or through
+   `aq-worker service enroll` with `--reconfigure`. For the already enrolled
+   desktop, qualify its existing node identity and registered boot. Allowing
+   the node for the project is the server's existing node/project fence.
+   Change it only through the server's own setting. Keep the worker drained
+   through the server's existing control until preflight succeeds; enrollment
+   can make a machine eligible automatically on projects with
+   `allow_enrolled_nodes = true`.
 4. **Fresh inventory evidence.** After one presence interval, record:
-   - UTC observation time, fresh node ID, boot ID, worker source revision and
+   - UTC observation time, registered node ID, boot ID, worker source revision and
      the node/project eligibility decision (record identities, never credentials);
    - the server's current admitted definition for `postgres17-canary@2`, its
      definition artifact digest, and its OCI repository/digest;
-   - the server's ready set for that same new node and boot, which must contain
-     that OCI digest (the last `POST /v1/worker/environments/ready`);
+   - the server's ready set for that same registered node and boot. It must
+     contain that OCI digest (the last `POST /v1/worker/environments/ready`);
    - `aq-sandbox-podman.sh podman image inspect --format '{{json .RepoDigests}}' "$IMG"`,
      which must include that repository/digest;
    - the service journal, which must have no `admitted template not pulled` line
@@ -188,10 +194,11 @@ PostgreSQL fallback is attempted. DockerLocal retains its unprivileged setup,
 private tmpfs and runner gate (capability failure 95, startup failure 96).
 
 The node journal logs `workspace service provisioning` with `attempt_id`, the
-sealed `workspace_required`, frozen `services`, selected `backend`, and the
-`postgres_gate` flag, `postgres` outcome and `refusal` detail. Backend names
-are `native_host`, `synthetic` and `docker_local`. The same decision is retained at
-`native_host.intent.provisioning` in the worker's durable attempt journal.
+sealed `workspace_required`, frozen `read_only_git` and `services`, selected
+`backend`, `postgres_gate` flag, `postgres` outcome and `refusal` detail.
+Backend names are `native_host`, `synthetic` and `docker_local`. The worker
+retains the decision at `native_host.intent.provisioning` in its durable
+attempt journal.
 `not_required` means the plan named no service; `refused` includes the typed
 reason; `pending_gate` means DockerLocal must still prove SQL readiness before
 executing the harness. Host Started alone is not database readiness. The runner's
@@ -203,7 +210,8 @@ provisioning evidence alongside those DTOs, as described below. A local launch
 refusal reaches the existing executor failure and granted-closure paths.
 
 The retained local shape is `{workspace_required, services, backend,
-postgres_gate, postgres: {outcome, refusal?}}`, where `outcome` is `not_required`,
+read_only_git?, postgres_gate, postgres: {outcome, refusal?}}`.
+An absent `read_only_git` means `false`. The `outcome` is `not_required`,
 `pending_gate` or `refused`. A refusal is
 `{reason: "required_service_unavailable", service: {service: "postgres"}, backend}`.
 The additive wire entry `{service, status, reason?, detail?, version?}`

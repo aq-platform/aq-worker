@@ -74,6 +74,7 @@ fn launch_logs_structured_service_attribution() {
             Backend::NativeHost,
             vec![
                 "workspace_required=true",
+                "read_only_git=false",
                 "services=[{\"service\":\"postgres\"}]",
                 "backend=\"native_host\"",
                 "postgres_gate=false",
@@ -83,10 +84,14 @@ fn launch_logs_structured_service_attribution() {
         ),
         (
             true,
-            plan(),
+            Workspaces {
+                read_only_git: true,
+                ..plan()
+            },
             Backend::DockerLocal,
             vec![
                 "workspace_required=true",
+                "read_only_git=true",
                 "services=[{\"service\":\"postgres\"}]",
                 "backend=\"docker_local\"",
                 "postgres_gate=true",
@@ -100,6 +105,7 @@ fn launch_logs_structured_service_attribution() {
             Backend::DockerLocal,
             vec![
                 "workspace_required=false",
+                "read_only_git=false",
                 "services=[]",
                 "backend=\"docker_local\"",
                 "postgres_gate=false",

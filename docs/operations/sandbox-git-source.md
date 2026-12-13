@@ -1,14 +1,21 @@
-# Opt-in offline Git source with task PostgreSQL
+# Read-only Git history and PostgreSQL 17 for hosted tasks
 
-A docker-local attempt can request Git history with `"read_only_git": true`
-in its frozen supplemental workspace plan. The offer must set
-`workspace_required` when the plan includes Git, even if no other resources
-are requested. The native launcher records the decision in the launch intent
-and passes it to the per-attempt `sandbox-harness` driver JSON. The flag defaults
-to false in all three places. The server must supply the opt-in for a hosted
-attempt. There is no change to node settings or the offer manifest.
+## Hosted declaration
 
-For Git with a separately admitted PostgreSQL service, the plan is
+1. Before admission, declare an effective PostgreSQL task need. The explicit
+   task API is `task.needs.set` with `needs: [{"service":"postgres"}]`.
+   A project default must supply the same effective need before admission so
+   placement can select a node with the required environment.
+2. For read-only Git, the hosted server must use Git delivery for the task's
+   Home so the worker receives the native Git grant and opens an attempt
+   worktree. The server must set `read_only_git: true` in the frozen
+   supplemental workspace plan and `workspace_required: true` on the offer.
+   Git alone also requires `workspace_required: true`. The worker derives
+   the launch intent and per-attempt `sandbox-harness` config from that plan.
+   An omitted `read_only_git` defaults to `false`.
+
+For both resources and no sibling workspace grants, the frozen supplemental
+plan is
 
 ```json
 {
@@ -18,13 +25,51 @@ For Git with a separately admitted PostgreSQL service, the plan is
 }
 ```
 
+AQ Server project defaults, offer sealing and the admission hold for missing
+eligible capacity belong to AQ Server companion task
+`bf6b7d9e-d08c-4eaf-8d2b-6c7a8f9b0db6` (handoff comment `150b0758`). The
+companion handoff reports tests for the default, its override and the typed
+hold. The server owns the `[projects.hosted_git_postgres_nodes]` node-to-boot
+map. The operator must approve the AQ Server project binding and enter the
+qualified desktop node and its registered boot in that server policy.
+
+## Qualify the worker profile
+
+1. Use the desktop's hosted spec 0007 DockerLocal worker with the
+   `project_environments` build feature and a rootless Podman UID map
+   covering both the runner (10001) and the PostgreSQL account (10002).
+2. Install the enrolled native template with its top-level `node_git`
+   configuration on the profile that will receive the offer. The hosted
+   installer sets `node_git.repositories` to the profile's
+   `state/node-git` directory. Verify the task's Git-delivery grant creates
+   the attempt worktree in the slot before launch. The Git snapshot staging
+   reads that worktree's record to find the pinned start and base commits.
+3. Check `executor.settings.host.docker_local.workspace_bind_paths` in the
+   installed profile's `native.json`. For the host service, the installer
+   uses the same absolute path as both `worker_root` and `daemon_root`.
+   It uses the private `state_root` from
+   `service.toml`, or the profile's XDG state path by default. For a direct
+   configuration, set the two absolute prefixes to the same private tree as
+   seen by the worker and daemon. The driver's staging directory must be
+   below the mapped worker root. For a container worker, see the
+   [`/state` mapping setup](install-worker.md#related-project-workspaces).
+4. Obtain operator approval for `postgres17-canary@2` on AQ Server and use the
+   [PostgreSQL operator procedure](task-postgres.md#operator-steps-production-the-host-operator-owns-each-one).
+   Record the current admitted definition and OCI digest, the ready inventory
+   for that exact registered node and boot, and the image store digest.
+   Confirm that the ready inventory and image store contain the admitted OCI
+   digest and that the server policy names that node and boot. After a new
+   boot, check ready inventory again and refresh the server entry for that boot.
+
 ## Source and limits
 
-The driver requires a node Git worktree for Home and a worker-to-daemon
-`workspace_bind_paths` mapping. It validates the worktree record, attempt,
-grant and full commit IDs. A fresh bare repository contains only
-`refs/heads/head` (attempt start), `refs/heads/base` (frozen grant base) and
-their reachable objects. The driver checks connectivity against the new pack.
+`/aq/work` contains the Home files. Read-only Git history is a separate bare
+repository at `/aq/git-source`. The driver requires a native node Git worktree
+for Home and a worker-to-daemon `workspace_bind_paths` mapping. It validates
+the worktree record, attempt, grant and full commit IDs. A fresh bare repository
+contains only `refs/heads/head` (attempt start), `refs/heads/base` (frozen grant
+base) and their reachable objects. The driver checks connectivity against the
+new pack.
 It copies no node configuration, hooks, alternates, remotes or credentials.
 
 The driver stages the source in its private directory and binds only the
@@ -46,29 +91,46 @@ Inside the sandbox, compare the pinned revisions with
 git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff base head
 ```
 
-## Deferred operator checks after merge
+## Verify one AQ Server attempt
 
-Decision 1120 defers **both live multi-UID PostgreSQL 17 provisioning and
-the exact aq-server #732 verifier**. Neither worker advertised the required
-template and this project allowed only `aq-ms1-docker-local-claude`. This
-sandbox maps only UID 0 (`0 1000 1`) and has no Podman, pg_config or psql.
+1. Before starting the attempt, qualify the profile as above and record the
+   deployed server and worker revisions, eligible node and boot, and admitted
+   and ready OCI digest.
+2. Use a worker revision that logs `read_only_git` and capture the
+   `workspace service provisioning` journal line for the same `attempt_id`.
+   Expect `workspace_required=true`, `read_only_git=true`,
+   `services=[{"service":"postgres"}]`, `backend="docker_local"`,
+   `postgres_gate=true` and `postgres="pending_gate"`. This line records the
+   frozen request and launch decision. Capture the runner's
+   `task PostgreSQL ready` output and verify SQL inside that attempt.
+3. Take the full expected head and base from the attempt's frozen Home grant
+   and start record. Make `scripts/verify-sandbox-git-postgres.sh` from the
+   deployed aq-worker revision available in the AQ Server sandbox through
+   approved source delivery. Set `VERIFIER_SCRIPT` to that delivered file
+   and run it with those IDs and the approved verifier command. Keep the
+   script revision and SHA-256, command, exit status and output with the
+   journal line and node/boot and digest evidence.
 
-1. Follow [task-postgres.md](task-postgres.md) on a multi-UID rootless
-   docker-local Podman node. Verify the currently admitted OCI digest of
-   `postgres17-canary@2` against the same node and boot's ready set and image.
-   The historical canary digest was
-   `sha256:c98986ae16192f8e74589c8e65b45542dc99c028cb5c0d346ab83377ac1d6629`.
-   Current admission and presence need independent evidence. The Git opt-in
-   leaves the PostgreSQL service request, gate and image selection unchanged.
-2. Use an aq-server attempt with the exact #732 Home pins below. The approved
-   read-only sibling revision `ea769dcd64f9fe1a7395e7eb31d5e97bb51a7914`
-   contains the merge. A sibling snapshot supplies files only and cannot
-   substitute for the verifier's two refs. The scoped request for that
-   revision returned HTTP 422 (`invalid_request`, operation
-   `24216efb-cc5a-4553-99cf-6969827e012b`). No sibling was mounted here.
+```sh
+bash "$VERIFIER_SCRIPT" "$EXPECTED_HEAD" "$EXPECTED_BASE" -- VERIFIER [ARGS...]
+```
 
-Run the worker's verifier script inside that attempt, passing the approved
-verifier command and its arguments after `--`.
+The verifier checks the exact refs, repository integrity, read-only mount and
+ref write refusal, mapped UIDs and cluster ownership. It queries PostgreSQL 17
+with `SHOW server_version_num` and `SELECT 1`, clones into a temporary checkout,
+checks push refusal and returns the verifier command's status at the detached
+head. The provisioning line and verifier output together identify the request
+and the observed sandbox resources.
+
+## Historical AQ Server #732 verifier
+
+Decision 1120 deferred the original live multi-UID PostgreSQL 17 run and the
+exact AQ Server #732 verifier. The original sandbox mapped only UID 0 and its
+eligible workers did not advertise the required template. The historical canary
+digest was `sha256:c98986ae16192f8e74589c8e65b45542dc99c028cb5c0d346ab83377ac1d6629`.
+The sibling snapshot request at `ea769dcd64f9fe1a7395e7eb31d5e97bb51a7914` returned HTTP 422
+(`invalid_request`, operation `24216efb-cc5a-4553-99cf-6969827e012b`).
+These pins apply to the #732 verifier only.
 
 ```sh
 scripts/verify-sandbox-git-postgres.sh \
@@ -76,14 +138,7 @@ scripts/verify-sandbox-git-postgres.sh \
   24b055a38d5facace7cfc6fcd49b22bf37cee030 -- VERIFIER [ARGS...]
 ```
 
-The first ID is head and the second is base. The script checks both refs,
-repository integrity, mount flags, ref write refusal, mapped UIDs, cluster
-ownership, PostgreSQL 17 and `SELECT 1`. It clones into a temporary checkout,
-checks push refusal, runs the verifier at the detached head and returns its
-exit status. Retain the digest, UID mapping, script output, verifier command,
-test names and status together.
-
-## Local evidence
+## Checks from the original worker change
 
 The archive tests use real local Git repositories for object isolation,
 pinning, missing history, byte bounds, cloning and push refusal. Shell
