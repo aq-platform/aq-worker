@@ -117,3 +117,130 @@ per-receiver feature filtering, update the receiver/worker if stale, then verify
 an enrolled receipt-recovery dispatch. This sandbox cannot inspect or update
 that live installation; local receiver coverage does not establish its deployed
 capabilities.
+
+### Bounded investigation of a9e0fb14 (2026-12-13)
+
+Qualification remains **pending**. No installed-path defect or external version
+mismatch has been established for the reported operations. The checks below
+are isolated fixtures, not a reproduction on desktop or laptop. No worker or
+receiver implementation was changed, and there is no fail-before/pass-after
+worker-fix claim.
+
+The runner supplied source revision
+`d59ace49dacd217db107d91b90449a3fed873ad5`. Worker recovery and receiver source
+are unchanged from that revision. The receiver helper SHA-256 is
+`b40c3e2fff7ab010593c82f7989d752fcd4299984325e9cfc4262dd8d7165ea9`.
+The wire receiver version is `2`; this is not a deployment revision.
+Deployed desktop/laptop worker revisions, receiver script hashes, server
+revision, and per-receiver feature observations were not supplied. They must
+be recorded before selecting a repair or calling the deployed path qualified.
+
+| Reported operation | Evidence supplied in task | First failing boundary |
+| --- | --- | --- |
+| `e5108e03-2e9f-40c5-a714-7cc21457f711` | Desktop boot `bd3356af-3a87-463e-84c7-1243ff7a05a9`, slot 8, stopped generation 3 attempt `a571be06-5dd6-566f-949e-5de512449acb`; readback unavailable / receiver_unsupported | Unknown: no poll/claim/ack evidence |
+| `f4126e06-7dc5-457c-ada2-62b4e8185425` | Laptop boot `6ca7fb23-e366-4853-a330-249f841d7149`, slot 5; inventory unavailable | Unknown: selection inventory and post-dispatch inventory must be distinguished |
+| `0e536d7b-cdc1-4be7-9cd6-b1dbf6dc6b5e` | Historical receiver_unsupported | Unknown |
+
+The authorized read-only checks `aq comment list --json --limit 20` and
+`aq message inbox --json --limit 20` returned empty lists. Both
+`aq operation show e5108e03-2e9f-40c5-a714-7cc21457f711 --json` and
+`aq operation show f4126e06-7dc5-457c-ada2-62b4e8185425 --json` returned
+`not_found` / HTTP 404 (exit 2). These API results do not establish anything
+about worker inventory. No live installation was inspected or modified.
+
+The installed-path source trace is:
+
+1. `prepare-worker-install.py` stages `worker-install-config.py` into the
+   hosted installer. `install_sync` saves it as `login-sync.py`; its systemd
+   oneshot runs `sync`, which reaches `sync_diagnostics_slot`.
+2. `install-hold-receiver` saves that same helper as `hold-diagnostic.py` for
+   service-managed local profiles. Its separate oneshot runs
+   `sync-hold-receiver`. Hosted profiles are refused by this local installer.
+   The older container unit `packaging/worker/aq-worker@.service` is not the
+   service-managed `aq-node@PROFILE.service` receiver path.
+3. Both paths resolve `aq-node@PROFILE.service` MainPID, require its command
+   line to identify the enrolled service configuration, and open the running
+   `/proc/PID/exe`. An on-disk replacement does not change this pin.
+   `aq-node-service/src/os_service.rs::render_unit` supplies the expected
+   `run --service-config` command line.
+4. Only a successful pinned `service receipt-recovery-contract` returning
+   exactly `receipt-inventory-v2` enables recovery features in that receiver's
+   diagnostics poll. The server must select by `(node_id, receiver_id)`;
+   features from a coexisting diagnosis receiver must not be merged.
+5. After claim, the receiver invokes the pinned worker with the full original
+   binding. The enrolled worker probes for `receipt_inventory_v2` and checks
+   the inventory contract and Started lineage before replay. Lack of server
+   inventory capability is a post-dispatch `unsupported` report, distinct
+   from an ineligible receiver. Transport/invalid inventory and explicit
+   boot/node/generation refusals have separate outcomes.
+
+Executable fixtures in `packaging/service/tests/test_install.py` exercise
+both installed helper copies, real process executable pinning, service-profile
+selection, feature-filtered claims, exact command arguments, durable operation
+redelivery, scope changes, and preservation of current slot/hold/enrollment
+bytes. Added inventory-failure cases prove a capable receiver has claimed and
+invoked the worker before returning unsupported/transport/identity outcomes.
+The coexistence fixture proves one receiver's recovery features do not appear
+in another receiver's advertisement. The fake server models the required
+filter; it does not verify the deployed server implementation.
+The receiver fixture uses a synthetic worker command behind the pinned
+executable; it is not a combined installed Rust worker/server qualification.
+
+Run the focused receiver fixtures with dependencies installed under `/tmp`:
+
+```sh
+PYTHONPATH=/tmp/aq-python-deps PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider packaging/service/tests/test_install.py -q -k 'receipt_recovery or receiver_capabilities_are_distinct or recovery_capability_is_not_merged'
+```
+
+Result: 36 passed, 180 deselected. The initial system-Python invocation could
+not start (`No module named pytest`); pytest was then installed under `/tmp`.
+`python3 scripts/build-budget.py --base-dir /aq/main` passed the full comparison
+against the runner revision above: 105 test binaries and 65,300 worker library
+lines, both unchanged.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+cargo test -p aq-worker --locked --all-features --bin aq-worker service::recover_receipts -- --nocapture
+```
+
+Result: 18 passed, 0 failed, 92 filtered out. These existing Rust checks cover
+the enrolled nonce/capability probe, exact inventory bodies and original receipt
+acknowledgments, missing-only replay, lost-response retry, explicit identity
+refusals, Started lineage, sealed archive checks, and a locked reused current
+slot whose occupant and hold remain unchanged. They use isolated histories and
+loopback peers. They do not establish the reported production binding or pins.
+Full-suite, deployed server and real systemd qualification were not run.
+
+The global supervisor should obtain the following bounded read-only check from
+the deployment owner, as the enrolled service user. For each affected profile,
+record the service MainPID and command line, executable hash and revision,
+installed helper hash, and the exact contract output of that pinned executable.
+Keep enrollment files, environment values, credentials, journals and source
+bodies out of the evidence. Collect one fresh diagnostics observation for each
+receiver identity, including timestamp, version and features, plus server
+revision and the existing operation's selection/claim/ack stage. Do not poll
+the work queue manually: a poll can claim work. Do not dispatch recovery,
+restart services, or touch the affected slots during this check.
+
+The smallest repair depends on that evidence. The deployment owner owns a
+stale helper or running executable pin; use the matching hosted bundle or local
+receiver installer only in a separately authorized maintenance window. The
+aq-server owner owns missing per-receiver filtering or the enrolled
+`receipt_inventory_v2` probe/endpoint; repair the evidenced boundary against
+the recorded server revision. An actual identity refusal requires reconciling
+the original binding, never bypassing a guard. Exact deployed pins and repair
+selection are still pending; these conditional repairs are not findings.
+
+For a separately authorized end-to-end qualification, the operator should use
+an isolated enrolled node and a synthetic, stopped, sealed attempt with known
+Started/Stopped/result acknowledgments. Record machine/node/original boot/
+slot/attempt/generation and all three deployed revisions. Establish a missing
+terminal receipt only in that disposable server fixture. Dispatch one exact
+binding through the eligible installed receiver; retain its feature observation,
+operation ID, verified recovery, released compute and matching delivered report.
+Redeliver the same operation and confirm its cached acknowledgment, then use a
+new operation for the same binding and confirm already_complete. Verify current
+occupant and hold bytes are unchanged, including with a different isolated
+occupant, and verify boot/generation/node/slot reassignment refusals. Keep legacy
+and diagnosis-only receivers ineligible. This plan is pending operator evidence
+and does not authorize any production dispatch or deployment.

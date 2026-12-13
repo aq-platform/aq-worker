@@ -366,6 +366,32 @@ def test_receipt_recovery_claim_requires_enrolled_receiver_capability(held_slot_
     assert "receipt_recovery_v1" not in server["polls"][-1]["x-aq-receiver-features"]
 
 
+@pytest.mark.parametrize(("reason", "refusal", "status"), [
+    ("receipt_inventory_unsupported", None, "unsupported"),
+    ("receipt_inventory_transport", None, "transport_error"),
+    ("receipt_inventory_invalid_response", None, "inventory_refused"),
+    ("server_identity_conflict", "boot_mismatch", "stale_boot"),
+    ("server_identity_conflict", "node_scope_mismatch", "stale_node"),
+])
+def test_receipt_recovery_inventory_failure_is_after_capable_receiver_claim(
+        held_slot_receiver, reason, refusal, status):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    answer.update(reason=reason, refusal=refusal, replayed=[], receipts_verified=False,
+                  release=None, handoff=None)
+    report = poll(answer)["report"]
+    assert server["claims"] == [job["operation_id"]]
+    assert len(calls()) == 1
+    assert report["phase"] == "receipt_recovery" and report["ok"] is False
+    assert report["details"]["status"] == status
+    assert report["details"]["refusal"] == refusal
+    assert report["details"]["replayed"]["outbox_kinds"] == []
+    # A post-dispatch inventory failure is persisted and redelivered. It is
+    # distinct from an ineligible receiver, which must never claim the job.
+    assert poll(recovery_fixture(job, worker))["report"] == report
+    assert len(calls()) == 1
+
+
 def test_receipt_recovery_cannot_use_a_worker_from_another_profile(held_slot_receiver):
     server, job, diagnosis, worker, poll, calls = held_slot_receiver
     recovery_fixture(job, worker)
@@ -1944,6 +1970,31 @@ def test_receiver_capabilities_are_distinct_for_the_same_enrollment(tmp_path, mo
     assert headers[0]["x-aq-receiver-features"] .split(",") == list(helper.LOCAL_RECEIVER_KINDS)
     assert set(headers[1]["x-aq-receiver-features"].split(",")) == set(helper.HOSTED_RECEIVER_KINDS)
     assert all(json.loads(r.data) == {} for r in requests)  # v1 poll compatibility
+
+
+def test_recovery_capability_is_not_merged_with_coexisting_diagnosis_receiver(tmp_path, monkeypatch):
+    helper = login_helper()
+    requests = []
+
+    class Opener:
+        def open(self, request, timeout):
+            requests.append({k.lower(): v for k, v in request.header_items()})
+            return io.BytesIO(b'{}')
+
+    monkeypatch.setattr(helper.urllib.request, "build_opener", lambda *_args: Opener())
+    enrollment = {"credential": "node-1"}
+    for local, recovery in ((False, True), (True, False), (False, True)):
+        helper.enrolled_request(enrollment, "https://worker.example", {}, helper.DIAGNOSTICS_ENDPOINT,
+                                announce_receiver=True, local_diagnostics=local,
+                                receipt_recovery=recovery)
+    hosted, diagnosis, repeated = requests
+    assert hosted == repeated
+    assert hosted["authorization"] == diagnosis["authorization"]
+    assert hosted["x-aq-receiver-id"] == "hosted"
+    assert diagnosis["x-aq-receiver-id"] == "local_diagnosis"
+    for kind in (helper.RECEIPT_RECOVERY, helper.CACHED_RECOVERY):
+        assert kind in hosted["x-aq-receiver-features"].split(",")
+        assert kind not in diagnosis["x-aq-receiver-features"].split(",")
 
 
 def test_receipt_identifies_the_receiver_that_polled(tmp_path, monkeypatch):
