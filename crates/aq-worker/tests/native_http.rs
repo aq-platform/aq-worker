@@ -34,6 +34,16 @@ fn started_request() -> started::Request {
     ))
     .unwrap()
 }
+#[test]
+fn started_wire_keeps_pinned_shape_without_service_provisioning() {
+    let value = serde_json::to_value(started_request()).unwrap();
+    assert!(value.get("service_provisioning").is_none());
+    let pinned: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../vendor/aq-admission-0.1.6/artifacts/started.fixture.json"
+    ))
+    .unwrap();
+    assert_eq!(value, pinned);
+}
 fn started_receipt(r: &started::Request) -> started::Receipt {
     started::Receipt {
         schema_version: 1,
@@ -881,3 +891,13 @@ fn late_stopped_receipt_is_refused_for_a_sibling_attempt_of_the_same_boot() {
     replay.operation_id = b.evidence.stop_operation_id;
     assert!(replay.validate_for(&b).is_err());
 }
+
+#[cfg(feature = "test-support")]
+#[path = "support/service_decisions.rs"]
+mod service_decisions;
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+#[path = "support/service_launch.rs"]
+mod service_launch;
+
+use aq_worker::{config, native, source};

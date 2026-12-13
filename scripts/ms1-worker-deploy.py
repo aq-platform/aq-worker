@@ -20,8 +20,9 @@ Then, one machine at a time, every machine with a live hosted receiver that does
 revision is drained (`aq worker drain`, only if it was taking work), waited on until no agent
 and no hand-started session runs on it, sent `receiver_update_v1` with the new installer, and
 checked: the receiver must report the new worker, and every node of the machine must report
-the revision in a capability inventory received after the request. Admission is then restored
-(`aq worker start`). A machine that never gets idle within drain_timeout_secs is restored and
+the revision in a capability inventory received after the request. A provider-records image
+also requires the receiver's checkpoint worker self-check on the pinned template. Admission is
+then restored (`aq worker start`). A machine that never gets idle within drain_timeout_secs is restored and
 tried again on the next run. A verified failed update (the receiver's completed job reports a
 failure or another worker, or every node reports another version in a fresh inventory) is rolled
 back with the previous installer; if that rollback is verified to fail too, the machine stays
@@ -69,6 +70,7 @@ from pathlib import Path
 
 DEFAULT_CONFIG = Path.home() / ".config/agent-q/ms1-worker-deploy.toml"
 REVISION = "org.opencontainers.image.revision"
+PROVIDER_RECORDS = "io.aq-platform.worker.provider-records"
 WORKER_PATH = "/usr/local/bin/aq-worker"
 BUSY_SESSIONS = ("pending", "preparing", "running", "stopping")
 DEFERRED = 75
@@ -391,6 +393,8 @@ class Deployer:
         entry = {**published, "revision": revision, "previous": previous}
         entry["qualified_image"] = {"id": info["Id"], "digests": info.get("RepoDigests") or [],
                                     "worker_version": version}
+        if (info["Config"].get("Labels") or {}).get(PROVIDER_RECORDS) == "true":
+            entry["qualified_image"]["provider_records"] = True
         state["published"].append(entry)
         self.save(state)
         log(f"published installer {entry['installer_sha256'][:12]} for {revision[:12]} (base bundle {previous['bundle_sha256'][:12]})")
@@ -556,6 +560,14 @@ class Deployer:
         if not result.get("ok") or "error" in worker or not str(worker.get("version", "")).endswith(version_suffix):
             self.forget_request(state, key)
             raise UpdateRejected(f"receiver update on {node} reported {json.dumps(result)[:400]}")
+        target = rollout is not None and installer == rollout["entry"]["installer_sha256"]
+        if target and rollout["entry"].get("qualified_image", {}).get("provider_records"):
+            image = worker.get("image")
+            if (worker.get("sandbox_checkpoint_worker") != "passed"
+                    or not isinstance(image, str) or not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", image)):
+                self.forget_request(state, key)
+                raise UpdateRejected(f"receiver update on {node} lacks a passing sandbox checkpoint worker self-check")
+            rollout["sandbox_checkpoint_worker"] = {"status": "passed", "image": image}
 
         requested = self.timestamp(requested_at)
         seen = {}
@@ -577,7 +589,7 @@ class Deployer:
                 reported = sorted({str(n.get("worker_version")) for n in nodes})
                 raise UpdateRejected(f"every node of {machine_id} reports {reported} in a fresh inventory after {operation}") from None
             raise
-        if rollout is not None and installer == rollout["entry"]["installer_sha256"]:
+        if target:
             rollout["updated"] = True
         self.forget_request(state, key)
 

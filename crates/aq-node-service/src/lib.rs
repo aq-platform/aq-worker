@@ -7,6 +7,8 @@ pub mod artifacts;
 pub mod config;
 pub mod enrollment_file;
 pub mod git;
+#[cfg(feature = "provider_records")]
+pub mod harness_bundles;
 pub mod invocation;
 pub mod layout;
 pub mod lifecycle_journal;

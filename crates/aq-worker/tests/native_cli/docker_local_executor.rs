@@ -21,7 +21,7 @@ fn executor(codex: Option<Value>) -> Value {
     let pinned = |id: &str, path: &str| json!({"artifact": artifact(id), "path": path});
     let template = format!("sha256:{}", "5".repeat(64));
     let mut wire = json!({
-        "kind": "claude-2.1.318-docker-local-result-local-v1",
+        "kind": "claude-docker-local-result-local-v1",
         "composite_definition": "/var/lib/aq/composite.json",
         "settings": {
             "environment": artifact("environment"),
@@ -197,6 +197,80 @@ fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
     assert!(load(&dir, &config).is_err());
 }
 
+/// OpenCode on Ollama is advertised (its own inventory qualification) only by a
+/// node whose OpenCode settings name an Ollama endpoint; a node without one cannot
+/// advertise it, so it is never offered such an attempt.
+#[test]
+fn opencode_on_ollama_is_advertised_only_with_an_ollama_endpoint() {
+    use aq_opencode_mapper::ollama::QUALIFICATION;
+    use aq_worker::backend::TemplateDigest;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let opencode = |ollama: Option<&str>| {
+        let mut executor = executor(Some(codex()));
+        executor["settings"]["opencode"] = json!({
+            "adapter": artifact("aq.opencode-result-local-adapter"),
+            "environment": artifact("environment"),
+            "composite_definition": dir.join("opencode-composite.json"),
+            "executable": "/opt/aq/bin/opencode",
+        });
+        if let Some(endpoint) = ollama {
+            executor["settings"]["opencode"]["ollama"] = json!(endpoint);
+        }
+        executor
+    };
+    let image = opencode(None)["settings"]["host"]["template"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let digest = TemplateDigest::parse(image.clone()).unwrap();
+    std::fs::write(dir.join("template-allowlist.json"), json!({
+        "schema_version": 1, "entries": [{"name":"qualified", "version":"2", "image_digest":image,
+           "harness_versions":{"opencode":"1.18.35"}}]
+    }).to_string()).unwrap();
+    let node = |ollama: Option<&str>, qualifications: &[&str]| {
+        let mut config = native(&dir, opencode(ollama), &["claude", "codex"]);
+        config["template_allowlist"] = json!({
+            "path": "template-allowlist.json", "opencode": true,
+            "advertise": [{"environment": "qualified@2", "estimated_cold_start_ms": 0,
+                           "estimated_cold_start_cost": {"currency":"USD", "micros":0}}]
+        });
+        let named: serde_json::Map<_, _> = qualifications
+            .iter()
+            .map(|q| (q.to_string(), artifact(q)))
+            .collect();
+        config["template_harness_qualifications"] = json!(named);
+        load(&dir, &config)
+    };
+    // The desktop: an Ollama endpoint, so it advertises OpenCode on Ollama.
+    let desktop = node(Some("127.0.0.1:11434"), &["opencode", QUALIFICATION]).unwrap();
+    assert_eq!(
+        desktop.inventory_qualifications(Some(&digest)),
+        ["claude", "codex", "opencode", QUALIFICATION].map(reference)
+    );
+    assert!(
+        node(Some("127.0.0.1:11434"), &["opencode"]).is_err(),
+        "endpoint, not advertised"
+    );
+    // The laptop: no endpoint, so the Ollama qualification is refused at load.
+    let refused = node(None, &["opencode", QUALIFICATION]).err().unwrap();
+    assert!(
+        format!("{refused:#}").contains(QUALIFICATION),
+        "{refused:#}"
+    );
+    let laptop = node(None, &["opencode"]).unwrap();
+    let advertised = laptop.inventory_qualifications(Some(&digest));
+    assert!(!advertised.contains(&reference(QUALIFICATION)));
+    // The endpoint's origin rule holds at load: no routable address or name.
+    for bad in ["192.168.1.20:11434", "localhost:11434", "127.0.0.1:0"] {
+        assert!(
+            node(Some(bad), &["opencode", QUALIFICATION]).is_err(),
+            "{bad}"
+        );
+    }
+}
+
 fn pins(adapter: &str) -> ResultInstallationPins {
     ResultInstallationPins {
         adapter: reference(adapter),
@@ -337,6 +411,13 @@ fn opencode_offer_uses_preflighted_native_executor_pins() {
         "executable": "/opt/aq/bin/opencode",
     });
     config["executor"]["settings"]["opencode"] = opencode_settings;
+    // OpenCode with no model route enabled is refused at preflight.
+    let refused = preflight(&config).err().unwrap();
+    assert!(
+        format!("{refused:#}").contains("no model route"),
+        "{refused:#}"
+    );
+    config["executor"]["settings"]["opencode"]["ollama"] = json!("127.0.0.1:11434");
     let installed = preflight(&config).unwrap();
     assert_eq!(
         installed.select_launch_pins(&offered).unwrap(),
@@ -462,4 +543,59 @@ fn an_offer_in_an_admitted_environment_takes_the_pins_of_its_definition() {
         pins,
         ResultInstallationPins::of(&adapter(&foreign), &foreign, plan)
     );
+}
+
+#[test]
+fn native_commands_name_missing_installation_paths() {
+    use aq_worker::native::adapter::result_profile::ResultAdapterKind;
+    use aq_worker::native::runner::{InstalledExecutor, NativeExecutor};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host = dir.join("host");
+    std::fs::create_dir(&host).unwrap();
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let program = dir.join("program");
+    std::fs::write(&program, b"test program").unwrap();
+    let mut definition = super::result_profile::definition();
+    definition.profile = ResultAdapterKind::Claude2318DockerLocalV1;
+    definition.recipe = definition.recipe_artifact();
+    let composite = dir.join("composite.json");
+    super::write_private(&composite, &definition.encode().unwrap());
+    let mut config = native(&dir, executor(None), &["aq.harness/claude-docker-local"]);
+    config["adapter"] = json!(definition.artifact().unwrap());
+    config["executor"]["composite_definition"] = json!(composite);
+    config["executor"]["settings"]["host"]["root"] = json!(host);
+    for name in ["helper", "tmux"] {
+        config["executor"]["settings"]["host"][name]["path"] = json!(program);
+        config["executor"]["settings"]["host"][name]["artifact"]["digest"] =
+            json!(Digest::of(b"test program"));
+    }
+    let worker = dir.join("worker.toml");
+    super::write_worker_config(&worker);
+    let loaded = load(&dir, &config).unwrap();
+    let worker_config = aq_worker::config::WorkerConfig::load(&worker).unwrap();
+    InstalledExecutor::configured(&worker_config, &loaded)
+        .unwrap()
+        .unwrap()
+        .preflight(&loaded)
+        .unwrap();
+
+    for pointer in [
+        "/state_dir",
+        "/executor/composite_definition",
+        "/executor/settings/host/root",
+        "/executor/settings/host/helper/path",
+        "/executor/settings/host/tmux/path",
+    ] {
+        let missing = dir.join(format!("missing-{}", pointer.replace('/', "-")));
+        let mut broken = config.clone();
+        *broken.pointer_mut(pointer).unwrap() = json!(missing);
+        super::write_private(
+            &dir.join("native.json"),
+            &serde_json::to_vec(&broken).unwrap(),
+        );
+        super::assert_refusal(&worker, &dir.join("native.json"), missing.to_str().unwrap());
+    }
 }

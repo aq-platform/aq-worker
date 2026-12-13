@@ -76,21 +76,23 @@ impl RecoverReceipts {
         let mut limits = NativeConfig::load(&config.native_template)?.capacity;
         limits.slots = 1;
         let client = client::EnrolledClient::new(&worker)?;
+        let mut skipped_archives = vec![];
         let outcome = async {
-            let retained = history::locate(&layout, &binding, limits)?;
+            let retained = history::locate(&layout, &binding, limits, &mut skipped_archives)?;
             let plan = history::plan(&retained.state, binding.clone())?;
             recover(&client, &plan, || retained.check()).await
         }
         .await;
         // The audit is separate from sealed history and from the slot's current hold.
-        // It carries only binding, fixed reason codes and verified facts, never outbox data.
-        let report = match &outcome {
+        // It carries binding, skipped paths, fixed reason codes and verified facts, never outbox data.
+        let mut report = match &outcome {
             Ok(report) => report.clone(),
             Err(e) if e.is::<RecoveryFailure>() => {
                 e.downcast_ref::<RecoveryFailure>().unwrap().0.clone()
             }
             Err(e) => Report {
                 binding,
+                skipped_archives: vec![],
                 reason: reason(e),
                 refusal: e.downcast_ref::<WireRefusal>().copied(),
                 replayed: vec![],
@@ -102,6 +104,7 @@ impl RecoverReceipts {
                 handoff: None,
             },
         };
+        report.skipped_archives = skipped_archives;
         let slot_state = layout.slot_state(self.slot);
         if report.journal_digest.is_some() || slot_state.is_dir() {
             let path = slot_state.join(format!("receipt-recovery-{}.json", self.attempt_id));
@@ -113,9 +116,16 @@ impl RecoverReceipts {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct SkippedArchive {
+    path: PathBuf,
+    reason: &'static str,
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct Report {
     binding: Binding,
+    skipped_archives: Vec<SkippedArchive>,
     reason: &'static str,
     refusal: Option<WireRefusal>,
     replayed: Vec<Kind>,
@@ -190,6 +200,7 @@ async fn recover(
 ) -> Result<Report> {
     let mut report = Report {
         binding: plan.binding.clone(),
+        skipped_archives: vec![],
         reason: "verified",
         refusal: None,
         replayed: vec![],

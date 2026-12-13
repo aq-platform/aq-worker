@@ -9,7 +9,7 @@ fn executor_settings_carry_no_installed_model() {
     let (_dir, config) = super::native::config();
     let settings = executor_settings::settings(&config);
     let mut wire = serde_json::json!({
-        "kind":"codex-0.166-exec-stdin-v1",
+        "kind":"codex-exec-stdin-v1",
         "settings": {
             "host_root":settings.host_root,"harness":settings.harness,
             "permissions_digest":settings.permissions_digest,"columns":80,"rows":24
@@ -32,7 +32,7 @@ fn trusted_profile_wire_is_closed_and_requires_environment_reference() {
     let (_dir, config) = super::native::config();
     let settings = executor_settings::settings(&config);
     let mut wire = serde_json::json!({
-        "kind":"codex-0.166-trusted-node-named-readonly-v1",
+        "kind":"codex-trusted-node-named-readonly-v1",
         "settings": {
             "host_root":settings.host_root,"harness":settings.harness,
             "permissions_digest":settings.permissions_digest,"columns":80,"rows":24
@@ -57,7 +57,7 @@ fn result_factory_wire_is_distinct_and_cannot_supply_arbitrary_folder() {
     let (_dir, config) = super::native::config();
     let selected = executor_settings::settings(&config);
     let mut wire = serde_json::json!({
-        "kind":"codex-0.166-trusted-node-named-readonly-result-local-v1",
+        "kind":"codex-trusted-node-named-readonly-result-local-v1",
         "settings": {"host_root":selected.host_root,"harness":selected.harness,
             "permissions_digest":selected.permissions_digest,"columns":80,"rows":24},
         "environment":selected.harness.environment,

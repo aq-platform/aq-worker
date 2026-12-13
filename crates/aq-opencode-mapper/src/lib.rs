@@ -37,6 +37,7 @@
 //! - Confinement: OpenCode has no OS sandbox of its own, so only `container`
 //!   mode is qualified; `native` is refused.
 pub mod docker_local;
+pub mod ollama;
 
 use anyhow::{Context, Result, ensure};
 use aq_session_protocol::{
@@ -49,7 +50,7 @@ use std::{
 };
 
 /// The OpenCode CLI version this recipe was qualified against.
-pub const OPENCODE_CLI_VERSION: &str = "1.18.35";
+pub const OPENCODE_CLI_VERSION: &str = aq_harness_catalog::OPENCODE_CLI_VERSION;
 /// Config file inside the private home.
 pub const CONFIG_FILE: &str = "opencode.json";
 /// Credential file, relative to the private home (`$XDG_DATA_HOME/opencode`).

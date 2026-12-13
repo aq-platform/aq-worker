@@ -248,6 +248,7 @@ impl ControlSource for Control {
             qualification: None,
             slots: None,
             limits: None,
+            harnesses: None,
         })
     }
 

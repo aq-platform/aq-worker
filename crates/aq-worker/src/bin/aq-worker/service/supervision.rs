@@ -122,6 +122,7 @@ impl Nodes {
         conversation_root: &Path,
     ) -> Result<(Arc<NativeSlotBackend>, Vec<ObservationNode>)> {
         let mut native_backend = NativeSlotBackend::new(config.native_template.clone());
+        native_backend.source_recovery_pass_limit = config.retry.recovery_pass_limit - 1;
         native_backend.conversation_root = Some(conversation_root.to_owned());
         native_backend.manual_pause = std::mem::take(&mut self.manual_pause);
         native_backend.native_active = std::mem::take(&mut self.native_active);
@@ -136,6 +137,13 @@ impl Nodes {
             let session = self.sessions[&worker.node_id].clone();
             enrolled.push((worker, session));
         }
+        #[cfg(feature = "provider_records")]
+        for (worker, _) in &enrolled {
+            native_backend.bundles.insert(
+                worker.node_id,
+                aq_node_service::harness_bundles::NodeBundles::open(&config.state_root),
+            );
+        }
         let (observation_nodes, observations) = start_node_observations(config, enrolled);
         native_backend.observations = observations;
         #[cfg(feature = "project_environments")]
@@ -144,7 +152,6 @@ impl Nodes {
             native_backend.environments = held.collect();
         }
         native_backend.sessions = std::mem::take(&mut self.sessions);
-
         Ok((Arc::new(native_backend), observation_nodes))
     }
 }
@@ -207,9 +214,11 @@ impl Supervisors<'_> {
         ));
         let repositories = tokio::spawn(hold_repositories(
             worker.clone(),
-            self.config.native_template.clone(),
+            self.backend.clone(),
             node_rx.clone(),
         ));
+        #[cfg(feature = "provider_records")]
+        let bundles = self.backend.bundles[&worker.node_id].clone();
         let heartbeat = tokio::spawn(node_heartbeat(worker, node_stop, node_rx));
         let sup = Supervisor::new(
             self.config.clone(),
@@ -220,6 +229,8 @@ impl Supervisors<'_> {
         )
         .with_slot_history(history)
         .retiring(node > self.config.nodes);
+        #[cfg(feature = "provider_records")]
+        let sup = sup.with_harness_bundles(bundles);
         // Each node is isolated; a refused sibling never stops this supervisor.
         self.tasks.spawn(async move {
             // heartbeat sends stop on fatal refusal; machine stop is forwarded above.
@@ -258,11 +269,11 @@ impl Supervisors<'_> {
 /// stops at once when one starts or the node stops.
 async fn hold_repositories(
     worker: WorkerConfig,
-    template: PathBuf,
+    backend: Arc<NativeSlotBackend>,
     mut stop: watch::Receiver<bool>,
 ) {
     let node = worker.node_id;
-    let config = match NativeConfig::load(&template) {
+    let config = match backend.load_native_config(node) {
         Ok(native) => native.node_git,
         Err(e) => return tracing::error!(%node, "repositories not seeded: {e:#}"),
     };

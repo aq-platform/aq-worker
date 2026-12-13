@@ -86,6 +86,102 @@ fn agy_fixture_events() -> String {
     }).collect()
 }
 
+fn agy_fixture_login(email: &str, expiry: &str) -> Vec<u8> {
+    json!({
+        "auth_method": "consumer",
+        "id_token_email": email,
+        "token": {
+            "access_token": Uuid::new_v4().simple().to_string(),
+            "refresh_token": Uuid::new_v4().simple().to_string(),
+            "token_type": "Bearer",
+            "expiry": expiry,
+            "expires_in": 3599,
+        }
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn antigravity_driver_stages_login_and_blocks_refreshed_secrets_in_copy_back() {
+    use aq_antigravity_mapper::{login, login_egress};
+    let leased = agy_fixture_login("fixture@example.invalid", "2026-12-10T06:00:00+02:00");
+    let refreshed = agy_fixture_login("fixture@example.invalid", "2026-12-10T05:00:00Z");
+    let secrets = login::Login::parse(&refreshed).unwrap().secrets();
+    for leak in [false, true] {
+        let run = run_driver_with_docker(AGY_RESULT, &[], (b"", b""), |config, docker| {
+            antigravity_driver_config(config);
+            std::fs::remove_file(&config.token_file).unwrap();
+            write_private_fixture(&config.token_file, &leased);
+            docker.on_start_write(login::FILE, refreshed.clone());
+            let output = if leak { secrets[1].to_vec() } else { b"fixture-complete\n".to_vec() };
+            docker.on_start_write("/aq/work/fixture-output", output);
+        })
+        .await;
+        assert_eq!(run.code, i32::from(leak));
+        assert_eq!(run.dir.path().join("work/fixture-output").exists(), !leak);
+        let container = run.docker.container(&run.docker.container_names()[0]).unwrap();
+        assert_eq!(container.body["HostConfig"]["NetworkMode"], "none");
+        assert_eq!(
+            container.body["HostConfig"]["ExtraHosts"],
+            json!(["daily-cloudcode-pa.googleapis.com:127.0.0.2", "oauth2.googleapis.com:127.0.0.3"]),
+        );
+        let material = &container.layer["/aq/private/material"];
+        assert_eq!(material.mode & 0o777, 0o600);
+        assert!(material.data == leased);
+        let transcript = run.dir.path().join("private/transcript");
+        assert!(!transcript.join(agy::SOCKET).exists());
+        assert!(transcript.join(login_egress::SOCKET).exists());
+    }
+}
+
+#[tokio::test]
+async fn antigravity_writes_back_only_the_newer_login_for_the_leased_account() {
+    use aq_agent_channel::login::{LEASE_FILE, LoginLease, WriteBack};
+    use aq_antigravity_mapper::login;
+    use aq_worker::native::runner::write_back_login;
+
+    let email = "fixture@example.invalid";
+    let leased = agy_fixture_login(email, "2026-12-10T06:00:00+02:00");
+    let refreshed = agy_fixture_login(email, "2026-12-10T05:00:00Z");
+    let lease = LoginLease::of(&leased, json!({}), json!({}), Uuid::from_u128(9), 3).unwrap();
+    assert!(agy::credential_lease(&leased, || Ok(None)).is_err());
+    assert!(agy::credential_lease(b"fixture-key", || unreachable!()).unwrap().is_none());
+    assert_eq!(agy::credential_lease(&leased, || Ok(Some(lease.clone()))).unwrap(), Some(lease.clone()));
+    let driver = tempfile::tempdir().unwrap();
+    write_private_fixture(&driver.path().join(LEASE_FILE), &serde_json::to_vec(&lease).unwrap());
+    write_private_fixture(&driver.path().join("driver.json"), br#"{"harness":"antigravity"}"#);
+    let (link, uploads) = login_writeback_receiver().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
+    let bearer = Uuid::new_v4().simple().to_string();
+    let refused = aq_agent_channel::NodeLink::new(&origin, &bearer, None, None).unwrap();
+
+    for (held, expected) in [
+        (refreshed.clone(), Some(WriteBack::Accepted(4))),
+        (leased, None),
+        (agy_fixture_login(email, "2026-12-10T05:00:00+01:00"), None),
+        (agy_fixture_login("other@example.invalid", "2026-12-10T05:00:00Z"), None),
+        (b"{}".to_vec(), None),
+    ] {
+        let docker = ScriptedDocker::new().runner(Runner::StaysRunning);
+        docker.on_start_write(login::FILE, held);
+        let mut h = harness_with(docker, |_| {}).await;
+        let sandbox = h.backend.create(&self::request(1, 2, 3)).await.unwrap();
+        h.backend.deliver_private_material(&sandbox, PrivateMaterial::new(b"fixture".to_vec())).await.unwrap();
+        h.backend.start_runner(&sandbox).await.unwrap();
+        assert!(h.backend.stop(&sandbox).await.is_confirmed());
+        let ids = (Uuid::from_u128(1), Uuid::from_u128(3));
+        assert_eq!(write_back_login(&mut h.backend, ids, driver.path(), &link).await.unwrap(), expected);
+        if expected.is_some() {
+            assert!(write_back_login(&mut h.backend, ids, driver.path(), &refused).await.is_err());
+            assert!(driver.path().join(aq_handoff_note::PRESERVED_MARKER).exists());
+        }
+    }
+    assert!(*uploads.lock().unwrap() == vec![refreshed]);
+}
+
 #[tokio::test]
 async fn antigravity_driver_stages_only_capability_and_copies_back_on_completion_or_stop() {
     let key = ["leased", "google", "fixture", "key"].join("-");
@@ -116,6 +212,7 @@ async fn antigravity_driver_stages_only_capability_and_copies_back_on_completion
         assert_eq!(container.status, "exited");
         assert!(container.body.to_string().contains(agy::RUNNER));
         assert_eq!(container.body["HostConfig"]["NetworkMode"], "none");
+        assert!(container.body["HostConfig"]["ExtraHosts"].is_null());
         let material = &container.layer["/aq/private/material"];
         assert_eq!(material.mode & 0o777, 0o600);
         assert!(aq_antigravity_mapper::is_capability(std::str::from_utf8(&material.data).unwrap()));
@@ -143,17 +240,30 @@ async fn antigravity_fake_cli_process() {
         private_home: &home,
         settings_dir: &settings,
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let proxy = tokio::net::UnixListener::bind(events.join(agy::SOCKET)).unwrap();
-    let peer = tokio::spawn(async move {
-        let (mut stream, _) = proxy.accept().await.unwrap();
-        let mut request = [0; 6];
-        stream.read_exact(&mut request).await.unwrap();
-        assert_eq!(&request, b"probe\n");
-        stream.write_all(b"ready\n").await.unwrap();
-    });
     let authority = std::fs::read_to_string(root.join("authority")).unwrap();
-    assert_eq!(agy::run_at(&root, paths, &events, &authority).await.unwrap(), 0);
+    let port = authority.parse::<std::net::SocketAddr>().unwrap().port();
+    let login = root.join("login-fixture").exists();
+    let socket = if login { aq_antigravity_mapper::login_egress::SOCKET } else { agy::SOCKET };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let proxy = tokio::net::UnixListener::bind(events.join(socket)).unwrap();
+    let peer = tokio::spawn(async move {
+        for index in 0..if login { 2 } else { 1 } {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            if login {
+                assert_eq!(stream.read_u8().await.unwrap(), index);
+            }
+            let mut request = [0; 6];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"probe\n");
+            stream.write_all(b"ready\n").await.unwrap();
+        }
+    });
+    let result = agy::run_at(&root, paths, &events, &authority, port).await;
+    if root.join("leak").exists() {
+        assert!(result.unwrap_err().to_string().contains("transcript withheld"));
+    } else {
+        assert_eq!(result.unwrap(), 0);
+    }
     peer.await.unwrap();
 }
 
@@ -164,7 +274,12 @@ fn antigravity_runner_executes_fake_cli_and_container_stop_ends_its_process_tree
         eprintln!("Antigravity runner fixture requires root for the qualified settings layout");
         return;
     }
-    for cancel in [false, true] {
+    for (login, cancel, leak) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, false, true),
+    ] {
         let temp = tempfile::tempdir_in("/run").unwrap();
         let root = temp.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
@@ -173,9 +288,23 @@ fn antigravity_runner_executes_fake_cli_and_container_stop_ends_its_process_tree
         }
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         fs::write(root.join("authority"), port.local_addr().unwrap().to_string()).unwrap();
+        fs::write(root.join("port"), port.local_addr().unwrap().port().to_string()).unwrap();
         drop(port);
         let capability = format!("{}{}", aq_antigravity_mapper::CAPABILITY_PREFIX, "b".repeat(64));
-        write_private_fixture(&root.join("private/material"), capability.as_bytes());
+        let material = if login {
+            fs::write(root.join("login-fixture"), b"").unwrap();
+            write_private_fixture(
+                &root.join("refreshed"),
+                &agy_fixture_login("fixture@example.invalid", "2026-12-10T05:00:00Z"),
+            );
+            agy_fixture_login("fixture@example.invalid", "2026-12-10T04:00:00Z")
+        } else {
+            capability.into_bytes()
+        };
+        write_private_fixture(&root.join("private/material"), &material);
+        if login {
+            write_private_fixture(&root.join("leased"), &material);
+        }
         fs::write(root.join("recording"), agy_fixture_events()).unwrap();
         let fake = root.join("fake-agy");
         let script = r#"#!/bin/bash
@@ -185,15 +314,41 @@ test "$2" = stream-json
 test "$3" = --output-format
 test "$4" = stream-json
 test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
-test -n "$GEMINI_API_KEY"
 test ! -e ../private/material
 test "$PWD" = "$(dirname "$HOME")/work"
-authority=${GOOGLE_GEMINI_BASE_URL#http://}
-exec 4<>"/dev/tcp/${authority%:*}/${authority##*:}"
-printf 'probe\n' >&4
-read -r -u 4 response
-test "$response" = ready
-exec 4>&-
+if test -e ../login-fixture; then
+    test -z "${GEMINI_API_KEY+x}${GOOGLE_GEMINI_BASE_URL+x}"
+    test -z "${HTTPS_PROXY+x}${http_proxy+x}${HTTP_PROXY+x}${ALL_PROXY+x}"
+    token_file="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+    test "$(stat -c %a "$token_file")" = 600
+    test "$(stat -c %a "$HOME")" = 700
+    test -f "${11}"
+    test "$(grep -c modelProvider "${11}" || :)" = 0
+    cmp -s ../leased "$token_file"
+    port=$(cat ../port)
+    for ip in 127.0.0.2 127.0.0.3; do
+        exec 4<>"/dev/tcp/$ip/$port"
+        printf 'probe\n' >&4
+        read -r -u 4 response
+        test "$response" = ready
+        exec 4>&-
+    done
+    cp ../refreshed "$token_file"
+    if test -e ../leak; then
+        cat "$token_file"
+        printf '\n'
+    fi
+else
+    test -n "$GEMINI_API_KEY"
+    test -z "${HTTPS_PROXY+x}"
+    test "$(grep -c '"modelProvider":"gemini"' "${11}")" = 1
+    authority=${GOOGLE_GEMINI_BASE_URL#http://}
+    exec 4<>"/dev/tcp/${authority%:*}/${authority##*:}"
+    printf 'probe\n' >&4
+    read -r -u 4 response
+    test "$response" = ready
+    exec 4>&-
+fi
 cat > ../prompt-received
 printf 'fixture-complete\n' > fixture-output
 if test -e ../cancel; then
@@ -210,11 +365,19 @@ fi
         let mut args = agy::arguments(&harness, &model, true).unwrap();
         *args.last_mut().unwrap() = root.join("settings/settings.json").display().to_string();
         fs::write(root.join("in/args"), args.join("\n")).unwrap();
-        fs::write(root.join("in/env"), "PATH=/usr/bin:/bin\n").unwrap();
+        let environment = if login {
+            "PATH=/usr/bin:/bin\nHTTPS_PROXY=http://127.0.0.1:1\nhttp_proxy=http://127.0.0.1:1\n"
+        } else {
+            "PATH=/usr/bin:/bin\n"
+        };
+        fs::write(root.join("in/env"), environment).unwrap();
         fs::write(root.join("in/executable"), fake.as_os_str().as_encoded_bytes()).unwrap();
         fs::write(root.join("in/prompt"), "Edit the workspace.\n").unwrap();
         if cancel {
             fs::write(root.join("cancel"), b"").unwrap();
+        }
+        if leak {
+            fs::write(root.join("leak"), b"").unwrap();
         }
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "antigravity_fake_cli_process"])
@@ -247,6 +410,10 @@ fi
             }
             assert!(!root.join("out/stop.json").exists());
             assert_eq!(fs::read_to_string(events).unwrap().lines().count(), 1);
+        } else if leak {
+            assert!(child.wait().unwrap().success());
+            assert!(!events.exists());
+            assert!(!root.join("out/stop.json").exists());
         } else {
             assert!(child.wait().unwrap().success());
             assert_eq!(fs::read_to_string(events).unwrap(), agy_fixture_events());
@@ -255,7 +422,12 @@ fi
             assert_eq!(aq_handoff_note::final_text(&stream).as_deref(), Some(AGY_RESULT));
         }
         assert!(!root.join("private/material").exists());
-        assert!(fs::read_dir(root.join("home")).unwrap().next().is_none());
+        if login {
+            let relative = aq_antigravity_mapper::login::RELATIVE_FILE;
+            assert!(fs::read(root.join("home").join(relative)).unwrap() == fs::read(root.join("refreshed")).unwrap());
+        } else {
+            assert!(fs::read_dir(root.join("home")).unwrap().next().is_none());
+        }
         let prompt: Value = serde_json::from_slice(&fs::read(root.join("prompt-received")).unwrap()).unwrap();
         assert_eq!(prompt, json!({"event":"user","message":{"content":"Edit the workspace.\n"}}));
         assert_eq!(fs::read(root.join("work/fixture-output")).unwrap(), b"fixture-complete\n");

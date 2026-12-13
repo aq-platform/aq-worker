@@ -194,6 +194,7 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
     );
     let args = std::str::from_utf8(&container.layer["/aq/in/args"].data).unwrap();
     assert!(args.contains("shell_environment_policy.set.PGHOST="));
+    assert!(args.contains("shell_environment_policy.set.DATABASE_URL="));
     let requests = run.docker.requests();
     let order = |suffix: &str| {
         requests
@@ -535,4 +536,55 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
             .layer
             .contains_key(&format!("{}/.git", sandbox_path(write)))
     );
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn frozen_postgres_plan_controls_docker_gate_tmpfs_and_database_url() {
+    use aq_worker::native::launch::services::{Backend, Provisioning};
+    for requested in [false, true] {
+        let run = run_driver(
+            "Done.\nChanges: fixture-output; Checks: none; Limits: none",
+            &[],
+            (b"codex tui\r\n", b""),
+            |config| {
+                let services = if requested {
+                    json!([{"service":"postgres"}])
+                } else {
+                    json!([])
+                };
+                std::fs::write(
+                    config.workspace.with_extension("workspaces.json"),
+                    serde_json::to_vec(&json!({"workspaces":[], "services":services})).unwrap(),
+                )
+                .unwrap();
+                config.postgres =
+                    Provisioning::from_plan(requested, &config.workspace, Backend::DockerLocal)
+                        .unwrap()
+                        .postgres_gate;
+            },
+        )
+        .await;
+        assert_eq!(run.code, 0);
+        let name = run.docker.container_names().remove(0);
+        let container = run.docker.container(&name).unwrap();
+        let args = std::str::from_utf8(&container.layer["/aq/in/args"].data).unwrap();
+        assert_eq!(
+            args.contains("shell_environment_policy.set.DATABASE_URL="),
+            requested
+        );
+        assert_eq!(
+            container.body["Cmd"][2]
+                .as_str()
+                .unwrap()
+                .contains("/run/aq-postgres/status"),
+            requested
+        );
+        let tmpfs = &container.body["HostConfig"]["Tmpfs"]["/run/aq-postgres"];
+        if requested {
+            assert_eq!(tmpfs, aq_sandbox_archive::task_postgres::TMPFS);
+        } else {
+            assert!(tmpfs.is_null());
+        }
+    }
 }

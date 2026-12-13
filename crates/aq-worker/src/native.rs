@@ -12,12 +12,27 @@ pub mod runner;
 pub mod terminal_output;
 pub use preparation::{launch, result};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use aq_admission::{
     ArtifactKind, RetainedArtifact, startup::NativeOffer, transport::ArtifactReceipt,
 };
 use aq_session_host::RenderedStartup;
 use aq_session_protocol::{Digest, canonical_bytes};
+use std::path::Path;
+
+fn require_canonical_path(path: &Path, label: &str, max_bytes: Option<usize>) -> Result<()> {
+    let display = path.display();
+    ensure!(
+        path.is_absolute()
+            && max_bytes.is_none_or(|max| path.as_os_str().len() <= max)
+            && path
+                .canonicalize()
+                .with_context(|| format!("{label} {display}"))?
+                == path,
+        "invalid {label}: {display}"
+    );
+    Ok(())
+}
 
 pub const MAX_INLINE_BYTES: u64 = 2_097_152;
 pub const MAX_INLINE_SET_BYTES: u64 = 8 * 1024 * 1024;

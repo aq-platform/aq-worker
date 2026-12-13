@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a downloadable worker bundle and private worker-only nginx ingress."""
 import argparse
+import runpy
 import hashlib
 import ipaddress
 import json
@@ -453,7 +454,9 @@ def replacement_template(args, native):
     digest = entry.get("image_digest")
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
         raise ValueError(f"The allowlist entry {args.template} has no sha256 image digest.")
-    pins = json.loads(SANDBOX_PINS.read_text())["inputs"]
+    resolve = runpy.run_path(str(ROOT / "packaging/sandbox/catalog_pins.py"))["resolve"]
+    catalog = json.loads((ROOT / "crates/aq-harness-catalog/harness-catalog.json").read_text())
+    pins = resolve(json.loads(SANDBOX_PINS.read_text()), catalog)["inputs"]
     harnesses = entry.get("harness_versions") or {}
     for harness in REPLACEMENT_HARNESSES:
         if harnesses.get(harness) != pins[harness]["version"]:

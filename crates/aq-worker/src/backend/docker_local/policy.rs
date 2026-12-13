@@ -68,6 +68,8 @@ pub fn create_body(
         mounts.push(bind(channel, CHANNEL_TARGET, false));
     }
     mounts.extend(config.checkpoint_worker.iter().map(|worker| worker.mount()));
+    #[cfg(feature = "provider_records")]
+    mounts.extend(config.harness_bundle.iter().map(|bundle| bundle.mount()));
     if let Some((host, target)) = &config.transcript {
         mounts.push(bind(host, target, false));
     }
@@ -105,6 +107,10 @@ pub fn create_body(
             "AutoRemove": false,
         },
     });
+    if config.loopback_only && config.antigravity_login_egress {
+        body["HostConfig"]["ExtraHosts"] =
+            json!(aq_antigravity_mapper::login_egress::hosts_entries());
+    }
     if request.postgres {
         use aq_sandbox_archive::task_postgres as postgres;
         body["HostConfig"]["Tmpfs"] = json!({ (postgres::ROOT): postgres::TMPFS });

@@ -208,7 +208,7 @@ fn canonical_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
     value.sort_all_objects();
     Ok(serde_json::to_vec(&value)?)
 }
-pub(crate) fn canonical_digest(value: &impl Serialize) -> Result<Digest> {
+pub fn canonical_digest(value: &impl Serialize) -> Result<Digest> {
     Ok(Digest::of(&canonical_bytes(value)?))
 }
 fn kernel_boot_id() -> Result<Uuid> {

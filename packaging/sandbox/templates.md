@@ -165,6 +165,14 @@ adversary-proof or cryptographically signed database. Launch enforcement
 belongs to C2/C7. The file is bounded to 1 MiB/1024 entries; backend metadata
 is bounded to 64 KiB per entry. A version already admitted must be bumped.
 
+## Headless browsers for UI workspaces
+
+The opt-in [Playwright environment](../../docs/operations/task-browser.md)
+preinstalls pinned Node, Playwright, Chromium and its system libraries. Recipes
+declaring `playwright` in `provides` must pass a mandatory headless Chromium
+test and screenshot check with BuildKit networking disabled. See that guide
+for paths, routing, version compatibility and the dashboard evidence boundary.
+
 ## PostgreSQL for task workspaces
 
 A project environment recipe can declare `postgres` in `provides`. Install
@@ -284,7 +292,7 @@ An allowlisted `antigravity` version is advertised when the block sets
 `"antigravity": true` and the version is 1.5.25. Configure the docker-local
 executor's `antigravity` settings with `executable` set to
 `/opt/aq/harnesses/antigravity/agy` and its `adapter`, `environment` and
-`composite_definition` pins for the `antigravity-1.5.25-docker-local-result-local-v1`
+`composite_definition` pins for the `antigravity-docker-local-result-local-v1`
 profile. Each attempt needs one leased Google API key. The node driver reads
 the key from its private 0600 file and serves the Gemini API proxy over the
 attempt's Unix socket. The container runs with loopback networking and the CLI

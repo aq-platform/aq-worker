@@ -12,6 +12,8 @@ import sys
 import time
 import tomllib
 
+CLI_VERSION = json.loads((Path(__file__).parent / "e0-qual/pins.json").read_text())["worker_i0"]["programs"]["codex"]["version"]
+
 AUTHORITY = 'owner-attested (recorded by agent for the owner)'
 AUTHORIZATION = 'sharp-harbor-18 owner decision 2026-11-02, task comment 1793671179.038809'
 MISSING = {
@@ -92,7 +94,8 @@ def run(argv, timeout=30):
 
 # No credentials, mounts, network, sandbox relaxation, or provider invocation.
 IMAGE_PROBE = r'''
-import hashlib, json, os, pathlib, subprocess
+import hashlib, json, os, pathlib, subprocess, sys
+version = sys.argv[1]
 root = pathlib.Path('/opt/aq-runtime')
 programs = {}
 for name in ('aq-worker', 'aq-session-host', 'aq-agent', 'aq-git', 'codex', 'tmux'):
@@ -102,11 +105,11 @@ for name in ('aq-worker', 'aq-session-host', 'aq-agent', 'aq-git', 'codex', 'tmu
     programs[name] = {'sha256': digest, 'bytes': path.stat().st_size}
 result = subprocess.run([str(root / 'codex'), '--version'], capture_output=True,
     timeout=15, env={'HOME':'/nonexistent', 'CODEX_HOME':'/nonexistent', 'PATH':'/usr/bin:/bin'})
-assert result.returncode == 0 and result.stdout.strip() == b'codex-cli 0.166.0'
+assert result.returncode == 0 and result.stdout.strip() == ('codex-cli ' + version).encode()
 build_path = pathlib.Path('/usr/share/agent-q/build.json')
 build = json.loads(build_path.read_text()) if build_path.exists() else {}
 print(json.dumps({'source_revision':build.get('source_revision'), 'programs':programs,
-                  'codex_version':'0.166.0'}))
+                  'codex_version':version}))
 '''
 
 
@@ -117,7 +120,7 @@ def image_observation(image):
     facts = load_json(run([
         'docker', 'run', '--rm', '--pull=never', '--network=none', '--read-only',
         '--cap-drop=ALL', '--security-opt=no-new-privileges', '--user=10001:10001',
-        '--entrypoint=/usr/bin/python3', image, '-c', IMAGE_PROBE], timeout=60))
+        '--entrypoint=/usr/bin/python3', image, '-c', IMAGE_PROBE, CLI_VERSION], timeout=60))
     labels = metadata[0].get('Config', {}).get('Labels', {}) or {}
     source_label = labels.get('org.opencontainers.image.revision', '')
     require(re.fullmatch(r'[0-9a-f]{40}', source_label), 'missing image source revision label')
@@ -177,14 +180,14 @@ def e0_observation(root):
 
 def collect(stack_root, auth_file, codex_binary, image):
     version = run([str(codex_binary), '--version']).strip()
-    require(version == b'codex-cli 0.166.0', 'expected installed Codex CLI 0.166.0')
+    require(version == ('codex-cli ' + CLI_VERSION).encode(), 'expected historical Codex CLI pin')
     return {'schema_version': 1, 'authority': AUTHORITY, 'authorization': AUTHORIZATION,
             'recorded_at_ms': time.time_ns() // 1000000,
             'status': 'blocked_missing_owner_qualification',
             'native_configuration_emitted': False,
             'records': [
                 {'authority': AUTHORITY, 'kind': 'host_cli', 'harness': 'codex',
-                 'cli_version': '0.166.0', 'binary': str(codex_binary)},
+                 'cli_version': CLI_VERSION, 'binary': str(codex_binary)},
                 {'authority': AUTHORITY, 'kind': 'owner_login', **auth_observation(auth_file)},
                 {'authority': AUTHORITY, 'kind': 'runtime_image', **image_observation(image)},
                 {'authority': AUTHORITY, 'kind': 'e0_context_and_retention', **e0_observation(stack_root)}],

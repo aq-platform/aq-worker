@@ -1,6 +1,6 @@
 # Antigravity CLI qualification for unattended sandbox runs
 
-Task `d299c22a-ee0a-4af9-bfa9-0b705635e7ef`, a slice of owner task `385fa29d-c8bd-4bd1-9360-525ef58d21ce` (Antigravity CLI harness support). main at `087445596d59` has no Antigravity adapter, observation format or launch path. This document records the research, so that the follow-up slices (recipe, private home, bundle pin, reader, catalog) can be built without repeating it. It follows the I2 (Gemini) and I3 (OpenCode) qualifications.
+The API-key qualification comes from task `d299c22a-ee0a-4af9-bfa9-0b705635e7ef`, part of Antigravity CLI harness support. The Google sign-in update comes from task `8ecdc2bd-5eb5-403a-adac-e605823fd356`.
 
 Evidence: [`evidence/antigravity-cli-1.5.25/`](evidence/antigravity-cli-1.5.25/README.md). Fixture numbers below (`F04`) refer to `streams/NN-*` there; `streams/index.json` gives each fixture's exact argv and exit code.
 
@@ -8,11 +8,11 @@ Evidence: [`evidence/antigravity-cli-1.5.25/`](evidence/antigravity-cli-1.5.25/R
 
 | Question | Answer |
 | --- | --- |
-| Qualified for **container** confinement | **Yes**, on the Gemini API-key route through AQ's existing loopback proxy, with the recipe below. |
+| Qualified for **container** confinement | **Yes** for the Gemini API-key route with the recipe below. The Google login worker route has fixture coverage. A live signed-in run under AQ confinement is pending. |
 | Qualified for **native** confinement | **No.** `agy --sandbox` uses Linux namespaces, and inside the AQ container every sandboxed command fails with `fork/exec …: operation not permitted` (F13). `auto` mode, which needs that sandbox, is unavailable and falls back to default mode (F28, same result as F10). |
-| Auth route AQ can lease | **Gemini API key through `GeminiApiProxy` (SBX7).** The agent sees only the attempt-local `aq-gemini-<64 hex>` capability in `GEMINI_API_KEY`, and `GOOGLE_GEMINI_BASE_URL` is the proxy origin. No credential file is written to the home or the workspace. The Google login (subscription) and ADC routes are **not qualified**; see Authentication. |
+| Auth routes | **Gemini API key through `GeminiApiProxy` (SBX7)** or **versioned Google consumer login in the private harness home**. The owner supplied the live sign-in evidence. AQ leasing depends on the server changes below. ADC remains unqualified. |
 | Headless | Yes: `--input-format stream-json --output-format stream-json` with the prompt on stdin (F24), or `-p <prompt>`. The NDJSON event stream carries messages, tool calls, per-step usage, errors and a terminal `result` event. |
-| Not met / open | No live run against Google: no key or login was used in this sandbox, and every model turn came from a scripted stub. Subscription and ADC auth, subagent/swarm/schedule tools, workspace MCP servers and the managed admin settings file are not qualified. See Limits. |
+| Open | Live AQ runs against Google, the signed-in model catalog, provider refresh rotation, ADC, subagent/swarm/schedule tools, workspace MCP servers and managed admin settings. |
 
 ## 1. Version, distribution, offline behaviour
 
@@ -98,9 +98,25 @@ All writes landed under `HOME` and the workspace. A `find / -xdev -newer <marker
 | Route | Format and refresh | Leasable without a credential in the workspace? |
 | --- | --- | --- |
 | **Gemini API key** (`modelProvider: "gemini"` + `GEMINI_API_KEY`; `GOOGLE_GEMINI_BASE_URL` documented "to send model requests to a different Gemini-compatible endpoint") | No session and no file. The key is read from the environment on each run. With no key, startup fails at once (F26). Requests are `x-goog-api-key`-authenticated `POST /v1beta/models/<m>:streamGenerateContent?alt=sse`, plus `:generateContent` for `search_web` (F12). Across all recorded runs the CLI sent only `POST …:streamGenerateContent?alt=sse` (64 requests) and `POST …:generateContent` (1, the search). | **Yes. Chosen.** The existing `GeminiApiProxy` path policy (`streamGenerateContent`, `generateContent`, `countTokens`, optional `?alt=sse`) already admits exactly these requests. The capability never reached the home or the workspace: `recorder/run.sh` greps both for it after every run and found 0 files each time. |
-| Google login (personal or business OAuth) | `agy` tries the OS keyring, and falls back to file storage when there is no D-Bus (or when `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is set). The token file's name, format and refresh behaviour could **not be observed**: no Google account is enrolled in this sandbox, and the binary only shows an `authstore` encoder. An unauthenticated headless run blocks for 60 s on an OAuth URL and a code prompt (F17). | Not qualified. It needs a real enrollment to find the file, its encryption and when it is refreshed in place. |
+| **Google consumer login** | The owner observed a single 0600 file at `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`. Its JSON has `auth_method: "consumer"`, `id_token_email` and a nested `token` with access and refresh tokens, `token_type: "Bearer"`, RFC 3339 `expiry` and `expires_in`. | **Yes with a versioned login lease.** AQ uses the same file in the private home. See the worker and server requirements below. |
 | ADC (`AGY_ADC_AUTH=true` + gcloud `application_default_credentials.json`) | A refreshable gcloud user credential or service-account file under the home | Not chosen: it puts a long-lived Google credential file into the agent home. |
-| Proxy endpoint | `GOOGLE_GEMINI_BASE_URL` (Gemini API); `sandboxProxy` covers only sandboxed terminal commands | Used for the chosen route |
+| Proxy endpoint | `GOOGLE_GEMINI_BASE_URL` selects the Gemini API endpoint. `sandboxProxy` covers sandboxed terminal commands. | The API-key route sets `GOOGLE_GEMINI_BASE_URL`. The login route uses the stock Google endpoints. |
+
+### Leased Google consumer login
+
+On December 10, 2026 the owner ran `agy` 1.5.27 with a fresh home containing only a copy of the token file and an otherwise empty environment with `HOME`, `PATH` and `AGY_CLI_DISABLE_AUTO_UPDATE=true`. The headless request returned `SUCCESS` through `daily-cloudcode-pa.googleapis.com`. The file remained unchanged while its one-hour access token was valid. The owner enrolled the login through Chrome on the host. The refresh rewrite and refresh-token rotation remain unobserved.
+
+The AQ worker and template use the pinned 1.5.25 CLI. The runner installs the leased bytes under `/aq/home/antigravity` in the 0600 file and omits `modelProvider` from session settings. It leaves Gemini credentials, the Gemini base URL and proxy variables unset. Docker keeps `NetworkMode: none` and resolves exactly `daily-cloudcode-pa.googleapis.com` and `oauth2.googleapis.com` to separate loopback listeners on TCP 443. The node relay checks that the TLS server name matches the selected destination before connecting to that fixed host and port. The CLI verifies Google's certificate over end-to-end TLS. This separates model traffic from the token refresh endpoint without giving the container external networking.
+
+The existing `docker_local_backend` fixture covers the private token file, both launch routes, loopback mappings and bridges, and C5b write-back of changed access and refresh tokens. Write-back requires the same account and a strictly later expiry. It uses the original `lease_id` and `base_version` before Stopped is reported. A transport or protocol error marks the stopped sandbox for operator recovery during normal teardown. That runtime marker alone does not provide durable retry across a node restart.
+
+The login route buffers up to 8 MiB of CLI output and checks the leased and final on-disk token values before publishing a transcript or final message. The driver checks both sets of values before copying workspace files back. Fixtures inject generated values to exercise both refusals. On forced termination the worker can still read the login file from the stopped sandbox for write-back.
+
+### Signed-in model names
+
+The pinned CLI's `agy models --help` identifies `agy models` as the listing command. With a temporary home containing generated OAuth-shaped values and egress refused, `agy models` exited 1 after timing out. The unknown `--model aq-invalid-probe-model` probe returned a selection error without any model names. A denying HTTP CONNECT recorder saw an eligibility request to `daily-cloudcode-pa.googleapis.com` with a current synthetic expiry and a refresh connection to `oauth2.googleapis.com` with an expired one. It also saw attempts to `play.googleapis.com` and `www.googleapis.com`. Both hosts are outside the worker allowlist. The live effect of refusing `www.googleapis.com` still needs a signed-in run.
+
+The signed-in catalog remains unverified. The 25 names in `runtime/models-api-key-route.txt` were printed by the API-key route. AQ needs the output of `agy models` from the signed-in target CLI version before publishing a separate login catalog.
 
 ## 5. Permissions and approvals
 
@@ -120,10 +136,10 @@ The model sees 15 function declarations (`runtime/declared-model-tools.json`): `
 ## 6. Confinement
 
 - **Own OS sandbox.** `--sandbox`, `enableTerminalSandbox` and `auto` mode use Linux namespaces (macOS Seatbelt, Windows AppContainer). Inside the AQ container (NoNewPrivs, seccomp, no `CAP_SYS_ADMIN`; unprivileged `uid_map` writes fail) a sandboxed `run_command` fails with `fork/exec <agy>: operation not permitted` (F13). Native mode is refused, and the recipe never passes `--sandbox`.
-- **Container mode: qualified** with the recipe below.
+- **Container mode** uses the API-key recipe below or the Google login route in §4.
   - Writable paths are the private home, the workspace and `/tmp`. `/tmp` is denied to file tools.
   - The binary is read-only under `/opt/aq/harnesses`.
-  - The only network peer is the loopback proxy; telemetry and auto-update are refused or disabled.
+  - The API-key route reaches the loopback Gemini proxy. The Google login route reaches the two TLS destinations in §4. Telemetry has no route and auto-update is disabled.
   - The CLI starts a "language server" inside the same process (it logs the `agy` pid as its own) on two random ports bound to `localhost` (`Language server listening on random port … for HTTPS (gRPC)` and `… for HTTP`).
 
 ## 7. Cancellation
@@ -210,7 +226,7 @@ Proposed format id: `antigravity-stream-json-1.5.25`. The source is the attempt'
   - Installed at `/opt/aq/harnesses/antigravity/agy`, with `agy --version` = `1.5.25` checked at build.
 - **Provider** `google`: the same provider and API-key lease as the Gemini harness's API-key route. Model ids are `agy models` slugs; the 25 listed on the API-key route are in `runtime/models-api-key-route.txt` (`gemini-4-*`, `gemini-3.8/3.7/3.6-flash-*`, `gemini-3.1-pro-{high,low}`).
 - **Capabilities**: `aq.harness.container-confinement` only. Not `aq.harness.confined-worktree` (native). Usage observation requires the reader above.
-- **Routing**: an `antigravity` attempt needs a leased Google API key and a running `GeminiApiProxy`. No subscription login kind is needed for this route.
+- **Routing**: bind an `antigravity` offer to one Google credential profile and its declared purpose. The API-key profile uses `GeminiApiProxy`. The consumer login profile uses the §4 route and requires an updated worker and sandbox image.
 - **aq-worker**:
   - adapter recipe and `AntigravityAgentHome` (0700 home, root-owned settings directory);
   - bundle pin and credential-scan constants;
@@ -218,7 +234,15 @@ Proposed format id: `antigravity-stream-json-1.5.25`. The source is the attempt'
   - optional proxy body policy refusing `googleSearch`/`urlContext` tools;
   - cancellation that kills the container or cgroup (§7).
 
-## Verification
+### aq-server task `antigravity-login`
+
+- Add a versioned Google consumer login credential kind (proposed wire name `antigravity_google_oauth_token`). Restrict its use to the Antigravity container profile. Keep the Gemini API-key kind and catalog available separately.
+- Import the owner's complete 0600 `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` through the private login import path. Validate consumer auth, the account and the nested token fields. Store the exact file bytes in the versioned login store.
+- Lease the latest whole JSON file as the single private Google material for the chosen profile and purpose. Use the existing `aq-material-delivery` binding, byte count and digest, and send the stored integer version in `aq-material-version`. The worker selects the login route from the file format and requires this version. No additional worker lease field is needed.
+- Admit this kind on `POST /v1/worker/profiled/material/refresh` as described in aq-server's `docs/operations/worker-login-delivery.md`. Validate the same account and advancing expiry and save the refreshed file with the existing lease-bound compare-and-set. Give subsequent attempts the stored update. If Google rotates refresh tokens, the host and sandboxes need one checkout at a time and the host needs to fetch and atomically install the latest 0600 file before running `agy`. Host coordination and durable retry of an uncertain refresh are outstanding.
+- Publish the signed-in model entries after collecting the live CLI listing. Keep the current API-key slugs attached to their own route.
+
+## Original API-key verification
 
 **Environment:** the AQ docker-local task sandbox (Linux 6.18.58.1-microsoft-standard-WSL2, Debian bookworm, uid 0, `CapEff 0`, `NoNewPrivs 1`, seccomp 2), with network access to Google's distribution endpoints. The runner's main checkout is `/aq/main` at `087445596d59e172e1df66781ba0a90a80863997`.
 
@@ -234,12 +258,12 @@ Proposed format id: `antigravity-stream-json-1.5.25`. The source is the attempt'
 | `diff -rq /aq/main /aq/work` | Only this document and `evidence/antigravity-cli-1.5.25/` are added |
 | Credential scan of this document and the evidence (regular expressions for the proxy capability shape, JWT-like tokens, Anthropic/AQ/Google API-key prefixes, OAuth access and refresh tokens, PEM private-key headers) | No matches |
 
-This change is documentation only, so no Rust code changed. After a CI `tests` failure in the `hibernation` binary on an earlier delivery, `cargo test -p aq-worker --locked --all-features --test hibernation` was run on this tree (identical to main `4e6818953bd5` apart from this document and its evidence): 17 passed, 0 failed.
+The original qualification changed documentation only. After a CI `tests` failure in the `hibernation` binary on an earlier delivery, `cargo test -p aq-worker --locked --all-features --test hibernation` was run on the qualification tree at main `4e6818953bd5` plus this document and its API-key evidence. All 17 tests passed.
 
 ## Limits
 
 - **No live provider run.** Every model turn came from a scripted stub in this sandbox, which has no Google key or login. A live run with a real key, through `GeminiApiProxy` to `generativelanguage.googleapis.com`, is still needed. The request shapes (paths, `alt=sse`, `x-goog-api-key`) match the proxy's policy.
-- The subscription (Google login) token file format and refresh behaviour, and ADC, were not observed (no account).
+- The Google login format and valid-token run come from the owner's host. End-to-end AQ sign-in with the confined route, the live model list, provider refresh rotation and ADC remain unverified.
 - Not exercised: `invoke_subagent`, `swarm`, `schedule`, `run_workflow`, `define_subagent` and `send_message`, which have no `action(...)` permission class; workspace `.agents/mcp_config.json` servers (whether they start despite `mcp(*)`); `/etc/antigravity/admin_settings.json`; `/var/tmp` writes. No documented setting that removes tools from the declared set was found.
 - The native-sandbox failure was observed in this sandbox's seccomp/NoNewPrivs profile. A different container profile might allow namespaces, but native mode is still not proposed.
 - Telemetry has no off switch, and relies on egress refusal.

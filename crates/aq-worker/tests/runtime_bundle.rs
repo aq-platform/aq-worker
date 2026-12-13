@@ -7,6 +7,156 @@ use std::{fs, path::Path, process::Command};
 const CLAUDE_CLI_VERSION: &str = "2.1.318";
 const GEMINI_CLI_VERSION: &str = aq_worker::native::adapter::gemini::GEMINI_CLI_VERSION;
 
+/// A CLI bump must change the catalog, never create another production version pin.
+#[test]
+fn harness_versions_and_profile_ids_have_no_independent_source_literal() {
+    use syn::visit::{self, Visit};
+    fn assert_version_free_ids(value: &str) {
+        for name in ["codex", "claude", "opencode", "antigravity"] {
+            for suffix in value.split(&format!("{name}-")).skip(1) {
+                let part = suffix.split('-').next().unwrap();
+                assert!(
+                    !(part.contains('.')
+                        && part.chars().next().is_some_and(|c| c.is_ascii_digit())),
+                    "version in harness identifier: {value}"
+                );
+            }
+        }
+    }
+    struct Versions;
+    impl<'ast> Visit<'ast> for Versions {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            // Unit test modules may deliberately name rejected and historical versions.
+            if let syn::Item::Mod(module) = item
+                && module.attrs.iter().any(|a| {
+                    a.path().is_ident("cfg")
+                        && a.parse_args::<syn::Path>()
+                            .is_ok_and(|p| p.is_ident("test"))
+                })
+            {
+                return;
+            }
+            visit::visit_item(self, item);
+        }
+        fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+            let value = literal.value();
+            assert_version_free_ids(&value);
+            for version in aq_harness_catalog::catalog()
+                .harnesses
+                .iter()
+                .map(|h| h.cli_version.as_str())
+                .chain(["0.166.0"])
+            {
+                assert!(
+                    !value.contains(version),
+                    "independent harness version pin: {value}"
+                );
+            }
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let tokens = mac.tokens.to_string();
+            assert_version_free_ids(&tokens);
+            for version in aq_harness_catalog::catalog()
+                .harnesses
+                .iter()
+                .map(|h| h.cli_version.as_str())
+                .chain(["0.166.0"])
+            {
+                assert!(
+                    !tokens.contains(version),
+                    "independent harness version in macro: {tokens}"
+                );
+            }
+        }
+    }
+    fn check(path: &Path) {
+        for entry in fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if !matches!(
+                    path.file_name().unwrap().to_str().unwrap(),
+                    "tests" | "codex_process_scenarios" | "e0-qual" | "qualification"
+                ) {
+                    check(&path);
+                }
+            } else if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("py" | "sh")
+            ) && !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("test_")
+            {
+                let source = fs::read_to_string(&path).unwrap();
+                assert_version_free_ids(&source);
+                for version in aq_harness_catalog::catalog()
+                    .harnesses
+                    .iter()
+                    .map(|h| h.cli_version.as_str())
+                    .chain(["0.166.0"])
+                {
+                    assert!(
+                        !source.contains(version),
+                        "independent harness version in {}",
+                        path.display()
+                    );
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path.file_name().unwrap() != "tests.rs"
+                && !path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("_tests.rs")
+            {
+                let source = fs::read_to_string(&path).unwrap();
+                let parsed =
+                    syn::parse_file(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                Versions.visit_file(&parsed);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for directory in [
+        "crates",
+        "protocol",
+        "vendor",
+        "scripts",
+        "tools",
+        "packaging",
+    ] {
+        check(&root.join(directory));
+    }
+    assert_eq!(
+        aq_codex_mapper::CODEX_CLI_VERSION,
+        aq_harness_catalog::catalog()
+            .harness("codex")
+            .unwrap()
+            .cli_version
+    );
+}
+
+#[test]
+fn codex_native_runtime_pins_match_the_catalog() {
+    let pins: Value =
+        serde_json::from_str(include_str!("../../../packaging/native-runtime/pins.json")).unwrap();
+    let codex = aq_harness_catalog::catalog().harness("codex").unwrap();
+    assert_eq!(codex.cli_version, aq_codex_mapper::CODEX_CLI_VERSION);
+    for name in [
+        "codex",
+        "codex-code-mode-host",
+        "codex-path/rg",
+        "codex-resources/bwrap",
+    ] {
+        assert!(pins["inputs"][name].get("version").is_none());
+        assert_eq!(pins["inputs"][name]["version_catalog"], "codex", "{name}");
+    }
+    assert_eq!(pins["inputs"]["codex"]["catalog_binary"], "codex");
+    assert!(pins["inputs"]["codex"].get("sha256").is_none());
+    assert!(pins["inputs"]["codex"].get("bytes").is_none());
+}
+
 fn lowercase_hex(value: &Value, length: usize) -> bool {
     value.as_str().is_some_and(|s| {
         s.len() == length
@@ -278,10 +428,7 @@ fn assert_artifact_digests(root: &Path, manifest: &Value) {
 #[test]
 fn runtime_bundle_lists_pinned_harness_versions() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let pins: Value = serde_json::from_slice(
-        &fs::read(repo.join("packaging/sandbox/pins.json")).expect("sandbox pins"),
-    )
-    .unwrap();
+    let pins = resolved_sandbox_pins();
     assert_harness_pins(&pins);
     assert_agent_pin(&pins);
     let bundle = tempfile::tempdir().unwrap();
@@ -316,12 +463,12 @@ mod opencode_advertisement {
         let digest = |c: &str| format!("sha256:{}", c.repeat(64));
         serde_json::to_vec(&json!({"schema_version": 1, "entries": [
             {"name": "docker-local", "version": "1", "image_digest": digest("1"),
-             "harness_versions": {"codex": "0.166.0", "claude": "2.1.318",
+             "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": "2.1.318",
                                   "opencode": opencode_version}},
             {"name": "opencode-only", "version": "1", "image_digest": digest("2"),
              "harness_versions": {"opencode": opencode_version}},
             {"name": "codex-claude", "version": "1", "image_digest": digest("3"),
-             "harness_versions": {"codex": "0.166.0", "claude": "2.1.318"}}]}))
+             "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": "2.1.318"}}]}))
         .unwrap()
     }
 
@@ -343,13 +490,16 @@ mod opencode_advertisement {
     fn opencode_is_advertised_only_when_the_node_configures_it() {
         assert_eq!(OPENCODE_CLI_VERSION, "1.18.35");
         let list = allowlist(OPENCODE_CLI_VERSION);
-        let without = pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")]);
+        let without = pairs(&[
+            ("claude", "2.1.318"),
+            ("codex", aq_codex_mapper::CODEX_CLI_VERSION),
+        ]);
         assert_eq!(advertised(&list, "docker-local", false), without);
         assert_eq!(
             advertised(&list, "docker-local", true),
             pairs(&[
                 ("claude", "2.1.318"),
-                ("codex", "0.166.0"),
+                ("codex", aq_codex_mapper::CODEX_CLI_VERSION),
                 ("opencode", "1.18.35")
             ])
         );
@@ -384,7 +534,10 @@ mod opencode_advertisement {
             let selected = [select("docker-local")];
             assert_eq!(
                 advertised(&bytes, "docker-local", false),
-                pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")])
+                pairs(&[
+                    ("claude", "2.1.318"),
+                    ("codex", aq_codex_mapper::CODEX_CLI_VERSION)
+                ])
             );
             let enabled = advertisements(&bytes, &selected, false, true);
             if version == "1.5.25" {
@@ -408,7 +561,55 @@ mod opencode_advertisement {
         // Unconfigured, the mismatched pin is never advertised and the rest still is.
         assert_eq!(
             advertised(&list, "docker-local", false),
-            pairs(&[("claude", "2.1.318"), ("codex", "0.166.0")])
+            pairs(&[
+                ("claude", "2.1.318"),
+                ("codex", aq_codex_mapper::CODEX_CLI_VERSION)
+            ])
         );
     }
+}
+
+/// The legacy image installer consumes pins.json; CI refuses catalog drift.
+#[test]
+fn harness_pins_match_shared_catalog() {
+    let pins = resolved_sandbox_pins();
+    for harness in &aq_harness_catalog::catalog().harnesses {
+        let bundle = &harness.bundle;
+        assert_eq!(pins["platform"], bundle.platform);
+        let raw: Value =
+            serde_json::from_str(include_str!("../../../packaging/sandbox/pins.json")).unwrap();
+        assert_eq!(
+            raw["inputs"][&harness.name],
+            serde_json::json!({"catalog_harness": harness.name})
+        );
+        let pin = &pins["inputs"][&harness.name];
+        assert_eq!(
+            pin,
+            &serde_json::json!({
+                "version": harness.cli_version,
+                "url": bundle.url,
+                "archive_sha256": bundle.archive_sha256,
+                "archive_member": bundle.member,
+                "sha256": bundle.binary_sha256,
+            }),
+            "{} pin differs from catalog",
+            harness.name
+        );
+    }
+}
+
+fn resolved_sandbox_pins() -> Value {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(root.join("packaging/sandbox/catalog_pins.py"))
+        .arg(root.join("packaging/sandbox/pins.json"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
 }

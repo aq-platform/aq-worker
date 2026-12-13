@@ -168,10 +168,7 @@ async fn slot_hold_diagnosis_checks_current_identity_without_using_the_historica
     assert_eq!(unnamed.journal_attempt.unwrap().generation, f.generation);
     f.hold(&hold);
     let lock = lock_state_root(&f.layout.current(f.query.slot)).unwrap();
-    assert_eq!(
-        f.sample().missing_evidence,
-        Some("current_state_unavailable")
-    );
+    assert_eq!(f.sample().missing_evidence, Some("recovery_in_progress"));
     drop(lock);
     assert_eq!(
         fs::read(f.journal().join("journal.json")).unwrap(),
@@ -260,7 +257,7 @@ async fn slot_hold_diagnosis_enforces_enrollment_and_journal_node_identity() {
     assert!(f.query.enrolled_layout(&f.machine).is_ok());
     f.query.node_id = Uuid::new_v4();
     let err = f.query.enrolled_layout(&f.machine).err().unwrap();
-    assert_eq!(err.to_string(), "diagnostic node identity mismatch");
+    assert_eq!(err.to_string(), "node_identity_mismatch");
     f.hold("journal_unreadable: node");
     let shown = f.sample();
     assert_eq!(shown.missing_evidence, Some("journal_node_mismatch"));
@@ -341,4 +338,128 @@ async fn slot_hold_diagnosis_available_reports_reuse_without_claiming_old_stop()
     assert_eq!(evidence.state, "unknown");
     assert_eq!(evidence.reused_by_attempt_id, Some(reused));
     assert_eq!(evidence.stop_proof_digest, None);
+}
+
+#[test]
+fn setup_failures_produce_bounded_json_reasons() {
+    let mut f = Fixture::new(1);
+    let assert_reason = |reason| {
+        let diagnosis = f.query.unavailable(reason);
+        let value = serde_json::to_value(diagnosis).unwrap();
+        assert_eq!(value["missing_evidence"], reason);
+        assert!(!value["missing_evidence"].as_str().unwrap().is_empty());
+        assert!(!value.to_string().contains(&f.credential));
+    };
+    assert_reason(f.query.setup_profile(&f.machine).err().unwrap());
+    assert_eq!(
+        f.query.setup_profile(&f.machine).err(),
+        Some("service_configuration_unavailable")
+    );
+    write_private(&f.machine.service_toml(), b"invalid private configuration").unwrap();
+    assert_eq!(
+        f.query.setup_profile(&f.machine).err(),
+        Some("service_configuration_unavailable")
+    );
+    let config = format!(
+        "schema_version = 1\nprofile = 'test'\nmachine_key = 'test'\nnodes = 1\nnative_template = '{}'\nstate_root = '{}'\nruntime_root = '{}'\n[aq_git]\nbinary = '/usr/bin/false'\ngit_executable = '/usr/bin/git'\n",
+        f._dir.path().join("absent.json").display(),
+        f.machine.state_root.display(),
+        f.machine.runtime_root.display(),
+    );
+    write_private(&f.machine.service_toml(), config.as_bytes()).unwrap();
+    assert_eq!(
+        f.query.setup_profile(&f.machine).err(),
+        Some("native_template_unavailable")
+    );
+    assert_reason(f.query.setup_profile(&f.machine).err().unwrap());
+    fs::remove_file(f.layout.slot_enrollment(1)).unwrap();
+    assert_eq!(
+        f.query.enrolled_layout(&f.machine).err(),
+        Some("node_enrollment_unavailable")
+    );
+    assert_reason(f.query.enrolled_layout(&f.machine).err().unwrap());
+    f.query.node = 2;
+    assert_eq!(
+        f.query.enrolled_layout(&f.machine).err(),
+        Some("node_not_enrolled")
+    );
+    f.query.profile = "../invalid".into();
+    assert_eq!(f.query.setup().err(), Some("profile_unavailable"));
+    f.query.slot = 0;
+    assert_eq!(f.query.setup().err(), Some("invalid_diagnostic_scope"));
+}
+
+#[test]
+fn a_recovery_hold_reports_saved_failures_even_while_recovery_owns_the_slot() {
+    let f = Fixture::new(1);
+    let attempt = f.query.expected_attempt_id;
+    f.hold(&format!(
+        "result_source_retention_failed: attempt {attempt}"
+    ));
+    let path = f
+        .layout
+        .current(1)
+        .join(format!("result-source-{attempt}.failures"));
+    write_private(
+        &path,
+        format!(
+            "8\ntransient\nsource transfer endpoint returned 503 Service Unavailable: {}",
+            f.credential
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let held = lock_state_root(&f.layout.current(1)).unwrap();
+    let diagnosis = f.sample();
+    assert_eq!(diagnosis.hold_code, Some("result_source_retention_failed"));
+    assert_eq!(diagnosis.missing_evidence, Some("recovery_in_progress"));
+    let value = serde_json::to_value(diagnosis).unwrap();
+    assert_eq!(value["recovery_failures"]["count"], 8);
+    assert_eq!(
+        value["recovery_failures"]["last_cause"],
+        "source_transport_unconfirmed"
+    );
+    assert!(!value.to_string().contains(&f.credential));
+    drop(held);
+    for (bytes, reason) in [
+        (b"bad\nlast".as_slice(), "recovery_failures_invalid"),
+        (b"1\n\xff".as_slice(), "recovery_failures_invalid"),
+    ] {
+        write_private(&path, bytes).unwrap();
+        assert_eq!(f.sample().missing_evidence, Some(reason));
+    }
+    write_private(&path, &vec![b'x'; 8193]).unwrap();
+    assert_eq!(
+        f.sample().missing_evidence,
+        Some("recovery_failures_unreadable")
+    );
+}
+
+#[test]
+fn filesystem_failures_have_specific_diagnosis_gaps() {
+    let f = Fixture::new(1);
+    f.hold(&format!(
+        "recovery_exhausted: attempt {}",
+        f.query.expected_attempt_id
+    ));
+    let current = f.layout.current(1);
+    fs::remove_dir(&current).unwrap();
+    assert_eq!(f.sample().missing_evidence, Some("current_state_missing"));
+    write_private(&current, b"not a directory").unwrap();
+    assert_eq!(
+        f.sample().missing_evidence,
+        Some("current_state_unavailable")
+    );
+    fs::remove_file(&current).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&current).unwrap();
+    let journal = Journal::create_identity(&f.journal(), f.identity.clone(), limits()).unwrap();
+    drop(journal);
+    assert_eq!(f.sample().missing_evidence, Some("journal_attempt_missing"));
+    write_private(&f.layout.slot_held(1), b"\xff").unwrap();
+    assert_eq!(f.sample().missing_evidence, Some("hold_unreadable"));
+    let root = f.layout.slot_state(1);
+    let retained = root.with_file_name("retained-slot");
+    fs::rename(&root, &retained).unwrap();
+    std::os::unix::fs::symlink(&retained, &root).unwrap();
+    assert_eq!(f.sample().missing_evidence, Some("slot_state_unavailable"));
 }

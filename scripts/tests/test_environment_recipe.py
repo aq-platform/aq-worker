@@ -46,6 +46,15 @@ provides: [node, pnpm, playwright, python]
 
 
 class RecipeTests(unittest.TestCase):
+    def test_shipped_playwright_recipe_parses_and_advertises_browser(self):
+        env = parse_environment(TOOLS.parents[1] / '.aq/environments/playwright.md', LIMITS)
+        self.assertEqual(env['name'], 'playwright')
+        self.assertFalse(env['default'])
+        self.assertEqual(env['provides'], ['node', 'playwright', 'chromium'])
+        self.assertEqual(len(env['install_steps']), 4)
+        tool = fixtures.load('template_tool')
+        self.assertEqual(tool.environment_checks(env)[0], tool.PLAYWRIGHT_CHECK)
+
     def setUp(self):
         self._directory = tempfile.TemporaryDirectory()
         self.addCleanup(self._directory.cleanup)

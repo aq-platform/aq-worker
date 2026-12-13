@@ -33,8 +33,6 @@ impl<T: DockerTransport> Drive<'_, T> {
     {
         let workspace = collect_tree(&self.config.workspace, self.workspace_budget)?;
         let login = self.login;
-        let tokens = login.redact.iter().map(|t| t.as_slice()).collect();
-        let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
         let projects = projects::upload_trees(
             &self.config.workspace,
             projects::after_tree(self.workspace_budget, &workspace)?,
@@ -62,7 +60,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             .filter(|p| p.is_dir())
             .map(crate::hibernation::InputGate::new)
             .transpose()?;
-        let relay = match gate {
+        let mut relay = match gate {
             Some(gate) => {
                 pane::Relay::start_with_admission(stream, pane, login.redact.clone(), move || {
                     gate.admit_input(uuid::Uuid::new_v4())
@@ -70,8 +68,23 @@ impl<T: DockerTransport> Drive<'_, T> {
             }
             None => pane::Relay::start(stream, pane, login.redact.clone()),
         };
-        let ended = self.wait_for_end(signals).await?;
+        let ended = relay.guard(self.wait_for_end(signals)).await?;
         let pane_leak = relay.finish().await;
+        let mut latest = Vec::new();
+        if self.config.harness == DriverHarness::Antigravity && agy_login::is_login(&login.token) {
+            let bytes = self
+                .backend
+                .read_file(self.sandbox, agy_login::FILE)
+                .await?;
+            latest = agy_login::Login::parse(&Zeroizing::new(bytes))?.secrets();
+        }
+        let tokens = login
+            .redact
+            .iter()
+            .chain(&latest)
+            .map(|t| t.as_slice())
+            .collect();
+        let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
         self.copy_back(ended, &secrets, pane_leak).await
     }
     pub(super) async fn preserve(
@@ -81,7 +94,7 @@ impl<T: DockerTransport> Drive<'_, T> {
     ) -> Result<i32> {
         // Keep the disk: stop and preserve, never destroy unretained work.
         let stopped = self.backend.stop(self.sandbox).await;
-        println!(
+        say!(
             "aq-sandbox-harness: preserved sandbox {} after error: {error:#} (stop confirmed: {})",
             self.sandbox.backend_id,
             stopped.is_confirmed()
@@ -107,7 +120,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         }
         // The marker precedes the claim: the node never destroys a preserved sandbox.
         let Some(claim) = preserved_claim(&error, &self.sandbox.backend_id, config_path) else {
-            println!(
+            say!(
                 "aq-sandbox-harness: no claim (incomplete copy-back or no preserved marker); salvage copies the preserved sandbox again"
             );
             return Ok(5);

@@ -1,6 +1,6 @@
 //! Public scoped Session.Message DTO at official6c24ec9, and the public
 //! `{info, parts}` message records (`/session/:id/message`, `opencode export`)
-//! that OpenCode 1.18.35 writes for `opencode run` sessions. The source handle
+//! that OpenCode writes for `opencode run` sessions. The source handle
 //! must be bound to the exact requested native session; no private database
 //! access.
 use crate::{lifecycle::*, normalize::*};
@@ -141,7 +141,7 @@ fn usage_drafts(
     drafts.push(usage_draft(format!("opencode-message:{id}"), usage));
     Ok(drafts)
 }
-/// OpenCode 1.18.35 `MessageV2.WithParts`: `{info: Message, parts: Part[]}`.
+/// OpenCode `MessageV2.WithParts`: `{info: Message, parts: Part[]}`.
 fn with_parts(state: &Normalizer, value: &Value) -> Result<Vec<Draft>> {
     let info = &value["info"];
     ensure!(info.is_object(), "native info object absent");

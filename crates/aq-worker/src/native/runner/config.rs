@@ -4,7 +4,7 @@ use crate::backend::TemplateDigest;
 use crate::native::adapter::{AdapterManifest, ExpectedAdapter, InstalledAdapter};
 use aq_admission::{scoped_presence, transport::Feature};
 use aq_machine_load::AdmissionDeferral;
-use aq_node_service::template_allowlist::{self, TemplateAllowlistConfig};
+use aq_node_service::template_allowlist::{Loader, TemplateAllowlistConfig};
 use aq_session_protocol::{ArtifactRef, Capability, Digest, Validate};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -158,10 +158,7 @@ fn validate_private_metadata(path: &Path, before: &Metadata, maximum: usize) -> 
     Ok(())
 }
 pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    ensure!(
-        path.is_absolute() && path.canonicalize()? == path,
-        "native configuration must be canonical"
-    );
+    crate::native::require_canonical_path(path, "native configuration", None)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -265,14 +262,17 @@ impl NativeConfig {
         Ok(git)
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = private_file(path, 65536)?;
+        Self::load_for_node(Loader::new(path))
+    }
+    pub fn load_for_node(loader: Loader<'_>) -> Result<Self> {
+        let bytes = private_file(loader.config_path, 65536)?;
         let config: Self =
             serde_json::from_slice(&bytes).context("invalid native configuration")?;
         config.validate()?;
-        config.validate_template_harnesses(path, &bytes)?;
+        config.validate_template_harnesses(loader, &bytes)?;
         Ok(config)
     }
-    fn validate_template_harnesses(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+    fn validate_template_harnesses(&self, loader: Loader<'_>, bytes: &[u8]) -> Result<()> {
         let Some(allowlist) = &self.template_allowlist else {
             ensure!(
                 self.template_harness_qualifications.is_empty(),
@@ -285,38 +285,38 @@ impl NativeConfig {
         else {
             anyhow::bail!("a native template allowlist requires the docker-local executor");
         };
-        let ads = template_allowlist::load(allowlist, path)?;
-        let [ad] = ads.as_slice() else {
-            anyhow::bail!("select exactly one docker-local launch template");
-        };
-        let digest = format!("sha256:{}", ad.digest.as_str());
-        ensure!(
-            settings.host.template.as_str() == digest
-                && settings
-                    .host
-                    .docker_local
-                    .templates
-                    .iter()
-                    .any(|t| t.digest.as_str() == digest),
-            "allowlisted digest differs from the docker-local launch template"
-        );
+        let host = &settings.host;
+        let ad = loader.launch_template(
+            allowlist,
+            host.template.as_str(),
+            host.docker_local
+                .templates
+                .iter()
+                .map(|t| t.digest.as_str()),
+        )?;
         // The closed executor schema and its preflight own validation of the actual pins.
         let wire: serde_json::Value = serde_json::from_slice(bytes)?;
-        for (harness, enabled) in [
+        let settings = &wire["executor"]["settings"];
+        let qualifications = &self.template_harness_qualifications;
+        // OpenCode on Ollama only with a named Ollama endpoint.
+        let ollama = allowlist.opencode && settings["opencode"]["ollama"].is_string();
+        let advertised = [
             ("opencode", allowlist.opencode),
             ("antigravity", allowlist.antigravity),
-        ] {
+            (aq_opencode_mapper::ollama::QUALIFICATION, ollama),
+        ];
+        for (harness, enabled) in advertised {
             ensure!(
-                self.template_harness_qualifications.contains_key(harness) == enabled
+                qualifications.contains_key(harness) == enabled
                     && (!enabled
-                        || (wire["executor"]["settings"][harness].is_object()
+                        || harness == aq_opencode_mapper::ollama::QUALIFICATION
+                        || (settings[harness].is_object()
                             && ad.harnesses.iter().any(|h| h.harness == harness))),
                 "allowlisted {harness} requires matching executor settings and qualification"
             );
         }
         ensure!(
-            self.template_harness_qualifications.len()
-                == usize::from(allowlist.opencode) + usize::from(allowlist.antigravity),
+            qualifications.len() == advertised.iter().filter(|(_, on)| *on).count(),
             "unknown template harness qualification"
         );
         let mut seen = BTreeSet::new();
@@ -362,10 +362,9 @@ impl NativeConfig {
         self.validate_references()
     }
     fn validate_storage(&self) -> Result<()> {
+        crate::native::require_canonical_path(&self.state_dir, "native state directory", None)?;
         ensure!(
-            self.state_dir.is_absolute()
-                && self.state_dir.canonicalize()? == self.state_dir
-                && self.git_root.starts_with(&self.state_dir)
+            self.git_root.starts_with(&self.state_dir)
                 && self.git_root != self.state_dir
                 && self.git_socket.is_absolute(),
             "native storage scope"

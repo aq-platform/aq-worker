@@ -61,24 +61,7 @@ impl GeminiApiProxy {
 
     pub fn unix(key: &[u8], directory: &Path, authority: &str) -> Result<Self> {
         let key = parse_key(key)?;
-        let dir = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-            .open(directory)?;
-        let meta = dir.metadata()?;
-        ensure!(
-            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
-            "Gemini proxy requires an owner-only transcript directory"
-        );
-        // Bind relative to the opened directory, keeping a long node state path
-        // out of the Unix socket address.
-        let socket = format!(
-            "/proc/self/fd/{}/{}",
-            dir.as_raw_fd(),
-            crate::docker_local::SOCKET
-        );
-        let listener = UnixListener::bind(&socket)?;
-        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        let listener = bind_attempt_socket(directory, crate::docker_local::SOCKET)?;
         Self::start(
             Url::parse(GEMINI_UPSTREAM)?,
             key,
@@ -142,6 +125,23 @@ impl GeminiApiProxy {
         }
         Ok(())
     }
+}
+
+pub(crate) fn bind_attempt_socket(directory: &Path, name: &str) -> Result<UnixListener> {
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(directory)?;
+    let meta = dir.metadata()?;
+    ensure!(
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700,
+        "Antigravity forwarding requires an owner-only transcript directory"
+    );
+    // Bind relative to the opened directory to fit long node state paths.
+    let socket = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+    let listener = UnixListener::bind(&socket)?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 impl Drop for GeminiApiProxy {
