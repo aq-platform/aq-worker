@@ -18,6 +18,7 @@ pub struct LaunchInputs<'a> {
     pub executable: &'a str,
     pub agent_channel: bool,
     pub postgres: bool,
+    pub read_only_git: bool,
 }
 
 /// The non-secret runner inputs under `/aq/in`.
@@ -56,6 +57,9 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
     );
     prompt.extend_from_slice(RUNNER_NOTE.as_bytes());
     prompt.extend_from_slice(CAPTURE_NOTE.as_bytes());
+    if config.read_only_git {
+        prompt.extend_from_slice(crate::git_source::NOTE.as_bytes());
+    }
     if config.postgres {
         prompt.extend_from_slice(postgres::NOTE.as_bytes());
     }
