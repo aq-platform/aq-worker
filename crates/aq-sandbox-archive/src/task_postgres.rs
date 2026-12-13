@@ -42,9 +42,45 @@ pub const BOOTSTRAP: &str = include_str!("task-postgres.sh");
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn gate_launches_only_after_success_and_reserves_provisioning_exit_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let id = dir.path().join("id");
+        std::fs::write(&id, format!("#!/bin/sh\necho {uid}\n")).unwrap();
+        std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = include_str!("task-postgres-gate.sh")
+            .replace("/run/aq-postgres", dir.path().to_str().unwrap())
+            .replace(
+                "/aq/private/material",
+                dir.path().join("material").to_str().unwrap(),
+            );
+        let marker = dir.path().join("harness-ran");
+        for (status, harness_exit, expected, ran) in [
+            ("0", 0, 0, true),
+            ("95", 0, 95, false),
+            ("96", 0, 96, false),
+            ("invalid", 0, 96, false),
+            ("0", 95, 97, true),
+            ("0", 96, 97, true),
+        ] {
+            let _ = std::fs::remove_file(&marker);
+            std::fs::write(dir.path().join("status"), format!("{status}\n")).unwrap();
+            let harness = format!("touch '{}'; exit {harness_exit}", marker.display());
+            let output = Command::new("/bin/bash")
+                .args(["-c", &script, "aq-task-postgres", &harness])
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(expected));
+            assert_eq!(marker.exists(), ran);
+        }
+    }
 
     /// A sandbox whose daemon maps no UID for the database account (single-UID)
     /// is refused at once with 95, and the harness never runs.

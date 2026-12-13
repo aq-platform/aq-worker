@@ -214,6 +214,58 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
     );
 }
 
+#[tokio::test]
+async fn opt_in_git_source_and_postgres_share_a_sandbox_without_exposing_node_git() {
+    let run = run_driver(DONE, &[], (b"", b""), |config| {
+        config.read_only_git = true;
+        config.postgres = true;
+        let work = &config.workspace;
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C").arg(work)
+                .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Fixture").env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Fixture").env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                .args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--template=", "--initial-branch=main"]);
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        let record = json!({
+            "attempt": config.owner.attempt_id, "repository": work.join(".git"),
+            "path": work, "grant": {
+                "endpoint": format!("/v1/git/{}", Uuid::from_u128(7)),
+                "repository_id": Uuid::from_u128(7), "base": base,
+                "task_ref": "refs/heads/aq/fixture", "lease": null, "update_from_main": false
+            }, "start": base, "synced": "Fetched"
+        });
+        std::fs::write(work.with_extension("grant.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        let root = work.parent().unwrap().to_path_buf();
+        config.docker_local.workspace_bind_paths = Some(
+            aq_sandbox_archive::docker_engine::WorkspaceBindPaths {
+                worker_root: root.clone(), daemon_root: root,
+            },
+        );
+    }).await;
+    assert_eq!(run.code, 0);
+    let name = run.docker.container_names().remove(0);
+    let container = run.docker.container(&name).unwrap();
+    let host = &container.body["HostConfig"];
+    let source = host["Mounts"].as_array().unwrap().iter()
+        .find(|mount| mount["Target"] == aq_sandbox_archive::git_source::TARGET).unwrap();
+    assert_eq!(source["ReadOnly"], true, "daemon must refuse writes, including receive-pack");
+    assert_eq!(source["Source"], run.dir.path().join("private/git-source").to_str().unwrap());
+    assert!(container.layer.keys().all(|path| !path.starts_with("/aq/work/.git")));
+    assert!(!run.dir.path().join("work/git-source").exists());
+    let prompt = std::str::from_utf8(&container.layer["/aq/in/prompt"].data).unwrap();
+    assert!(prompt.contains(aq_sandbox_archive::git_source::NOTE));
+    assert_eq!(host["Tmpfs"]["/run/aq-postgres"], aq_sandbox_archive::task_postgres::TMPFS);
+    assert!(container.body["Cmd"][2].as_str().unwrap().contains("/run/aq-postgres/status"));
+}
+
 fn assert_workspace_evidence(container: &Container, work: &std::path::Path) {
     // Of Codex's home only `sessions` is mounted; the transcript written there is not
     // part of the workspace that is copied back.

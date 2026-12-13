@@ -168,6 +168,7 @@ async fn container_calls_whoami_through_the_agent_channel() {
         max_workspace_bytes: 64 * 1024 * 1024,
         agent_channel: true,
         postgres: false,
+        read_only_git: false,
         conversation_outbox: None,
         transcript_bound: None,
         harness: Default::default(),

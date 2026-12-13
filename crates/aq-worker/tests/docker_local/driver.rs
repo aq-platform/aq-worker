@@ -233,6 +233,7 @@ fn fixture_driver_config(
         max_workspace_bytes: 1 << 20,
         agent_channel: false,
         postgres: false,
+        read_only_git: false,
         conversation_outbox: None,
         transcript_bound: None,
         harness: DriverHarness::Codex,

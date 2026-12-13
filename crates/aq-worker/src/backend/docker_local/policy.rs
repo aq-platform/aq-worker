@@ -77,6 +77,9 @@ pub fn create_body(
         let target = aq_node_git::workspaces::sandbox_path(*project);
         mounts.push(bind(path, target, true));
     }
+    if let Some(path) = &config.git_source {
+        mounts.push(bind(path, aq_sandbox_archive::git_source::TARGET, true));
+    }
     let mut body = json!({
         "Image": image,
         "Labels": labels(request),

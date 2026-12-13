@@ -93,6 +93,9 @@ pub struct DriverConfig {
     /// This task's admitted PostgreSQL service, frozen by the launch owner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub postgres: bool,
+    /// Per-attempt offline Git source, built only from the frozen head and base.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_git: bool,
     /// Worker-private outbox. The sandbox can write only its own provider file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_outbox: Option<PathBuf>,
@@ -166,6 +169,7 @@ pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEnt
             executable: &config.executable,
             agent_channel: config.agent_channel,
             postgres: config.postgres,
+            read_only_git: config.read_only_git,
         },
         prompt,
     )
@@ -433,12 +437,30 @@ impl DriverConfig {
         u64,
     )> {
         let mut docker = self.docker_local.clone();
-        let workspace_budget = projects::stage_readonly(
+        let mut workspace_budget = projects::stage_readonly(
             &self.workspace,
             self.max_workspace_bytes,
             docker.workspace_bind_paths.as_ref(),
             &mut docker.readonly_projects,
         )?;
+        if self.read_only_git {
+            let (snapshot, left) = aq_sandbox_archive::git_source::stage(
+                &self.workspace,
+                self.owner.attempt_id,
+                self.token_file
+                    .parent()
+                    .context("sandbox driver directory")?,
+                workspace_budget,
+            )?;
+            docker.git_source = Some(
+                docker
+                    .workspace_bind_paths
+                    .as_ref()
+                    .context("Git source requires a worker-to-daemon path mapping")?
+                    .on_daemon(&snapshot)?,
+            );
+            workspace_budget = left;
+        }
         docker.runner_tty = true;
         if self.harness == DriverHarness::Antigravity {
             docker.loopback_only = true;

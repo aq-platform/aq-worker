@@ -259,6 +259,10 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
         "settings_json": "{}", "result_dir": null, "max_workspace_bytes": 1,
     }))
     .unwrap();
+    assert!(
+        !config.read_only_git,
+        "old driver configurations keep Git disabled"
+    );
     config.workspace = path.clone();
     let prompt = match input_entries(&config, b"p")
         .unwrap()
@@ -270,4 +274,5 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
     };
     assert!(prompt.contains(&format!("commit {main}")) && prompt.contains("/aq/main"));
     assert!(!prompt.contains(dir.path().to_str().unwrap()));
+    assert!(!prompt.contains(aq_sandbox_archive::git_source::NOTE));
 }

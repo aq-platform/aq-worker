@@ -117,6 +117,9 @@ pub struct DockerLocalConfig {
     /// Runtime-only, source-only snapshots of approved read-only projects.
     #[serde(skip)]
     pub(crate) readonly_projects: BTreeMap<uuid::Uuid, PathBuf>,
+    /// Attempt-private Git source; never obtained from sandbox inputs.
+    #[serde(skip)]
+    pub(crate) git_source: Option<PathBuf>,
     /// Spec 0017: the admitted environments this node pulled; set by the service.
     #[cfg(feature = "project_environments")]
     #[serde(skip)]
@@ -176,6 +179,7 @@ impl DockerLocalConfig {
             harness_bundle: None,
             workspace_bind_paths: None,
             readonly_projects: BTreeMap::new(),
+            git_source: None,
             #[cfg(feature = "project_environments")]
             environments: Default::default(),
         }
