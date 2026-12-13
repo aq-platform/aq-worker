@@ -229,8 +229,8 @@ impl<T: DockerTransport> Drive<'_, T> {
             }
             // Check the exit first so a marker published immediately before exit is visible.
             let exit = backend.runner_exit(sandbox).await.ok();
-            let turn = backend.read_file(sandbox, STOP_MARKER).await;
-            if let Some(stream) = turn.ok().as_deref().and_then(stop_stream) {
+            let turn = backend.read_file(sandbox, STOP_MARKER).await.ok();
+            if let Some(stream) = checked_stop_stream(turn.as_deref(), config.harness)? {
                 let _ = backend.stop(sandbox).await;
                 break (exit.unwrap_or(RunnerExit::Exited(0)), stream);
             }

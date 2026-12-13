@@ -141,7 +141,7 @@ impl Launch<'_> {
         };
         #[cfg(feature = "provider_records")]
         if let Some(bundle) = &self.bundle {
-            launch.executable = bundle.executable_path();
+            launch.executable = bundle.launch_path(launch.codex_runtime_bundle.is_some());
         }
         let (node_id, boot_id) = match &i.binding.session {
             aq_session_protocol::SessionIdentity::Remote {

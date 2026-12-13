@@ -226,8 +226,13 @@ async fn create(
     // attempt's is; without an installed bundle it is the image's.
     #[cfg(feature = "provider_records")]
     if let Some(bundle) = provider::bundle(&docker, &a.spec, a.id) {
+        let codex_helpers = config
+            .manual
+            .as_ref()
+            .and_then(|manual| manual.codex.as_ref())
+            .is_some_and(|codex| codex.runtime_bundle.is_some());
         runner = bundle.guard(&runner)?;
-        executable = Some(bundle.executable_path().into());
+        executable = Some(bundle.launch_path(codex_helpers).into());
         docker.harness_bundle = Some(bundle);
     }
     let plan = provider::plan(config, settings, &a.spec, executable)?;
