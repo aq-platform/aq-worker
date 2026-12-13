@@ -273,6 +273,9 @@ pub fn claude_interactive(arguments: &mut Vec<String>, settings: &[u8]) -> Resul
 /// turn is an error result. None: no (whole) marker yet.
 pub fn stop_stream(marker: &[u8]) -> Option<Vec<u8>> {
     let hook: serde_json::Value = serde_json::from_slice(marker).ok()?;
+    if hook["type"] == "result" {
+        return Some(format!("{hook}\n").into_bytes());
+    }
     let opencode = hook["type"]
         .as_str()
         .filter(|t| matches!(*t, "text" | "error"));
@@ -282,12 +285,26 @@ pub fn stop_stream(marker: &[u8]) -> Option<Vec<u8>> {
         "subtype": if failed { "error" } else { "success" },
         "is_error": failed,
     });
-    let text = hook["last_assistant_message"]
-        .as_str()
-        .or(hook["last-assistant-message"].as_str())
-        .or(hook["part"]["text"]
+    let errors = [
+        hook["error"]["data"]["message"].as_str(),
+        hook["error"]["message"].as_str(),
+        hook["error_message"].as_str(),
+        hook["error_details"].as_str(),
+        hook["error"].as_str(),
+    ];
+    let assistant = [
+        hook["last_assistant_message"].as_str(),
+        hook["last-assistant-message"].as_str(),
+        hook["part"]["text"]
             .as_str()
-            .filter(|_| opencode == Some("text")));
+            .filter(|_| opencode == Some("text")),
+    ];
+    let text = errors
+        .into_iter()
+        .filter(|_| failed)
+        .chain(assistant)
+        .flatten()
+        .find(|s| !s.trim().is_empty());
     // Codex also notifies for its own thread-title turn (`{"title":"..."}`): not the agent's turn.
     let title = |t: &str| {
         serde_json::from_str::<serde_json::Value>(t).is_ok_and(|v| v["title"].is_string())

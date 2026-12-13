@@ -143,14 +143,17 @@ fn assert_task_git_environment(environment: &str) {
 
 #[tokio::test]
 async fn sandbox_driver_runs_codex_in_the_docker_local_sandbox() {
+    let message = "Done.\nChanges: fixture-output; Checks: none; Limits: none";
     let run = run_driver(
-        "Done.\nChanges: fixture-output; Checks: none; Limits: none",
-        &[],
+        message,
+        &[(aq_sandbox_archive::cli_error::STDERR_FILE, b"fixture warning\n".to_vec())],
         (b"codex tui\r\n", b""),
         |config| config.apply_git_author(&task_author()).unwrap(),
     )
     .await;
     assert_eq!(run.code, 0, "proven success");
+    let transcript = std::fs::read(run.dir.path().join("private/codex.jsonl")).unwrap();
+    assert_eq!(aq_handoff_note::final_text(&transcript).as_deref(), Some(message));
     let work = run.dir.path().join("work");
     assert_eq!(
         std::fs::read(work.join("fixture-output")).unwrap(),
@@ -586,5 +589,76 @@ async fn frozen_postgres_plan_controls_docker_gate_tmpfs_and_database_url() {
         } else {
             assert!(tmpfs.is_null());
         }
+    }
+}
+
+#[tokio::test]
+async fn cli_error_diagnostics_reach_the_driver_result_for_antigravity_and_codex() {
+    use aq_worker::sandbox_driver::DriverHarness;
+    for harness in [DriverHarness::Antigravity, DriverHarness::Codex] {
+        for structured in [false, true] {
+            let message = "invalid model selection: unknown model";
+            let secret = if harness == DriverHarness::Antigravity {
+                "fixture-google-key".to_owned()
+            } else { codex_login().1 };
+            let shaped = ["aqa_", &"Q".repeat(43)].concat();
+            let stderr = format!("{} {message} {secret} {shaped}", "é".repeat(2000));
+            let run = run_driver_with_docker("unused", &[], (b"", b""), |config, docker| {
+                if harness == DriverHarness::Antigravity {
+                    antigravity_driver_config(config);
+                    agy_install_fixture_key(config, "fixture-google-key");
+                }
+                let marker = if structured {
+                    json!({"hook_event_name":"StopFailure","error_message":message}).to_string()
+                } else { "{".to_owned() };
+                docker.on_start_write("/aq/out/stop.json", marker.into_bytes());
+                docker.on_start_write(aq_sandbox_archive::cli_error::STDERR_FILE,
+                    if structured { b"less useful stderr".to_vec() } else { stderr.as_bytes().to_vec() });
+                // An exited CLI with no stop hook must take the stderr path.
+                docker.clone().runner(Runner::ExitsWith(2));
+            }).await;
+            assert_eq!(run.code, 1);
+            let transcript = std::fs::read(run.dir.path().join("private").join(harness.transcript_file())).unwrap();
+            let conclusion = aq_handoff_note::conclusion_of(harness.label(), &transcript, Some(2), &[], false);
+            assert!(conclusion.contains(message), "{conclusion}");
+            assert!(!conclusion.contains("less useful stderr"));
+            assert!(!conclusion.contains("no final message"));
+            assert!(!conclusion.contains(&secret));
+            assert!(!conclusion.contains(&shaped));
+            if !structured {
+                let text = aq_handoff_note::final_text(&transcript).unwrap();
+                assert!(text.len() <= aq_sandbox_archive::cli_error::ERROR_BYTES);
+                assert!(text.ends_with(" [clipped]"));
+                assert!(text.contains("*****"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_error_diagnostics_preserve_copy_back_refusal_for_login_leaks() {
+    let (_, secret) = codex_login();
+    for in_stream in [false, true] {
+        let extra = if in_stream {
+            vec![]
+        } else {
+            vec![("/aq/work/leak.txt", secret.as_bytes().to_vec())]
+        };
+        let run = run_driver_with_docker("unused", &extra, (b"", b""), |_, docker| {
+            let message = if in_stream {
+                format!("invalid model selection: {secret}")
+            } else {
+                "invalid model selection".to_owned()
+            };
+            let marker = json!({"hook_event_name":"StopFailure", "error_message":message});
+            docker.on_start_write("/aq/out/stop.json", marker.to_string().into_bytes());
+            docker.clone().runner(Runner::ExitsWith(2));
+        })
+        .await;
+        assert_eq!(run.code, 1);
+        let work = run.dir.path().join("work");
+        assert!(!work.join("leak.txt").exists());
+        assert!(!work.join("fixture-output").exists());
+        assert!(!run.dir.path().join("private/codex.jsonl").exists());
     }
 }

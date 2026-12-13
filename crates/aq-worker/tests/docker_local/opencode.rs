@@ -631,3 +631,41 @@ async fn sandbox_driver_runs_opencode_on_ollama_without_a_login() {
     use std::os::unix::fs::FileTypeExt;
     assert!(std::fs::metadata(socket).unwrap().file_type().is_socket(), "node relay socket");
 }
+
+#[test]
+fn opencode_runner_preserves_structured_errors_and_stderr_failures() {
+    for (structured, rc) in [(true, 0), (true, 2), (false, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let auth = opencode_login("acct", 1_793_850_000_000);
+        let secrets = DriverHarness::OpenCode.login_secrets(&auth).unwrap();
+        let secret = std::str::from_utf8(&secrets[0]).unwrap();
+        let message = "invalid model selection: unknown model";
+        let text = if structured {
+            format!("{message} {secret} {}", "é".repeat(2000))
+        } else {
+            format!("{} {message} {secret}", "é".repeat(2000))
+        };
+        let event = json!({"type":"error","error":{"data":{"message":text}}});
+        std::fs::write(root.join("events.jsonl"), if structured { format!("{event}\n") } else { String::new() }).unwrap();
+        std::fs::write(root.join("diagnostic"), if structured { "less useful stderr" } else { &text }).unwrap();
+        let fake = format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo fixture; exit 0; }}\ncat {r}/events.jsonl\ncat {r}/diagnostic >&2\nexit {rc}\n", r=root.display());
+        let runner = stage_opencode_runner(&root, &auth, &fake);
+        let runner = aq_sandbox_archive::cli_error::capture(&runner, DriverHarness::OpenCode)
+            .replace("/aq/", &format!("{}/", root.display()));
+        let out = run_staged_runner(&runner).stderr(std::process::Stdio::piped()).output().unwrap();
+        assert_eq!(out.status.code(), Some(rc));
+        let marker = std::fs::read(root.join("out/stop.json")).unwrap_or_default();
+        let stream = aq_handoff_note::harness::stop_stream(&marker).unwrap_or_default();
+        let stderr = std::fs::read(root.join("out/cli-stderr")).unwrap();
+        let error = aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, Some(rc), &secrets).unwrap();
+        let text = aq_handoff_note::final_text(&error).unwrap();
+        assert!(text.len() <= aq_sandbox_archive::cli_error::ERROR_BYTES);
+        assert!(text.ends_with(" [clipped]"));
+        assert!(text.contains("*****"));
+        let conclusion = aq_handoff_note::conclusion_of("OpenCode", &error, Some(rc), &[], false);
+        assert!(conclusion.contains(message), "{conclusion}");
+        assert!(!conclusion.contains(secret));
+        assert!(!conclusion.contains("less useful stderr"));
+    }
+}
