@@ -121,13 +121,7 @@ impl ClaudeDockerHostProfile {
         for pin in [&config.helper, &config.tmux] {
             pin.artifact.id.validate()?;
             pin.artifact.version.validate()?;
-            ensure!(
-                pin.path.is_absolute()
-                    && std::fs::canonicalize(&pin.path)
-                        .with_context(|| format!("pinned program {}", pin.path.display()))?
-                        == pin.path,
-                "pinned program path canonical"
-            );
+            crate::native::require_canonical_path(&pin.path, "pinned program", None)?;
         }
         ensure!(
             config

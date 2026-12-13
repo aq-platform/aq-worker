@@ -1,6 +1,6 @@
 //! Installed input boundary only: no harness implementation or launch authority.
 use super::materials::InstalledMaterial;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use aq_admission::MaterialReceipt;
 use aq_session_protocol::{ArtifactRef, Digest, LaunchBinding, Validate};
 use serde::{Deserialize, Serialize};
@@ -72,14 +72,7 @@ impl PinnedFile {
     fn open_bounded(pin: FilePin, max_bytes: u64) -> Result<Self> {
         pin.artifact.id.validate()?;
         pin.artifact.version.validate()?;
-        ensure!(
-            pin.path.is_absolute()
-                && pin.path.as_os_str().len() <= 2048
-                && std::fs::canonicalize(&pin.path)
-                    .with_context(|| format!("installed adapter path {}", pin.path.display()))?
-                    == pin.path,
-            "installed adapter path"
-        );
+        super::require_canonical_path(&pin.path, "installed adapter path", Some(2048))?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
