@@ -188,8 +188,8 @@ PostgreSQL fallback is attempted. DockerLocal retains its unprivileged setup,
 private tmpfs and runner gate (capability failure 95, startup failure 96).
 
 The node journal logs `workspace service provisioning` with `attempt_id`, the
-sealed `workspace_required`, frozen `services`, selected `backend`, and the
-`postgres_gate` flag, `postgres` outcome and `refusal` detail. Backend names
+sealed `workspace_required`, frozen `read_only_git` and `services`, selected
+`backend`, `postgres_gate` flag, `postgres` outcome and `refusal` detail. Backend names
 are `native_host`, `synthetic` and `docker_local`. The same decision is retained at
 `native_host.intent.provisioning` in the worker's durable attempt journal.
 `not_required` means the plan named no service; `refused` includes the typed

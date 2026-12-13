@@ -109,7 +109,7 @@ impl Provisioning {
         };
         // JSON preserves the plan's tagged service names in journal readers.
         let services = serde_json::to_string(&self.services).expect("service names serialize");
-        tracing::info!(%attempt_id, workspace_required = self.workspace_required,
+        tracing::info!(%attempt_id, workspace_required = self.workspace_required, read_only_git = self.read_only_git,
             %services, backend = self.backend.as_str(), postgres_gate = self.postgres_gate,
             postgres, refusal = refusal.as_deref().unwrap_or(""),
             "workspace service provisioning");
