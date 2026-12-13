@@ -1,6 +1,7 @@
 //! Bounded decoding and sanitization for files retrieved from an agent sandbox.
 
 pub mod build_cache;
+pub mod cli_error;
 pub mod codex_runtime;
 pub mod conversation;
 pub mod dependency_links;
