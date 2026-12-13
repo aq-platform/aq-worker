@@ -27,7 +27,7 @@ mod local_intent;
 pub mod node;
 pub use http_owner::{HttpOwnerConfig, HttpOwnerPeer};
 mod owner;
-pub use local_intent::{AuthenticatedOwnerPeer, LocalIntent, LocalStage};
+pub use local_intent::{AuthenticatedOwnerPeer, CursorGap, LocalIntent, LocalStage, RetainedRange};
 mod reader;
 mod release;
 mod reparse;

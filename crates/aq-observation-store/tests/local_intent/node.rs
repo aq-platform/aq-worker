@@ -7,7 +7,7 @@ use aq_observation_admission::{
 };
 use aq_observation_engine::Format;
 use aq_observation_store::{
-    AuthenticatedOwnerPeer, LocalIntent,
+    AuthenticatedOwnerPeer, CursorGap, LocalIntent,
     node::{Node, NodeLimits, NodePeer, Observations, SourceSpec, SourceStatus},
 };
 use serde_json::json;
@@ -34,6 +34,10 @@ struct State {
     receipts: BTreeMap<Uuid, a::Receipt>,
     boots: BTreeSet<Uuid>,
     calls: Vec<&'static str>,
+    boot_requests: Vec<Request>,
+    status_requests: usize,
+    gap_reports: Vec<(usize, CursorGap)>,
+    conflict_next_gap_report: bool,
     through: u64,
     acked: BTreeMap<Uuid, BatchReply>,
     /// Sources whose records the server drops and lists as refused.
@@ -63,7 +67,10 @@ impl AuthenticatedOwnerPeer for Server {
         let (kind, seen) = match r.operation {
             Operation::Prepare { .. } => ("prepare", false),
             Operation::Activate { .. } => ("activate", false),
-            Operation::AdvanceBoot { new_boot_id, .. } => ("boot", s.boots.contains(&new_boot_id)),
+            Operation::AdvanceBoot { new_boot_id, .. } => {
+                s.boot_requests.push(r.clone());
+                ("boot", s.boots.contains(&new_boot_id))
+            }
         };
         let access = a::Access {
             node_id: NODE,
@@ -88,8 +95,9 @@ impl AuthenticatedOwnerPeer for Server {
         Ok(t.reply)
     }
     fn status(&mut self, node: Uuid) -> Result<Status> {
-        let s = self.state();
+        let mut s = self.state();
         ensure!(!s.down, "unreachable");
+        s.status_requests += 1;
         Ok(Status {
             version: 1,
             node_id: node,
@@ -100,6 +108,30 @@ impl AuthenticatedOwnerPeer for Server {
     }
 }
 impl NodePeer for Server {
+    fn report_cursor_gap(&mut self, gap: &CursorGap) -> Result<()> {
+        let mut s = self.state();
+        let reads = s.status_requests;
+        s.gap_reports.push((reads, gap.clone()));
+        let owner = s.owner.as_ref().unwrap();
+        ensure!(
+            gap.node_id == NODE
+                && gap.admitted_boot_id == s.boot
+                && gap.owner_id == owner.marker.owner_id
+                && gap.store_id == owner.marker.store_id
+                && gap.server_owner_revision == owner.revision
+                && gap.server_through == s.through
+                && gap.worker_acknowledged_through > s.through
+                && (gap.worker_owner_revision == owner.revision
+                    || (gap.worker_owner_revision + 1 == owner.revision
+                        && owner.current_boot_id == s.boot)),
+            "cursor gap report HTTP status 409"
+        );
+        ensure!(
+            !std::mem::take(&mut s.conflict_next_gap_report),
+            "cursor gap report HTTP status 409"
+        );
+        Ok(())
+    }
     fn batch(&mut self, packet: &Packet) -> Result<BatchReply> {
         let mut s = self.state();
         ensure!(!s.down, "unreachable");
