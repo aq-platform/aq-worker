@@ -15,6 +15,15 @@ const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 const IDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("event_ids");
 
 fn acknowledged_prefix_with_retained_packet(temp: &tempfile::TempDir, server: &Server) -> Packet {
+    acknowledged_history_with_retained_packet(temp, server, 3, 2)
+}
+
+fn acknowledged_history_with_retained_packet(
+    temp: &tempfile::TempDir,
+    server: &Server,
+    acknowledged: u64,
+    retained: u64,
+) -> Packet {
     let root = transcripts(temp, "observations").join(NODE.to_string());
     let mut peer = server.clone();
     let mut intent = LocalIntent::create(
@@ -30,12 +39,13 @@ fn acknowledged_prefix_with_retained_packet(temp: &tempfile::TempDir, server: &S
     intent
         .with_active(|store| {
             store.attach(crate::support::source(8))?;
-            for call in 1..=3 {
+            for call in 1..=acknowledged {
                 crate::support::append(store, call);
             }
-            let prefix = store.prepare()?.unwrap();
-            store.acknowledge(&peer.batch(&prefix)?.receipt)?;
-            for call in 4..=5 {
+            while let Some(prefix) = store.prepare()? {
+                store.acknowledge(&peer.batch(&prefix)?.receipt)?;
+            }
+            for call in acknowledged + 1..=acknowledged + retained {
                 crate::support::append(store, call);
             }
             Ok(store.prepare()?.unwrap())
@@ -208,6 +218,103 @@ fn authorized_baseline_drains_the_original_packet_and_replaying_boot_is_a_noop()
             ["node observations: transport owner active"]
         );
     }
+}
+
+// Translate the incident's 76733/76834/76835..77094 cursors by 76732:
+// server 1, local ACK 102. Retain 32 records within the raw fixture quota.
+// The missing 101 records were
+// acknowledged and deleted locally, so only the server can authorize the loss.
+#[test]
+fn server_behind_ack_by_101_blocks_fresh_attempt_until_authorized_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let packet = acknowledged_history_with_retained_packet(&temp, &server, 102, 32);
+    {
+        let mut state = server.state();
+        assert_eq!(state.through, 102);
+        state.through = 1;
+        state.events.truncate(1);
+        state.boot = Uuid::from_u128(60);
+    }
+    let fresh = spec(
+        20,
+        60,
+        &transcripts(&temp, "fresh").join("fresh.jsonl"),
+        "fresh-native",
+    );
+    let source = fresh.source().unwrap();
+    append(&fresh.transcript, &line("fresh-native", 1, false));
+    let (node, observations, log) = start(&temp, 60, &server);
+    let handle = observations.register(fresh).unwrap();
+    wait("101-record cursor gap reported", || {
+        !server.state().gap_reports.is_empty()
+    });
+    {
+        let mut state = server.state();
+        let gap = state.gap_reports.last().unwrap().1.clone();
+        assert_eq!(gap.server_through, 1);
+        assert_eq!(gap.worker_acknowledged_through, 102);
+        assert_eq!(
+            gap.retained,
+            Some(RetainedRange {
+                first: 103,
+                last: 134
+            })
+        );
+        assert_eq!(
+            (gap.worker_owner_revision, gap.server_owner_revision),
+            (2, 3)
+        );
+        assert_eq!(state.through, 1, "a report alone cannot authorize loss");
+        assert_eq!(state.posts.len(), 4, "transport must hold all uploads");
+        assert!(
+            !state
+                .events
+                .iter()
+                .any(|e| e.body.provenance.source_id == source.source_id)
+        );
+        // Model the companion server's authorized, ledger-backed baseline.
+        // Reporting a gap is deliberately separate from applying that decision.
+        state.through = gap.worker_acknowledged_through;
+    }
+    wait(
+        "fresh attempt events delivered after cursor recovery",
+        || {
+            server
+                .state()
+                .events
+                .iter()
+                .any(|e| e.body.provenance.source_id == source.source_id)
+        },
+    );
+    node.shutdown();
+
+    assert_eq!(handle.status(), Some(SourceStatus::Collecting));
+    let state = server.state();
+    assert_eq!(state.posts[4], serde_json::to_vec(&packet).unwrap());
+    let delivered: Vec<_> = state.events.iter().map(|e| e.body.sequence).collect();
+    let expected: Vec<_> = std::iter::once(1).chain(103..=state.through).collect();
+    assert_eq!(
+        delivered, expected,
+        "missing ACKed records must never be fabricated or replayed"
+    );
+    assert!(
+        state.through > 134,
+        "new attempt must progress beyond retained history"
+    );
+    assert!(state.events.iter().any(|e| e.body.provenance.source_id == source.source_id && kind(e) == "text_reference"));
+    assert!(
+        state
+            .events
+            .iter()
+            .any(|e| e.body.provenance.source_id == source.source_id && kind(e) == "tool_started")
+    );
+    let lines = log.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("transport cursor recovered"))
+    );
 }
 
 #[test]
