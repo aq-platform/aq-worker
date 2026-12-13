@@ -352,22 +352,31 @@ async fn run_cli(
         }
         stream.line(&event.to_string())?;
     }
-    stream.publish(transcript, paths.private_home, login)?;
+    let published = stream.publish(transcript, paths.private_home, login);
     if let Some(event) = terminal {
-        let failed = rc != 0 || event["result"]["status"] != "SUCCESS";
-        let response = event["result"]["response"].as_str();
-        let error = event["result"]["error"]["message"]
-            .as_str()
-            .or(event["result"]["error"].as_str())
-            .or(event["result"]["message"].as_str());
-        let response = if failed { error.or(response) } else { response };
-        let mut marker = json!({"hook_event_name": if failed {"StopFailure"} else {"Stop"}});
-        if let Some(response) = response {
-            marker["last_assistant_message"] = response.into();
-        }
+        let result = &event["result"];
+        let marker = if result["status"] == "SUCCESS" {
+            let Some(response) = result["response"].as_str().filter(|_| published.is_ok()) else {
+                return published.map(|()| rc);
+            };
+            json!({"last_assistant_message":response})
+        } else {
+            // The driver redacts this private marker even if the transcript was withheld.
+            let message = [
+                result["error"]["message"].as_str(),
+                result["error"].as_str(),
+                result["message"].as_str(),
+                result["response"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|s| !s.trim().is_empty());
+            json!({"hook_event_name":"StopFailure", "error_message":message})
+        };
         fs::write(output.join("stop.tmp"), marker.to_string())?;
         fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
     }
+    published?;
     Ok(rc)
 }
 

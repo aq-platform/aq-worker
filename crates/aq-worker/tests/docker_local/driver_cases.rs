@@ -143,14 +143,17 @@ fn assert_task_git_environment(environment: &str) {
 
 #[tokio::test]
 async fn sandbox_driver_runs_codex_in_the_docker_local_sandbox() {
+    let message = "Done.\nChanges: fixture-output; Checks: none; Limits: none";
     let run = run_driver(
-        "Done.\nChanges: fixture-output; Checks: none; Limits: none",
-        &[],
+        message,
+        &[(aq_sandbox_archive::cli_error::STDERR_FILE, b"fixture warning\n".to_vec())],
         (b"codex tui\r\n", b""),
         |config| config.apply_git_author(&task_author()).unwrap(),
     )
     .await;
     assert_eq!(run.code, 0, "proven success");
+    let transcript = std::fs::read(run.dir.path().join("private/codex.jsonl")).unwrap();
+    assert_eq!(aq_handoff_note::final_text(&transcript).as_deref(), Some(message));
     let work = run.dir.path().join("work");
     assert_eq!(
         std::fs::read(work.join("fixture-output")).unwrap(),

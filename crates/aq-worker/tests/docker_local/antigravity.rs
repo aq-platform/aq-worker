@@ -259,7 +259,7 @@ async fn antigravity_fake_cli_process() {
         }
     });
     let result = agy::run_at(&root, paths, &events, &authority, port).await;
-    if root.join("leak").exists() {
+    if root.join("leak").exists() || root.join("structured-error").exists() {
         assert!(result.unwrap_err().to_string().contains("transcript withheld"));
     } else {
         assert_eq!(result.unwrap(), if root.join("failure").exists() { 2 } else { 0 });
@@ -269,7 +269,7 @@ async fn antigravity_fake_cli_process() {
 
 #[test]
 fn antigravity_runner_executes_fake_cli_and_container_stop_ends_its_process_tree() {
-    use std::{fs, os::unix::{fs::PermissionsExt, process::CommandExt}, process::Command};
+    use std::{fs, os::unix::{fs::PermissionsExt, process::CommandExt}, process::{Command, Stdio}};
     if unsafe { libc::geteuid() } != 0 {
         eprintln!("Antigravity runner fixture requires root for the qualified settings layout");
         return;
@@ -280,6 +280,7 @@ fn antigravity_runner_executes_fake_cli_and_container_stop_ends_its_process_tree
         (true, false, false, None),
         (true, false, true, None),
         (false, false, false, Some("structured")),
+        (true, false, false, Some("structured")),
         (false, false, false, Some("stderr")),
     ] {
         let temp = tempfile::tempdir_in("/run").unwrap();
@@ -354,9 +355,15 @@ fi
 cat > ../prompt-received
 if test -e ../failure; then
     if test "$(cat ../failure)" = structured; then
-        printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"","error":{"message":"invalid model selection: unknown model"}}}'
+        if test -e ../structured-error; then
+            cat ../structured-error
+        else
+            printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"","error":{"message":"invalid model selection: unknown model"}}}'
+        fi
+        printf 'less useful stderr\n' >&2
+    else
+        printf 'invalid model selection: unknown model\n' >&2
     fi
-    printf 'invalid model selection: unknown model\n' >&2
     exit 2
 fi
 printf 'fixture-complete\n' > fixture-output
@@ -385,17 +392,29 @@ fi
         if let Some(failure) = failure {
             fs::write(root.join("failure"), failure).unwrap();
         }
+        let mut secrets = Vec::new();
+        if login && failure == Some("structured") {
+            let refreshed = fs::read(root.join("refreshed")).unwrap();
+            secrets = aq_antigravity_mapper::login::Login::parse(&refreshed).unwrap().secrets();
+            let secret = std::str::from_utf8(&secrets[0]).unwrap();
+            let message = format!("invalid model selection: unknown model {secret} {}", "é".repeat(1000));
+            let event = json!({"event":"result", "result":{"status":"ERROR", "error":{"message":message}}});
+            write_private_fixture(&root.join("structured-error"), format!("{event}\n").as_bytes());
+        }
         if cancel {
             fs::write(root.join("cancel"), b"").unwrap();
         }
         if leak {
             fs::write(root.join("leak"), b"").unwrap();
         }
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "antigravity_fake_cli_process"])
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "antigravity_fake_cli_process"])
             .env("AQ_TEST_ANTIGRAVITY_ROOT", root)
-            .process_group(0)
-            .spawn().unwrap();
+            .process_group(0);
+        if failure.is_some() {
+            command.arg("--nocapture").stderr(Stdio::piped());
+        }
+        let mut child = command.spawn().unwrap();
         let events = root.join("events").join(agy::TRANSCRIPT_FILE);
         if cancel {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -423,17 +442,26 @@ fi
             assert!(!root.join("out/stop.json").exists());
             assert_eq!(fs::read_to_string(events).unwrap().lines().count(), 1);
         } else if let Some(failure) = failure {
-            assert!(child.wait().unwrap().success());
-            if failure == "structured" {
-                let marker = fs::read(root.join("out/stop.json")).unwrap();
-                let stream = aq_handoff_note::harness::stop_stream(&marker).unwrap();
-                assert_eq!(aq_handoff_note::final_text(&stream).as_deref(), Some("invalid model selection: unknown model"));
-                let conclusion = aq_handoff_note::conclusion_of("Antigravity", &stream, Some(2), &[], false);
-                assert!(conclusion.contains("invalid model selection: unknown model"));
-                assert!(aq_handoff_note::proven_success(&stream, Some(2), &[]).is_err());
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let stream = if failure == "structured" {
+                aq_handoff_note::harness::stop_stream(&fs::read(root.join("out/stop.json")).unwrap()).unwrap()
             } else {
                 assert!(!root.join("out/stop.json").exists());
+                Vec::new()
+            };
+            let stream = aq_sandbox_archive::cli_error::failure_stream(&stream, &output.stderr, Some(2), &secrets).unwrap();
+            let text = aq_handoff_note::final_text(&stream).unwrap();
+            if login {
+                assert!(!events.exists());
+                assert!(text.starts_with("invalid model selection: unknown model *****"));
+                assert!(!text.contains(std::str::from_utf8(&secrets[0]).unwrap()));
+                assert!(text.ends_with(" [clipped]"));
+                assert!(text.len() <= aq_sandbox_archive::cli_error::ERROR_BYTES);
+            } else {
+                assert_eq!(text, "invalid model selection: unknown model");
             }
+            assert!(aq_handoff_note::proven_success(&stream, Some(2), &[]).is_err());
         } else if leak {
             assert!(child.wait().unwrap().success());
             assert!(!events.exists());

@@ -168,8 +168,8 @@ exit "$rc"
 /// Public configuration, no secret. The leased login goes to the private home's
 /// `$XDG_DATA_HOME/opencode/auth.json` (0600) and the C6a `opencode.json` to
 /// `$OPENCODE_CONFIG`; the prompt is on stdin, the JSON events go to the terminal and
-/// to the transcript directory. Its last `error` event becomes a stop marker
-/// even on a nonzero exit; on exit zero, a final `text` event also qualifies.
+/// to the transcript directory. When OpenCode exits 0, its last `text` or `error`
+/// event becomes the stop marker (`stop_stream` reads it); otherwise there is none.
 pub const OPENCODE_RUNNER: &str = r#"set -uo pipefail
 umask 077
 in=/aq/in; out=/aq/out; m=/aq/private/material
@@ -189,21 +189,10 @@ echo "aq-runner: opencode $("$exe" --version 2>/dev/null) uid=$(id -u) capeff=$(
 "$exe" "$@" < "$in/prompt" | tee "$events"
 rc=${PIPESTATUS[0]}
 echo "$rc" > "$out/rc"
-python3 - "$events" "$rc" > "$out/stop.tmp" <<'PYTHON'
-import json, sys
-allowed = {"text", "error"} if sys.argv[2] == "0" else {"error"}
-last = ""
-with open(sys.argv[1]) as events:
-    for line in events:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("type") in allowed:
-            last = line
-sys.stdout.write(last)
-PYTHON
-[ -s "$out/stop.tmp" ] && mv "$out/stop.tmp" "$out/stop.json"
+if [ "$rc" -eq 0 ]; then
+  grep -E '^\{"type":"(text|error)"' "$events" | tail -n 1 > "$out/stop.tmp"
+  [ -s "$out/stop.tmp" ] && mv "$out/stop.tmp" "$out/stop.json"
+fi
 echo "aq-runner: opencode exit $rc"
 exit "$rc"
 "#;
@@ -296,20 +285,26 @@ pub fn stop_stream(marker: &[u8]) -> Option<Vec<u8>> {
         "subtype": if failed { "error" } else { "success" },
         "is_error": failed,
     });
-    let text = [
+    let errors = [
+        hook["error"]["data"]["message"].as_str(),
+        hook["error"]["message"].as_str(),
+        hook["error_message"].as_str(),
+        hook["error_details"].as_str(),
+        hook["error"].as_str(),
+    ];
+    let assistant = [
         hook["last_assistant_message"].as_str(),
         hook["last-assistant-message"].as_str(),
         hook["part"]["text"]
             .as_str()
             .filter(|_| opencode == Some("text")),
-        hook["error"]["data"]["message"].as_str(),
-        hook["error"]["message"].as_str(),
-        hook["error"].as_str(),
-        hook["error_message"].as_str(),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|s| !s.trim().is_empty());
+    ];
+    let text = errors
+        .into_iter()
+        .filter(|_| failed)
+        .chain(assistant)
+        .flatten()
+        .find(|s| !s.trim().is_empty());
     // Codex also notifies for its own thread-title turn (`{"title":"..."}`): not the agent's turn.
     let title = |t: &str| {
         serde_json::from_str::<serde_json::Value>(t).is_ok_and(|v| v["title"].is_string())

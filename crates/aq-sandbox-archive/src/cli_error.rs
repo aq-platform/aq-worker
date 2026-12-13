@@ -1,39 +1,63 @@
-//! CLI failure diagnostics. Capture at most 16 KiB of stderr; redact before
-//! clipping error text to 256 UTF-8 bytes so it fits the conclusion. Conclusions retain their 500-byte cap.
+//! CLI failure diagnostics. Keep a 16 KiB stderr tail and redact diagnostics
+//! before clipping to 256 UTF-8 bytes. Conclusions retain their 500-byte cap.
 use crate::{pane::ExactRedactor, redact::Redactor};
+use aq_handoff_note::harness::DriverHarness;
 use zeroize::Zeroizing;
 
 pub const STDERR_FILE: &str = "/aq/out/cli-stderr";
 pub const ERROR_BYTES: usize = 256;
 
+// The catalog pins OpenCode's runner, which only publishes a marker on exit 0.
+// Recover the last structured error from its transcript when no marker exists.
+const OPENCODE_ERROR_MARKER: &str = r#"
+events=/aq/home/opencode/events/run.jsonl
+out=/aq/out
+if [ ! -s "$out/stop.json" ] && [ -r "$events" ]; then
+    perl -MJSON::PP -e '
+        my $last = "";
+        while (<>) {
+            my $event = eval { decode_json($_) };
+            $last = $_ if ref($event) eq "HASH" && ($event->{type} // "") eq "error";
+        }
+        print $last;
+    ' "$events" > "$out/stop.tmp"
+    [ -s "$out/stop.tmp" ] && mv "$out/stop.tmp" "$out/stop.json"
+fi
+"#;
+
 /// Keep stdout attached to the terminal and wait for the stderr tail before
 /// returning the exit status. Antigravity keeps its CLI stderr private because
 /// it may contain login tokens refreshed during the turn.
-pub fn capture(runner: &str, forward_stderr: bool) -> String {
+pub fn capture(runner: &str, harness: DriverHarness) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
     // Publish a live tail too: interactive StopFailure hooks can end the turn
     // before the CLI exits. Atomic replacement keeps readers off partial writes.
-    let drain = format!(
-        r#"import os, sys
-path = "{STDERR_FILE}"
-tail = b""
-while True:
-    chunk = os.read(0, 8192)
-    if not chunk:
-        break
-    tail = (tail + chunk)[-16384:]
-    with open(path + ".tmp", "wb") as output:
-        output.write(tail)
-    os.replace(path + ".tmp", path)
-    if {forward}:
-        sys.stderr.buffer.write(chunk)
-        sys.stderr.buffer.flush()
-"#,
-        forward = u8::from(forward_stderr),
-    );
+    // Perl is installed by the sandbox OS, including on minimal templates.
+    let drain = r#"
+use strict;
+use warnings;
+my ($path, $forward) = @ARGV;
+my $tail = "";
+$SIG{PIPE} = "IGNORE";
+while (sysread(STDIN, my $chunk, 8192)) {
+    $tail .= $chunk;
+    substr($tail, 0, length($tail) - 16384, "") if length($tail) > 16384;
+    if (open my $out, ">", "$path.tmp") {
+        print {$out} $tail;
+        rename "$path.tmp", $path if close $out;
+    }
+    print STDERR $chunk if $forward;
+}
+"#;
+    let after_runner = if harness == DriverHarness::OpenCode {
+        OPENCODE_ERROR_MARKER
+    } else {
+        ""
+    };
     format!(
-        "umask 077\nmkdir -p /aq/out\nexec 3> >(python3 -c {})\naq_stderr_pid=$!\nbash -c {} 2>&3 3>&-\naq_cli_rc=$?\nexec 3>&-\nwait \"$aq_stderr_pid\"\nexit \"$aq_cli_rc\"",
-        quote(&drain),
+        "umask 077\nmkdir -p /aq/out\nexec 3> >(perl -e {} -- {STDERR_FILE} {})\naq_stderr_pid=$!\nbash -c {} 2>&3 3>&-\naq_cli_rc=$?\nexec 3>&-\nwait \"$aq_stderr_pid\"\n{after_runner}\nexit \"$aq_cli_rc\"",
+        quote(drain),
+        u8::from(harness != DriverHarness::Antigravity),
         quote(runner)
     )
 }
@@ -55,6 +79,9 @@ pub fn failure_stream(
         r["is_error"] == true
             || r["error"].is_string()
             || r["error"].is_object()
+            || r["error_message"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
             || r["errors"]
                 .as_array()
                 .is_some_and(|errors| !errors.is_empty())
@@ -62,14 +89,23 @@ pub fn failure_stream(
                 .as_str()
                 .is_some_and(|s| s.starts_with("error"))
     });
+    let normal_final = result
+        .as_ref()
+        .and_then(|r| r["result"].as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !failed && (normal_final || rc == Some(0)) {
+        return None;
+    }
     let text = result
         .as_ref()
         .and_then(|r| {
             [
-                r["result"].as_str(),
-                r["message"].as_str(),
+                r["error"]["data"]["message"].as_str(),
                 r["error"]["message"].as_str(),
                 r["error"].as_str(),
+                r["error_message"].as_str(),
+                r["result"].as_str(),
+                r["message"].as_str(),
             ]
             .into_iter()
             .flatten()
@@ -86,10 +122,6 @@ pub fn failure_stream(
             })
         })
         .filter(|t| !t.trim().is_empty());
-    let normal_final = aq_handoff_note::final_text(stream).is_some_and(|s| !s.trim().is_empty());
-    if !failed && (normal_final || rc == Some(0)) {
-        return None;
-    }
     let text_is_structured = text.is_some();
     let bytes = text.as_deref().map(str::as_bytes).unwrap_or(stderr);
     let mut exact = ExactRedactor::new(secrets.to_vec());
@@ -182,6 +214,13 @@ mod tests {
             final_text(&failure_stream(&stream, b"other", Some(1), &[]).unwrap()).as_deref(),
             Some("provider refused")
         );
+        let marker = serde_json::json!({"hook_event_name":"StopFailure", "error":"authentication_failed",
+            "error_details":"provider refused the login", "last_assistant_message":"Previous turn"});
+        let stream = stop_stream(marker.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            final_text(&failure_stream(&stream, b"other", Some(0), &[]).unwrap()).as_deref(),
+            Some("provider refused the login")
+        );
     }
 
     #[test]
@@ -240,10 +279,10 @@ mod tests {
     fn capture_preserves_exit_stdout_and_only_a_bounded_stderr_tail() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("stderr");
-        for forward_stderr in [true, false] {
+        for harness in [DriverHarness::Codex, DriverHarness::Antigravity] {
             let script = capture(
                 "printf 'normal stdout'; printf '%20000s' '' >&2; printf 'invalid model selection' >&2; exit 2",
-                forward_stderr,
+                harness,
             )
             .replace("mkdir -p /aq/out", "true")
             .replace(STDERR_FILE, path.to_str().unwrap());
@@ -255,13 +294,17 @@ mod tests {
             assert_eq!(output.stdout, b"normal stdout");
             assert_eq!(
                 output.stderr.len(),
-                usize::from(forward_stderr) * (20000 + "invalid model selection".len())
+                usize::from(harness != DriverHarness::Antigravity)
+                    * (20000 + "invalid model selection".len())
             );
             let stderr = std::fs::read(&path).unwrap();
             assert_eq!(stderr.len(), 16384);
             assert!(stderr.ends_with(b"invalid model selection"));
             let error = failure_stream(b"", &stderr, Some(2), &[]).unwrap();
-            assert_eq!(final_text(&error).as_deref(), Some("invalid model selection"));
+            assert_eq!(
+                final_text(&error).as_deref(),
+                Some("invalid model selection")
+            );
         }
     }
 }
