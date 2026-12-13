@@ -15,6 +15,7 @@ pub mod placement_api;
 pub mod projects;
 pub mod query_replies;
 pub mod redact;
+pub mod services;
 pub mod staging;
 pub mod tar;
 pub mod task_postgres;

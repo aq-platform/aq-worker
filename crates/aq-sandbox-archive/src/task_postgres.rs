@@ -60,6 +60,7 @@ mod tests {
                 dir.path().join("material").to_str().unwrap(),
             );
         let marker = dir.path().join("harness-ran");
+        let gate = dir.path().join("gate-status");
         for (status, harness_exit, expected, ran) in [
             ("0", 0, 0, true),
             ("95", 0, 95, false),
@@ -69,6 +70,7 @@ mod tests {
             ("0", 96, 97, true),
         ] {
             let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_file(&gate);
             std::fs::write(dir.path().join("status"), format!("{status}\n")).unwrap();
             let harness = format!("touch '{}'; exit {harness_exit}", marker.display());
             let output = Command::new("/bin/bash")
@@ -78,6 +80,10 @@ mod tests {
                 .unwrap();
             assert_eq!(output.status.code(), Some(expected));
             assert_eq!(marker.exists(), ran);
+            assert_eq!(gate.exists(), ran);
+            if ran {
+                assert_eq!(std::fs::read(&gate).unwrap(), b"0\n");
+            }
         }
     }
 
@@ -107,5 +113,45 @@ mod tests {
             super::startup_failure(95),
             Some("Required PostgreSQL tools or the unprivileged database account are unavailable.")
         );
+    }
+}
+
+/// Retained by the node-side driver after observing the fixed gate's marker.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GateOutcome {
+    pub provided: bool,
+    pub version: Option<String>,
+}
+pub const GATE_STATUS: &str = "/run/aq-postgres/gate-status";
+pub const VERSION: &str = "/run/aq-postgres/version";
+impl GateOutcome {
+    const FILE: &str = "postgres-gate.json";
+
+    pub fn retain(&self, dir: &std::path::Path) -> anyhow::Result<()> {
+        let pending = dir.join("postgres-gate.tmp");
+        crate::private_write(&pending, &serde_json::to_vec(self)?)?;
+        std::fs::rename(pending, dir.join(Self::FILE))?;
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn load(dir: &std::path::Path) -> anyhow::Result<Option<Self>> {
+        match std::fs::read(dir.join(Self::FILE)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn observed(status: &[u8], version: &[u8]) -> Self {
+        let version = std::str::from_utf8(version)
+            .ok()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control))
+            .map(str::to_owned);
+        Self {
+            provided: status == b"0\n",
+            version,
+        }
     }
 }

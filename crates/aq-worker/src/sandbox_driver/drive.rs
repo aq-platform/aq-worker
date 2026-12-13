@@ -205,6 +205,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         // A resize also makes a TUI that started before the attach paint again.
         let mut size = pane::window_size();
         let mut handoff_reason = None;
+        let mut gate_recorded = false;
         let (exit, stream) = loop {
             if let Some(size) = size.take() {
                 let _ = backend.resize(sandbox, size).await;
@@ -218,6 +219,27 @@ impl<T: DockerTransport> Drive<'_, T> {
             let mount = (config.docker_local.transcript.as_ref()).zip(config.transcript_bound);
             let over = || mount.and_then(|((directory, _), bound)| bound.exceeded(directory));
             let over = || over().or_else(|| self.cache.and_then(|c| c.exceeded()));
+            // Check the exit first so a marker published immediately before exit is visible.
+            let exit = backend.runner_exit(sandbox).await.ok();
+            if config.postgres && !gate_recorded {
+                let status = backend.read_file(sandbox, postgres::GATE_STATUS).await.ok();
+                if status.is_some() || exit.is_some() {
+                    let version = backend
+                        .read_file(sandbox, postgres::VERSION)
+                        .await
+                        .unwrap_or_default();
+                    let outcome = postgres::GateOutcome::observed(
+                        status.as_deref().unwrap_or_default(),
+                        &version,
+                    );
+                    let dir = config
+                        .token_file
+                        .parent()
+                        .context("driver gate receipt directory")?;
+                    outcome.retain(dir)?;
+                    gate_recorded = true;
+                }
+            }
             if let Some(reason) = read_handoff_marker(self.handoff)
                 .map(Into::into)
                 .or_else(over)
@@ -227,8 +249,6 @@ impl<T: DockerTransport> Drive<'_, T> {
                 let _ = backend.stop(sandbox).await;
                 break (RunnerExit::Signalled, Vec::new());
             }
-            // Check the exit first so a marker published immediately before exit is visible.
-            let exit = backend.runner_exit(sandbox).await.ok();
             let turn = backend.read_file(sandbox, STOP_MARKER).await.ok();
             if let Some(stream) = checked_stop_stream(turn.as_deref(), config.harness)? {
                 let _ = backend.stop(sandbox).await;

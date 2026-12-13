@@ -174,12 +174,34 @@ async fn sandbox_driver_runs_codex_in_the_docker_local_sandbox() {
 async fn task_postgres_is_started_only_for_the_declared_sandbox() {
     let run = run_driver(
         "Done.\nChanges: fixture-output; Checks: none; Limits: none",
-        &[],
+        &[
+            (aq_sandbox_archive::task_postgres::GATE_STATUS, b"0\n".to_vec()),
+            (aq_sandbox_archive::task_postgres::VERSION, b"PostgreSQL 17.7\n".to_vec()),
+        ],
         (b"codex tui\r\n", b""),
         |config| config.postgres = true,
     )
     .await;
     assert_eq!(run.code, 0);
+    let gate: aq_sandbox_archive::task_postgres::GateOutcome = serde_json::from_slice(
+        &std::fs::read(run.dir.path().join("private/postgres-gate.json")).unwrap(),
+    )
+    .unwrap();
+    let decision = aq_worker::native::launch::services::Provisioning::decide_for_test(
+        true,
+        aq_node_git::workspaces::Workspaces {
+            services: vec![aq_node_git::workspaces::Service::Postgres],
+            ..Default::default()
+        },
+        aq_worker::native::launch::services::Backend::DockerLocal,
+        true,
+    );
+    let evidence = decision.evidence(Some(&gate)).unwrap();
+    assert_eq!(evidence.services[0].status, "provided");
+    assert_eq!(
+        evidence.services[0].version.as_deref(),
+        Some("PostgreSQL 17.7"),
+    );
     let name = run.docker.container_names().remove(0);
     let container = run.docker.container(&name).unwrap();
     let config = &container.body["HostConfig"];
