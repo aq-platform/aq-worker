@@ -328,6 +328,22 @@ def test_receipt_recovery_enrolled_receiver_replays_ack_after_worker_restart(hel
     assert len(calls()) == 2
 
 
+def test_receipt_recovery_receiver_accepts_skipped_archive_audit(held_slot_receiver):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    answer["skipped_archives"] = [
+        {"path": str(worker.parent / "archive" / f"older-{index}"), "reason": "history_unreadable"}
+        for index in range(256)
+    ]
+    assert len(json.dumps(answer)) > 4096
+    report = poll(answer)["report"]
+    assert report["ok"] is True
+    assert report["details"]["status"] == "recovered"
+    # Local archive paths stay in the CLI audit, outside the server projection.
+    assert "skipped_archives" not in report["details"]
+    assert len(calls()) == 1
+
+
 def test_receipt_recovery_claim_requires_enrolled_receiver_capability(held_slot_receiver):
     server, job, diagnosis, worker, poll, calls = held_slot_receiver
     recovery_fixture(job, worker, enable=False)
