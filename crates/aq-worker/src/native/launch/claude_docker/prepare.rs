@@ -206,12 +206,11 @@ impl Launch<'_> {
             .map(|channel| channel.root().to_owned());
         let template = admission.template;
         let workspace = self.scope.inputs.workspace().workspace().path.clone();
-        let postgres = self
+        let provisioning = self
             .intent
             .provisioning
             .as_ref()
-            .context("service decision absent")?
-            .postgres_gate;
+            .context("service decision absent")?;
         #[cfg_attr(not(feature = "project_environments"), allow(unused_mut))]
         let mut driver = crate::sandbox_driver::DriverConfig {
             docker_local,
@@ -237,8 +236,8 @@ impl Launch<'_> {
             result_dir,
             max_workspace_bytes: self.profile.config.max_workspace_bytes,
             agent_channel: admission.agent_channel,
-            postgres,
-            read_only_git: false,
+            postgres: provisioning.postgres_gate,
+            read_only_git: provisioning.read_only_git,
             conversation_outbox: self.profile.conversation_outbox.clone(),
             transcript_bound: self.profile.transcript_bound,
             harness: launch.harness,

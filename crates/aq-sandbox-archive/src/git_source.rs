@@ -37,7 +37,11 @@ fn entries(
     use crate::tar::TreeEntry;
     let mut entries = Vec::new();
     for (path, content) in [
-        ("config", "[core]\n\tbare = true\n".to_owned()),
+        // Even a local receive-pack run by the staging owner cannot update refs.
+        (
+            "config",
+            "[core]\n\tbare = true\n[receive]\n\thideRefs = refs/\n".to_owned(),
+        ),
         ("HEAD", "ref: refs/heads/head\n".to_owned()),
         ("refs/heads/head", format!("{head}\n")),
         ("refs/heads/base", format!("{base}\n")),
@@ -104,18 +108,14 @@ fn entries(
 /// Stage beneath the driver's private directory, which its launch owner removes.
 /// A requested source that cannot fit refuses launch; it is never silently widened
 /// to a shared repository or omitted. Returns the bytes left for source trees.
-pub fn stage(
+pub(crate) fn stage(
     primary: &Path,
     attempt: uuid::Uuid,
     private: &Path,
     limit: u64,
 ) -> Result<(PathBuf, u64)> {
     let tree = aq_node_git::NodeGit::open(primary)?;
-    tree.grant.validate()?;
-    ensure!(
-        tree.attempt == attempt && tree.path == primary,
-        "Git source attempt differs"
-    );
+    ensure!(tree.attempt == attempt, "Git source attempt differs");
     let entries = entries(&tree.repository, &tree.start, &tree.grant.base, limit)?;
     let snapshot = private.join("git-source");
     std::fs::create_dir(&snapshot)?;
@@ -278,6 +278,36 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|e| !e.path().starts_with(".git"))
+        );
+    }
+
+    #[test]
+    fn verifier_can_clone_the_pins_but_cannot_push_into_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, head, base, _) = fixture(dir.path());
+        let (source, _) = stage(&primary, uuid::Uuid::from_u128(3), dir.path(), 1 << 20).unwrap();
+        run(
+            dir.path(),
+            &["clone", "--no-local", "git-source", "verifier"],
+        );
+        let checkout = dir.path().join("verifier");
+        assert_eq!(run(&checkout, &["rev-parse", "HEAD"]), head);
+        assert_eq!(run(&checkout, &["rev-parse", "origin/base"]), base);
+        assert!(!checkout.join(".git/objects/info/alternates").exists());
+        let push = Command::new("git")
+            .current_dir(&checkout)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("LC_ALL", "C")
+            .args(["push", "origin", "HEAD:refs/heads/write-probe"])
+            .output()
+            .unwrap();
+        assert!(!push.status.success());
+        let stderr = String::from_utf8_lossy(&push.stderr);
+        assert!(stderr.contains("deny updating a hidden ref"), "{stderr}");
+        assert_eq!(
+            run(&source, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/base\nrefs/heads/head"
         );
     }
 

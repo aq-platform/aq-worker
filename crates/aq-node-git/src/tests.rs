@@ -1024,6 +1024,21 @@ fn old_git_wildcard_400_is_absence_but_other_400s_are_refused() {
 }
 
 #[test]
+fn read_only_git_is_an_optional_resource_in_the_frozen_attempt_plan() {
+    use workspaces::Workspaces;
+    let legacy = serde_json::json!({"workspaces": [], "services": []});
+    let plan: Workspaces = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!plan.read_only_git);
+    assert!(!plan.has_resources());
+    assert_eq!(serde_json::to_value(plan).unwrap(), legacy);
+
+    let requested = serde_json::json!({"workspaces": [], "read_only_git": true});
+    let git: Workspaces = serde_json::from_value(requested).unwrap();
+    assert!(git.has_resources());
+    assert!(git.read_only_git && git.services.is_empty());
+}
+
+#[test]
 fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
     use axum::{Json, Router, routing::get};
     use std::sync::{Arc, Mutex};
@@ -1086,7 +1101,7 @@ fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
                     checkout_head: checkout_head.clone(),
                     git,
                 }],
-                services: vec![],
+                ..Workspaces::default()
             };
             assert!(node.grant(attempt, timeout).await.unwrap().is_none());
             node.start_siblings(attempt, &primary, timeout, true)

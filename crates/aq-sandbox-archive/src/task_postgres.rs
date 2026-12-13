@@ -15,16 +15,15 @@ pub const ENV: [(&str, &str); 5] = [
 ];
 pub const NOTE: &str = "\nTask PostgreSQL is ready before the harness starts, empty, on this sandbox's loopback at 127.0.0.1:5432. Connect with `psql \"$DATABASE_URL\"` (postgres://postgres:test@127.0.0.1:5432/postgres, as in CI) or use the PGHOST, PGPORT, PGUSER and PGDATABASE variables. Its data is local to this attempt and is discarded when the sandbox stops.\n";
 
-pub fn command(runner: &str) -> Vec<String> {
-    [
-        "/bin/bash",
-        "-c",
-        include_str!("task-postgres-gate.sh"),
-        "aq-task-postgres",
-        runner,
-    ]
-    .map(str::to_owned)
-    .into()
+/// Wrap the harness in the readiness gate only for a provisioned attempt.
+pub fn command(runner: String, required: bool) -> Vec<String> {
+    let mut argv = vec!["/bin/bash".into(), "-c".into()];
+    if required {
+        argv.push(include_str!("task-postgres-gate.sh").into());
+        argv.push("aq-task-postgres".into());
+    }
+    argv.push(runner);
+    argv
 }
 
 pub fn startup_failure(code: i32) -> Option<&'static str> {
@@ -93,7 +92,7 @@ mod tests {
         let path = format!("{}:/usr/bin:/bin", dir.path().display());
         let marker = dir.path().join("harness-ran");
         let harness = format!("touch '{}'", marker.display());
-        let argv = super::command(&harness);
+        let argv = super::command(harness, true);
         let started = Instant::now();
         let out = Command::new(&argv[0])
             .args(&argv[1..])

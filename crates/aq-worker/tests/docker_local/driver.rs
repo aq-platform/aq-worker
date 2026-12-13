@@ -61,7 +61,7 @@ async fn sibling_upload_failure_after_home_staging_cannot_start_or_copy_back() {
                     lease: None, update_from_main: false,
                 },
             }],
-            services: vec![],
+            ..Workspaces::default()
         };
         std::fs::write(config.workspace.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
         for effect in [Effect::Pass, Effect::Pass, Effect::FailBefore(500)] {

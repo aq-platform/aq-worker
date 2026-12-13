@@ -27,7 +27,7 @@ if git_source update-ref refs/heads/aq-write-probe "$head"; then
 fi
 agent_uid=$(id -u agent)
 runner_uid=$(id -u runner)
-[ "$agent_uid" -ne 0 ] && [ "$runner_uid" -ne 0 ] && [ "$agent_uid" -ne "$runner_uid" ]
+[[ "$agent_uid" -ne 0 && "$runner_uid" -ne 0 && "$agent_uid" -ne "$runner_uid" ]]
 for mapped_uid in "$agent_uid" "$runner_uid"; do
   awk -v u="$mapped_uid" '$1 <= u && u < $1 + $3 { found = 1 }
       END { exit !found }' /proc/self/uid_map
@@ -43,8 +43,9 @@ trap 'rm -rf "$checkout"' EXIT
 # No hard links to the read-only source, and no node repository in alternates.
 git -c safe.directory="$source" clone --no-local "$source" "$checkout"
 git -C "$checkout" checkout --detach "$head"
+[[ "$(git -C "$checkout" rev-parse refs/remotes/origin/base)" = "$base" ]]
 git -C "$checkout" update-ref refs/heads/base "$base"
-if git -C "$checkout" push origin HEAD:refs/heads/aq-write-probe; then
+if git -c safe.directory="$source" -C "$checkout" push origin HEAD:refs/heads/aq-write-probe; then
   echo 'Git source accepted a push' >&2
   exit 1
 fi

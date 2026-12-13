@@ -1,4 +1,4 @@
-//! The sandbox receives source trees. Git and its authority stay on the node.
+//! Sandbox source trees and optional offline Git history. Git authority stays on the node.
 use crate::{
     docker_engine::WorkspaceBindPaths,
     tar::TreeEntry,
@@ -11,30 +11,58 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn stage_readonly(
-    primary: &Path,
-    limit: u64,
-    mapping: Option<&WorkspaceBindPaths>,
-    mounts: &mut BTreeMap<uuid::Uuid, PathBuf>,
-) -> Result<u64> {
-    let plan = workspaces::load(primary)?;
-    let mut remaining = limit;
-    for entry in plan
-        .workspaces
-        .into_iter()
-        .filter(|entry| entry.access == Access::Read)
-    {
-        let checkout = workspaces::checkout_path(primary, entry.project_id);
-        let snapshot = workspaces::readonly_path(primary, entry.project_id);
-        let entries = collect_tree(&checkout, remaining)?;
-        remaining = after_tree(remaining, &entries)?;
-        std::fs::create_dir_all(&snapshot)?;
-        sync_tree(&snapshot, &entries)?;
-        let target =
-            mapping.context("read-only projects require a worker-to-daemon path mapping")?;
-        mounts.insert(entry.project_id, target.on_daemon(&snapshot)?);
+/// Only the staging code can choose bind targets and daemon paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadOnlySources(BTreeMap<String, PathBuf>);
+
+impl ReadOnlySources {
+    pub fn mounts(&self) -> impl Iterator<Item = serde_json::Value> + '_ {
+        self.0
+            .iter()
+            .map(|(target, path)| crate::docker_engine::bind(path, target, true))
     }
-    Ok(remaining)
+
+    /// Charge all read-only sources before uploading Home and the optional main view.
+    pub fn stage(
+        &mut self,
+        primary: &Path,
+        mut remaining: u64,
+        mapping: Option<&WorkspaceBindPaths>,
+        git: Option<(uuid::Uuid, &Path)>,
+    ) -> Result<u64> {
+        let plan = workspaces::load(primary)?;
+        let mut mounts = BTreeMap::new();
+        let daemon =
+            || mapping.context("read-only sources require a worker-to-daemon path mapping");
+        for entry in plan
+            .workspaces
+            .into_iter()
+            .filter(|entry| entry.access == Access::Read)
+        {
+            let checkout = workspaces::checkout_path(primary, entry.project_id);
+            let snapshot = workspaces::readonly_path(primary, entry.project_id);
+            let entries = collect_tree(&checkout, remaining)?;
+            remaining = after_tree(remaining, &entries)?;
+            std::fs::create_dir_all(&snapshot)?;
+            sync_tree(&snapshot, &entries)?;
+            mounts.insert(
+                workspaces::sandbox_path(entry.project_id),
+                daemon()?.on_daemon(&snapshot)?,
+            );
+        }
+        if let Some((attempt, driver_file)) = git {
+            let mapping = daemon()?;
+            let private = driver_file.parent().context("sandbox driver directory")?;
+            let (snapshot, left) = crate::git_source::stage(primary, attempt, private, remaining)?;
+            mounts.insert(
+                crate::git_source::TARGET.into(),
+                mapping.on_daemon(&snapshot)?,
+            );
+            remaining = left;
+        }
+        self.0 = mounts;
+        Ok(remaining)
+    }
 }
 
 pub struct ProjectTree {

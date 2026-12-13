@@ -114,12 +114,9 @@ pub struct DockerLocalConfig {
     /// Operator-owned mapping for projects mounted from a containerized worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_bind_paths: Option<WorkspaceBindPaths>,
-    /// Runtime-only, source-only snapshots of approved read-only projects.
+    /// Runtime-only snapshots staged by the driver for this attempt.
     #[serde(skip)]
-    pub(crate) readonly_projects: BTreeMap<uuid::Uuid, PathBuf>,
-    /// Attempt-private Git source; never obtained from sandbox inputs.
-    #[serde(skip)]
-    pub(crate) git_source: Option<PathBuf>,
+    pub(crate) readonly_sources: aq_sandbox_archive::projects::ReadOnlySources,
     /// Spec 0017: the admitted environments this node pulled; set by the service.
     #[cfg(feature = "project_environments")]
     #[serde(skip)]
@@ -178,8 +175,7 @@ impl DockerLocalConfig {
             #[cfg(feature = "provider_records")]
             harness_bundle: None,
             workspace_bind_paths: None,
-            readonly_projects: BTreeMap::new(),
-            git_source: None,
+            readonly_sources: Default::default(),
             #[cfg(feature = "project_environments")]
             environments: Default::default(),
         }
