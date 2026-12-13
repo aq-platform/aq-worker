@@ -14,6 +14,105 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 const IDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("event_ids");
 
+fn acknowledged_prefix_with_retained_packet(temp: &tempfile::TempDir, server: &Server) -> Packet {
+    let root = transcripts(temp, "observations").join(NODE.to_string());
+    let mut peer = server.clone();
+    let mut intent = LocalIntent::create(
+        &root,
+        Limits::fixture(),
+        Uuid::from_u128(401),
+        Uuid::from_u128(402),
+    )
+    .unwrap();
+    intent.prepare(&mut peer).unwrap();
+    intent.create_store(&mut peer).unwrap();
+    intent.activate(&mut peer, Uuid::from_u128(403)).unwrap();
+    intent
+        .with_active(|store| {
+            store.attach(crate::support::source(8))?;
+            for call in 1..=3 {
+                crate::support::append(store, call);
+            }
+            let prefix = store.prepare()?.unwrap();
+            store.acknowledge(&peer.batch(&prefix)?.receipt)?;
+            for call in 4..=5 {
+                crate::support::append(store, call);
+            }
+            Ok(store.prepare()?.unwrap())
+        })
+        .unwrap()
+}
+
+#[test]
+fn server_behind_worker_refuses_boot_and_logs_cursor_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    acknowledged_prefix_with_retained_packet(&temp, &server);
+    {
+        let mut state = server.state();
+        assert_eq!(state.through, 3);
+        state.through = 1;
+        state.events.truncate(1);
+        state.boot = Uuid::from_u128(60);
+    }
+    let (node, _, log) = start(&temp, 60, &server);
+    wait("boot cursor refusal", || {
+        log.lock().unwrap().iter().any(|line| {
+            line.contains(
+                "transport owner not active: boot accepted cursor outside retained prefix",
+            )
+        })
+    });
+    node.shutdown();
+
+    let state = server.state();
+    let receipt = state
+        .receipts
+        .values()
+        .find(|receipt| receipt.resulting_owner.revision == 3)
+        .unwrap();
+    let lines = log.lock().unwrap();
+    let refusal = lines
+        .iter()
+        .find(|line| line.contains("boot accepted cursor outside retained prefix"))
+        .unwrap();
+    for field in [
+        "operation=advance_boot",
+        &format!("operation_id={}", receipt.operation_id),
+        "expected_owner_revision=2",
+        "receipt_owner_revision=3",
+        "server_owner_revision=3",
+        "server_cursor=1",
+        "local_acknowledged_cursor=3",
+        "retained_range=4..=5",
+    ] {
+        assert!(refusal.contains(field), "missing {field} in {refusal}");
+    }
+    assert_eq!(state.through, 1);
+    assert_eq!(state.posts.len(), 1);
+}
+
+#[test]
+fn consistent_boot_delivers_the_retained_packet_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let packet = acknowledged_prefix_with_retained_packet(&temp, &server);
+    server.state().boot = Uuid::from_u128(60);
+    let (node, _, log) = start(&temp, 60, &server);
+    wait("retained packet accepted", || server.state().through == 5);
+    node.shutdown();
+
+    assert_eq!(sequences(&server), [1, 2, 3, 4, 5]);
+    let state = server.state();
+    assert_eq!(state.calls, ["prepare", "activate", "boot"]);
+    assert_eq!(state.posts.len(), 2);
+    assert_eq!(state.posts[1], serde_json::to_vec(&packet).unwrap());
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["node observations: transport owner active"]
+    );
+}
+
 struct Fixture {
     temp: tempfile::TempDir,
     root: PathBuf,

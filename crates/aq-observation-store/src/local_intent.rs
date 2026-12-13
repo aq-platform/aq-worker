@@ -490,7 +490,10 @@ impl LocalIntent {
         let projection = store.snapshot()?;
         ensure!(
             s.accepted_through >= projection.acked && s.accepted_through < projection.next,
-            "central cursor outside existing store"
+            "central cursor outside existing store (operation=resume local_owner_revision={} server_owner_revision={} {})",
+            stored.owner.revision,
+            owner.revision,
+            cursor_evidence(s.accepted_through, &projection)
         );
         if self.state.stage == LocalStage::ActivationPending {
             ensure!(
@@ -570,16 +573,9 @@ impl LocalIntent {
         );
         let request = self.state.boot.as_ref().context("boot request")?;
         let LiveReply(r) = self.files.step(|| reply(peer, request))?;
-        // A request applied for a host boot that has since ended is still adopted
-        // (its receipt is the owner's state); `with_active` stays closed until a
-        // further advance reaches this host's boot.
-        ensure!(
-            r.current_owner == r.receipt.resulting_owner
-                && r.admitted_node_boot_id == self.host_boot,
-            "boot owner advanced; recovery required"
-        );
         let Operation::AdvanceBoot {
             expected_boot_id,
+            expected_revision,
             new_boot_id,
             next_sequence,
             ..
@@ -590,9 +586,29 @@ impl LocalIntent {
         let fence = self.fence_at_boot;
         let store = self.store.as_ref().context("existing store required")?;
         let projection = store.snapshot()?;
+        let evidence = || {
+            format!(
+                "operation=advance_boot operation_id={} expected_owner_revision={} receipt_owner_revision={} server_owner_revision={} {}",
+                request.operation_id,
+                expected_revision,
+                r.receipt.resulting_owner.revision,
+                r.current_owner.revision,
+                cursor_evidence(r.accepted_through, &projection)
+            )
+        };
+        // A request applied for a host boot that has since ended is still adopted
+        // (its receipt is the owner's state); `with_active` stays closed until a
+        // further advance reaches this host's boot.
+        ensure!(
+            r.current_owner == r.receipt.resulting_owner
+                && r.admitted_node_boot_id == self.host_boot,
+            "boot owner advanced; recovery required ({})",
+            evidence()
+        );
         ensure!(
             r.accepted_through >= projection.acked && r.accepted_through < *next_sequence,
-            "boot accepted cursor outside retained prefix"
+            "boot accepted cursor outside retained prefix ({})",
+            evidence()
         );
         let plan = aq_observation::BootTransition {
             operation_id: request.operation_id,
@@ -633,6 +649,17 @@ impl LocalIntent {
         );
         f(store)
     }
+}
+fn cursor_evidence(server_cursor: u64, local: &Snapshot) -> String {
+    let retained = if local.queued == 0 {
+        "empty".to_owned()
+    } else {
+        format!("{}..={}", local.acked + 1, local.next - 1)
+    };
+    format!(
+        "server_cursor={server_cursor} local_acknowledged_cursor={} retained_range={retained}",
+        local.acked
+    )
 }
 fn receipt_artifact(receipt: &admission::Receipt) -> Result<ArtifactRef> {
     Ok(ArtifactRef {
