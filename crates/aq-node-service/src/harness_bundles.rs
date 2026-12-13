@@ -20,7 +20,7 @@ use aq_protocol::{DesiredHarnessSet, HarnessBundleStatus, HarnessBundleWaiting};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
@@ -236,6 +236,61 @@ impl HarnessBundles {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    /// Run before the service starts its slots. Only legacy records with a known
+    /// attempt ID are eligible. A failed inventory leaves every record in place.
+    pub async fn prune_stale_legacy_holds(
+        &self,
+        protected: impl Future<Output = Result<HashSet<Uuid>>>,
+    ) -> Result<()> {
+        let bundles = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).context("list harness bundles"),
+        };
+        let mut legacy = Vec::new();
+        for bundle in bundles {
+            let bundle = bundle?;
+            if bundle.file_name().as_encoded_bytes().starts_with(b".")
+                || !bundle.file_type()?.is_dir()
+            {
+                continue;
+            }
+            let dir = bundle.path().join("holds");
+            match std::fs::symlink_metadata(&dir) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("check {}", dir.display())),
+            }
+            let mut holds = Vec::new();
+            for hold in std::fs::read_dir(&dir)? {
+                let hold = hold?;
+                if let Some(attempt) = hold.file_name().to_str().and_then(|n| n.parse().ok())
+                    && hold.file_type()?.is_file()
+                {
+                    holds.push((attempt, hold.file_name()));
+                }
+            }
+            if !holds.is_empty() {
+                legacy.push((dir, holds));
+            }
+        }
+        if legacy.is_empty() {
+            return Ok(());
+        }
+        let protected = protected.await?;
+        let _lock = self.lock()?;
+        for (dir, mut holds) in legacy {
+            holds.retain(|(attempt, _)| !protected.contains(attempt));
+            if holds.is_empty() {
+                continue;
+            }
+            remove_legacy_holds(&dir, holds)
+                .with_context(|| format!("prune legacy harness holds in {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
     fn check_permissions_on_startup(&self) -> std::io::Result<()> {
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -774,6 +829,27 @@ fn holders(dir: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(held)
+}
+fn remove_legacy_holds(dir: &Path, holds: Vec<(Uuid, std::ffi::OsString)>) -> std::io::Result<()> {
+    let permissions = match std::fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => metadata.permissions(),
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mode = permissions.mode();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o200))?;
+    let removed = holds.into_iter().try_for_each(|(attempt, name)| {
+        let hold = dir.join(name);
+        match std::fs::remove_file(&hold) {
+            Ok(()) => tracing::info!(%attempt, hold = %hold.display(), "removed stale legacy harness hold"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    });
+    let restored = std::fs::set_permissions(dir, permissions);
+    removed.and(restored)
 }
 fn private_dir(path: &Path) -> Result<()> {
     std::fs::DirBuilder::new()
