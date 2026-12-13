@@ -1,7 +1,7 @@
 //! Synthetic format-5 redb history, including the pre-upgrade native-key output.
 use super::*;
 use aq_observation_engine::framing::Frame;
-use aq_observation_store::{Limits, SourceRow};
+use aq_observation_store::{Limits, RetainedRange, SourceRow};
 use redb::{Database, ReadableTable, TableDefinition};
 use serde_json::Value;
 
@@ -93,6 +93,124 @@ fn server_behind_worker_refuses_boot_and_logs_cursor_evidence() {
 }
 
 #[test]
+fn authorized_baseline_drains_the_original_packet_and_replaying_boot_is_a_noop() {
+    for (boot, server_revision) in [(6, 2), (60, 3)] {
+        let temp = tempfile::tempdir().unwrap();
+        let server = Server::on(6);
+        let packet = acknowledged_prefix_with_retained_packet(&temp, &server);
+        {
+            let mut state = server.state();
+            assert_eq!(state.through, 3);
+            state.through = 1;
+            state.events.truncate(1);
+            state.boot = Uuid::from_u128(boot);
+            state.conflict_next_gap_report = true;
+        }
+        let (node, _, log) = start(&temp, boot, &server);
+        wait("cursor gap report retried after conflict", || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("report accepted"))
+        });
+        {
+            let mut state = server.state();
+            let (first_read, _) = &state.gap_reports[0];
+            let (next_read, gap) = &state.gap_reports[1];
+            assert!(next_read > first_read, "report retry requires fresh status");
+            assert_eq!(
+                *gap,
+                CursorGap {
+                    node_id: NODE,
+                    owner_id: Uuid::from_u128(400),
+                    store_id: Uuid::from_u128(402),
+                    admitted_boot_id: Uuid::from_u128(boot),
+                    server_owner_revision: server_revision,
+                    worker_owner_revision: 2,
+                    server_through: 1,
+                    worker_acknowledged_through: 3,
+                    retained: Some(RetainedRange { first: 4, last: 5 }),
+                }
+            );
+            assert_eq!(state.through, 1);
+            assert_eq!(state.posts.len(), 1);
+            // Model the owner-authorized transaction. The ledger records the
+            // loss of 2..=3 while publishing baseline 3 through Status/Reply.
+            state.through = gap.worker_acknowledged_through;
+        }
+        wait("retained packet accepted after recovery", || {
+            server.state().through == 5
+        });
+        node.shutdown();
+
+        assert_eq!(sequences(&server), [1, 4, 5]);
+        {
+            let state = server.state();
+            assert_eq!(state.posts.len(), 2);
+            assert_eq!(state.posts[1], serde_json::to_vec(&packet).unwrap());
+            if boot == 60 {
+                assert_eq!(state.calls, ["prepare", "activate", "boot"]);
+                assert!(state.boot_requests.len() >= 3);
+                let original = &state.boot_requests[0];
+                assert!(
+                    state
+                        .boot_requests
+                        .iter()
+                        .all(|request| request == original)
+                );
+                assert_eq!(
+                    state.receipts[&original.operation_id]
+                        .resulting_owner
+                        .revision,
+                    3
+                );
+            } else {
+                assert_eq!(state.calls, ["prepare", "activate"]);
+                assert!(state.boot_requests.is_empty());
+            }
+        }
+        let lines = log.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("report failed: cursor gap report HTTP status 409"))
+        );
+        let recovered = lines
+            .iter()
+            .find(|line| line.contains("transport cursor recovered"))
+            .unwrap();
+        for field in [
+            "operation=resume",
+            "worker_owner_revision=2",
+            &format!("server_owner_revision={server_revision}"),
+            "previous_server_cursor=1",
+            "server_cursor=3",
+            "local_acknowledged_cursor=3",
+            "retained_range=4..=5",
+        ] {
+            assert!(recovered.contains(field), "missing {field} in {recovered}");
+        }
+        drop(lines);
+
+        let (node, _, log) = start(&temp, boot, &server);
+        wait("recovered store reopens", || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.ends_with("transport owner active"))
+        });
+        node.shutdown();
+        let state = server.state();
+        assert_eq!(state.through, 5);
+        assert_eq!(state.posts.len(), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["node observations: transport owner active"]
+        );
+    }
+}
+
+#[test]
 fn consistent_boot_delivers_the_retained_packet_unchanged() {
     let temp = tempfile::tempdir().unwrap();
     let server = Server::on(6);
@@ -105,6 +223,7 @@ fn consistent_boot_delivers_the_retained_packet_unchanged() {
     assert_eq!(sequences(&server), [1, 2, 3, 4, 5]);
     let state = server.state();
     assert_eq!(state.calls, ["prepare", "activate", "boot"]);
+    assert!(state.gap_reports.is_empty());
     assert_eq!(state.posts.len(), 2);
     assert_eq!(state.posts[1], serde_json::to_vec(&packet).unwrap());
     assert_eq!(
