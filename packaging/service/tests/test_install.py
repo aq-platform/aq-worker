@@ -929,6 +929,9 @@ def test_hosted_install_writes_manual_sessions_with_their_claude_token_file(tmp_
     for _ in range(2):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stderr
+        for name in ("host", "state"):
+            directory = tmp_path / name
+            assert directory.is_dir() and directory.stat().st_mode & 0o777 == 0o700
         written = tomllib.loads(service.read_text())
         assert "measurement" not in written
         if manual_sessions and with_token:
@@ -1234,6 +1237,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     monkeypatch.setattr(helper.urllib.request, "build_opener", lambda *_args: Opener())
     pinned = "worker.example/owner/rust-node@sha256:" + "1" * 64
     commands, images, pull_fails = [], set(), [True]
+    assert not (config / "host").exists(), "legacy installs have no template host root"
     probe_fails = provider_records
     installed_worker = "old worker"
     def run(argv, **_kwargs):
@@ -1244,6 +1248,12 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
         if argv[-1] == "ms1-definitions":
             definitions = {"recipe": {"version": "2", "body": json.dumps({"harness_bundle": "fixture"})}} if provider_records else {}
             return subprocess.CompletedProcess(argv, 0, json.dumps(definitions), "")
+        if "check-native" in argv:
+            candidate = json.loads(Path(argv[-1]).read_text())
+            root = Path(candidate["executor"]["settings"]["host"]["root"])
+            assert root == config / "host"
+            assert root.is_dir() and root.stat().st_mode & 0o777 == 0o700
+            assert (config / "state").stat().st_mode & 0o777 == 0o700
         if "check-sandbox-worker" in argv:
             assert pinned in images and argv[-2:] == ["--image", pinned]
             assert (runtime / "aq-worker").read_text() == installed_worker

@@ -544,3 +544,58 @@ fn an_offer_in_an_admitted_environment_takes_the_pins_of_its_definition() {
         ResultInstallationPins::of(&adapter(&foreign), &foreign, plan)
     );
 }
+
+#[test]
+fn native_commands_name_missing_installation_paths() {
+    use aq_worker::native::adapter::result_profile::ResultAdapterKind;
+    use aq_worker::native::runner::{InstalledExecutor, NativeExecutor};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host = dir.join("host");
+    std::fs::create_dir(&host).unwrap();
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let program = dir.join("program");
+    std::fs::write(&program, b"test program").unwrap();
+    let mut definition = super::result_profile::definition();
+    definition.profile = ResultAdapterKind::Claude2318DockerLocalV1;
+    definition.recipe = definition.recipe_artifact();
+    let composite = dir.join("composite.json");
+    super::write_private(&composite, &definition.encode().unwrap());
+    let mut config = native(&dir, executor(None), &["aq.harness/claude-docker-local"]);
+    config["adapter"] = json!(definition.artifact().unwrap());
+    config["executor"]["composite_definition"] = json!(composite);
+    config["executor"]["settings"]["host"]["root"] = json!(host);
+    for name in ["helper", "tmux"] {
+        config["executor"]["settings"]["host"][name]["path"] = json!(program);
+        config["executor"]["settings"]["host"][name]["artifact"]["digest"] =
+            json!(Digest::of(b"test program"));
+    }
+    let worker = dir.join("worker.toml");
+    super::write_worker_config(&worker);
+    let loaded = load(&dir, &config).unwrap();
+    let worker_config = aq_worker::config::WorkerConfig::load(&worker).unwrap();
+    InstalledExecutor::configured(&worker_config, &loaded)
+        .unwrap()
+        .unwrap()
+        .preflight(&loaded)
+        .unwrap();
+
+    for pointer in [
+        "/state_dir",
+        "/executor/composite_definition",
+        "/executor/settings/host/root",
+        "/executor/settings/host/helper/path",
+        "/executor/settings/host/tmux/path",
+    ] {
+        let missing = dir.join(format!("missing-{}", pointer.replace('/', "-")));
+        let mut broken = config.clone();
+        *broken.pointer_mut(pointer).unwrap() = json!(missing);
+        super::write_private(
+            &dir.join("native.json"),
+            &serde_json::to_vec(&broken).unwrap(),
+        );
+        super::assert_refusal(&worker, &dir.join("native.json"), missing.to_str().unwrap());
+    }
+}

@@ -72,12 +72,7 @@ impl PinnedFile {
     fn open_bounded(pin: FilePin, max_bytes: u64) -> Result<Self> {
         pin.artifact.id.validate()?;
         pin.artifact.version.validate()?;
-        ensure!(
-            pin.path.is_absolute()
-                && pin.path.as_os_str().len() <= 2048
-                && std::fs::canonicalize(&pin.path)? == pin.path,
-            "installed adapter path"
-        );
+        super::require_canonical_path(&pin.path, "installed adapter path", Some(2048))?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

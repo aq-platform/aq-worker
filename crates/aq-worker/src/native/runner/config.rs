@@ -158,10 +158,7 @@ fn validate_private_metadata(path: &Path, before: &Metadata, maximum: usize) -> 
     Ok(())
 }
 pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    ensure!(
-        path.is_absolute() && path.canonicalize()? == path,
-        "native configuration must be canonical"
-    );
+    crate::native::require_canonical_path(path, "native configuration", None)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -365,10 +362,9 @@ impl NativeConfig {
         self.validate_references()
     }
     fn validate_storage(&self) -> Result<()> {
+        crate::native::require_canonical_path(&self.state_dir, "native state directory", None)?;
         ensure!(
-            self.state_dir.is_absolute()
-                && self.state_dir.canonicalize()? == self.state_dir
-                && self.git_root.starts_with(&self.state_dir)
+            self.git_root.starts_with(&self.state_dir)
                 && self.git_root != self.state_dir
                 && self.git_socket.is_absolute(),
             "native storage scope"
