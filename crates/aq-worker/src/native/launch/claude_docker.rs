@@ -668,15 +668,15 @@ pub fn observe(
     let registered = (|| {
         let account = account(provider).context("login lease absent")?;
         let binding = aq_admission::transport::lifecycle_binding(offer)?;
-        let (store, modules) = (observations, &m.modules);
-        let spec = SourceSpec::of_launch(binding, modules, harness, transcript, provider, &account);
-        let registered = spec?.and_then(|spec| Some(store?.register(spec)));
-        registered.transpose()
+        let store = observations.context("node observation store absent")?;
+        let spec =
+            SourceSpec::of_launch(binding, &m.modules, harness, transcript, provider, &account)?;
+        spec.map(|s| store.register(s)).transpose()
     })();
     match &registered {
-        Ok(None) => tracing::info!(%attempt_id, "no observation store or catalog entry"),
+        Ok(None) => tracing::info!(%attempt_id, harness, "no observation source in launch modules"),
         Err(error) => tracing::warn!(%attempt_id, "transcript not observed: {error:#}"),
-        Ok(Some(_)) => {}
+        Ok(Some(h)) => tracing::info!(%attempt_id, source = %h.source_id(), "registered source"),
     }
     registered.ok().flatten()
 }

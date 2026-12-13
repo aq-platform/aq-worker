@@ -61,8 +61,13 @@ impl Login {
         [&self.token.access_token, &self.token.refresh_token]
     }
 
+    pub fn markers(&self) -> [&str; 3] {
+        let [access, refresh] = self.tokens();
+        [access, refresh, self.email()]
+    }
+
     pub fn secrets(&self) -> Vec<Zeroizing<Vec<u8>>> {
-        self.tokens()
+        self.markers()
             .map(|token| Zeroizing::new(token.as_bytes().to_vec()))
             .into()
     }
