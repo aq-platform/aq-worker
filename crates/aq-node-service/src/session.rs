@@ -131,14 +131,13 @@ impl NodeSession {
     }
     pub fn update(&self, reply: &ControlResponse) -> Result<()> {
         crate::link::validate_control(reply)?;
+        // The harness schema (3) carries the slot count too; only schema 1 is slot-unaware.
+        let slot_aware = reply.schema_version >= NODE_SLOTS_SCHEMA_VERSION;
         ensure!(
-            !self.aware() || reply.schema_version == NODE_SLOTS_SCHEMA_VERSION,
+            !self.aware() || slot_aware,
             "node slot protocol downgraded during a boot"
         );
-        self.aware.store(
-            reply.schema_version == NODE_SLOTS_SCHEMA_VERSION,
-            Ordering::SeqCst,
-        );
+        self.aware.store(slot_aware, Ordering::SeqCst);
         self.slots.store(reply.node_slots(), Ordering::SeqCst);
         *self
             .limits
@@ -309,6 +308,32 @@ pub fn check_state_root(path: &std::path::Path, held: &std::fs::File) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_schema_that_names_slots_makes_the_boot_slot_aware() {
+        for (schema, aware) in [
+            (1, false),
+            (NODE_SLOTS_SCHEMA_VERSION, true),
+            (aq_protocol::NODE_HARNESSES_SCHEMA_VERSION, true),
+        ] {
+            let node = NodeSession::default();
+            let reply = ControlResponse {
+                schema_version: schema,
+                machine_key: "desk".into(),
+                desired: aq_protocol::DesiredState::Running,
+                generation: 1,
+                handoff: vec![],
+                qualification: None,
+                slots: aware.then_some(8),
+                limits: None,
+                harnesses: None,
+            };
+            node.update(&reply).unwrap();
+            assert_eq!(
+                (node.aware(), node.slots()),
+                (aware, if aware { 8 } else { 1 })
+            );
+        }
+    }
     #[tokio::test]
     async fn one_boot_registers_once_per_count_and_again_only_when_the_count_grows() {
         let node = Arc::new(NodeSession::default());
