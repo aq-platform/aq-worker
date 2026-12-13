@@ -108,11 +108,7 @@ pub fn create_body(
         },
     });
     if config.loopback_only && config.antigravity_login_egress {
-        body["HostConfig"]["ExtraHosts"] =
-            json!(aq_antigravity_mapper::login_egress::hosts_entries());
-        // The login routes listen on loopback port 443 without capabilities; Podman,
-        // unlike Docker, leaves the unprivileged port floor at 1024 in a new namespace.
-        body["HostConfig"]["Sysctls"] = json!({ "net.ipv4.ip_unprivileged_port_start": "0" });
+        aq_antigravity_mapper::login_egress::confine(&mut body["HostConfig"]);
     }
     if request.postgres {
         use aq_sandbox_archive::task_postgres as postgres;
