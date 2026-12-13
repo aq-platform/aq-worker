@@ -932,6 +932,7 @@ async fn service_provisioning_is_top_level_on_both_started_and_closure_profiles(
         .flat_map(|f| {
             [
                 (f["started_request"].clone(), f["started_receipt"].clone()),
+                (f["stopped_request"].clone(), f["stopped_receipt"].clone()),
                 (
                     f["closure_requests"][0].clone(),
                     f["closure_receipts"][0].clone(),
@@ -950,13 +951,13 @@ async fn service_provisioning_is_top_level_on_both_started_and_closure_profiles(
                 let golden = golden.clone();
                 let replies = replies.clone();
                 async move {
-                    assert_eq!(
-                        body.as_object_mut()
-                            .unwrap()
-                            .remove("service_provisioning")
-                            .unwrap(),
-                        golden["service_provisioning"]
-                    );
+                    let evidence = body.as_object_mut().unwrap().remove("service_provisioning");
+                    let no_service = capture.lock().unwrap().len() >= 6;
+                    if kind == "stopped" || no_service {
+                        assert!(evidence.is_none(), "unexpected evidence on {kind}");
+                    } else {
+                        assert_eq!(evidence.unwrap(), golden["service_provisioning"]);
+                    }
                     assert!(body["original"].get("service_provisioning").is_none());
                     let receipt = replies.iter().find(|(q, _)| *q == body).unwrap().1.clone();
                     capture.lock().unwrap().push((kind, body));
@@ -972,26 +973,43 @@ async fn service_provisioning_is_top_level_on_both_started_and_closure_profiles(
     let client = NativeClient::from_config(&config)
         .unwrap()
         .with_service_provisioning(Some(evidence));
-    let q: aq_phase_terminal_protocol::StartedRequest =
-        serde_json::from_value(frozen["started_request"].clone()).unwrap();
-    let digest = q.digest().unwrap();
-    assert!(client.phase_terminal_started(&q).await.is_ok());
-    assert_eq!(q.digest().unwrap(), digest);
-    let q: aq_phase_terminal_protocol::ClosureRequest =
-        serde_json::from_value(frozen["closure_requests"][0].clone()).unwrap();
-    assert!(client.phase_terminal_closure(&q).await.is_ok());
-    let q: aq_phase_terminal_protocol::refresh_v1::StartedRequest =
-        serde_json::from_value(refresh["started_request"].clone()).unwrap();
-    assert!(client.refresh_terminal_started(&q).await.is_ok());
-    let q: aq_phase_terminal_protocol::refresh_v1::ClosureRequest =
-        serde_json::from_value(refresh["closure_requests"][0].clone()).unwrap();
-    assert!(client.refresh_terminal_closure(&q).await.is_ok());
+    let none =
+        Provisioning::decide_for_test(false, Workspaces::default(), Backend::DockerLocal, true);
+    for client in [
+        client.clone(),
+        client.with_service_provisioning(none.evidence(None)),
+    ] {
+        let q: aq_phase_terminal_protocol::StartedRequest =
+            serde_json::from_value(frozen["started_request"].clone()).unwrap();
+        let digest = q.digest().unwrap();
+        assert!(client.phase_terminal_started(&q).await.is_ok());
+        assert_eq!(q.digest().unwrap(), digest);
+        let q: aq_phase_terminal_protocol::StoppedRequest =
+            serde_json::from_value(frozen["stopped_request"].clone()).unwrap();
+        assert!(client.phase_terminal_stopped(&q).await.is_ok());
+        let q: aq_phase_terminal_protocol::ClosureRequest =
+            serde_json::from_value(frozen["closure_requests"][0].clone()).unwrap();
+        assert!(client.phase_terminal_closure(&q).await.is_ok());
+        let q: aq_phase_terminal_protocol::refresh_v1::StartedRequest =
+            serde_json::from_value(refresh["started_request"].clone()).unwrap();
+        assert!(client.refresh_terminal_started(&q).await.is_ok());
+        let q: aq_phase_terminal_protocol::refresh_v1::StoppedRequest =
+            serde_json::from_value(refresh["stopped_request"].clone()).unwrap();
+        assert!(client.refresh_terminal_stopped(&q).await.is_ok());
+        let q: aq_phase_terminal_protocol::refresh_v1::ClosureRequest =
+            serde_json::from_value(refresh["closure_requests"][0].clone()).unwrap();
+        assert!(client.refresh_terminal_closure(&q).await.is_ok());
+    }
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 4);
-    assert_eq!(seen[0].1, frozen["started_request"]);
-    assert_eq!(seen[1].1, frozen["closure_requests"][0]);
-    assert_eq!(seen[2].1, refresh["started_request"]);
-    assert_eq!(seen[3].1, refresh["closure_requests"][0]);
+    assert_eq!(seen.len(), 12);
+    for batch in seen.chunks_exact(6) {
+        assert_eq!(batch[0].1, frozen["started_request"]);
+        assert_eq!(batch[1].1, frozen["stopped_request"]);
+        assert_eq!(batch[2].1, frozen["closure_requests"][0]);
+        assert_eq!(batch[3].1, refresh["started_request"]);
+        assert_eq!(batch[4].1, refresh["stopped_request"]);
+        assert_eq!(batch[5].1, refresh["closure_requests"][0]);
+    }
 }
 
 #[tokio::test]
