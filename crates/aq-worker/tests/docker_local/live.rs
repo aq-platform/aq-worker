@@ -38,7 +38,7 @@ async fn install_live_catalog() -> (
         let mount = bundles
             .launch(Uuid::new_v4(), &status.name, &status.version)
             .unwrap();
-        let binary = mount.source.join(&mount.executable);
+        let binary = mount.source.join(format!("{}.payload", mount.executable));
         let (digest, bytes) =
             aq_sandbox_archive::hash_file(&binary, desired.max_bundle_bytes).unwrap();
         assert_eq!(digest, harness.bundle.binary_sha256);
