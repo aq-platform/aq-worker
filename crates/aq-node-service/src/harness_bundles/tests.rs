@@ -514,6 +514,134 @@ async fn install_stubs(root: &Path) -> (HarnessBundles, Vec<(String, Vec<u8>)>, 
     (bundles, stubs, fixtures)
 }
 
+#[tokio::test]
+async fn desktop_roll_reinstalls_all_bundles_after_pruning_legacy_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("harnesses");
+    let (previous, _, _fixtures) = install_stubs(&root).await;
+    let harnesses =
+        ["claude", "codex", "opencode"].map(|name| previous.catalog.harness(name).unwrap());
+    let wanted: Vec<_> = harnesses
+        .iter()
+        .map(|h| {
+            (
+                h.name.as_str(),
+                h.cli_version.as_str(),
+                h.bundle.archive_sha256.as_str(),
+            )
+        })
+        .collect();
+    let desired = want(&wanted, 1 << 20);
+    previous.apply(&desired).await;
+    for (index, h) in harnesses.iter().enumerate() {
+        let bundle = previous.bundle_dir(&h.name, &h.cli_version);
+        unseal(&bundle).unwrap();
+        let mut old = Manifest::of(h);
+        old.archive_sha256 = "0".repeat(64);
+        std::fs::remove_file(bundle.join(MANIFEST)).unwrap();
+        write_synced(
+            &bundle.join(MANIFEST),
+            &serde_json::to_vec(&old).unwrap(),
+            0o644,
+        )
+        .unwrap();
+        let holds = bundle.join("holds");
+        private_dir(&holds).unwrap();
+        for attempt in 1..=if index == 0 { 3 } else { 4 } {
+            std::fs::write(holds.join(Uuid::from_u128(attempt).to_string()), b"").unwrap();
+        }
+        seal(&bundle).unwrap();
+    }
+    let restarted = HarnessBundles::new(root, previous.catalog.clone()).unwrap();
+
+    // The fixture coordinator gates each offer on the installed version and digest in the
+    // worker's control report, as in the desktop rollout.
+    let offer = |report: &[HarnessBundleStatus], h: &Harness| {
+        report
+            .iter()
+            .find(|s| {
+                s.installed
+                    && s.name == h.name
+                    && s.version == h.cli_version
+                    && s.bundle_digest.as_deref() == Some(h.bundle.archive_sha256.as_str())
+            })
+            .map(|_| ())
+            .ok_or("node_harness_bundle_unavailable")
+    };
+    for (h, status) in harnesses.iter().zip(restarted.apply(&desired).await) {
+        assert!(matches!(
+            status.waiting,
+            Some(HarnessBundleWaiting::HarnessBundleFetchFailed { reason, .. })
+                if reason.ends_with("is held and does not match the catalog")
+        ));
+        assert_eq!(
+            offer(&restarted.report(), h),
+            Err("node_harness_bundle_unavailable")
+        );
+    }
+
+    restarted
+        .prune_stale_legacy_holds(async { Ok(HashSet::new()) })
+        .await
+        .unwrap();
+    for h in &harnesses {
+        assert!(
+            holders(&restarted.bundle_dir(&h.name, &h.cli_version))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let report = restarted.apply(&desired).await;
+    for h in harnesses {
+        assert_eq!(offer(&report, h), Ok(()));
+        restarted
+            .launch(Uuid::new_v4(), &h.name, &h.cli_version)
+            .unwrap()
+            .guard("true")
+            .unwrap();
+        verify_read_only(&restarted.bundle_dir(&h.name, &h.cli_version)).unwrap();
+    }
+    unseal(restarted.root()).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_hold_cleanup_keeps_live_attempts_and_current_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bundles, _, _fixtures) = install_stubs(&dir.path().join("harnesses")).await;
+    let h = bundles.catalog.harness("codex").unwrap();
+    let bundle = bundles.bundle_dir(&h.name, &h.cli_version);
+    let legacy = bundle.join("holds");
+    let [live, current, ended] = [1, 2, 3].map(Uuid::from_u128);
+    unseal(&bundle).unwrap();
+    private_dir(&legacy).unwrap();
+    for attempt in [live, current, ended] {
+        std::fs::write(legacy.join(attempt.to_string()), b"").unwrap();
+    }
+    seal(&bundle).unwrap();
+    bundles.hold(ended, &h.name, &h.cli_version).unwrap();
+
+    assert!(
+        bundles
+            .prune_stale_legacy_holds(async { bail!("sandbox inventory unavailable") })
+            .await
+            .is_err()
+    );
+    assert!(legacy.join(ended.to_string()).is_file());
+
+    for _ in 0..2 {
+        bundles
+            .prune_stale_legacy_holds(async { Ok(HashSet::from([live, current])) })
+            .await
+            .unwrap();
+        assert!(legacy.join(live.to_string()).is_file());
+        assert!(legacy.join(current.to_string()).is_file());
+        assert!(!legacy.join(ended.to_string()).exists());
+        assert!(holds_dir(&bundle).join(ended.to_string()).is_file());
+        verify_read_only(&bundle).unwrap();
+    }
+    unseal(bundles.root()).unwrap();
+}
+
 /// Runs `mount`'s guarded runner in a stand-in for the sandbox: `sandbox` holds the image's
 /// `/opt/aq/harnesses` with only the bound bundle in it (a symlink to the mount source stands in
 /// for the read-only bind), `PATH` has no agent CLI, and the runner reads the private material

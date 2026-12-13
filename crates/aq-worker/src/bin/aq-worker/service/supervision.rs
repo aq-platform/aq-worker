@@ -4,6 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use tokio::task::{JoinHandle, JoinSet};
 
+#[cfg(feature = "provider_records")]
+mod legacy_holds;
+
 /// D2, proof (b): before any slot starts a process, check that the unit's cgroup holds only
 /// this invocation; then a lost guardian older than this process is known dead. The proof is
 /// named when such a slot is held (the stopped contract cannot carry it yet).
@@ -338,6 +341,8 @@ pub(crate) async fn run_service(service_config: &Path) -> Result<()> {
     tracing::info!(profile = %config.profile, machine = %config.machine_key, nodes = config.nodes,
         runtime = %layout.runtime_root.display(), "worker service starting");
     let mut nodes = Nodes::load(&layout, &config)?;
+    #[cfg(feature = "provider_records")]
+    legacy_holds::prune(&config, &nodes.views).await;
     let manual = nodes.start_manual(&config, &layout, &rx);
     let conversations = config.state_root.join("attempt-conversations");
     let (backend, observations) = nodes.start_native(&config, &conversations)?;
