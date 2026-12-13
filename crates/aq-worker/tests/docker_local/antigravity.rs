@@ -126,6 +126,10 @@ async fn antigravity_driver_stages_login_and_blocks_refreshed_secrets_in_copy_ba
             container.body["HostConfig"]["ExtraHosts"],
             json!(["daily-cloudcode-pa.googleapis.com:127.0.0.2", "oauth2.googleapis.com:127.0.0.3"]),
         );
+        assert_eq!(
+            container.body["HostConfig"]["Sysctls"],
+            json!({ "net.ipv4.ip_unprivileged_port_start": "0" }),
+        );
         let material = &container.layer["/aq/private/material"];
         assert_eq!(material.mode & 0o777, 0o600);
         assert!(material.data == leased);
@@ -213,6 +217,7 @@ async fn antigravity_driver_stages_only_capability_and_copies_back_on_completion
         assert!(container.body.to_string().contains(agy::RUNNER));
         assert_eq!(container.body["HostConfig"]["NetworkMode"], "none");
         assert!(container.body["HostConfig"]["ExtraHosts"].is_null());
+        assert!(container.body["HostConfig"]["Sysctls"].is_null());
         let material = &container.layer["/aq/private/material"];
         assert_eq!(material.mode & 0o777, 0o600);
         assert!(aq_antigravity_mapper::is_capability(std::str::from_utf8(&material.data).unwrap()));
