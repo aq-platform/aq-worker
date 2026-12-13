@@ -212,6 +212,7 @@ fn supervised_recipes_keep_manual_launch_and_add_both_provider_markers() {
             .unwrap();
     assert!(config.contains("notify = ["));
     assert!(config.contains("forced_login_method = \"chatgpt\""));
+    assert!(config.contains("check_for_update_on_startup = false"));
 }
 
 #[test]

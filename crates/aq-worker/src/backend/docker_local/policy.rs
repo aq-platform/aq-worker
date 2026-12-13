@@ -73,10 +73,7 @@ pub fn create_body(
     if let Some((host, target)) = &config.transcript {
         mounts.push(bind(host, target, false));
     }
-    for (project, path) in &config.readonly_projects {
-        let target = aq_node_git::workspaces::sandbox_path(*project);
-        mounts.push(bind(path, target, true));
-    }
+    mounts.extend(config.readonly_sources.mounts());
     let mut body = json!({
         "Image": image,
         "Labels": labels(request),

@@ -125,6 +125,13 @@ async fn successive_bundle_reconciles_refresh_the_native_allowlist() {
         std::fs::create_dir_all(bundle.join("bin")).unwrap();
         std::fs::write(bundle.join("bin").join(executable_name(name)), b"stub").unwrap();
         std::fs::write(
+            bundle
+                .join("bin")
+                .join(format!("{}.payload", executable_name(name))),
+            b"stub",
+        )
+        .unwrap();
+        std::fs::write(
             bundle.join(MANIFEST),
             serde_json::to_vec(&Manifest::of(entry)).unwrap(),
         )
@@ -204,10 +211,11 @@ async fn installs_the_wanted_bundle_once_and_a_second_poll_does_nothing() {
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
     let bin = bundles.bin_dir("antigravity", "1.5.25").unwrap();
     assert_eq!(bin, root.join("antigravity-1.5.25/bin"));
-    let executable = bin.join("agy");
+    let executable = bin.join("agy.payload");
     assert_eq!(std::fs::read(&executable).unwrap(), EXECUTABLE);
     let mode = std::fs::metadata(&executable).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(mode & 0o777, 0o555);
+    verify_read_only(&root.join("antigravity-1.5.25")).unwrap();
     assert_eq!(contents(&root), (vec!["antigravity-1.5.25".into()], 0));
     let modified = std::fs::metadata(&executable).unwrap().modified().unwrap();
 
@@ -482,7 +490,13 @@ async fn install_stubs(root: &Path) -> (HarnessBundles, Vec<(String, Vec<u8>)>, 
     let mut catalog = aq_harness_catalog::catalog().clone();
     let (mut stubs, mut fixtures, mut set) = (vec![], vec![], vec![]);
     for h in &mut catalog.harnesses {
-        let stub = format!("#!/bin/sh\necho \"{} stub $*\"\n", h.name).into_bytes();
+        let setting = match h.name.as_str() {
+            "antigravity" => "$AGY_CLI_DISABLE_AUTO_UPDATE ",
+            "claude" => "$DISABLE_AUTOUPDATER ",
+            "opencode" => "$OPENCODE_DISABLE_AUTOUPDATE ",
+            _ => "",
+        };
+        let stub = format!("#!/bin/sh\necho \"{} stub {setting}$*\"\n", h.name).into_bytes();
         let bytes = archive(&h.bundle.member, &stub);
         let fixture = serve(bytes.clone()).await;
         (h.bundle.url, h.bundle.archive_sha256) = (fixture.url.clone(), sha(&bytes));
@@ -526,6 +540,10 @@ fn run_guarded(mount: &BundleMount, sandbox: &Path) -> (i32, String, bool) {
         read.display()
     );
     let script = mount.guard_at(root.to_str().unwrap(), &runner).unwrap();
+    let script = script.replace(
+        aq_handoff_note::harness::STOP_MARKER,
+        sandbox.join("stop.json").to_str().unwrap(),
+    );
     let output = std::process::Command::new("/bin/bash")
         .args(["-c", &script])
         .env_clear()
@@ -559,6 +577,13 @@ async fn every_harness_launches_from_its_bundle_mount_with_no_cli_on_the_image()
             mount.executable_path(),
             format!("/opt/aq/harnesses/{name}/{executable}")
         );
+        assert_eq!(mount.launch_path(false), mount.executable_path());
+        if name == "codex" {
+            assert_eq!(
+                mount.launch_path(true),
+                "/opt/aq/harnesses/codex/codex.payload"
+            );
+        }
         let guarded = mount.guard("exec runner").unwrap();
         assert!(guarded.starts_with(&format!(
             "bundle_executable='/opt/aq/harnesses/{name}/{executable}'\nbundle_sha256={}\n",
@@ -569,14 +594,27 @@ async fn every_harness_launches_from_its_bundle_mount_with_no_cli_on_the_image()
         let (code, output, read) = run_guarded(&mount, &sandbox);
         assert_eq!(
             (code, output.as_str(), read),
-            (0, format!("{name} stub --version\n").as_str(), true)
+            (
+                0,
+                format!(
+                    "{name} stub {}--version\n",
+                    match name.as_str() {
+                        "antigravity" => "true ",
+                        "claude" | "opencode" => "1 ",
+                        "codex" => "-c check_for_update_on_startup=false ",
+                        _ => unreachable!("unexpected harness {name}"),
+                    }
+                )
+                .as_str(),
+                true
+            )
         );
     }
     // Every bundle is held by the attempt until it is released.
     let held = |name: &str| {
         let version = &bundles.catalog.harness(name).unwrap().cli_version;
         let dir = bundles.bundle_dir(name, version);
-        dir.join(HOLDS).join(attempt.to_string()).exists()
+        holds_dir(&dir).join(attempt.to_string()).exists()
     };
     assert!(stubs.iter().all(|(name, _)| held(name)));
     release(Some(&bundles), attempt);
@@ -596,12 +634,13 @@ async fn a_bundle_changed_after_install_is_refused_before_the_credential_is_read
     for name in ["claude", "codex", "opencode", "antigravity"] {
         let version = &bundles.catalog.harness(name).unwrap().cli_version;
         let mount = bundles.launch(Uuid::from_u128(8), name, version).unwrap();
-        let executable = mount.source.join(&mount.executable);
+        let executable = mount.source.join(format!("{}.payload", mount.executable));
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut bytes = std::fs::read(&executable).unwrap();
         let last = bytes.len() - 2;
         bytes[last] ^= 0x01;
         std::fs::write(&executable, &bytes).unwrap();
-        // The node still lists it as installed: only the sandbox check sees the change.
+        // Inventory still shows the installed bundle. Both launch checks see the changed bytes.
         assert!(bundles.bin_dir(name, version).is_some());
         let sandbox = dir.path().join(format!("sandbox-{name}"));
         let (code, output, read) = run_guarded(&mount, &sandbox);
@@ -610,9 +649,40 @@ async fn a_bundle_changed_after_install_is_refused_before_the_credential_is_read
             output.contains("sandbox_harness_bundle_digest_mismatch"),
             "{output}"
         );
-        assert!(!output.contains("stub"), "{output}");
+        assert!(
+            output.contains(&format!(
+                "expected {} actual {}",
+                mount.binary_sha256,
+                sha(&bytes)
+            )),
+            "{output}"
+        );
+        let error = mount.guard("true").unwrap_err().to_string();
+        assert!(
+            error.contains(name)
+                && error.contains(&mount.binary_sha256)
+                && error.contains(&sha(&bytes)),
+            "{error}"
+        );
+        let marker = std::fs::read(sandbox.join("stop.json")).unwrap();
+        use aq_handoff_note::harness::{DriverHarness, checked_stop_stream};
+        let harness = match name {
+            "antigravity" => DriverHarness::Antigravity,
+            "claude" => DriverHarness::Claude,
+            "codex" => DriverHarness::Codex,
+            "opencode" => DriverHarness::OpenCode,
+            _ => unreachable!(),
+        };
+        let error = checked_stop_stream(Some(&marker), harness).unwrap_err();
+        let claim =
+            aq_handoff_note::preserved_claim(&error, "fixture", &sandbox.join("driver.json"))
+                .unwrap();
+        assert!(claim.contains(harness.label()));
+        assert!(claim.contains(&mount.binary_sha256));
+        assert!(claim.contains(&sha(&bytes)));
         assert!(!read, "{name}: the credential was read");
 
+        std::fs::set_permissions(&mount.source, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_file(&executable).unwrap();
         let (code, output, read) = run_guarded(&mount, &sandbox);
         assert_eq!(code, BUNDLE_MISSING, "{output}");
@@ -692,4 +762,58 @@ async fn model_capabilities_follow_verified_installation_and_restart() {
         assert!(mismatch[0].unsupported_models.is_none());
         assert!(mismatch[0].runnable_models.is_none());
     }
+}
+
+#[test]
+fn host_launchers_force_update_suppression() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, variable, value) in [
+        ("antigravity", "AGY_CLI_DISABLE_AUTO_UPDATE", "true"),
+        ("claude", "DISABLE_AUTOUPDATER", "1"),
+        ("opencode", "OPENCODE_DISABLE_AUTOUPDATE", "1"),
+        (
+            "codex",
+            "",
+            "-c check_for_update_on_startup=false --version",
+        ),
+    ] {
+        let executable = executable_name(name);
+        let path = dir.path().join(executable);
+        write_synced(&path, launcher(name).unwrap().as_bytes(), 0o555).unwrap();
+        let stub = if variable.is_empty() {
+            "#!/bin/sh\necho \"$*\"\n".to_string()
+        } else {
+            format!("#!/bin/sh\necho \"${variable}\"\n")
+        };
+        write_synced(
+            &dir.path().join(format!("{executable}.payload")),
+            stub.as_bytes(),
+            0o555,
+        )
+        .unwrap();
+        let link = dir.path().join(format!("{executable}-link"));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        for entry in [path, link] {
+            let output = std::process::Command::new(entry)
+                .arg("--version")
+                .env_clear()
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+        }
+    }
+}
+
+#[test]
+fn writable_bundle_entry_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bundle.json");
+    std::fs::write(&file, b"{}").unwrap();
+    seal(dir.path()).unwrap();
+    verify_read_only(dir.path()).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let error = verify_read_only(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("permission violation") && error.contains("bundle.json"));
+    unseal(dir.path()).unwrap();
 }
