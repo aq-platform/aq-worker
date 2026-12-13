@@ -8,6 +8,9 @@ pub struct Workspaces {
     pub workspaces: Vec<Project>,
     #[serde(default)]
     pub services: Vec<Service>,
+    /// Expose the primary attempt's frozen Git history in docker-local.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_git: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -51,7 +54,7 @@ enum Checkpoint {
 
 impl Workspaces {
     pub fn has_resources(&self) -> bool {
-        !self.workspaces.is_empty() || !self.services.is_empty()
+        self.read_only_git || !self.workspaces.is_empty() || !self.services.is_empty()
     }
 
     pub fn validate(&self) -> Result<()> {

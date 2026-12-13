@@ -4,8 +4,8 @@ use aq_worker::native::launch::services::*;
 use uuid::Uuid;
 fn plan() -> Workspaces {
     Workspaces {
-        workspaces: vec![],
         services: vec![Service::Postgres],
+        ..Workspaces::default()
     }
 }
 #[test]

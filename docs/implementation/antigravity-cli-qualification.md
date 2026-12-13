@@ -110,7 +110,26 @@ The AQ worker and template use the pinned 1.5.25 CLI. The runner installs the le
 
 The existing `docker_local_backend` fixture covers the private token file, both launch routes, loopback mappings and bridges, and C5b write-back of changed access and refresh tokens. Write-back requires the same account and a strictly later expiry. It uses the original `lease_id` and `base_version` before Stopped is reported. A transport or protocol error marks the stopped sandbox for operator recovery during normal teardown. That runtime marker alone does not provide durable retry across a node restart.
 
-The login route buffers up to 8 MiB of CLI output and checks the leased and final on-disk token values before publishing a transcript or final message. The driver checks both sets of values before copying workspace files back. Fixtures inject generated values to exercise both refusals. On forced termination the worker can still read the login file from the stopped sandbox for write-back.
+The login route buffers up to 8 MiB of CLI output and checks the leased and final on-disk tokens and email before publishing the full transcript or final message. The driver checks both sets of values before copying workspace files back. Fixtures inject generated values to exercise both refusals. On forced termination the worker can still read the login file from the stopped sandbox for write-back.
+
+### Login observations during execution
+
+The login runner creates a private `login-observations.jsonl` before starting the CLI. It emits only identifiers, step state, usage counters and terminal status for the §9 parser. Prompt text, assistant deltas, tool payloads and error messages stay out of this stream. Consequently the login observation stream does not produce assistant text references. During a login rewrite, the runner defers records in the private buffer until it can check them against both logins. The node follows that one file even when attaching after publication of `run.jsonl`. API-key and older runners still use `run.jsonl`.
+
+Enrollment belongs to AQ. For a Google Antigravity launch, the server supplies the `aq_admission::observation_source::module(entry)` reference in `manifest.modules` and enrolls `source_id(attempt_id, 1, entry)` with `session_key(attempt_id, 1)`. The worker logs the registered ID or the missing launch input. If an attempt has zero source rows, the operator can check that interface before investigating `POST /v1/worker/observations/batch`. The batch admission check needs the engine parser `antigravity-stream-json-1.5.25`, version `0.0.1-engine`, SHA-256 `cbd26f21fec43be8c7c7c2f3035de9638507157f8150d8249c4556d0837d8121`. The harness catalog also names a distinct reference implementation at version `0.1.0`. The deployed server catalog and enrollment were not inspected.
+
+**Synthetic verification, 2026-12-13.** The starting tree matched the runner's `/aq/main` revision `29494c4eb6969e30492ef619fde52e1d7134caac`. The regression used a fresh store, the production launch registrar and sandbox runner, a fake CLI and an in-memory peer with AQ batch admission. With the CLI paused, the peer recorded turn start and one Google `gemini-4-neon-high` call (276 input, 6 output, 1,024 cache read, 0 reasoning). Losing its receipt produced an identical retry. Completion closed the turn without charging the cumulative result again. Success and process-group cancellation exposed no generated access, refresh or email marker in the workspace, result encoding, observation packets, mounted files or captured logs. The synthetic stop did not reproduce the desktop quarantine. Its cause remains unverified. No live attempt or production cleanup was performed.
+
+The focused checks used `export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo`.
+
+| Command | Result |
+| --- | --- |
+| `cargo test -p aq-worker --locked --all-features --test docker_local_backend antigravity_login_delivers_usage_before_publication_and_replays_once` | After correcting a fixture capability error, failed before the fix waiting for live usage, then 1 passed |
+| `cargo test --locked --all-features -p aq-antigravity-mapper --lib -p aq-worker --test docker_local_backend -- antigravity observation_provider a_launch_registers sandbox_driver_stops_an_attempt_whose_transcript sandbox_driver_names_the_claude_session sandbox_driver_runs_codex opencode_runner_installs login_refresh_drains salvage_refuses_workspace_holding` | 3 mapper, 2 quarantine and 15 worker integration tests passed, including the regression |
+| `cargo test --locked -p aq-observation-store --test local_intent -p aq-observation-engine --test normalizers -- antigravity a_restart_resends_only_the_unacknowledged_batch` | 3 store and 9 engine tests passed |
+| `cargo clippy --locked --all-features -p aq-antigravity-mapper --lib -p aq-worker --test docker_local_backend -p aq-observation-store --test local_intent -- -D warnings` | Exit 0 |
+| `cargo fmt --all -- --check` | Exit 0 |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0 against `/aq/main`, 105 binaries and 65,292 worker library lines |
 
 ### Signed-in model names
 

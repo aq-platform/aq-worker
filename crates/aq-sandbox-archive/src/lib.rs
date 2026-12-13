@@ -7,6 +7,7 @@ pub mod conversation;
 pub mod dependency_links;
 pub mod disk_watch;
 pub mod docker_engine;
+pub mod git_source;
 mod ignored_paths;
 pub mod inputs;
 pub mod pane;

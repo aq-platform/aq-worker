@@ -6,6 +6,8 @@ mod formats;
 pub use capabilities::*;
 pub use formats::antigravity::{AgyError, AntigravityExit};
 pub const ANTIGRAVITY_TRANSCRIPT_FILE: &str = "run.jsonl";
+/// Login runs keep the full transcript private until the final credential check.
+pub const ANTIGRAVITY_LOGIN_OBSERVATIONS: &str = "login-observations.jsonl";
 pub mod framing;
 mod json;
 mod normalize;

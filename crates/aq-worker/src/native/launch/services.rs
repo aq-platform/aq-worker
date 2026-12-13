@@ -60,18 +60,16 @@ pub struct Provisioning {
     pub workspace_required: bool,
     pub services: Vec<Service>,
     pub backend: Backend,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_git: bool,
     pub postgres_gate: bool,
     pub postgres: PostgresProvisioning,
 }
 impl Provisioning {
     pub fn from_plan(required: bool, workspace: &Path, backend: Backend) -> Result<Self> {
         let plan = aq_node_git::workspaces::load(workspace)?;
-        Ok(Self::decide(
-            required,
-            plan,
-            backend,
-            cfg!(feature = "project_environments"),
-        ))
+        let environments = cfg!(feature = "project_environments");
+        Ok(Self::decide(required, plan, backend, environments))
     }
     fn decide(required: bool, plan: Workspaces, backend: Backend, environments: bool) -> Self {
         let requested = plan.services.contains(&Service::Postgres);
@@ -91,6 +89,7 @@ impl Provisioning {
         Self {
             workspace_required: required,
             services: plan.services,
+            read_only_git: plan.read_only_git,
             backend,
             postgres_gate,
             postgres,
