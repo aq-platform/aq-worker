@@ -542,11 +542,7 @@ async fn close_unstarted(
         return Ok(ReconcileDisposition::LaunchClosed);
     }
     let client = NativeClient::from_config(worker)?;
-    let host = journal.state().attempts[&attempt_id]
-        .native_host
-        .as_ref()
-        .unwrap();
-    let evidence = crate::native::launch::services::evidence(host, false).await?;
+    let evidence = crate::native::launch::services::evidence(h, false).await?;
     let receipt = client
         .with_service_provisioning(evidence)
         .launch_closure(&request)

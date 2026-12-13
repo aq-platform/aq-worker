@@ -236,12 +236,7 @@ impl<T: DockerTransport> Drive<'_, T> {
                         .token_file
                         .parent()
                         .context("driver gate receipt directory")?;
-                    let path = dir.join("postgres-gate.json");
-                    let pending = dir.join("postgres-gate.tmp");
-                    std::fs::write(&pending, serde_json::to_vec(&outcome)?)?;
-                    std::fs::File::open(&pending)?.sync_all()?;
-                    std::fs::rename(pending, path)?;
-                    std::fs::File::open(dir)?.sync_all()?;
+                    outcome.retain(dir)?;
                     gate_recorded = true;
                 }
             }

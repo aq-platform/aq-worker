@@ -190,8 +190,8 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
     let decision = aq_worker::native::launch::services::Provisioning::decide_for_test(
         true,
         aq_node_git::workspaces::Workspaces {
-            workspaces: vec![],
             services: vec![aq_node_git::workspaces::Service::Postgres],
+            ..Default::default()
         },
         aq_worker::native::launch::services::Backend::DockerLocal,
         true,

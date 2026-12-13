@@ -7,13 +7,7 @@ impl NativeClient {
         q: &impl Serialize,
         safety: bool,
     ) -> Result<Response> {
-        let bytes = if matches!(path, "started" | "launch-closure")
-            && self.service_provisioning.is_some()
-        {
-            serde_json::to_vec(&self.lifecycle_body(q))?
-        } else {
-            serde_json::to_vec(q)?
-        };
+        let bytes = serde_json::to_vec(q)?;
         ensure!(
             bytes.len() <= aq_phase_terminal_protocol::MAX_BYTES,
             "phase terminal request bound"

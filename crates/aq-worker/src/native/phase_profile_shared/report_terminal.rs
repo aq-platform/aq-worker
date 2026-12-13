@@ -12,20 +12,21 @@ macro_rules! report_terminal {
                     .and_then(|h| h.$terminal.clone()))
             }
             pub async fn $report_started(&self, id: Uuid) -> Result<wire::StartedReceipt> {
-                let h = self
-                    .$history(id)
+                let host = self
+                    .snapshot()
                     .await?
-                    .context("phase Started outbox absent")?;
-                if let Some(receipt) = h.started.receipt {
-                    return Ok(receipt);
-                }
-                let snapshot = self.snapshot().await?;
-                let host = snapshot
                     .attempts
-                    .get(&id)
-                    .and_then(|a| a.native_host.as_ref())
+                    .remove(&id)
+                    .and_then(|a| a.native_host)
                     .context("Started host history absent")?;
-                let evidence = crate::native::launch::services::evidence(host, true).await?;
+                let h = host
+                    .$terminal
+                    .as_ref()
+                    .context("phase Started outbox absent")?;
+                if let Some(receipt) = &h.started.receipt {
+                    return Ok(receipt.clone());
+                }
+                let evidence = crate::native::launch::services::evidence(&host, true).await?;
                 let receipt = self
                     .client
                     .with_service_provisioning(evidence)

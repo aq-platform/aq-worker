@@ -909,8 +909,8 @@ async fn service_provisioning_is_top_level_on_both_started_and_closure_profiles(
     let evidence = Provisioning::decide_for_test(
         true,
         Workspaces {
-            workspaces: vec![],
             services: vec![Service::Postgres],
+            ..Default::default()
         },
         Backend::DockerLocal,
         true,
@@ -1037,8 +1037,8 @@ async fn service_provisioning_on_profiled_started_and_no_service_omission() {
     let decision = Provisioning::decide_for_test(
         true,
         Workspaces {
-            workspaces: vec![],
             services: vec![Service::Postgres],
+            ..Default::default()
         },
         Backend::DockerLocal,
         true,
