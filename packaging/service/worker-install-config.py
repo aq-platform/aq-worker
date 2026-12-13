@@ -1607,7 +1607,8 @@ def project_recovery_report(result, binding):
         # Some enrollment checks fail before the CLI reaches archived history.
         first_line = result.stderr.partition(b"\n")[0].removeprefix(b"Error: ")
         return recovery_report(RECOVERY_STATUSES.get(first_line.decode(errors="replace"), "unavailable"))
-    if len(result.stdout) > 4096:
+    # A bounded scan can report up to 256 skipped archive paths in the local audit.
+    if len(result.stdout) > 256 * 1024:
         return recovery_report("unavailable")
     value = json.loads(result.stdout)
     actual = value["binding"]
