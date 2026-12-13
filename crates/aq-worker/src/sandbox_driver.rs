@@ -324,9 +324,8 @@ fn submit_claim(config: &DriverConfig, text: String) {
 struct Drove {
     rc: Option<i32>,
     changed: Vec<String>,
-    /// The final `result` event, from the harness's stop hook.
+    /// The final `result` event, or a redacted, bounded CLI failure diagnostic.
     stream: Vec<u8>,
-    diagnostic: Option<Vec<u8>>,
     leak: Option<&'static str>,
     handoff: Option<aq_handoff_note::Stop>,
 }

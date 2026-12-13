@@ -14,7 +14,7 @@ impl Drove {
             aq_handoff_note::write_transcript(
                 config_path,
                 config.harness.transcript_file(),
-                self.diagnostic.as_deref().unwrap_or(&self.stream),
+                &self.stream,
             );
         }
     }
@@ -27,14 +27,9 @@ impl Drove {
         note: Option<String>,
     ) -> i32 {
         let Self {
-            rc,
-            changed,
-            stream,
-            leak,
-            ..
+            changed, stream, ..
         } = self;
-        let (rc, leak) = (*rc, *leak);
-        let stream = self.diagnostic.as_deref().unwrap_or(stream);
+        let (rc, leak) = (self.rc, self.leak);
         if let Some(reason) = rc
             .filter(|_| config.postgres)
             .and_then(postgres::startup_failure)
@@ -78,31 +73,21 @@ impl Drove {
         if proven.is_ok() { 0 } else { 1 }
     }
     fn conclusion(&self, config: &DriverConfig, posting: bool) -> String {
-        let stream = self.diagnostic.as_deref().unwrap_or(&self.stream);
-        match self.leak {
-            // Never forward the agent's own text when the token leaked.
-            Some(place) => {
-                let diagnostic = self
-                    .diagnostic
-                    .as_ref()
-                    .and_then(|s| aq_handoff_note::final_text(s));
-                aq_handoff_note::fold_claim(format!(
-                    "Changes: none (copy-back refused); Refused: {place}; the attempt failed{}",
-                    diagnostic
-                        .map(|s| format!("; CLI error: {s}"))
-                        .unwrap_or_default()
-                ))
-            }
-            None if config.harness.is_claude() => {
-                conclusion(stream, self.rc, &self.changed, posting)
-            }
-            None => conclusion_of(
-                config.harness.label(),
-                stream,
-                self.rc,
-                &self.changed,
-                posting,
-            ),
+        if let Some(place) = self.leak {
+            // Only the redacted diagnostic survives a leak; the original stream is discarded.
+            let error = aq_handoff_note::final_text(&self.stream)
+                .map(|s| format!("; CLI error: {s}"))
+                .unwrap_or_default();
+            return aq_handoff_note::fold_claim(format!(
+                "Changes: none (copy-back refused); Refused: {place}; the attempt failed{error}"
+            ));
         }
+        conclusion_of(
+            config.harness.label(),
+            &self.stream,
+            self.rc,
+            &self.changed,
+            posting,
+        )
     }
 }

@@ -78,19 +78,9 @@ impl<T: DockerTransport> Drive<'_, T> {
                 .await?;
             latest = agy_login::Login::parse(&Zeroizing::new(bytes))?.secrets();
         }
-        let tokens = login
-            .redact
-            .iter()
-            .chain(&latest)
-            .map(|t| t.as_slice())
-            .collect();
+        let redactions = [login.redact.as_slice(), &latest].concat();
+        let tokens = redactions.iter().map(|t| t.as_slice()).collect();
         let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
-        let redactions = login
-            .redact
-            .iter()
-            .chain(&latest)
-            .cloned()
-            .collect::<Vec<_>>();
         self.copy_back(ended, &secrets, pane_leak, &redactions)
             .await
     }
@@ -265,7 +255,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         ended: Ended,
         secrets: &Secrets<'_>,
         pane_leak: bool,
-        redactions: &[Zeroizing<Vec<u8>>],
+        redact: &[Zeroizing<Vec<u8>>],
     ) -> Result<Drove> {
         let container_id = self
             .backend
@@ -291,8 +281,6 @@ impl<T: DockerTransport> Drive<'_, T> {
             .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
             .await
             .unwrap_or_default();
-        let diagnostic =
-            aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redactions);
         let archive = self
             .backend
             .get_archive(
@@ -326,26 +314,20 @@ impl<T: DockerTransport> Drive<'_, T> {
                     .find_map(|tree| token_leak(&tree.entries, &[], secrets))
             })
             .or(pane_leak.then_some("a login secret appeared in the sandbox terminal output"));
-        if leak.is_some() {
-            // Nothing the sandbox produced is copied back.
-            return Ok(Drove {
-                rc,
-                changed: Vec::new(),
-                stream: Vec::new(),
-                leak,
-                diagnostic,
-                handoff: None,
-            });
+        // Inspect the original stream for leaks before replacing it with a redacted error.
+        let stream = aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redact)
+            .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });
+        let mut changed = Vec::new();
+        if leak.is_none() {
+            changed = sync_tree(&config.workspace, &entries)?;
+            changed.extend(projects::apply(&siblings)?);
         }
-        let mut changed = sync_tree(&config.workspace, &entries)?;
-        changed.extend(projects::apply(&siblings)?);
         Ok(Drove {
             rc,
             changed,
             stream,
-            leak: None,
-            diagnostic,
-            handoff: handoff_reason,
+            leak,
+            handoff: handoff_reason.filter(|_| leak.is_none()),
         })
     }
 }

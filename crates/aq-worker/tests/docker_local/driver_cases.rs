@@ -631,3 +631,31 @@ async fn cli_error_diagnostics_reach_the_driver_result_for_antigravity_and_codex
         }
     }
 }
+
+#[tokio::test]
+async fn cli_error_diagnostics_preserve_copy_back_refusal_for_login_leaks() {
+    let (_, secret) = codex_login();
+    for in_stream in [false, true] {
+        let extra = if in_stream {
+            vec![]
+        } else {
+            vec![("/aq/work/leak.txt", secret.as_bytes().to_vec())]
+        };
+        let run = run_driver_with_docker("unused", &extra, (b"", b""), |_, docker| {
+            let message = if in_stream {
+                format!("invalid model selection: {secret}")
+            } else {
+                "invalid model selection".to_owned()
+            };
+            let marker = json!({"hook_event_name":"StopFailure", "error_message":message});
+            docker.on_start_write("/aq/out/stop.json", marker.to_string().into_bytes());
+            docker.clone().runner(Runner::ExitsWith(2));
+        })
+        .await;
+        assert_eq!(run.code, 1);
+        let work = run.dir.path().join("work");
+        assert!(!work.join("leak.txt").exists());
+        assert!(!work.join("fixture-output").exists());
+        assert!(!run.dir.path().join("private/codex.jsonl").exists());
+    }
+}
