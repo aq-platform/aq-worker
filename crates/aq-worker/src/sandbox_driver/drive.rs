@@ -85,7 +85,14 @@ impl<T: DockerTransport> Drive<'_, T> {
             .map(|t| t.as_slice())
             .collect();
         let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
-        self.copy_back(ended, &secrets, pane_leak).await
+        let redactions = login
+            .redact
+            .iter()
+            .chain(&latest)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.copy_back(ended, &secrets, pane_leak, &redactions)
+            .await
     }
     pub(super) async fn preserve(
         &mut self,
@@ -235,8 +242,9 @@ impl<T: DockerTransport> Drive<'_, T> {
             // the attempt's end.
             let turn = backend.read_file(sandbox, STOP_MARKER).await;
             if let Some(stream) = turn.ok().as_deref().and_then(stop_stream) {
+                let exit = backend.runner_exit(sandbox).await.ok();
                 let _ = backend.stop(sandbox).await;
-                break (RunnerExit::Exited(0), stream);
+                break (exit.unwrap_or(RunnerExit::Exited(0)), stream);
             }
             // The harness left by itself (owner exit, crash): no final message.
             if let Ok(exit) = backend.runner_exit(sandbox).await {
@@ -257,6 +265,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         ended: Ended,
         secrets: &Secrets<'_>,
         pane_leak: bool,
+        redactions: &[Zeroizing<Vec<u8>>],
     ) -> Result<Drove> {
         let container_id = self
             .backend
@@ -277,6 +286,13 @@ impl<T: DockerTransport> Drive<'_, T> {
             RunnerExit::Exited(code) => Some(code),
             RunnerExit::Signalled => None,
         };
+        let stderr = self
+            .backend
+            .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
+            .await
+            .unwrap_or_default();
+        let diagnostic =
+            aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redactions);
         let archive = self
             .backend
             .get_archive(
@@ -317,6 +333,7 @@ impl<T: DockerTransport> Drive<'_, T> {
                 changed: Vec::new(),
                 stream: Vec::new(),
                 leak,
+                diagnostic,
                 handoff: None,
             });
         }
@@ -327,6 +344,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             changed,
             stream,
             leak: None,
+            diagnostic,
             handoff: handoff_reason,
         })
     }

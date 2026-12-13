@@ -336,6 +336,7 @@ async fn run_cli(
     let diagnostics = async {
         let mut error = None;
         while let Some(line) = stderr.next_line().await? {
+            eprintln!("{line}");
             if let Some(status) = AgyError::from_stderr(line.as_bytes()) {
                 error = Some(status);
             }
@@ -352,15 +353,19 @@ async fn run_cli(
         stream.line(&event.to_string())?;
     }
     stream.publish(transcript, paths.private_home, login)?;
-    if rc == 0
-        && let Some(event) = terminal
-        && event["result"]["status"] == "SUCCESS"
-        && let Some(response) = event["result"]["response"].as_str()
-    {
-        fs::write(
-            output.join("stop.tmp"),
-            json!({"last_assistant_message":response}).to_string(),
-        )?;
+    if let Some(event) = terminal {
+        let failed = rc != 0 || event["result"]["status"] != "SUCCESS";
+        let response = event["result"]["response"].as_str();
+        let error = event["result"]["error"]["message"]
+            .as_str()
+            .or(event["result"]["error"].as_str())
+            .or(event["result"]["message"].as_str());
+        let response = if failed { error.or(response) } else { response };
+        let mut marker = json!({"hook_event_name": if failed {"StopFailure"} else {"Stop"}});
+        if let Some(response) = response {
+            marker["last_assistant_message"] = response.into();
+        }
+        fs::write(output.join("stop.tmp"), marker.to_string())?;
         fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
     }
     Ok(rc)

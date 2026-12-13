@@ -14,7 +14,7 @@ impl Drove {
             aq_handoff_note::write_transcript(
                 config_path,
                 config.harness.transcript_file(),
-                &self.stream,
+                self.diagnostic.as_deref().unwrap_or(&self.stream),
             );
         }
     }
@@ -34,6 +34,7 @@ impl Drove {
             ..
         } = self;
         let (rc, leak) = (*rc, *leak);
+        let stream = self.diagnostic.as_deref().unwrap_or(stream);
         if let Some(reason) = rc
             .filter(|_| config.postgres)
             .and_then(postgres::startup_failure)
@@ -77,17 +78,27 @@ impl Drove {
         if proven.is_ok() { 0 } else { 1 }
     }
     fn conclusion(&self, config: &DriverConfig, posting: bool) -> String {
+        let stream = self.diagnostic.as_deref().unwrap_or(&self.stream);
         match self.leak {
             // Never forward the agent's own text when the token leaked.
             Some(place) => {
-                format!("Changes: none (copy-back refused); Refused: {place}; the attempt failed")
+                let diagnostic = self
+                    .diagnostic
+                    .as_ref()
+                    .and_then(|s| aq_handoff_note::final_text(s));
+                aq_handoff_note::fold_claim(format!(
+                    "Changes: none (copy-back refused); Refused: {place}; the attempt failed{}",
+                    diagnostic
+                        .map(|s| format!("; CLI error: {s}"))
+                        .unwrap_or_default()
+                ))
             }
             None if config.harness.is_claude() => {
-                conclusion(&self.stream, self.rc, &self.changed, posting)
+                conclusion(stream, self.rc, &self.changed, posting)
             }
             None => conclusion_of(
                 config.harness.label(),
-                &self.stream,
+                stream,
                 self.rc,
                 &self.changed,
                 posting,

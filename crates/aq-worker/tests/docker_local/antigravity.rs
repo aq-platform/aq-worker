@@ -262,7 +262,7 @@ async fn antigravity_fake_cli_process() {
     if root.join("leak").exists() {
         assert!(result.unwrap_err().to_string().contains("transcript withheld"));
     } else {
-        assert_eq!(result.unwrap(), 0);
+        assert_eq!(result.unwrap(), if root.join("failure").exists() { 2 } else { 0 });
     }
     peer.await.unwrap();
 }
@@ -274,11 +274,13 @@ fn antigravity_runner_executes_fake_cli_and_container_stop_ends_its_process_tree
         eprintln!("Antigravity runner fixture requires root for the qualified settings layout");
         return;
     }
-    for (login, cancel, leak) in [
-        (false, false, false),
-        (false, true, false),
-        (true, false, false),
-        (true, false, true),
+    for (login, cancel, leak, failure) in [
+        (false, false, false, None),
+        (false, true, false, None),
+        (true, false, false, None),
+        (true, false, true, None),
+        (false, false, false, Some("structured")),
+        (false, false, false, Some("stderr")),
     ] {
         let temp = tempfile::tempdir_in("/run").unwrap();
         let root = temp.path();
@@ -350,6 +352,13 @@ else
     exec 4>&-
 fi
 cat > ../prompt-received
+if test -e ../failure; then
+    if test "$(cat ../failure)" = structured; then
+        printf '%s\n' '{"event":"result","result":{"status":"ERROR","response":"","error":{"message":"invalid model selection: unknown model"}}}'
+    fi
+    printf 'invalid model selection: unknown model\n' >&2
+    exit 2
+fi
 printf 'fixture-complete\n' > fixture-output
 if test -e ../cancel; then
     head -n 1 ../recording
@@ -373,6 +382,9 @@ fi
         fs::write(root.join("in/env"), environment).unwrap();
         fs::write(root.join("in/executable"), fake.as_os_str().as_encoded_bytes()).unwrap();
         fs::write(root.join("in/prompt"), "Edit the workspace.\n").unwrap();
+        if let Some(failure) = failure {
+            fs::write(root.join("failure"), failure).unwrap();
+        }
         if cancel {
             fs::write(root.join("cancel"), b"").unwrap();
         }
@@ -410,6 +422,18 @@ fi
             }
             assert!(!root.join("out/stop.json").exists());
             assert_eq!(fs::read_to_string(events).unwrap().lines().count(), 1);
+        } else if let Some(failure) = failure {
+            assert!(child.wait().unwrap().success());
+            if failure == "structured" {
+                let marker = fs::read(root.join("out/stop.json")).unwrap();
+                let stream = aq_handoff_note::harness::stop_stream(&marker).unwrap();
+                assert_eq!(aq_handoff_note::final_text(&stream).as_deref(), Some("invalid model selection: unknown model"));
+                let conclusion = aq_handoff_note::conclusion_of("Antigravity", &stream, Some(2), &[], false);
+                assert!(conclusion.contains("invalid model selection: unknown model"));
+                assert!(aq_handoff_note::proven_success(&stream, Some(2), &[]).is_err());
+            } else {
+                assert!(!root.join("out/stop.json").exists());
+            }
         } else if leak {
             assert!(child.wait().unwrap().success());
             assert!(!events.exists());
@@ -430,6 +454,8 @@ fi
         }
         let prompt: Value = serde_json::from_slice(&fs::read(root.join("prompt-received")).unwrap()).unwrap();
         assert_eq!(prompt, json!({"event":"user","message":{"content":"Edit the workspace.\n"}}));
-        assert_eq!(fs::read(root.join("work/fixture-output")).unwrap(), b"fixture-complete\n");
+        if failure.is_none() {
+            assert_eq!(fs::read(root.join("work/fixture-output")).unwrap(), b"fixture-complete\n");
+        }
     }
 }

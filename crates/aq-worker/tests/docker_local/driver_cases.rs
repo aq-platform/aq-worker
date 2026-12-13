@@ -588,3 +588,46 @@ async fn frozen_postgres_plan_controls_docker_gate_tmpfs_and_database_url() {
         }
     }
 }
+
+#[tokio::test]
+async fn cli_error_diagnostics_reach_the_driver_result_for_antigravity_and_codex() {
+    use aq_worker::sandbox_driver::DriverHarness;
+    for harness in [DriverHarness::Antigravity, DriverHarness::Codex] {
+        for structured in [false, true] {
+            let message = "invalid model selection: unknown model";
+            let secret = if harness == DriverHarness::Antigravity {
+                "fixture-google-key".to_owned()
+            } else { codex_login().1 };
+            let shaped = ["aqa_", &"Q".repeat(43)].concat();
+            let stderr = format!("{} {message} {secret} {shaped}", "é".repeat(2000));
+            let run = run_driver_with_docker("unused", &[], (b"", b""), |config, docker| {
+                if harness == DriverHarness::Antigravity {
+                    antigravity_driver_config(config);
+                    agy_install_fixture_key(config, "fixture-google-key");
+                }
+                let marker = if structured {
+                    json!({"hook_event_name":"StopFailure","error_message":message}).to_string()
+                } else { "{".to_owned() };
+                docker.on_start_write("/aq/out/stop.json", marker.into_bytes());
+                docker.on_start_write(aq_sandbox_archive::cli_error::STDERR_FILE,
+                    if structured { b"less useful stderr".to_vec() } else { stderr.as_bytes().to_vec() });
+                // An exited CLI with no stop hook must take the stderr path.
+                docker.clone().runner(Runner::ExitsWith(2));
+            }).await;
+            assert_eq!(run.code, 1);
+            let transcript = std::fs::read(run.dir.path().join("private").join(harness.transcript_file())).unwrap();
+            let conclusion = aq_handoff_note::conclusion_of(harness.label(), &transcript, Some(2), &[], false);
+            assert!(conclusion.contains(message), "{conclusion}");
+            assert!(!conclusion.contains("less useful stderr"));
+            assert!(!conclusion.contains("no final message"));
+            assert!(!conclusion.contains(&secret));
+            assert!(!conclusion.contains(&shaped));
+            if !structured {
+                let text = aq_handoff_note::final_text(&transcript).unwrap();
+                assert!(text.len() <= aq_sandbox_archive::cli_error::ERROR_BYTES);
+                assert!(text.ends_with(" [clipped]"));
+                assert!(text.contains("*****"));
+            }
+        }
+    }
+}

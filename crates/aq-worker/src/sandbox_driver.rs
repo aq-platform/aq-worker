@@ -326,6 +326,7 @@ struct Drove {
     changed: Vec<String>,
     /// The final `result` event, from the harness's stop hook.
     stream: Vec<u8>,
+    diagnostic: Option<Vec<u8>>,
     leak: Option<&'static str>,
     handoff: Option<aq_handoff_note::Stop>,
 }
@@ -445,6 +446,7 @@ impl DriverConfig {
         }
         let mut harness =
             aq_opencode_mapper::ollama::with_bridge(runner(self.harness), self.ollama.is_some());
+        harness = aq_sandbox_archive::cli_error::capture(&harness);
         if let Some(worker) = &self.checkpoint_worker {
             harness = worker.guard(&harness)?;
             docker.checkpoint_worker = Some(worker.clone());
