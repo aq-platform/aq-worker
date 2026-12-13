@@ -78,14 +78,11 @@ impl<T: DockerTransport> Drive<'_, T> {
                 .await?;
             latest = agy_login::Login::parse(&Zeroizing::new(bytes))?.secrets();
         }
-        let tokens = login
-            .redact
-            .iter()
-            .chain(&latest)
-            .map(|t| t.as_slice())
-            .collect();
+        let redactions = [login.redact.as_slice(), &latest].concat();
+        let tokens = redactions.iter().map(|t| t.as_slice()).collect();
         let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
-        self.copy_back(ended, &secrets, pane_leak).await
+        self.copy_back(ended, &secrets, pane_leak, &redactions)
+            .await
     }
     pub(super) async fn preserve(
         &mut self,
@@ -230,16 +227,14 @@ impl<T: DockerTransport> Drive<'_, T> {
                 let _ = backend.stop(sandbox).await;
                 break (RunnerExit::Signalled, Vec::new());
             }
-            // The stop hook can end a turn while the CLI stays up. Check exit first so any
-            // marker written just before the runner exited is available when we read it.
-            let exit = backend.runner_exit(sandbox).await;
+            // Check the exit first so a marker published immediately before exit is visible.
+            let exit = backend.runner_exit(sandbox).await.ok();
             let turn = backend.read_file(sandbox, STOP_MARKER).await.ok();
             if let Some(stream) = checked_stop_stream(turn.as_deref(), config.harness)? {
                 let _ = backend.stop(sandbox).await;
-                break (RunnerExit::Exited(0), stream);
+                break (exit.unwrap_or(RunnerExit::Exited(0)), stream);
             }
-            // The harness left by itself (owner exit, crash): no final message.
-            if let Ok(exit) = exit {
+            if let Some(exit) = exit {
                 break (exit, Vec::new());
             }
             if now_ms() >= config.hard_deadline_ms {
@@ -257,6 +252,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         ended: Ended,
         secrets: &Secrets<'_>,
         pane_leak: bool,
+        redact: &[Zeroizing<Vec<u8>>],
     ) -> Result<Drove> {
         let container_id = self
             .backend
@@ -277,6 +273,11 @@ impl<T: DockerTransport> Drive<'_, T> {
             RunnerExit::Exited(code) => Some(code),
             RunnerExit::Signalled => None,
         };
+        let stderr = self
+            .backend
+            .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
+            .await
+            .unwrap_or_default();
         let archive = self
             .backend
             .get_archive(
@@ -310,24 +311,20 @@ impl<T: DockerTransport> Drive<'_, T> {
                     .find_map(|tree| token_leak(&tree.entries, &[], secrets))
             })
             .or(pane_leak.then_some("a login secret appeared in the sandbox terminal output"));
-        if leak.is_some() {
-            // Nothing the sandbox produced is copied back.
-            return Ok(Drove {
-                rc,
-                changed: Vec::new(),
-                stream: Vec::new(),
-                leak,
-                handoff: None,
-            });
+        // Inspect the original stream for leaks before replacing it with a redacted error.
+        let stream = aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redact)
+            .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });
+        let mut changed = Vec::new();
+        if leak.is_none() {
+            changed = sync_tree(&config.workspace, &entries)?;
+            changed.extend(projects::apply(&siblings)?);
         }
-        let mut changed = sync_tree(&config.workspace, &entries)?;
-        changed.extend(projects::apply(&siblings)?);
         Ok(Drove {
             rc,
             changed,
             stream,
-            leak: None,
-            handoff: handoff_reason,
+            leak,
+            handoff: handoff_reason.filter(|_| leak.is_none()),
         })
     }
 }

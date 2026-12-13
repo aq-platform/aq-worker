@@ -20,8 +20,13 @@ pub const ENDPOINTS: [(&str, Ipv4Addr); 2] = [
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HELLO: usize = 64 * 1024;
 
-pub fn hosts_entries() -> [String; 2] {
-    ENDPOINTS.map(|(host, addr)| format!("{host}:{addr}"))
+/// Container settings of a sandbox that serves the login routes itself.
+pub fn confine(host_config: &mut serde_json::Value) {
+    host_config["ExtraHosts"] =
+        serde_json::json!(ENDPOINTS.map(|(host, addr)| format!("{host}:{addr}")));
+    // The routes listen on loopback port 443 without capabilities; Podman, unlike
+    // Docker, leaves the unprivileged port floor at 1024 in a new network namespace.
+    host_config["Sysctls"] = serde_json::json!({ "net.ipv4.ip_unprivileged_port_start": "0" });
 }
 
 pub struct LoginEgress(JoinHandle<()>);

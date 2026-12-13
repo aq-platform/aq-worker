@@ -324,7 +324,7 @@ fn submit_claim(config: &DriverConfig, text: String) {
 struct Drove {
     rc: Option<i32>,
     changed: Vec<String>,
-    /// The final `result` event, from the harness's stop hook.
+    /// The final `result` event, or a redacted, bounded CLI failure diagnostic.
     stream: Vec<u8>,
     leak: Option<&'static str>,
     handoff: Option<aq_handoff_note::Stop>,
@@ -443,8 +443,8 @@ impl DriverConfig {
         if self.harness == DriverHarness::Antigravity {
             docker.loopback_only = true;
         }
-        let mut harness =
-            aq_opencode_mapper::ollama::with_bridge(runner(self.harness), self.ollama.is_some());
+        let harness = aq_sandbox_archive::cli_error::capture(runner(self.harness), self.harness);
+        let mut harness = aq_opencode_mapper::ollama::with_bridge(&harness, self.ollama.is_some());
         if let Some(worker) = &self.checkpoint_worker {
             harness = worker.guard(&harness)?;
             docker.checkpoint_worker = Some(worker.clone());

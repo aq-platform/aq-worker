@@ -336,6 +336,7 @@ async fn run_cli(
     let diagnostics = async {
         let mut error = None;
         while let Some(line) = stderr.next_line().await? {
+            eprintln!("{line}");
             if let Some(status) = AgyError::from_stderr(line.as_bytes()) {
                 error = Some(status);
             }
@@ -351,18 +352,31 @@ async fn run_cli(
         }
         stream.line(&event.to_string())?;
     }
-    stream.publish(transcript, paths.private_home, login)?;
-    if rc == 0
-        && let Some(event) = terminal
-        && event["result"]["status"] == "SUCCESS"
-        && let Some(response) = event["result"]["response"].as_str()
-    {
-        fs::write(
-            output.join("stop.tmp"),
-            json!({"last_assistant_message":response}).to_string(),
-        )?;
+    let published = stream.publish(transcript, paths.private_home, login);
+    if let Some(event) = terminal {
+        let result = &event["result"];
+        let marker = if result["status"] == "SUCCESS" {
+            let Some(response) = result["response"].as_str().filter(|_| published.is_ok()) else {
+                return published.map(|()| rc);
+            };
+            json!({"last_assistant_message":response})
+        } else {
+            // The driver redacts this private marker even if the transcript was withheld.
+            let message = [
+                result["error"]["message"].as_str(),
+                result["error"].as_str(),
+                result["message"].as_str(),
+                result["response"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|s| !s.trim().is_empty());
+            json!({"hook_event_name":"StopFailure", "error_message":message})
+        };
+        fs::write(output.join("stop.tmp"), marker.to_string())?;
         fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
     }
+    published?;
     Ok(rc)
 }
 
