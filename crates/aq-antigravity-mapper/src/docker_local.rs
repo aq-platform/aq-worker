@@ -358,16 +358,22 @@ async fn run_cli(
         stream.line(&event.to_string(), Some(event))?;
     }
     let published = stream.publish(transcript);
-    if let Some(event) = terminal {
-        let result = &event["result"];
-        let marker = if result["status"] == "SUCCESS" {
-            let Some(response) = result["response"].as_str().filter(|_| published.is_ok()) else {
-                return published.map(|()| rc);
-            };
-            json!({"last_assistant_message":response})
-        } else {
-            // The driver redacts this private marker even if the transcript was withheld.
-            let message = [
+    if terminal.is_none() && rc != 0 {
+        // Preserve the driver's stderr diagnostic path for CLI process failures.
+        return published.map(|()| rc);
+    }
+    let result = terminal.as_ref().map(|event| &event["result"]);
+    let response = result
+        .filter(|result| result["status"] == "SUCCESS")
+        .and_then(|result| result["response"].as_str())
+        .filter(|response| !response.trim().is_empty());
+    let marker = if let Some(response) = response {
+        // Never publish assistant text when the login transcript was withheld.
+        published?;
+        json!({"last_assistant_message":response})
+    } else {
+        let message = result.and_then(|result| {
+            [
                 result["error"]["message"].as_str(),
                 result["error"].as_str(),
                 result["message"].as_str(),
@@ -375,13 +381,28 @@ async fn run_cli(
             ]
             .into_iter()
             .flatten()
-            .find(|s| !s.trim().is_empty());
-            json!({"hook_event_name":"StopFailure", "error_message":message})
-        };
+            .find(|s| !s.trim().is_empty())
+        });
+        // Exit 0 alone does not prove that stream-json delivered a final message.
+        // A normalized typed failure survives stop_stream and driver diagnostics.
+        let missing = result.is_none_or(|result| result["status"] == "SUCCESS");
+        let marker = json!({
+            "type":"result", "is_error":true,
+            "subtype": if missing { "error_missing_final_message" } else { "error_antigravity_result" },
+            "result":message.unwrap_or(if missing {
+                "Antigravity missing_final_message: CLI ended without a nonblank final response"
+            } else {
+                "Antigravity unsuccessful terminal result without a diagnostic"
+            })
+        });
+        // The driver redacts this private marker even if the transcript was withheld.
         fs::write(output.join("stop.tmp"), marker.to_string())?;
         fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
-    }
-    published?;
+        published?;
+        return Ok(if rc == 0 { 1 } else { rc });
+    };
+    fs::write(output.join("stop.tmp"), marker.to_string())?;
+    fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
     Ok(rc)
 }
 

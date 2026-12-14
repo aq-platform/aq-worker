@@ -267,7 +267,9 @@ async fn antigravity_fake_cli_process() {
     if root.join("leak").exists() || root.join("structured-error").exists() {
         assert!(result.unwrap_err().to_string().contains("transcript withheld"));
     } else {
-        assert_eq!(result.unwrap(), if root.join("failure").exists() { 2 } else { 0 });
+        let failure = std::fs::read_to_string(root.join("failure")).unwrap_or_default();
+        let expected = if failure.starts_with("missing-") { 1 } else if !failure.is_empty() { 2 } else { 0 };
+        assert_eq!(result.unwrap(), expected);
     }
     peer.await.unwrap();
 }
@@ -281,6 +283,18 @@ fn antigravity_runner_executes_fake_cli_and_container_stop_ends_its_process_tree
         (false, false, false, Some("structured")),
         (true, false, false, Some("structured")),
         (false, false, false, Some("stderr")),
+    ]);
+}
+
+#[test]
+fn antigravity_runner_reports_typed_failure_for_exit_zero_without_final_message() {
+    run_agy_fixtures(&[
+        (false, false, false, Some("missing-terminal")),
+        (false, false, false, Some("missing-response")),
+        (false, false, false, Some("missing-blank")),
+        (true, false, false, Some("missing-terminal")),
+        (true, false, false, Some("missing-response")),
+        (true, false, false, Some("missing-blank")),
     ]);
 }
 
@@ -379,7 +393,15 @@ else
 fi
 cat > ../prompt-received
 if test -e ../failure; then
-    if test "$(cat ../failure)" = structured; then
+    if [[ "$(cat ../failure)" = missing-* ]]; then
+        printf 'fixture-complete\n' > fixture-output
+        head -n 3 ../recording
+        case "$(cat ../failure)" in
+            missing-response) printf '%s\n' '{"event":"result","result":{"status":"SUCCESS"}}' ;;
+            missing-blank) printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"  \n"}}' ;;
+        esac
+        exit 0
+    elif test "$(cat ../failure)" = structured; then
         if test -e ../structured-error; then
             cat ../structured-error
         else
@@ -497,6 +519,21 @@ fi
             }
             assert!(!root.join("out/stop.json").exists());
             assert_eq!(fs::read_to_string(events).unwrap().lines().count(), 1);
+        } else if failure.is_some_and(|failure| failure.starts_with("missing-")) {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let marker = fs::read(root.join("out/stop.json")).unwrap();
+            let stream = aq_handoff_note::harness::stop_stream(&marker).unwrap();
+            let result: Value = serde_json::from_slice(&stream).unwrap();
+            assert_eq!(result["subtype"], "error_missing_final_message");
+            assert_eq!(result["is_error"], true);
+            assert!(aq_handoff_note::final_text(&stream).unwrap().contains("missing_final_message"));
+            assert!(aq_handoff_note::proven_success(&stream, Some(0), &[]).is_err());
+            let diagnostic = aq_sandbox_archive::cli_error::failure_stream(&stream, b"", Some(0), &[]).unwrap();
+            assert!(aq_handoff_note::final_text(&diagnostic).unwrap().contains("missing_final_message"));
+            assert!(aq_handoff_note::proven_success(&diagnostic, Some(0), &[]).is_err());
+            assert!(events.exists());
+            assert_eq!(fs::read(root.join("work/fixture-output")).unwrap(), b"fixture-complete\n");
         } else if let Some(failure) = failure {
             let output = child.wait_with_output().unwrap();
             assert!(output.status.success());
