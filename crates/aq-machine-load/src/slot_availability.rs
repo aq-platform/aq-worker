@@ -31,6 +31,11 @@ pub struct SlotHistory {
 }
 
 impl SlotHistory {
+    /// Unknown slots are never available for unattended recovery.
+    pub fn observed_available(&self, slot: u32) -> bool {
+        matches!(self.observed.get(&slot), Some(None))
+    }
+
     pub fn observe(&mut self, slot: u32, reason: Option<&str>, now: u64) {
         if !(1..=1024).contains(&slot) {
             return;

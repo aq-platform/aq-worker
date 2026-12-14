@@ -6,6 +6,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 #[cfg(feature = "provider_records")]
 mod legacy_holds;
+mod lost_attempts;
 
 /// D2, proof (b): before any slot starts a process, check that the unit's cgroup holds only
 /// this invocation; then a lost guardian older than this process is known dead. The proof is
@@ -195,6 +196,13 @@ impl Supervisors<'_> {
         let worker = WorkerConfig::load(&view.slot_enrollment(1))?;
         let session = self.backend.sessions[&worker.node_id].clone();
         let history = session.recovery_slots.clone();
+        let losses = tokio::spawn(lost_attempts::run(
+            worker.node_id,
+            view.clone(),
+            self.backend.clone(),
+            node_link.clone(),
+            node_rx.clone(),
+        ));
         let reporting = tokio::spawn(report_node(
             worker.node_id,
             node == 1,
@@ -241,6 +249,7 @@ impl Supervisors<'_> {
             forwarding.abort();
             heartbeat.abort();
             reporting.abort();
+            losses.abort();
             conversations.abort();
             repositories.abort();
             #[cfg(feature = "project_environments")]
