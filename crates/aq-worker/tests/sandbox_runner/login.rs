@@ -102,6 +102,8 @@ async fn cancel_writes_back_refreshed_login_and_wipes_before_preserve() {
         &codex_auth("2026-11-01T00:00:00Z"),
     );
     let refreshed = codex_auth("2026-11-04T00:00:00Z");
+    let user_work = f.local.workspace.join("user-work.txt");
+    std::fs::write(&user_work, b"keep this edit").unwrap();
     let (tx, rx) = tokio::sync::watch::channel(false);
     let cancel = async {
         wait_file(&f.local.workspace.join("descendant-counter")).await;
@@ -148,6 +150,8 @@ async fn cancel_writes_back_refreshed_login_and_wipes_before_preserve() {
     );
     // Wiped, and the byte-free receipt journaled in runner-only state.
     assert!(!home.exists());
+    assert_eq!(std::fs::read(&user_work).unwrap(), b"keep this edit");
+    assert_eq!((central.retentions, central.finishes), (0, 0));
     let receipt = receipt(&f);
     assert_eq!(receipt["outcome"], "accepted");
     assert_eq!(receipt["version"], 8);
