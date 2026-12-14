@@ -270,8 +270,12 @@ impl Proposal {
             self.choice.selection_digest == self.spec.selection_digest
                 && self.choice.model == m.model
                 && self.choice.harness == m.harness
-                && m.credentials.len() == 1
-                && m.credentials[0].credential_profile == self.choice.credential_profile,
+                && if local_ollama(m) {
+                    endpoint_profile(&self.choice.credential_profile)
+                } else {
+                    m.credentials.len() == 1
+                        && m.credentials[0].credential_profile == self.choice.credential_profile
+                },
             "exact phase sealed choice",
         )?;
         let mut kinds = BTreeSet::new();
@@ -458,10 +462,7 @@ impl AcceptedReceipt {
                 && m.provider.as_str() == p.choice.model.provider.as_str()
                 && m.account_reference.as_str() == p.choice.account_reference.as_str()
                 && m.endpoint_reference.as_str() == p.choice.endpoint_reference.as_str()
-                && m.purpose.as_str()
-                    == p.original.offered.offer.manifest.credentials[0]
-                        .purpose
-                        .as_str()
+                && m.matches_manifest(&p.original.offered.offer.manifest)
                 && m.issued_at_ms <= l.issued_at_ms
                 && m.expires_at_ms >= l.expires_at_ms,
             "phase original material scope",

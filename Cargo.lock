@@ -343,6 +343,7 @@ dependencies = [
  "aq-machine-load",
  "aq-opencode-mapper",
  "aq-protocol",
+ "aq-session-protocol",
  "async-trait",
  "axum",
  "chrono",

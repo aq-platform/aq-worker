@@ -180,15 +180,19 @@ pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl NativeConfig {
+    fn docker_settings(&self) -> Option<&ClaudeDockerSettings> {
+        match &self.executor {
+            Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) => Some(settings),
+            _ => None,
+        }
+    }
     pub(super) async fn check_checkpoint_worker(
         &self,
         manifest: &aq_session_protocol::LaunchManifest,
     ) -> Result<()> {
         use crate::backend::docker_local::DockerLocalBackend as Docker;
         use crate::native::launch::claude_docker::own_driver;
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
+        let Some(settings) = self.docker_settings() else {
             return Ok(());
         };
         let host = &settings.host;
@@ -212,9 +216,7 @@ impl NativeConfig {
         // A node that cannot complete requests to the server cannot launch what it is offered.
         aq_node_service::transport_health::deferral().map_or(Ok(()), Err)?;
         use aq_sandbox_archive::{build_cache::BuildCacheConfig, docker_engine::admit_reclaiming};
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
+        let Some(settings) = self.docker_settings() else {
             return Ok(());
         };
         let journal = fs2::available_space(self.state_dir.join("journal"));
@@ -229,11 +231,7 @@ impl NativeConfig {
     /// `None` without a docker-local template, or while that image is not present there.
     pub(super) async fn resolved_launch_template(&self) -> Option<crate::backend::TemplateDigest> {
         use crate::backend::docker_local::DockerLocalBackend as Docker;
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
-            return None;
-        };
+        let settings = self.docker_settings()?;
         let (docker, template) = (&settings.host.docker_local, &settings.host.template);
         let backend = Docker::connect_unix(docker.clone());
         let resolved = async { backend.await?.resolve_template(template).await }.await;
@@ -269,10 +267,10 @@ impl NativeConfig {
         let config: Self =
             serde_json::from_slice(&bytes).context("invalid native configuration")?;
         config.validate()?;
-        config.validate_template_harnesses(loader, &bytes)?;
+        config.validate_template_harnesses(loader)?;
         Ok(config)
     }
-    fn validate_template_harnesses(&self, loader: Loader<'_>, bytes: &[u8]) -> Result<()> {
+    fn validate_template_harnesses(&self, loader: Loader<'_>) -> Result<()> {
         let Some(allowlist) = &self.template_allowlist else {
             ensure!(
                 self.template_harness_qualifications.is_empty(),
@@ -280,11 +278,9 @@ impl NativeConfig {
             );
             return Ok(());
         };
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
-            anyhow::bail!("a native template allowlist requires the docker-local executor");
-        };
+        let settings = self
+            .docker_settings()
+            .context("a native template allowlist requires the docker-local executor")?;
         let host = &settings.host;
         let ad = loader.launch_template(
             allowlist,
@@ -294,59 +290,41 @@ impl NativeConfig {
                 .iter()
                 .map(|t| t.digest.as_str()),
         )?;
-        // The closed executor schema and its preflight own validation of the actual pins.
-        let wire: serde_json::Value = serde_json::from_slice(bytes)?;
-        let settings = &wire["executor"]["settings"];
-        let qualifications = &self.template_harness_qualifications;
-        // OpenCode on Ollama only with a named Ollama endpoint.
-        let ollama = allowlist.opencode && settings["opencode"]["ollama"].is_string();
-        let advertised = [
-            ("opencode", allowlist.opencode),
-            ("antigravity", allowlist.antigravity),
-            (aq_opencode_mapper::ollama::QUALIFICATION, ollama),
-        ];
-        for (harness, enabled) in advertised {
-            ensure!(
-                qualifications.contains_key(harness) == enabled
-                    && (!enabled
-                        || harness == aq_opencode_mapper::ollama::QUALIFICATION
-                        || (settings[harness].is_object()
-                            && ad.harnesses.iter().any(|h| h.harness == harness))),
-                "allowlisted {harness} requires matching executor settings and qualification"
-            );
-        }
-        ensure!(
-            qualifications.len() == advertised.iter().filter(|(_, on)| *on).count(),
-            "unknown template harness qualification"
-        );
-        let mut seen = BTreeSet::new();
-        for qualification in self
-            .harness_qualifications
-            .iter()
-            .chain(self.template_harness_qualifications.values())
-        {
-            qualification.id.validate()?;
-            qualification.version.validate()?;
-            ensure!(
-                seen.insert((&qualification.id, &qualification.version)),
-                "duplicate inventory qualification"
-            );
-        }
-        ensure!(seen.len() <= 16, "too many inventory qualifications");
-        Ok(())
+        allowlist.validate_qualifications(
+            &ad,
+            &[
+                ("opencode", settings.opencode.is_some()),
+                ("antigravity", settings.antigravity.is_some()),
+            ],
+            settings
+                .opencode
+                .as_ref()
+                .is_some_and(|o| o.ollama.is_some()),
+            &self.harness_qualifications,
+            &self.template_harness_qualifications,
+        )
     }
 
-    /// Scoped inventory gains the opt-in qualifications only after executor preflight
-    /// and resolution of the selected image on the daemon.
-    pub fn inventory_qualifications(&self, resolved: Option<&TemplateDigest>) -> Vec<ArtifactRef> {
-        let mut qualifications = self.harness_qualifications.clone();
-        if let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-            && resolved == Some(&settings.host.template)
-        {
-            qualifications.extend(self.template_harness_qualifications.values().cloned());
-        }
-        qualifications
+    /// Keep model transport and CLI identity separate. Existing provider-record
+    /// nodes hold the bundle qualification in the base list.
+    pub fn inventory_profile(
+        &self,
+        resolved: Option<&TemplateDigest>,
+    ) -> (
+        Vec<ArtifactRef>,
+        Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+    ) {
+        let settings = self.docker_settings();
+        let endpoint = settings
+            .and_then(|s| s.opencode.as_ref())
+            .filter(|_| self.template_allowlist.as_ref().is_none_or(|a| a.opencode))
+            .and_then(|o| o.ollama);
+        aq_node_service::ollama_inventory::profile(
+            &self.harness_qualifications,
+            &self.template_harness_qualifications,
+            settings.is_some_and(|s| resolved == Some(&s.host.template)),
+            endpoint,
+        )
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(

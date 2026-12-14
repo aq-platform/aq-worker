@@ -49,6 +49,61 @@ pub struct TemplateAllowlistConfig {
     pub antigravity: bool,
 }
 
+impl TemplateAllowlistConfig {
+    /// Cross-check operator settings and the selected image before inventory.
+    pub fn validate_qualifications(
+        &self,
+        ad: &TemplateAdvertisement,
+        configured: &[(&str, bool)],
+        ollama_configured: bool,
+        base: &[aq_session_protocol::ArtifactRef],
+        qualifications: &BTreeMap<String, aq_session_protocol::ArtifactRef>,
+    ) -> Result<()> {
+        use aq_session_protocol::Validate;
+        // OpenCode on Ollama only with a named Ollama endpoint.
+        let ollama = self.opencode && ollama_configured;
+        let advertised = [
+            ("opencode", self.opencode),
+            ("antigravity", self.antigravity),
+            (aq_opencode_mapper::ollama::QUALIFICATION, ollama),
+        ];
+        for (harness, enabled) in advertised {
+            ensure!(
+                qualifications.contains_key(harness) == enabled
+                    && (!enabled
+                        || harness == aq_opencode_mapper::ollama::QUALIFICATION
+                        || (configured
+                            .iter()
+                            .any(|(name, enabled)| *name == harness && *enabled)
+                            && ad.harnesses.iter().any(|h| h.harness == harness))),
+                "allowlisted {harness} requires matching executor settings and qualification"
+            );
+        }
+        ensure!(
+            qualifications.len() == advertised.iter().filter(|(_, on)| *on).count(),
+            "unknown template harness qualification"
+        );
+        if ollama {
+            ensure!(
+                qualifications[aq_opencode_mapper::ollama::QUALIFICATION]
+                    == crate::ollama_inventory::qualification(),
+                "incorrect OpenCode Ollama route qualification"
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for qualification in base.iter().chain(qualifications.values()) {
+            qualification.id.validate()?;
+            qualification.version.validate()?;
+            ensure!(
+                seen.insert((&qualification.id, &qualification.version)),
+                "duplicate inventory qualification"
+            );
+        }
+        ensure!(seen.len() <= 16, "too many inventory qualifications");
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdvertisedEnvironment {

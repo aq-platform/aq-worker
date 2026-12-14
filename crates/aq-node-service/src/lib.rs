@@ -13,6 +13,7 @@ pub mod invocation;
 pub mod layout;
 pub mod lifecycle_journal;
 pub mod link;
+pub mod ollama_inventory;
 pub mod os_service;
 pub mod supervisor;
 pub mod template_allowlist;
