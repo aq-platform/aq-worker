@@ -271,7 +271,7 @@ impl Proposal {
                 && self.choice.model == m.model
                 && self.choice.harness == m.harness
                 && if local_ollama(m) {
-                    endpoint_profile(&self.choice.credential_profile)
+                    m.credentials.is_empty() && endpoint_profile(&self.choice.credential_profile)
                 } else {
                     m.credentials.len() == 1
                         && m.credentials[0].credential_profile == self.choice.credential_profile

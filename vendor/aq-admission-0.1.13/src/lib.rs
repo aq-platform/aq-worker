@@ -254,7 +254,6 @@ pub const EMPTY_OPENCODE_STORE: &[u8] = b"{}";
 pub fn local_ollama(manifest: &aq_session_protocol::LaunchManifest) -> bool {
     manifest.harness.harness.as_str() == "opencode"
         && manifest.model.provider.as_str() == "ollama"
-        && manifest.credentials.is_empty()
 }
 
 fn endpoint_profile(profile: &ArtifactRef) -> bool {
@@ -273,7 +272,8 @@ impl MaterialLease {
             return false;
         }
         if local_ollama(manifest) {
-            return self.purpose.as_str() == LOCAL_ENDPOINT_PURPOSE
+            return manifest.credentials.is_empty()
+                && self.purpose.as_str() == LOCAL_ENDPOINT_PURPOSE
                 && endpoint_profile(&self.credential_profile)
                 && self.material_bytes == EMPTY_OPENCODE_STORE.len() as u64
                 && self.material_digest == Digest::of(EMPTY_OPENCODE_STORE);
