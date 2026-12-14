@@ -252,8 +252,7 @@ pub const LOCAL_ENDPOINT_PURPOSE: &str = "local-endpoint";
 pub const EMPTY_OPENCODE_STORE: &[u8] = b"{}";
 
 pub fn local_ollama(manifest: &aq_session_protocol::LaunchManifest) -> bool {
-    manifest.harness.harness.as_str() == "opencode"
-        && manifest.model.provider.as_str() == "ollama"
+    manifest.harness.harness.as_str() == "opencode" && manifest.model.provider.as_str() == "ollama"
 }
 
 fn endpoint_profile(profile: &ArtifactRef) -> bool {
