@@ -66,6 +66,7 @@ fn host(ollama: Option<&str>, subscription: bool) -> OpenCodeDockerHost {
     OpenCodeDockerHost {
         executable: "/opt/aq/bin/opencode".into(),
         ollama: ollama.map(|e| endpoint(e).unwrap()),
+        magnitude: None,
         subscription,
     }
 }
@@ -230,4 +231,197 @@ async fn node_relay_connects_the_socket_to_the_endpoint_only() {
         NodeRelay::start(Some(&shared), endpoint).is_err(),
         "not owner-only"
     );
+}
+
+const RAW: &str =
+    "hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+
+#[test]
+fn magnitude_uses_one_private_provider_and_never_falls_back() {
+    let (harness, mut model) = settings(PROVIDER);
+    let wire = format!("magnitude/{RAW}");
+    model.model = Text::new(wire.clone()).unwrap();
+    let mut desktop = host(Some("127.0.0.1:11434"), true);
+    assert!(desktop.launch(vec![], &harness, &model, true).is_err());
+    for bad in [
+        "169.254.1.2:10100",
+        "10.0.0.1:10100",
+        "127.0.0.1:0",
+        "localhost:10100",
+    ] {
+        assert!(serde_json::from_value::<magnitude::Endpoint>(serde_json::json!(bad)).is_err());
+    }
+    desktop.magnitude = Some(serde_json::from_str(r#""127.0.0.1:11434""#).unwrap());
+    assert!(desktop.launch(vec![], &harness, &model, true).is_err());
+    desktop.magnitude = Some(serde_json::from_str(r#""127.0.0.1:10100""#).unwrap());
+    let (recipe, login, target) = desktop.launch(vec![], &harness, &model, true).unwrap();
+    assert_eq!(recipe.arguments.last(), Some(&wire));
+    assert_eq!(login.as_slice(), MATERIAL);
+    let config: serde_json::Value = serde_json::from_slice(&recipe.config_json).unwrap();
+    assert_eq!(config["model"], wire);
+    assert_eq!(config["small_model"], wire);
+    assert_eq!(
+        config["enabled_providers"],
+        serde_json::json!(["magnitude"])
+    );
+    let providers = config["provider"].as_object().unwrap();
+    assert_eq!(providers.len(), 1);
+    let p = &providers["magnitude"];
+    assert_eq!(
+        p["options"]["baseURL"],
+        "http://127.0.0.1:11434/inference/v1"
+    );
+    assert_eq!(p["options"]["headerTimeout"], 1_800_000);
+    assert_eq!(p["options"]["chunkTimeout"], 1_800_000);
+    assert_eq!(p["options"]["timeout"], false);
+    assert_eq!(p["models"][RAW]["limit"]["context"], 65536);
+    let bytes = serde_json::to_vec(&target).unwrap();
+    let actual = serde_json::from_slice::<Target>(&bytes).unwrap();
+    assert!(
+        matches!(actual, Target::Magnitude{endpoint,model} if Some(endpoint)==desktop.magnitude && model==RAW)
+    );
+    assert!(
+        desktop
+            .launch(vec![Zeroizing::new(vec![0])], &harness, &model, true)
+            .is_err()
+    );
+    assert!(manifest_route(&model, 1).is_err());
+    for bad in [
+        RAW,
+        "magnitude/foo",
+        "magnitude/hf:magnitudedev/../a",
+        "magnitude/hf:magnitudedev/a//b",
+        "ollama/ollama/Magnitude/hf:magnitudedev/test",
+        "OLLAMA/hf:magnitudedev/abc",
+        "MAGNITUDE/foo",
+    ] {
+        model.model = Text::new(bad).unwrap();
+        assert!(
+            desktop.launch(vec![], &harness, &model, true).is_err(),
+            "{bad}"
+        );
+    }
+    model.model = Text::new("qwen3.8:27b-96k").unwrap();
+    let (recipe, _, target) = desktop.launch(vec![], &harness, &model, true).unwrap();
+    let ollama: serde_json::Value = serde_json::from_slice(&recipe.config_json).unwrap();
+    assert!(
+        ollama["provider"]["ollama"]["options"]
+            .get("headerTimeout")
+            .is_none()
+    );
+    assert_eq!(recipe.arguments.last().unwrap(), "ollama/qwen3.8:27b-96k");
+    assert_eq!(serde_json::to_value(target).unwrap(), "127.0.0.1:11434");
+}
+
+#[tokio::test]
+async fn magnitude_relay_forwards_only_selected_chat_and_no_ambient_headers() {
+    use http_body_util::BodyExt;
+    use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mount = (root.path().to_owned(), transcript_dir());
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint =
+        serde_json::from_value(serde_json::json!(upstream.local_addr().unwrap())).unwrap();
+    let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        loop {
+            let (peer, _) = upstream.accept().await.unwrap();
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let serve = service_fn(move |request: Request<Incoming>| {
+                    let observed = observed.clone();
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let bytes = body.collect().await.unwrap().to_bytes();
+                        let redirect = bytes.windows(8).any(|s| s == b"redirect");
+                        observed.send((parts, bytes)).unwrap();
+                        let result = if redirect {
+                            Response::builder()
+                                .status(307)
+                                .header("location", "/admin")
+                                .body("redirect".to_owned())
+                        } else {
+                            Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .header("set-cookie", "fixture")
+                                .body("data: [DONE]\n\n".to_owned())
+                        };
+                        Ok::<_, std::convert::Infallible>(result.unwrap())
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(peer), serve)
+                    .await;
+            });
+        }
+    });
+    let _relay = NodeRelay::start(
+        Some(&mount),
+        Target::Magnitude {
+            endpoint,
+            model: RAW.into(),
+        },
+    )
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .unix_socket(root.path().join(SOCKET))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let url = format!("http://localhost{}", magnitude::relay::PATH);
+    let payload = serde_json::json!({"model":RAW,"stream":true,"messages":[]}).to_string();
+    let post = |url: &str, body: String| {
+        client
+            .post(url)
+            .header("authorization", "fixture")
+            .body(body)
+            .send()
+    };
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 403);
+    for path in [
+        "/admin",
+        "/inference/v1/models",
+        "/inference/v1/chat/completions?bad=1",
+    ] {
+        assert_eq!(
+            post(&format!("http://localhost{path}"), payload.clone())
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    assert_eq!(
+        post(&url, r#"{"model":"other"}"#.into())
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        post(&url, format!(r#"{{"model":"{RAW}","model":"other"}}"#))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(requests.try_recv().is_err());
+    let response = post(&url, payload.clone()).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert!(!response.headers().contains_key("set-cookie"));
+    assert_eq!(response.text().await.unwrap(), "data: [DONE]\n\n");
+    let (parts, raw) = requests.recv().await.unwrap();
+    assert_eq!(parts.uri, magnitude::relay::PATH);
+    assert!(!parts.headers.contains_key("authorization"));
+    assert_eq!(raw, payload);
+    let redirect = serde_json::json!({"model":RAW,"messages":["redirect"]}).to_string();
+    assert_eq!(post(&url, redirect).await.unwrap().status(), 502);
+    assert!(requests.try_recv().is_ok());
+    assert!(requests.try_recv().is_err());
+    task.abort();
 }

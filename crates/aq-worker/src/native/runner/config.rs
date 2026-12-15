@@ -296,10 +296,7 @@ impl NativeConfig {
                 ("opencode", settings.opencode.is_some()),
                 ("antigravity", settings.antigravity.is_some()),
             ],
-            settings
-                .opencode
-                .as_ref()
-                .is_some_and(|o| o.ollama.is_some()),
+            settings.opencode.as_ref().and_then(|o| o.endpoints()),
             &self.harness_qualifications,
             &self.template_harness_qualifications,
         )
@@ -312,13 +309,13 @@ impl NativeConfig {
         resolved: Option<&TemplateDigest>,
     ) -> (
         Vec<ArtifactRef>,
-        Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+        Option<aq_opencode_mapper::ollama::Endpoints>,
     ) {
         let settings = self.docker_settings();
         let endpoint = settings
             .and_then(|s| s.opencode.as_ref())
             .filter(|_| self.template_allowlist.as_ref().is_none_or(|a| a.opencode))
-            .and_then(|o| o.ollama);
+            .and_then(|o| o.endpoints());
         aq_node_service::ollama_inventory::profile(
             &self.harness_qualifications,
             &self.template_harness_qualifications,

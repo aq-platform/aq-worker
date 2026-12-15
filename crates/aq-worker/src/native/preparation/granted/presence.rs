@@ -258,7 +258,7 @@ fn current_inventory(state: &ProducerState, inventory: &AcknowledgedInventory) -
     Ok(())
 }
 pub struct ScopedPresenceProducer {
-    pub(crate) ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+    pub(crate) ollama: Option<aq_opencode_mapper::ollama::Endpoints>,
     pipeline: Arc<InputPipeline>,
     profile: Arc<QualifiedPresenceProfile>,
     harnesses: Vec<ArtifactRef>,

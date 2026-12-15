@@ -427,7 +427,7 @@ struct HarnessLaunch {
     codex_runtime_bundle: Option<PathBuf>,
     /// The public half of a leased Codex login, kept for its write-back.
     login_lease: Option<aq_agent_channel::login::LoginLease>,
-    ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+    ollama: Option<aq_opencode_mapper::ollama::Target>,
 }
 /// Exactly one material of `provider` that this manifest asks for.
 fn provider_material<'a>(

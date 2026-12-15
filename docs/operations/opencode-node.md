@@ -56,11 +56,12 @@ newline. Omit `additional_permission_digests` when empty. Retain the composite
 under the matching adapter ref with artifact kind `Definition`.
 
 `executor.settings.opencode` also chooses the model routes. Each is off unless
-set, and a configuration that enables neither is refused at preflight:
+set. Enable at least one of `ollama` and `subscription` for preflight.
 
 | Key | Route |
 | --- | --- |
 | `ollama` | Provider `ollama`: the node's Ollama endpoint, `"<ipv4>:<port>"`. See [Enabling the Ollama route](#enabling-the-ollama-route-on-one-node). |
+| `magnitude` | Optional loopback endpoint for Magnitude models alongside Ollama. See [Adding Magnitude](#adding-magnitude-to-a-local-opencode-worker). |
 | `subscription` | `true`: provider `openai` with a leased ChatGPT subscription login (below). Absent or `false`: an `openai` offer is refused before a sandbox exists. |
 
 On the subscription route the production executor requires a headless container
@@ -196,3 +197,46 @@ docker run --rm --network none -e HOME=/tmp -e OPENCODE_DISABLE_AUTOUPDATE=1 \
   --entrypoint /opt/aq/bin/opencode <template-image> --version
 # prints 1.18.35
 ```
+
+## Adding Magnitude to a local OpenCode worker
+
+Upgrade the server to a version that understands the `opencode-magnitude`
+qualification before enabling this option. Keep the existing OpenCode
+provider record, installed bundle and Ollama setting. Add a separate IPv4
+loopback address for Magnitude in `executor.settings.opencode`.
+
+```json
+{
+  "ollama": "127.0.0.1:11434",
+  "magnitude": "127.0.0.1:10100"
+}
+```
+
+Provider-record nodes advertise both transport qualifications automatically.
+On pinned templates, keep the Ollama reference and add this value under
+`template_harness_qualifications.opencode-magnitude`.
+
+```json
+{"id":"opencode-magnitude","version":"1","digest":"d87784a375bcfa1b250dd508ef2ea994e7c0d5330e684de8ebeee75693cabc48"}
+```
+
+Check that `GET /inference/v1/models` on the configured address returns the
+installed model with `owned_by` equal to `magnitude` and both `tools` and
+`tool_choice` in `supported_parameters`. The worker probes this independently
+of Ollama. It advertises eligible model IDs with a `magnitude/` prefix in the
+existing authenticated `ollama_models` list. For example, select
+`magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf`.
+Existing Ollama selections keep their bare model name in the inventory.
+
+Run the same preflight, drain and inventory checks described above. Verify
+both qualifications and the full model ID on the fresh registration. Removing
+the optional setting and its pinned template qualification disables the route.
+A failed discovery suppresses models on that endpoint. A Magnitude selection
+can never switch to Ollama or a subscription if the model becomes unavailable.
+
+The AQ offer uses the same credential-free local OpenCode transport. For a
+Magnitude selection the sandbox enables only the private `magnitude` provider
+at `http://127.0.0.1:11434/inference/v1`. The node forwards only chat
+completions for the exact selected model and strips sandbox request headers.
+OpenCode waits up to 30 minutes for response headers or the next stream chunk
+during local model preparation. AQ's task deadline still applies.
