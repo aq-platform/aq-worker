@@ -10,6 +10,8 @@ use aq_worker::{
 };
 use std::{fs, io::ErrorKind};
 
+mod snapshot;
+
 pub(super) async fn sandbox_absent(docker: &DockerLocalConfig, attempt: Uuid) -> Result<()> {
     validate_socket(&docker.socket).map_err(anyhow::Error::msg)?;
     let api = Api::new(
@@ -97,35 +99,40 @@ pub(super) fn check(
             journal.join("journal.pending"),
             preserved_sandbox_record(root, attempt),
             root.join(format!("lost-proof-{attempt}.json")),
+            root.join(format!("terminal-retention-{attempt}.request.json")),
+            root.join(format!("terminal-retention-{attempt}.receipt.json")),
             root.join("host").join(&launch),
             root.join("result").join(attempt.to_string()),
             root.join("git/worktrees").join(attempt.to_string()),
         ] {
             ensure!(!present(&path)?, "unresolved local custody");
         }
-        let history = Journal::inspect(&journal, node, limits.clone())
-            .context("unreadable journal history")?;
-        ensure!(
-            !history.attempts.contains_key(&attempt),
-            "matching journal retained"
-        );
+        check_directory(&journal).context("journal directory unavailable")?;
         if root == current {
-            ensure!(
-                history.identity.boot_id == boot && history.attempts.is_empty(),
-                "current journal occupied or from another boot"
-            );
+            return snapshot::idle(&journal, node, boot);
+        }
+        match Journal::inspect(&journal, node, limits.clone()) {
+            Ok(history) => ensure!(
+                !history.attempts.contains_key(&attempt),
+                "matching journal retained"
+            ),
+            Err(error) if error.is::<RecoveryHold>() => {
+                snapshot::unrelated(&journal, node, candidate)?;
+            }
+            Err(_) => bail!("archive locked or unreadable"),
         }
         Ok(())
     };
-    if present(&current)? {
-        inspect(&current)?;
-    }
     if present(&archive)? {
         check_directory(&archive)?;
         for (index, entry) in fs::read_dir(&archive)?.enumerate() {
             ensure!(index < 256, "slot history scan limit");
-            inspect(&entry?.path())?;
+            inspect(&entry?.path()).map_err(|e| anyhow::anyhow!("archive {index}: {e}"))?;
         }
     }
+    if present(&current)? {
+        inspect(&current).map_err(|e| anyhow::anyhow!("current: {e}"))?;
+    }
+    ensure!(!present(&view.slot_held(slot))?, "hold changed");
     Ok(())
 }

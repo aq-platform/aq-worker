@@ -72,7 +72,7 @@ pub(super) async fn run(
                 check(node, &view, &backend, &link).await
             } => {
                 if let Err(error) = result {
-                    tracing::warn!(%node, "lost attempt verification deferred: {error}");
+                    tracing::warn!(%node, "loss deferred: {error}");
                 }
             }
         }
@@ -90,7 +90,11 @@ async fn check(
     if !session.registered() {
         return Ok(());
     }
-    let Some(bytes) = link.lost_candidate(session.boot_id).await? else {
+    let Some(bytes) = link
+        .lost_candidate(session.boot_id)
+        .await
+        .context("candidate lookup")?
+    else {
         return Ok(());
     };
     let reply: Reply = serde_json::from_slice(&bytes).context("invalid loss candidate")?;
@@ -99,10 +103,13 @@ async fn check(
         return Ok(());
     };
     candidate.validate(node, session.boot_id)?;
-    if !session.can_check_loss(candidate.slot) {
-        return Ok(());
-    }
-    let config = backend.load_native_config(node)?;
+    ensure!(
+        session.can_check_loss(candidate.slot),
+        "slot unavailable before gate"
+    );
+    let config = backend
+        .load_native_config(node)
+        .context("native configuration")?;
     let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = config.executor
     else {
         bail!("local sandbox inventory unavailable")
@@ -115,7 +122,8 @@ async fn check(
         Duration::from_secs(5),
         verify_and_release(node, session, view, candidate, limits, &docker, link),
     )
-    .await?
+    .await
+    .context("inventory or release timeout")?
 }
 
 async fn verify_and_release(
@@ -131,7 +139,7 @@ async fn verify_and_release(
     let _guard = session.inventory.gate.lock().await;
     ensure!(
         session.can_check_loss(candidate.slot),
-        "slot no longer available"
+        "slot unavailable at gate"
     );
     custody::sandbox_absent(docker, attempt_id).await?;
     // Check the sealed history after the sandbox round trip, still under the
@@ -141,7 +149,9 @@ async fn verify_and_release(
     let copy = candidate.clone();
     tokio::task::spawn_blocking(move || custody::check(&layout, node, boot, &copy, limits))
         .await??;
-    let Some(proof) = service_stop_proof(&candidate.guardian)? else {
+    let Some(proof) =
+        service_stop_proof(&candidate.guardian).context("guardian evidence unavailable")?
+    else {
         tracing::info!(%node, %attempt_id, "no independent lost guardian proof");
         return Ok(());
     };
@@ -151,14 +161,17 @@ async fn verify_and_release(
     let reason = LostReason::of(&proof).context("outside stop proof required")?;
     ensure!(
         session.can_check_loss(candidate.slot),
-        "slot no longer available"
+        "slot unavailable after check"
     );
     let request = LostAttemptRelease {
         schema_version: 1,
         attempt_id,
         proof,
     };
-    let reply = link.release_candidate(boot, &request).await?;
+    let reply = link
+        .release_candidate(boot, &request)
+        .await
+        .context("release request failed")?;
     ensure!(
         reply.schema_version == 1 && reply.attempt_id == attempt_id && reply.reason == reason,
         "invalid loss acknowledgement"
