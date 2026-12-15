@@ -1,6 +1,7 @@
 //! `aq-worker run --service-config` and `aq-worker service ...` (spec 0007 phase 1):
 //! the glue between `aq-node-service` and the native pipeline.
 mod enrollment;
+mod journal_snapshot;
 mod lost_attempt;
 mod machine_reporting;
 mod recover_checkout;
