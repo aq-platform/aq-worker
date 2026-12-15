@@ -54,6 +54,37 @@ fn acknowledged_history_with_retained_packet(
 }
 
 #[test]
+fn retained_format_five_catalogs_advance_boot_without_rewriting_history() {
+    for catalog in [
+        // a90cc889 and 61d4371b, independently computed from released source.
+        "d04d2f59e7b54185920b15a889f092786a6b8141c7533589a82f7ce739744a24",
+        "1b89982dd619f750292a6bee17243ab36f3dd5a90bc54ae8b9bf952113f8aa4d",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let server = Server::on(6);
+        let packet = acknowledged_history_with_retained_packet(&temp, &server, 1, 2);
+        let root = temp.path().join("observations").join(NODE.to_string());
+        stamp_catalog(&root, catalog);
+        let marker = root.join("store/store.format");
+        let before = std::fs::read(&marker).unwrap();
+        drop(LocalIntent::open(&root, Uuid::from_u128(6)).unwrap());
+
+        server.state().boot = Uuid::from_u128(60);
+        let (node, _, _) = start(&temp, 60, &server);
+        wait("retained history replay", || server.state().through == 3);
+        node.shutdown();
+        let state = server.state();
+        assert_eq!(state.calls, ["prepare", "activate", "boot"]);
+        assert_eq!(state.owner.as_ref().unwrap().current_boot_id, state.boot);
+        assert!(state.gap_reports.is_empty());
+        assert_eq!(state.posts.len(), 2);
+        assert_eq!(state.posts[1], serde_json::to_vec(&packet).unwrap());
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+        drop(LocalIntent::open(&root, state.boot).unwrap());
+    }
+}
+
+#[test]
 fn server_behind_worker_refuses_boot_and_logs_cursor_evidence() {
     let temp = tempfile::tempdir().unwrap();
     let server = Server::on(6);
