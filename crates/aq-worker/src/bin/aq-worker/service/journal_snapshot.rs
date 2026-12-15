@@ -1,14 +1,18 @@
 //! Check a published identity only. This never opens a writer or returns a
 //! recoverable Journal. In particular, it cannot grant permission to execute.
 use super::*;
+mod diagnostic;
 use aq_admission::transport::WorkerIdentity;
 use aq_node_service::session::{check_state_root, own_state_root};
-use aq_session_protocol::{Digest, LaunchBinding};
+use aq_session_protocol::{Digest, LaunchBinding, SessionIdentity, Validate};
 use aq_worker::native::journal::{FORMAT, MAX_BYTES, canonical_digest};
-use serde::Serialize;
+pub(super) use diagnostic::observe_poll;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    io::Read,
+    collections::BTreeMap,
+    fs,
+    io::{ErrorKind, Read},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -118,8 +122,8 @@ fn own_writer(dir: &fs::File) -> Result<bool> {
 /// An idle poll retains its exclusive writer lock until an offer arrives.
 /// Only this daemon knows its own registration and fences that offer with
 /// the inventory gate. Accept exactly a fresh, empty initial snapshot.
-pub(super) fn idle(path: &Path, node: Uuid, boot: Uuid) -> Result<()> {
-    ensure!(present(&path.join("journal.json"))?, "journal unpublished");
+pub(super) fn confirm_own_idle(path: &Path, node: Uuid, boot: Uuid) -> Result<()> {
+    fs::symlink_metadata(path.join("journal.json")).context("journal unpublished")?;
     let dir = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -131,24 +135,36 @@ pub(super) fn idle(path: &Path, node: Uuid, boot: Uuid) -> Result<()> {
         Err(_) => bail!("journal lock error"),
     };
     ensure!(!contended || own_writer(&dir)?, "external journal writer");
-    let state = index(path, &dir, 1024, node)?;
+    let registration = idle_registration(path, &dir, node)?;
     ensure!(!contended || own_writer(&dir)?, "journal writer changed");
+    ensure!(registration == boot, "current registration mismatch");
+    Ok(())
+}
+
+fn idle_registration(path: &Path, dir: &fs::File, node: Uuid) -> Result<Uuid> {
+    let state = index(path, dir, 1024, node)?;
     let machine = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     ensure!(
-        state.identity.boot_id == boot && state.kernel_boot_id.to_string() == machine.trim(),
+        state.kernel_boot_id.to_string() == machine.trim(),
         "current boot mismatch"
     );
     ensure!(
         state.revision == 1 && state.attempts.is_empty(),
         "current slot occupied"
     );
-    Ok(())
+    Ok(state.identity.boot_id)
 }
 
 /// Historical capacity or nested payload checks can change between releases.
 /// Require an intact, privately locked, single-slot archive with an exact,
 /// different assignment. No archive is ever repaired, opened for replay or deleted.
-pub(super) fn unrelated(path: &Path, node: Uuid, candidate: &Candidate) -> Result<()> {
+pub(super) fn unrelated(
+    path: &Path,
+    node: Uuid,
+    attempt: Uuid,
+    launch: Option<Uuid>,
+) -> Result<()> {
+    ensure!(path.canonicalize()? == path, "archive directory changed");
     let dir = own_state_root(path).context("archive locked")?;
     let state = index(path, &dir, MAX_BYTES, node)?;
     ensure!(
@@ -156,7 +172,7 @@ pub(super) fn unrelated(path: &Path, node: Uuid, candidate: &Candidate) -> Resul
         "archive assignment count"
     );
     let (id, record) = state.attempts.first_key_value().context("archive empty")?;
-    ensure!(*id != candidate.attempt_id, "matching archive");
+    ensure!(*id != attempt, "matching archive");
     let binding: LaunchBinding = serde_json::from_value(
         record["reservation"]["offer"]["offered"]["offer"]["binding"].clone(),
     )
@@ -174,8 +190,8 @@ pub(super) fn unrelated(path: &Path, node: Uuid, candidate: &Candidate) -> Resul
     );
     let record = serde_json::to_string(record)?.to_ascii_lowercase();
     ensure!(
-        !record.contains(&candidate.attempt_id.to_string())
-            && !record.contains(&candidate.guardian.intent.launch_id.to_string()),
+        !record.contains(&attempt.to_string())
+            && launch.is_none_or(|id| !record.contains(&id.to_string())),
         "archive references candidate"
     );
     Ok(())

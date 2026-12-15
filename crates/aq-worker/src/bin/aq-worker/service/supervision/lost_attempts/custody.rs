@@ -10,7 +10,7 @@ use aq_worker::{
 };
 use std::{fs, io::ErrorKind};
 
-mod snapshot;
+use crate::service::journal_snapshot;
 
 pub(super) async fn sandbox_absent(docker: &DockerLocalConfig, attempt: Uuid) -> Result<()> {
     validate_socket(&docker.socket).map_err(anyhow::Error::msg)?;
@@ -109,7 +109,7 @@ pub(super) fn check(
         }
         check_directory(&journal).context("journal directory unavailable")?;
         if root == current {
-            return snapshot::idle(&journal, node, boot);
+            return journal_snapshot::confirm_own_idle(&journal, node, boot);
         }
         match Journal::inspect(&journal, node, limits.clone()) {
             Ok(history) => ensure!(
@@ -117,7 +117,12 @@ pub(super) fn check(
                 "matching journal retained"
             ),
             Err(error) if error.is::<RecoveryHold>() => {
-                snapshot::unrelated(&journal, node, candidate)?;
+                journal_snapshot::unrelated(
+                    &journal,
+                    node,
+                    attempt,
+                    Some(candidate.guardian.intent.launch_id),
+                )?;
             }
             Err(_) => bail!("archive locked or unreadable"),
         }
