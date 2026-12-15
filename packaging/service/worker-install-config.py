@@ -26,6 +26,7 @@ DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
 RECEIVER_VERSION = "2"
 HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
 RECEIPT_RECOVERY = "receipt_recovery_v1"
+RECOVERY_ACK = "receipt_recovery_ack_v1"
 CACHED_RECOVERY = "receipt_recovery_cached_v1"
 RECEIPT_INVENTORY_CONTRACT = "receipt-inventory-v2"
 SLOT_RELEASE = "slot_release_v1"
@@ -454,6 +455,8 @@ def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce
         kinds = LOCAL_RECEIVER_KINDS if local_diagnostics else HOSTED_RECEIVER_KINDS
         if receipt_recovery:
             kinds += (RECEIPT_RECOVERY, CACHED_RECOVERY)
+            if receipt_recovery == RECOVERY_ACK:
+                kinds += (RECOVERY_ACK,)
         headers["X-AQ-Receiver-Features"] = ",".join(kinds)
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + endpoint, data=data, headers=headers)
@@ -1658,6 +1661,11 @@ def pinned_service_command(config, worker_fd, args, timeout):
 
 def recovery_capable(config, worker_fd):
     try:
+        features = pinned_service_command(config, worker_fd, ["receipt-recovery-contract", "--features"], 5)
+        if features.returncode == 0 and features.stdout == (
+            RECEIPT_INVENTORY_CONTRACT + "\n" + RECOVERY_ACK + "\n"
+        ).encode():
+            return RECOVERY_ACK
         result = pinned_service_command(config, worker_fd, ["receipt-recovery-contract"], 5)
         return result.returncode == 0 and result.stdout == (RECEIPT_INVENTORY_CONTRACT + "\n").encode()
     except (OSError, subprocess.SubprocessError):
@@ -1736,8 +1744,9 @@ def sync_diagnostics_slot(package, config, slot):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         worker_fd = None
     try:
-        if worker_fd is not None and recovery_capable(config, worker_fd):
-            sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot, receipt_recovery=True),
+        recovery = worker_fd is not None and recovery_capable(config, worker_fd)
+        if recovery:
+            sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot, receipt_recovery=recovery),
                             recovery_worker_fd=worker_fd)
         else:
             sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot))

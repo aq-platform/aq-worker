@@ -165,6 +165,7 @@ impl ReceiptClient for Fake {
             present.retain(|kind| *kind != Kind::Stopped);
         }
         Ok(ServerReceipts {
+            stopped: None,
             missing: plan
                 .outboxes
                 .iter()
@@ -189,7 +190,7 @@ impl ReceiptClient for Fake {
             },
         })
     }
-    async fn replay(&self, _: &Plan, outbox: &Outbox) -> Result<Vec<u8>> {
+    async fn replay(&self, _: &Plan, outbox: &Outbox, _: Option<&VerifiedStop>) -> Result<Vec<u8>> {
         self.calls.lock().unwrap().push((
             outbox.kind,
             outbox.bytes.clone(),
