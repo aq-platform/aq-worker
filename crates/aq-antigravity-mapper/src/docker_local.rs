@@ -725,98 +725,103 @@ fn login_refresh_drains_private_records_in_order_and_filters_new_markers() {
     assert_eq!(rows[2]["step_update"]["step_index"], 3);
 }
 
-#[test]
-fn terminal_progress_uses_only_local_counts_and_fixed_labels() {
-    let mut progress = TerminalProgress::default();
-    let init = json!({"event":"init","conversation_id":"private-id","init":{"model":"private-model","tools":["private-tool"]}});
-    let step = |index: u64, state: &str| {
-        json!({
-            "event":"step_update", "step_update":{
-                "conversation_id":"private-id","step_type":"tool","step_index":index,
-                "state":state, "text_delta":"private-response", "tool_name":"private-tool",
-                "tool_info":{"parameters":"private-command","output":"private-output"},
-                "usage":{"input_tokens":9999}
-            }
-        })
-    };
-    assert!(progress.update(&step(90, "ACTIVE")).is_none());
-    assert_eq!(
-        progress.update(&init).as_deref(),
-        Some("Antigravity started")
-    );
-    assert!(progress.update(&init).is_none());
-    for (key, value) in [
-        ("conversation_id", "other-conversation"),
-        ("step_type", "unrecognized"),
-        ("state", "ACTIVE\nprivate-data"),
-        ("step_index", "private-id"),
-    ] {
-        let mut bad = step(90, "ACTIVE");
-        bad["step_update"][key] = value.into();
-        assert!(progress.update(&bad).is_none());
-    }
-    assert_eq!(
-        progress.update(&step(90, "ACTIVE")).as_deref(),
-        Some("Antigravity step 1 in progress")
-    );
-    assert!(progress.update(&step(90, "ACTIVE")).is_none());
-    assert_eq!(
-        progress.update(&step(90, "DONE")).as_deref(),
-        Some("Antigravity step 1 finished")
-    );
-    assert!(progress.update(&step(90, "ERROR")).is_none());
-    assert!(progress.update(&step(89, "DONE")).is_none());
-    assert_eq!(
-        progress.update(&step(u64::MAX, "ERROR")).as_deref(),
-        Some("Antigravity step 2 failed")
-    );
-    assert!(
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_progress_uses_only_local_counts_and_fixed_labels() {
+        let mut progress = TerminalProgress::default();
+        let init = json!({"event":"init","conversation_id":"private-id","init":{"model":"private-model","tools":["private-tool"]}});
+        let step = |index: u64, state: &str| {
+            json!({
+                "event":"step_update", "step_update":{
+                    "conversation_id":"private-id","step_type":"tool","step_index":index,
+                    "state":state, "text_delta":"private-response", "tool_name":"private-tool",
+                    "tool_info":{"parameters":"private-command","output":"private-output"},
+                    "usage":{"input_tokens":9999}
+                }
+            })
+        };
+        assert!(progress.update(&step(90, "ACTIVE")).is_none());
+        assert_eq!(
+            progress.update(&init).as_deref(),
+            Some("Antigravity started")
+        );
+        assert!(progress.update(&init).is_none());
+        for (key, value) in [
+            ("conversation_id", "other-conversation"),
+            ("step_type", "unrecognized"),
+            ("state", "ACTIVE\nprivate-data"),
+            ("step_index", "private-id"),
+        ] {
+            let mut bad = step(90, "ACTIVE");
+            bad["step_update"][key] = value.into();
+            assert!(progress.update(&bad).is_none());
+        }
+        assert_eq!(
+            progress.update(&step(90, "ACTIVE")).as_deref(),
+            Some("Antigravity step 1 in progress")
+        );
+        assert!(progress.update(&step(90, "ACTIVE")).is_none());
+        assert_eq!(
+            progress.update(&step(90, "DONE")).as_deref(),
+            Some("Antigravity step 1 finished")
+        );
+        assert!(progress.update(&step(90, "ERROR")).is_none());
+        assert!(progress.update(&step(89, "DONE")).is_none());
+        assert_eq!(
+            progress.update(&step(u64::MAX, "ERROR")).as_deref(),
+            Some("Antigravity step 2 failed")
+        );
+        assert!(
         progress
             .update(
                 &json!({"event":"result","result":{"status":"SUCCESS","response":"private-final"}})
             )
             .is_none()
     );
-}
-
-#[test]
-fn terminal_progress_samples_long_streams_and_skips_text_deltas() {
-    let mut progress = TerminalProgress::default();
-    progress.update(&json!({"event":"init","conversation_id":"offline","init":{}}));
-    let mut step = json!({"event":"step_update","step_update":{
-        "conversation_id":"offline", "step_type":"agent_response","text_delta":"private"
-    }});
-    let mut lines = Vec::new();
-    for index in 1..=1024 {
-        step["step_update"]["step_index"] = index.into();
-        for state in ["ACTIVE", "ACTIVE", "DONE", "DONE"] {
-            step["step_update"]["state"] = state.into();
-            lines.extend(progress.update(&step));
-        }
     }
-    assert_eq!(lines.len(), 2 * (8 + 7));
-    assert_eq!(lines.last().unwrap(), "Antigravity step 1024 finished");
-    assert!(lines.iter().all(|line| !line.contains("private")));
-}
 
-#[test]
-fn terminal_progress_replays_the_qualified_workspace_write_stream() {
-    let recording = include_str!(
-        "../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/03-tool-write-workspace.stream.jsonl"
-    );
-    let mut progress = TerminalProgress::default();
-    let lines: Vec<_> = recording
-        .lines()
-        .filter_map(|line| progress.update(&serde_json::from_str(line).unwrap()))
-        .collect();
-    assert_eq!(
-        lines,
-        [
-            "Antigravity started",
-            "Antigravity step 1 finished",
-            "Antigravity step 2 in progress",
-            "Antigravity step 2 finished",
-            "Antigravity step 3 finished",
-        ]
-    );
+    #[test]
+    fn terminal_progress_samples_long_streams_and_skips_text_deltas() {
+        let mut progress = TerminalProgress::default();
+        progress.update(&json!({"event":"init","conversation_id":"offline","init":{}}));
+        let mut step = json!({"event":"step_update","step_update":{
+            "conversation_id":"offline", "step_type":"agent_response","text_delta":"private"
+        }});
+        let mut lines = Vec::new();
+        for index in 1..=1024 {
+            step["step_update"]["step_index"] = index.into();
+            for state in ["ACTIVE", "ACTIVE", "DONE", "DONE"] {
+                step["step_update"]["state"] = state.into();
+                lines.extend(progress.update(&step));
+            }
+        }
+        assert_eq!(lines.len(), 2 * (8 + 7));
+        assert_eq!(lines.last().unwrap(), "Antigravity step 1024 finished");
+        assert!(lines.iter().all(|line| !line.contains("private")));
+    }
+
+    #[test]
+    fn terminal_progress_replays_the_qualified_workspace_write_stream() {
+        let recording = include_str!(
+            "../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/03-tool-write-workspace.stream.jsonl"
+        );
+        let mut progress = TerminalProgress::default();
+        let lines: Vec<_> = recording
+            .lines()
+            .filter_map(|line| progress.update(&serde_json::from_str(line).unwrap()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Antigravity started",
+                "Antigravity step 1 finished",
+                "Antigravity step 2 in progress",
+                "Antigravity step 2 finished",
+                "Antigravity step 3 finished",
+            ]
+        );
+    }
 }
