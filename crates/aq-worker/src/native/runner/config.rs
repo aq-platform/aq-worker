@@ -211,19 +211,19 @@ impl NativeConfig {
     }
 
     /// Why the node cannot admit a sandbox now, if it cannot. A disk shortfall first
-    /// reclaims stale build-cache keys and checks again.
+    /// reclaims idle build outputs on the affected filesystem and checks again.
     pub(super) async fn check_backend_admission(&self) -> Result<(), AdmissionDeferral> {
         // A node that cannot complete requests to the server cannot launch what it is offered.
         aq_node_service::transport_health::deferral().map_or(Ok(()), Err)?;
-        use aq_sandbox_archive::{build_cache::BuildCacheConfig, docker_engine::admit_reclaiming};
+        use aq_sandbox_archive::docker_engine::admit_reclaiming;
         let Some(settings) = self.docker_settings() else {
             return Ok(());
         };
         let journal = fs2::available_space(self.state_dir.join("journal"));
         let minimum = crate::config::MINIMUM_FREE_JOURNAL_BYTES;
         AdmissionDeferral::check_free(journal, minimum, "native_journal")?;
-        let reclaim = || BuildCacheConfig::reclaim_off_runtime(settings.host.build_cache.clone());
-        let docker = &settings.host.docker_local;
+        let (docker, cache) = (&settings.host.docker_local, &settings.host.build_cache);
+        let reclaim = || docker.daemon.reclaim_build_cache(cache.clone());
         Ok(admit_reclaiming(|| docker.check_admission(), reclaim).await?)
     }
 
