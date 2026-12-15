@@ -388,7 +388,21 @@ fn only_a_granted_execution_that_never_launched_is_released() {
         "execution granted, no launch recorded",
     );
     assert!(never_launched(&never));
-    assert!(never_launched(&never.context("recover slot 1")));
+    let attempt = Uuid::new_v4();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("recovery.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    let disposition = tracing::subscriber::with_default(subscriber, || {
+        recovery::disposition(attempt, never.context("recover slot 1")).unwrap()
+    });
+    assert_eq!(disposition, RecoverOutcome::Clean);
+    let message = std::fs::read_to_string(log).unwrap();
+    assert!(message.contains(&attempt.to_string()), "{message}");
+    assert!(message.contains("launch deadline"), "{message}");
+    assert!(!message.contains("until an operator"), "{message}");
     for (reason, why) in [
         ("prepare_disposition_unknown", "Prepare journaled, no grant"),
         ("journal_inconsistent", "runner native host history absent"),
