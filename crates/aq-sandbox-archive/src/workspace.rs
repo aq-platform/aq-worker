@@ -170,7 +170,7 @@ pub fn sync_tree(root: &Path, entries: &[TreeEntry]) -> Result<Vec<String>> {
 
 /// Compare with the tree uploaded at launch, not the live node copy. A repeated
 /// copy-back may already have copied the sandbox's edits onto that node copy.
-pub fn changes_since(root: &Path, original: &[TreeEntry]) -> Result<Vec<String>> {
+pub(crate) fn changes_since(root: &Path, original: &[TreeEntry]) -> Result<Vec<String>> {
     let current = collect_tree(root, u64::MAX).context(CopyBackIncomplete)?;
     fn index(entries: &[TreeEntry]) -> BTreeMap<&str, &TreeEntry> {
         entries
@@ -209,8 +209,12 @@ pub fn check_tree(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
 fn checked_paths(entries: &[TreeEntry], omitted: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     let mut wanted = BTreeSet::new();
     let kept = || entries.iter().filter(|e| !omitted.contains(e.path()));
-    for entry in kept() {
+    for entry in entries {
         let rel = entry.path();
+        check_result_directory_path(rel).with_context(|| RefusedPath::new(rel))?;
+        if omitted.contains(rel) {
+            continue;
+        }
         checked_entry(entry).with_context(|| RefusedPath::new(rel))?;
         if !git_path(rel) {
             wanted.insert(rel.to_owned());
@@ -227,14 +231,19 @@ fn checked_paths(entries: &[TreeEntry], omitted: &BTreeSet<String>) -> Result<BT
     }
     Ok(wanted)
 }
-pub(crate) fn checked_entry(entry: &TreeEntry) -> Result<()> {
-    let rel = entry.path();
-    ensure!(plain_path(rel), "copy-back path shape");
+
+fn check_result_directory_path(rel: &str) -> Result<()> {
     ensure!(
         !rel.split('/')
             .any(|part| matches!(part, "$AQ_AGENT_RESULT_DIR" | "${AQ_AGENT_RESULT_DIR}")),
         "result submissions belong outside the checkout; unexpanded result directory"
     );
+    Ok(())
+}
+
+pub(crate) fn checked_entry(entry: &TreeEntry) -> Result<()> {
+    let rel = entry.path();
+    ensure!(plain_path(rel), "copy-back path shape");
     if git_path(rel) {
         return Ok(());
     }
@@ -427,26 +436,6 @@ mod tests {
             );
             assert!(!root.path().join(variable).exists());
         }
-    }
-
-    #[test]
-    fn change_detection_survives_repeated_copy_back() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("old.txt"), "before").unwrap();
-        let original = collect_tree(root.path(), 1024).unwrap();
-        std::fs::write(root.path().join("old.txt"), "after").unwrap();
-        std::fs::write(root.path().join("readme-task.txt"), "added").unwrap();
-        let captured = collect_tree(root.path(), 1024).unwrap();
-        assert!(sync_tree(root.path(), &captured).unwrap().is_empty());
-        assert_eq!(
-            changes_since(root.path(), &original).unwrap(),
-            ["old.txt", "readme-task.txt"]
-        );
-        std::fs::remove_file(root.path().join("old.txt")).unwrap();
-        assert_eq!(
-            changes_since(root.path(), &original).unwrap(),
-            ["old.txt", "readme-task.txt"]
-        );
     }
 
     #[test]

@@ -21,9 +21,10 @@ No original evidence was modified and no qualification probes were dispatched.
 ## Cause in the pinned source
 
 `native/launch/claude_docker/prepare.rs::adapter` exports the result directory
-only to the **node driver**. The OpenCode recipe environment and
+only to the **node driver**. The OpenCode recipe environment,
+`packaging/worker/restore-harness.py` bundle launcher and
 `aq-handoff-note::harness::OPENCODE_RUNNER` do not export either result variable
-to OpenCode. The runner exports only the sandbox launch environment and reads
+to OpenCode. The runner exports the sandbox launch environment and reads
 `/aq/in/prompt` on stdin. It does not shell-expand that file. The bundle recipe
 identifies its result producer as `node_driver_stream_json_final_message_v1`;
 it does not install an in-sandbox result client channel.
@@ -46,11 +47,10 @@ bytes remain unverified.
 copy-back found none. The reverse was accepted. `conclusion_of` put the agent's
 claim in `Changes:` even when `Copied:` listed actual changes. Publication is
 independent: `native/result/source.rs::push` calls `Node::finish_result`, which
-commits the whole checkout and pushes the frozen commit. It does not use the
-agent's claimed file list to select source. Thus a false no-change claim could
-be successful while both added files were retained and published. This is
-reproduced by the OpenCode Docker-double regression; tracing the unavailable
-historical run's individual copy-back events is not claimed.
+stages the checkout with `git add --all` and pushes the frozen commit. Thus a
+false no-change claim could be successful while both added files were retained
+and published. The OpenCode Docker-double regression exercises this case.
+The historical attempt's individual copy-back events are unavailable here.
 
 A second detection weakness is that `sync_tree` reports writes relative to the
 current node copy, not the launch tree. Repeating copy-back after the node copy
@@ -61,26 +61,27 @@ uses a scratch worktree, not the live source files.
 
 ## Change
 
-The shared docker-local input path removes the exact centrally rendered
-result-client startup module before delivering the prompt, preserving the task
-and adding the existing node-owned runner protocol. Sandbox result-variable
-overrides are refused. Actual result channel creation already enforces canonical
-paths disjoint from the captured workspace in
+The shared docker-local input builder in `aq-sandbox-archive` removes the exact
+centrally rendered result-client startup module before delivering the prompt,
+preserving the task and adding the existing node-owned runner protocol. The
+input builder refuses sandbox result-variable overrides. Result channel
+creation enforces canonical paths disjoint from the captured workspace in
 `aq-agent-client::completion::storage::ChannelStorage::create`; that remains
 the only result-submission channel.
 
 The shared copy-back validator refuses both literal variable spellings
 (`$AQ_AGENT_RESULT_DIR` and `${AQ_AGENT_RESULT_DIR}`) before writes. This also
 covers intermediate source snapshots and recovery, which use the same validator.
-The driver compares the retained primary and writable sibling trees with their
-launch snapshots, including additions, removals, content and mode changes.
+The archive code validates the returned trees before writing and compares the
+retained primary and writable sibling trees with their launch snapshots.
+The comparison includes additions, removals, content and mode changes.
 Observed changes lead the bounded result summary, with the original agent claim
 retained for diagnosis. A `Changes: none` claim with observed changes is marked
 incomplete and writes a failed exit record. Source may still be retained for
 review; it cannot be silently reported as a successful no-change result.
 The implementation is shared by OpenCode, Codex, Claude and Antigravity.
 
-## Checks
+## Checks from the initial attempt
 
 All Cargo commands use `CARGO_TARGET_DIR=/tmp/aq-target`. No live provider, shared service,
 credential access, qualification redispatch, commit or push is part of these checks.
@@ -115,3 +116,34 @@ credential access, qualification redispatch, commit or push is part of these che
 The full workspace suite, live Docker/provider qualification and historical
 bundle inspection were not run. The retained source diff was reviewed against
 `/aq/main` using Python `difflib.unified_diff` because this checkout has no `.git`.
+
+## Delivery retry checks
+
+The unchanged budget check reproduced the initial 65,283-line failure. The
+retry gives the archive crate responsibility for filtering its launch inputs
+and for applying and comparing its captured trees. The driver uses one launch
+snapshot for staging and copy-back.
+
+- `python3 scripts/build-budget.py --base-dir /aq/main` exited 0 against supplied
+  revision `977bd16dfc9b7dc1a93a78b078d3098c79101926`. It reported 65,254 worker
+  library lines (limit 65,260) and 105 integration test binaries (limit 105).
+- `cmp /aq/main/build-budget.toml build-budget.toml` exited 0.
+- `python3 -B -m unittest discover -s scripts/tests -p test_build_budget.py -v`
+  exited 0 with 10 tests passing.
+- `python3 scripts/package-admission.py --check` exited 0.
+- `cargo fmt --all -- --check` exited 0 after formatting.
+- `cargo test -p aq-worker --locked --all-features --test docker_local_backend opencode_`
+  exited 0 with 12 tests passing. The runner test observed both result variables
+  unset. The driver regressions refused the literal result path before copy-back
+  and marked the dirty no-change claim incomplete.
+- `cargo test -p aq-worker --locked --all-features --test docker_local_backend -- sandbox_driver_ channel_is_required_named_in_env_and_its_credential_guarded`
+  exited 0 with 17 tests passing, including prompt and environment checks for
+  each of the four docker-local harnesses.
+- `cargo test -p aq-handoff-note -p aq-sandbox-archive --locked --lib` exited 0
+  with 113 tests passing. The live-daemon warm-container test remained ignored.
+- `cargo clippy -p aq-worker -p aq-handoff-note -p aq-sandbox-archive --locked --all-features --lib --test docker_local_backend -- -D warnings`
+  exited 0 without warnings.
+
+The retry used `CARGO_TARGET_DIR=/tmp/aq-target` and `CARGO_HOME=/tmp/aq-cargo`.
+The live provider, full workspace suite and historical environment were outside
+these local checks. No qualification probes were redispatched.

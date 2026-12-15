@@ -41,8 +41,11 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
         mode: 0o600,
         data,
     };
-    // Inside the sandbox the node driver submits the claim from the final message.
-    let mut prompt = prompt.to_vec();
+    // Remove the central result-client instructions. The node driver submits from the
+    // final message, as described by RUNNER_NOTE.
+    let mut prompt = std::str::from_utf8(prompt)?
+        .replace(aq_agent_result_local::STARTUP_TEXT.trim(), "")
+        .into_bytes();
     prompt.extend(
         aq_node_git::checkout_note(config.workspace)
             .unwrap_or_default()

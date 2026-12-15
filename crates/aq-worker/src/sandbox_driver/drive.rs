@@ -31,13 +31,10 @@ impl<T: DockerTransport> Drive<'_, T> {
         AF: std::future::Future<Output = Result<(S, Pane)>>,
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
     {
-        let workspace = collect_tree(&self.config.workspace, self.workspace_budget)?;
+        let original =
+            projects::LaunchTrees::collect(&self.config.workspace, self.workspace_budget)?;
         let login = self.login;
-        let projects = projects::upload_trees(
-            &self.config.workspace,
-            projects::after_tree(self.workspace_budget, &workspace)?,
-        )?;
-        self.stage(prompt, &workspace, &projects).await?;
+        self.stage(prompt, &original).await?;
         // The sandbox's terminal on this pane, from here until the sandbox stops.
         let id = &self.sandbox.backend_id;
         let attach = format!(
@@ -80,16 +77,9 @@ impl<T: DockerTransport> Drive<'_, T> {
         }
         let redactions = [login.redact.as_slice(), &latest].concat();
         let tokens = redactions.iter().map(|t| t.as_slice()).collect();
-        let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
-        self.copy_back(
-            ended,
-            &secrets,
-            pane_leak,
-            &redactions,
-            &workspace,
-            &projects,
-        )
-        .await
+        let secrets = Secrets::of_tokens(tokens, original.home.iter().flat_map(tree_bytes));
+        self.copy_back(ended, &secrets, pane_leak, &redactions, &original)
+            .await
     }
     pub(super) async fn preserve(
         &mut self,
@@ -132,12 +122,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         submit_claim(self.config, claim);
         Ok(3)
     }
-    async fn stage(
-        &mut self,
-        prompt: &[u8],
-        workspace: &[TreeEntry],
-        projects: &[projects::ProjectTree],
-    ) -> Result<()> {
+    async fn stage(&mut self, prompt: &[u8], original: &projects::LaunchTrees) -> Result<()> {
         self.backend
             .put_archive(
                 self.sandbox,
@@ -150,14 +135,15 @@ impl<T: DockerTransport> Drive<'_, T> {
             .docker_local
             .template_image(&self.config.template);
         let daemon = (self.config.docker_local.socket.as_path(), image);
-        let archive = aq_sandbox_archive::build_cache::work_archive(self.cache, workspace, daemon)
-            .await
-            .context("prepare sandbox workspace archive")?;
+        let archive =
+            aq_sandbox_archive::build_cache::work_archive(self.cache, &original.home, daemon)
+                .await
+                .context("prepare sandbox workspace archive")?;
         self.backend
             .put_archive(self.sandbox, archive)
             .await
             .context("sandbox workspace upload")?;
-        for tree in projects {
+        for tree in &original.siblings {
             let target = &tree.target;
             self.backend
                 .put_archive(
@@ -280,8 +266,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         secrets: &Secrets<'_>,
         pane_leak: bool,
         redact: &[Zeroizing<Vec<u8>>],
-        original: &[TreeEntry],
-        projects: &[projects::ProjectTree],
+        original: &projects::LaunchTrees,
     ) -> Result<Drove> {
         let container_id = self
             .backend
@@ -343,22 +328,11 @@ impl<T: DockerTransport> Drive<'_, T> {
         // Inspect the original stream for leaks before replacing it with a redacted error.
         let stream = aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redact)
             .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });
-        let mut changed = Vec::new();
-        if leak.is_none() {
-            sync_tree(&config.workspace, &entries)?;
-            projects::apply(&siblings)?;
-            changed = aq_sandbox_archive::workspace::changes_since(&config.workspace, original)?;
-            for tree in projects
-                .iter()
-                .filter(|t| siblings.iter().any(|s| s.project == t.project))
-            {
-                changed.extend(
-                    aq_sandbox_archive::workspace::changes_since(&tree.path, &tree.entries)?
-                        .into_iter()
-                        .map(|path| format!("{}/{path}", tree.target)),
-                );
-            }
-        }
+        let changed = if leak.is_none() {
+            original.copy_back(&config.workspace, &entries, &siblings)?
+        } else {
+            Vec::new()
+        };
         Ok(Drove {
             rc,
             changed,
