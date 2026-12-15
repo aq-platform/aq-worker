@@ -229,7 +229,7 @@ fn opencode_on_ollama_is_advertised_only_with_an_ollama_endpoint() {
         "schema_version": 1, "entries": [{"name":"qualified", "version":"2", "image_digest":image,
            "harness_versions":{"opencode":"1.18.35"}}]
     }).to_string()).unwrap();
-    let node = |ollama: Option<&str>, qualifications: &[&str]| {
+    let profile = |ollama: Option<&str>, qualifications: &[&str]| {
         let mut config = native(&dir, opencode(ollama), &["claude", "codex"]);
         config["template_allowlist"] = json!({
             "path": "template-allowlist.json", "opencode": true,
@@ -250,8 +250,22 @@ fn opencode_on_ollama_is_advertised_only_with_an_ollama_endpoint() {
             })
             .collect();
         config["template_harness_qualifications"] = json!(named);
-        load(&dir, &config)
+        config
     };
+    let node = |ollama, qualifications: &[&str]| load(&dir, &profile(ollama, qualifications));
+    let mut dual = profile(Some("127.0.0.1:11434"), &["opencode", QUALIFICATION]);
+    dual["executor"]["settings"]["opencode"]["magnitude"] = json!("127.0.0.1:10100");
+    assert!(load(&dir, &dual).is_err());
+    dual["template_harness_qualifications"]["opencode-magnitude"] =
+        json!(aq_node_service::ollama_inventory::magnitude_qualification());
+    let configured = load(&dir, &dual).unwrap();
+    let (pins, endpoints) = configured.inventory_profile(Some(&digest));
+    assert_eq!(pins, ["claude", "codex", "opencode"].map(reference));
+    assert!(endpoints.unwrap().magnitude.is_some());
+    assert!(configured.inventory_profile(None).1.is_none());
+    dual["template_harness_qualifications"]["opencode-magnitude"] =
+        json!(aq_node_service::ollama_inventory::qualification());
+    assert!(load(&dir, &dual).is_err());
     // The desktop: an Ollama endpoint, so it advertises OpenCode on Ollama.
     let desktop = node(Some("127.0.0.1:11434"), &["opencode", QUALIFICATION]).unwrap();
     assert_eq!(

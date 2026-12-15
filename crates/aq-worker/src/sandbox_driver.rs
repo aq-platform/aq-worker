@@ -117,9 +117,9 @@ pub struct DriverConfig {
     #[cfg(feature = "provider_records")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_bundle: Option<aq_node_service::harness_bundles::BundleMount>,
-    /// OpenCode's Ollama route: the endpoint its relay (OpenCode mount only) reaches.
+    /// OpenCode local route: the endpoint its relay (OpenCode mount only) reaches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+    pub ollama: Option<aq_opencode_mapper::ollama::Target>,
 }
 
 impl DriverConfig {
@@ -233,7 +233,7 @@ where
         })
         .transpose()?;
     let relay = |e| aq_opencode_mapper::ollama::NodeRelay::start(docker.transcript.as_ref(), e);
-    let _ollama = config.ollama.map(relay).transpose()?;
+    let _ollama = config.ollama.clone().map(relay).transpose()?;
     let mut backend = connect(docker).await.context("connect sandbox daemon")?;
     let sandbox = match backend.create(&request).await {
         Ok(s) => s,
