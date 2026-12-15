@@ -364,11 +364,19 @@ fn opencode_runner_installs_the_login_privately_and_records_the_event_stream() {
     std::fs::write(root.join("events.jsonl"), OPENCODE_EVENTS).unwrap();
     let fake = format!(
         "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 1.18.35; exit 0; }}\n\
-         printf '%s\\n' \"$*\" > {r}/argv\ncat > {r}/stdin\npwd > {r}/cwd\ncat {r}/events.jsonl\n",
+         printf '%s\\n' \"$*\" > {r}/argv\ncat > {r}/stdin\npwd > {r}/cwd\n\
+         printf '%s\\n' \"${{AQ_AGENT_RESULT_DIR-unset}}\" \"${{AQ_AGENT_RESULT_COMMAND-unset}}\" > {r}/result-env\n\
+         cat {r}/events.jsonl\n",
         r = root.display()
     );
     let auth = opencode_login("acct", 1_793_850_000_000);
     let runner = stage_opencode_runner(&root, &auth, &fake);
+    // Task evidence can quote this path. stdin is not shell-expanded, so a
+    // structured write tool would receive these literal bytes if asked to use it.
+    let evidence_path = "$AQ_AGENT_RESULT_DIR/submissions/request.json";
+    let prompt_file = root.join("in/prompt");
+    let prompt = std::fs::read_to_string(&prompt_file).unwrap();
+    std::fs::write(&prompt_file, format!("{prompt}\nEvidence: {evidence_path}")).unwrap();
     let out = run_staged_runner(&runner).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");
@@ -392,6 +400,8 @@ fn opencode_runner_installs_the_login_privately_and_records_the_event_stream() {
     let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
     assert_eq!(read("argv"), "run --format json --pure --model openai/gpt-5.5\n");
     assert!(read("stdin").starts_with("Fix the add function."), "prompt on stdin");
+    assert!(read("stdin").contains(evidence_path), "stdin preserves unexpanded variables");
+    assert_eq!(read("result-env"), "unset\nunset\n");
     assert_eq!(read("cwd").trim(), root.join("work").to_str().unwrap());
     assert_eq!(read("out/rc"), "0\n");
     assert_eq!(read("home/opencode/events/run.jsonl"), OPENCODE_EVENTS);
@@ -503,6 +513,48 @@ async fn sandbox_driver_runs_opencode_and_copies_its_work_back() {
     assert_eq!(exit["success"], true);
     let transcript = std::fs::read_to_string(private.join("opencode.jsonl")).unwrap();
     assert!(transcript.contains("Changes: fixture-output"), "{transcript}");
+}
+
+#[tokio::test]
+async fn opencode_no_changes_claim_with_added_files_is_incomplete() {
+    let message = "Outcome: done\nChanges: none; Checks: none; Limits: none";
+    let mut event = recorded_text_event();
+    event["part"]["text"] = message.into();
+    let run = run_driver_with_docker("unused", &[
+        ("/aq/work/readme-task.txt", b"task output".to_vec()),
+    ], (b"", b""), |config, docker| {
+        opencode_driver_config(config);
+        opencode_driver_login(config);
+        docker.on_start_write("/aq/out/stop.json", format!("{event}\n").into_bytes());
+    }).await;
+    assert_eq!(run.code, 1);
+    let private = run.dir.path().join("private");
+    let exit: Value = serde_json::from_slice(&std::fs::read(private.join("exit.json")).unwrap()).unwrap();
+    assert_eq!(exit["success"], false);
+    let work = run.dir.path().join("work");
+    assert!(work.join("readme-task.txt").exists());
+    let stream = std::fs::read(private.join("opencode.jsonl")).unwrap();
+    let changed = ["fixture-output".into(), "readme-task.txt".into()];
+    let report = aq_handoff_note::conclusion_of("OpenCode", &stream, Some(0), &changed, false);
+    assert!(report.starts_with("Outcome: incomplete; Changes: fixture-output,readme-task.txt;"), "{report}");
+}
+
+#[tokio::test]
+async fn opencode_literal_result_submission_is_not_copied_into_checkout() {
+    let run = run_driver_with_docker("unused", &[
+        ("/aq/work/$AQ_AGENT_RESULT_DIR/submissions/request.json", b"{}".to_vec()),
+    ], (b"", b""), |config, docker| {
+        opencode_driver_config(config);
+        opencode_driver_login(config);
+        let mut event = recorded_text_event();
+        event["part"]["text"] = "Changes: none".into();
+        docker.on_start_write("/aq/out/stop.json", format!("{event}\n").into_bytes());
+    }).await;
+    assert_ne!(run.code, 0);
+    let work = run.dir.path().join("work");
+    assert!(!work.join("$AQ_AGENT_RESULT_DIR").exists());
+    assert!(!work.join("fixture-output").exists(), "refused before any copy-back");
+    assert_eq!(std::fs::read(work.join("README.md")).unwrap(), b"# scratch\n");
 }
 
 /// The node's stop of an OpenCode attempt is the sandbox stop: the container (and

@@ -150,6 +150,9 @@ pub(crate) use aq_sandbox_archive::{projects, staging};
 
 pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEntry>> {
     use aq_sandbox_archive::inputs::{LaunchInputs, entries};
+    // The result client lives on the node, never in a source-only sandbox.
+    let prompt =
+        std::str::from_utf8(prompt)?.replace(aq_agent_result_local::STARTUP_TEXT.trim(), "");
     if config.harness == DriverHarness::Antigravity {
         antigravity::validate_environment(config.environment.keys().map(String::as_str))?;
     }
@@ -171,7 +174,7 @@ pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEnt
             postgres: config.postgres,
             read_only_git: config.read_only_git,
         },
-        prompt,
+        prompt.as_bytes(),
     )
 }
 

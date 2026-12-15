@@ -81,8 +81,15 @@ impl<T: DockerTransport> Drive<'_, T> {
         let redactions = [login.redact.as_slice(), &latest].concat();
         let tokens = redactions.iter().map(|t| t.as_slice()).collect();
         let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
-        self.copy_back(ended, &secrets, pane_leak, &redactions)
-            .await
+        self.copy_back(
+            ended,
+            &secrets,
+            pane_leak,
+            &redactions,
+            &workspace,
+            &projects,
+        )
+        .await
     }
     pub(super) async fn preserve(
         &mut self,
@@ -273,6 +280,8 @@ impl<T: DockerTransport> Drive<'_, T> {
         secrets: &Secrets<'_>,
         pane_leak: bool,
         redact: &[Zeroizing<Vec<u8>>],
+        original: &[TreeEntry],
+        projects: &[projects::ProjectTree],
     ) -> Result<Drove> {
         let container_id = self
             .backend
@@ -336,8 +345,19 @@ impl<T: DockerTransport> Drive<'_, T> {
             .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });
         let mut changed = Vec::new();
         if leak.is_none() {
-            changed = sync_tree(&config.workspace, &entries)?;
-            changed.extend(projects::apply(&siblings)?);
+            sync_tree(&config.workspace, &entries)?;
+            projects::apply(&siblings)?;
+            changed = aq_sandbox_archive::workspace::changes_since(&config.workspace, original)?;
+            for tree in projects
+                .iter()
+                .filter(|t| siblings.iter().any(|s| s.project == t.project))
+            {
+                changed.extend(
+                    aq_sandbox_archive::workspace::changes_since(&tree.path, &tree.entries)?
+                        .into_iter()
+                        .map(|path| format!("{}/{path}", tree.target)),
+                );
+            }
         }
         Ok(Drove {
             rc,

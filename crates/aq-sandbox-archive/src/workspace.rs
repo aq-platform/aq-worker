@@ -167,6 +167,28 @@ pub fn sync_tree(root: &Path, entries: &[TreeEntry]) -> Result<Vec<String>> {
     // From here the worktree changes: a failure leaves part of the tree behind.
     apply_tree(root, entries, &wanted, &omitted).context(CopyBackIncomplete)
 }
+
+/// Compare with the tree uploaded at launch, not the live node copy. A repeated
+/// copy-back may already have copied the sandbox's edits onto that node copy.
+pub fn changes_since(root: &Path, original: &[TreeEntry]) -> Result<Vec<String>> {
+    let current = collect_tree(root, u64::MAX).context(CopyBackIncomplete)?;
+    fn index(entries: &[TreeEntry]) -> BTreeMap<&str, &TreeEntry> {
+        entries
+            .iter()
+            .filter(|e| !git_path(e.path()))
+            .map(|e| (e.path(), e))
+            .collect()
+    }
+    let (before, after) = (index(original), index(&current));
+    Ok(before
+        .keys()
+        .chain(after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|p| before.get(*p) != after.get(*p))
+        .map(|p| (*p).to_owned())
+        .collect())
+}
 /// The path checks of `sync_tree` into `root`, without writing: an error carrying
 /// [`CopyBackRefused`] when `sync_tree` would refuse `entries`.
 pub fn check_tree_in(root: &Path, entries: &[TreeEntry]) -> Result<()> {
@@ -208,6 +230,11 @@ fn checked_paths(entries: &[TreeEntry], omitted: &BTreeSet<String>) -> Result<BT
 pub(crate) fn checked_entry(entry: &TreeEntry) -> Result<()> {
     let rel = entry.path();
     ensure!(plain_path(rel), "copy-back path shape");
+    ensure!(
+        !rel.split('/')
+            .any(|part| matches!(part, "$AQ_AGENT_RESULT_DIR" | "${AQ_AGENT_RESULT_DIR}")),
+        "result submissions belong outside the checkout; unexpanded result directory"
+    );
     if git_path(rel) {
         return Ok(());
     }
@@ -380,6 +407,47 @@ pub fn credential_shaped(entries: &[TreeEntry]) -> bool {
 mod tests {
     use super::*;
     use aq_handoff_note::preserved_claim;
+
+    #[test]
+    fn literal_result_directory_is_refused_before_any_checkout_write() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("keep.txt"), "original").unwrap();
+        for variable in ["$AQ_AGENT_RESULT_DIR", "${AQ_AGENT_RESULT_DIR}"] {
+            let entries = [TreeEntry::File {
+                path: format!("{variable}/submissions/request.json"),
+                mode: 0o600,
+                data: b"{}".to_vec(),
+            }];
+            let error = sync_tree(root.path(), &entries).unwrap_err();
+            assert_eq!(refusal_code(&error), Some("copy_back_refused"));
+            assert_eq!(refused_path(&error), Some(entries[0].path()));
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("keep.txt")).unwrap(),
+                "original"
+            );
+            assert!(!root.path().join(variable).exists());
+        }
+    }
+
+    #[test]
+    fn change_detection_survives_repeated_copy_back() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("old.txt"), "before").unwrap();
+        let original = collect_tree(root.path(), 1024).unwrap();
+        std::fs::write(root.path().join("old.txt"), "after").unwrap();
+        std::fs::write(root.path().join("readme-task.txt"), "added").unwrap();
+        let captured = collect_tree(root.path(), 1024).unwrap();
+        assert!(sync_tree(root.path(), &captured).unwrap().is_empty());
+        assert_eq!(
+            changes_since(root.path(), &original).unwrap(),
+            ["old.txt", "readme-task.txt"]
+        );
+        std::fs::remove_file(root.path().join("old.txt")).unwrap();
+        assert_eq!(
+            changes_since(root.path(), &original).unwrap(),
+            ["old.txt", "readme-task.txt"]
+        );
+    }
 
     #[test]
     fn copy_back_refuses_symlinked_parents_and_escaping_links() {

@@ -41,8 +41,7 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
         mode: 0o600,
         data,
     };
-    // The startup context tells the agent to run the AQ result client; inside
-    // the sandbox the node driver submits the claim from the final message.
+    // Inside the sandbox the node driver submits the claim from the final message.
     let mut prompt = prompt.to_vec();
     prompt.extend(
         aq_node_git::checkout_note(config.workspace)
@@ -89,6 +88,10 @@ fn input_environment(config: &LaunchInputs<'_>) -> Result<String> {
     for (k, v) in config.environment {
         ensure!(
             !config.forbidden_environment.contains(&k.as_str())
+                && !matches!(
+                    k.as_str(),
+                    "AQ_AGENT_RESULT_DIR" | "AQ_AGENT_RESULT_COMMAND"
+                )
                 && !k.contains('=')
                 && !k.is_empty()
                 && !v.contains('\n'),
