@@ -36,7 +36,7 @@
                 "category_semantics": {
                   "kind": "may_overlap",
                   "policy": {
-                    "digest": "42d2ae9eb289611a2292295cdf69bd2d5f87e2338176ddf768f69303975fb1f1",
+                    "digest": "8fd993decee2022752e872a1f2bef3fbf2ddb5eb058a4f3fa49226c513090259",
                     "id": "codex-rollout-67f0994",
                     "version": "0.0.1-engine"
                   }
@@ -83,7 +83,7 @@
               },
               "native_session_key": "native-fixture",
               "parser": {
-                "digest": "42d2ae9eb289611a2292295cdf69bd2d5f87e2338176ddf768f69303975fb1f1",
+                "digest": "8fd993decee2022752e872a1f2bef3fbf2ddb5eb058a4f3fa49226c513090259",
                 "id": "codex-rollout-67f0994",
                 "version": "0.0.1-engine"
               },
@@ -98,8 +98,8 @@
             },
             "sequence": 1
           },
-          "body_digest": "0e9a7330967366b8f956de3e28aa10b387a80a5b1392aace85688580b874c647",
-          "event_id": "a27e1910-ab67-8709-8714-0a2a55a83620"
+          "body_digest": "bafe103f152a362e2fa4911a5a406433513d5ea7601d9a7f76f9908d22b5ccd1",
+          "event_id": "2e40e164-c5c9-8a78-82c0-53b657a80926"
         },
         {
           "body": {
@@ -135,7 +135,7 @@
                 "category_semantics": {
                   "kind": "may_overlap",
                   "policy": {
-                    "digest": "42d2ae9eb289611a2292295cdf69bd2d5f87e2338176ddf768f69303975fb1f1",
+                    "digest": "8fd993decee2022752e872a1f2bef3fbf2ddb5eb058a4f3fa49226c513090259",
                     "id": "codex-rollout-67f0994",
                     "version": "0.0.1-engine"
                   }
@@ -182,7 +182,7 @@
               },
               "native_session_key": "native-fixture",
               "parser": {
-                "digest": "42d2ae9eb289611a2292295cdf69bd2d5f87e2338176ddf768f69303975fb1f1",
+                "digest": "8fd993decee2022752e872a1f2bef3fbf2ddb5eb058a4f3fa49226c513090259",
                 "id": "codex-rollout-67f0994",
                 "version": "0.0.1-engine"
               },
@@ -197,8 +197,8 @@
             },
             "sequence": 2
           },
-          "body_digest": "ea7c843bbfff9af42e2cc371e1515f722acba53b2fee66557a76c327a919197e",
-          "event_id": "4e5306ef-f3b2-8d13-9696-b28414a9113a"
+          "body_digest": "e4957fa35fadaf52590bae958c3a3984eda6ef39a78e299b6b0e268923a0b9b0",
+          "event_id": "f2de2e08-9354-8163-bf42-5992ed44cc9c"
         }
       ],
       "harness": "codex",

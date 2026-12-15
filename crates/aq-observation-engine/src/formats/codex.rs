@@ -3,8 +3,8 @@ use crate::{lifecycle::*, normalize::*};
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
 
-// The selected CLI emits both the last call and the running total. Keep this
-// semantic pin in the hashed parser. Older rollouts retain cumulative semantics.
+// The selected CLI emits both the last call and the running total.
+// Older rollouts retain cumulative semantics.
 // The marker is committed with the outgoing record and cursor. Once a chain
 // breaks we cannot safely resume it or bill a cumulative prefix over it.
 const CALL_CHAIN: &str = "codex:call-chain";
@@ -91,7 +91,9 @@ pub(crate) fn normalize(
     let p = &value["payload"];
     if kind == "session_meta" {
         identity(p["id"].as_str() == Some(state.source.native_session_key.as_str()))?;
-        if !state.observed_native_identity && p["cli_version"] == "0.177.3" {
+        if !state.observed_native_identity
+            && p["cli_version"] == aq_harness_catalog::CODEX_CLI_VERSION
+        {
             // Forks may copy the complete prefix under a new native ID.
             let fresh = p["forked_from_id"].is_null()
                 && p["forked_from"].is_null()

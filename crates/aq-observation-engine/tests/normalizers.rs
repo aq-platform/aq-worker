@@ -50,6 +50,16 @@ fn codex_current_recorded_session_preserves_messages_turns_and_usage() {
         .collect();
     let mut src = source(Format::CodexRollout67f0994);
     src.native_session_key = Text::new(rows[0]["payload"]["id"].as_str().unwrap()).unwrap();
+    // Version bumps need a new native replay and parser review. The parser
+    // digest covers format code, whereas CLI selection lives in the catalog.
+    let selected = aq_harness_catalog::CODEX_CLI_VERSION;
+    assert_eq!(rows[0]["payload"]["cli_version"], selected);
+    let pair = format!("{selected}:{}", src.parser().digest.as_str());
+    assert_eq!(
+        Digest::of(pair.as_bytes()).as_str(),
+        "2a67fac64157365e8f16b82f4cae377fc1d3645e79eb00a37570c899a294ba2c",
+        "requalify the selected Codex CLI and parser against native usage before updating this pair"
+    );
     let mut state = Normalizer::new(src, 128).unwrap();
     let events: Vec<_> = rows.iter().flat_map(|row| apply(&mut state, row)).collect();
     assert!(
