@@ -1,5 +1,7 @@
 #[path = "../../aq-observation/tests/normalizers/antigravity.rs"]
 mod antigravity;
+#[path = "normalizers/codex.rs"]
+mod codex;
 #[path = "normalizers/framing.rs"]
 mod frame_tests;
 mod support;
@@ -74,6 +76,7 @@ fn codex_current_recorded_session_preserves_messages_turns_and_usage() {
     let usage = usages(&events);
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].call.model.as_str(), "gpt-6.3-astra");
+    assert_eq!(usage[0].basis, CounterBasis::PerCall);
     assert_eq!(usage[0].counters.input, Counter::Known { value: 11484 });
     assert_eq!(usage[0].counters.output, Counter::Known { value: 10 });
     assert_eq!(usage[0].counters.cache_read, Counter::Known { value: 9472 });

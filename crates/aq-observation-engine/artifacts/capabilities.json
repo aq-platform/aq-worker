@@ -5,7 +5,7 @@
       "absent_fields": "unknown_never_zero",
       "complete_accounting_policy_eligible": false,
       "cost": "unknown_without_qualified_receipt_or_rate_card",
-      "counter_basis": "native_cumulative",
+      "counter_basis": "native_message_call",
       "cross_source_accounting": "central_ledger_precedence_required",
       "format_id": "codex-rollout-jsonl-67f0994",
       "format_source_revision": "67f0994b532b8740f14b5b738af7b7b2a915b1d6",
@@ -18,7 +18,7 @@
         "reasoning"
       ],
       "parser": {
-        "digest": "5d59c8ee1e7674a548971fc859d215f41ffd26ff39b0cf33dbe7b5e5e6b31a0c",
+        "digest": "42d2ae9eb289611a2292295cdf69bd2d5f87e2338176ddf768f69303975fb1f1",
         "id": "codex-rollout-67f0994",
         "version": "0.0.1-engine"
       },

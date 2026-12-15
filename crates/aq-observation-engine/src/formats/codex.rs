@@ -2,6 +2,86 @@
 use crate::{lifecycle::*, normalize::*};
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
+
+// The selected CLI emits both the last call and the running total. Keep this
+// semantic pin in the hashed parser. Older rollouts retain cumulative semantics.
+// The marker is committed with the outgoing record and cursor. Once a chain
+// breaks we cannot safely resume it or bill a cumulative prefix over it.
+const CALL_CHAIN: &str = "codex:call-chain";
+
+fn sample(value: &Value) -> Option<[u64; 6]> {
+    let input = value["input_tokens"].as_u64()?;
+    let output = value["output_tokens"].as_u64()?;
+    let cached = value["cached_input_tokens"].as_u64()?;
+    let write = value["cache_write_input_tokens"].as_u64()?;
+    let reasoning = value["reasoning_output_tokens"].as_u64()?;
+    let total = value["total_tokens"].as_u64()?;
+    (input.checked_add(output)? == total && total > 0 && cached <= input && reasoning <= output)
+        .then_some([input, output, cached, write, reasoning, total])
+}
+
+fn confirmed_call(info: &Value, previous: Option<&Value>) -> Option<[u64; 6]> {
+    let total = sample(&info["total_token_usage"])?;
+    let last = sample(&info["last_token_usage"])?;
+    if info["last_usage_includes_reasoning"] != true {
+        return None;
+    }
+    let matches = match previous {
+        None => total == last,
+        Some(prior) => sample(prior)?
+            .into_iter()
+            .zip(last)
+            .zip(total)
+            .all(|((old, increment), next)| old.checked_add(increment) == Some(next)),
+    };
+    matches.then_some(last)
+}
+
+fn native_call(state: &mut Normalizer, info: &Value, enabled: bool) -> Result<Vec<Draft>> {
+    let total = &info["total_token_usage"];
+    if sample(total)
+        .is_some_and(|values| state.last_cumulative.as_ref().and_then(sample) == Some(values))
+    {
+        return Ok(vec![]);
+    }
+    if enabled
+        && !state.history_replay
+        && state.reparse.is_none()
+        && state.source.generation == 1
+        && !state.context_gap
+        && !state.mixed_models
+        && let Some(model) = state.model.as_ref()
+        && let Some([input, output, cached, write, reasoning, _]) =
+            confirmed_call(info, state.last_cumulative.as_ref())
+    {
+        // A strictly increasing native endpoint is stable across retransmits,
+        // restarts and AQ attempt IDs. Never identify calls by the delta alone.
+        let endpoint = serde_json::json!([state.source.native_session_key, total["total_tokens"]]);
+        let id = format!("codex-call:{}", value_digest(&endpoint)?.as_str());
+        let counters = Counters {
+            input: Counter::Known { value: input },
+            output: Counter::Known { value: output },
+            cache_read: Counter::Known { value: cached },
+            cache_write: Counter::Known { value: write },
+            reasoning: Counter::Known { value: reasoning },
+        };
+        let usage = usage(
+            &state.source,
+            Some(model.as_str()),
+            &id,
+            CounterBasis::PerCall,
+            counters,
+        )?;
+        state.last_cumulative = Some(total.clone());
+        return Ok(vec![usage_draft(id, usage)]);
+    }
+    state.native_put(CALL_CHAIN.into(), Value::Bool(false))?;
+    Ok(vec![gap(
+        GapReason::ReplayUnavailable,
+        format!("codex-call-unverified:{}", value_digest(info)?.as_str()),
+    )])
+}
+
 pub(crate) fn normalize(
     state: &mut Normalizer,
     value: &Value,
@@ -11,12 +91,22 @@ pub(crate) fn normalize(
     let p = &value["payload"];
     if kind == "session_meta" {
         identity(p["id"].as_str() == Some(state.source.native_session_key.as_str()))?;
+        if !state.observed_native_identity && p["cli_version"] == "0.177.3" {
+            // Forks may copy the complete prefix under a new native ID.
+            let fresh = p["forked_from_id"].is_null()
+                && p["forked_from"].is_null()
+                && !state.history_replay
+                && state.reparse.is_none()
+                && state.source.generation == 1
+                && state.last_cumulative.is_none();
+            state.native_put(CALL_CHAIN.into(), Value::Bool(fresh))?;
+        }
         state.observed_native_identity = true;
         return Ok(vec![]);
     }
     identity(state.observed_native_identity)?;
     // Codex writes these top-level records without a payload subtype.
-    // Only event_msg/token_count supplies cumulative observations.
+    // Only event_msg/token_count supplies usage observations.
     if matches!(kind, "world_state" | "token_usage_record") {
         ensure!(p.is_object(), "auxiliary rollout payload absent");
         return Ok(vec![]);
@@ -63,6 +153,9 @@ pub(crate) fn normalize(
                 let info = &p["info"];
                 if info.is_null() {
                     return Ok(vec![]);
+                }
+                if let Some(enabled) = state.native_get(CALL_CHAIN)? {
+                    return native_call(state, info, enabled == true);
                 }
                 let total = info
                     .get("total_token_usage")

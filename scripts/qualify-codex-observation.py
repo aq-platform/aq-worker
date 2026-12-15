@@ -22,7 +22,6 @@ FIELDS = {
     "cache_write": "cache_write_input_tokens",
     "reasoning": "reasoning_output_tokens",
 }
-UNKNOWN = {"kind": "unknown", "reason": "not_reported"}
 REFUSALS = [
     "native source does not match admitted session",
     "parser changed; explicit reconciliation required",
@@ -69,20 +68,24 @@ def expected_usage(data):
             continue
         if model is None:
             raise ValueError(f"native usage at offset {offset} has no turn model")
+        if info.get("last_usage_includes_reasoning") is not True:
+            raise ValueError(f"unverified reasoning semantics at offset {offset}")
         counters, delta = {}, {}
+        for field in [*FIELDS.values(), "total_tokens"]:
+            value, increment = total[field], last[field]
+            if any(type(v) is not int or v < 0 for v in (value, increment)):
+                raise ValueError(f"missing or invalid native {field} at offset {offset}")
+            expected = increment if previous_total is None else previous_total[field] + increment
+            if expected != value:
+                raise ValueError(f"native {field} at offset {offset} disagrees with last usage")
+        if not last["total_tokens"] or last["total_tokens"] != last["input_tokens"] + last["output_tokens"]:
+            raise ValueError(f"inconsistent native total at offset {offset}")
         for counter, field in FIELDS.items():
-            value = total.get(field)
-            counters[counter] = UNKNOWN if value is None else {"kind": "known", "value": value}
-            before = 0 if previous_total is None else previous_total.get(field)
-            if value is None or before is None:
-                continue
-            difference = value - before
-            if difference < 0 or difference != last.get(field):
-                raise ValueError(f"native {field} delta at offset {offset} disagrees with last usage")
-            delta[counter] = difference
+            counters[counter] = {"kind": "known", "value": last[field]}
+            delta[counter] = last[field]
         usage.append({
             "offset": offset, "model": model, "counters": counters,
-            "basis": {"kind": "cumulative", "counter_generation": 1},
+            "basis": {"kind": "per_call"},
         })
         deltas.append(delta)
         previous_total = total
@@ -93,32 +96,29 @@ def expected_usage(data):
     return sorted(models), usage, deltas, duplicates, sample
 
 
-def probes(program, data, sample, expected):
+def probes(program, data, sample):
     offset, row = sample
     end = data.index(b"\n", offset) + 1
     row["payload"]["info"]["last_token_usage"]["input_tokens"] += 1
     repeated = replay(program, data[:end] + encode_row(row))
+    row["payload"]["info"]["last_token_usage"]["input_tokens"] -= 1
     total = row["payload"]["info"]["total_token_usage"]
+    saved = total.copy()
     total.pop("cache_write_input_tokens", None)
     total["reasoning_output_tokens"] = None
     missing = replay(program, data[:offset] + encode_row(row))
+    total.update(saved)
     total["input_tokens"] = -1
     malformed = replay(program, data[:offset] + encode_row(row))
-    missing_rows = missing["usage"]
     return {
         "changed_last_usage_duplicate_suppressed": (
             len(repeated["usage"]) == 1 and not any(gap["offset"] >= end for gap in repeated["gaps"])
         ),
-        "absent_and_null_counters_unknown": (
-            len(missing_rows) == 1
-            and not any(gap["offset"] == offset for gap in missing["gaps"])
-            and missing_rows[0]["counters"] == (expected["counters"] | {
-                "cache_write": UNKNOWN, "reasoning": UNKNOWN,
-            })
+        "absent_and_null_counters_gap_without_usage": (
+            not missing["usage"] and any(gap["offset"] == offset for gap in missing["gaps"])
         ),
         "negative_counter_yields_gap_without_usage": (
-            not malformed["usage"]
-            and {"offset": offset, "reason": "malformed"} in malformed["gaps"]
+            not malformed["usage"] and any(gap["offset"] == offset for gap in malformed["gaps"])
         ),
     }
 
@@ -137,13 +137,13 @@ def qualify(args):
     actual = replay(args.replay, data)
     parser = {"id": "codex-rollout-67f0994", "version": "0.0.1-engine", "digest": args.parser_digest}
     observed = actual["usage"]
-    checks = probes(args.replay, data, sample, usage[0]) | {
+    checks = probes(args.replay, data, sample) | {
         "parser_matches_pin": actual["parser"] == parser,
         "source_and_parser_refusals": actual["refusals"] == REFUSALS,
         "no_source_gaps": not actual["gaps"],
         "native_models_match": [(row["offset"], row["model"]) for row in observed]
         == [(row["offset"], row["model"]) for row in usage],
-        "native_cumulative_counters_and_deltas_match": [
+        "native_calls_and_cumulative_changes_match": [
             (row["offset"], row["basis"], row["counters"]) for row in observed
         ] == [(row["offset"], row["basis"], row["counters"]) for row in usage],
     }
@@ -153,7 +153,7 @@ def qualify(args):
         "cli": {"name": "codex", "version": CLI_VERSION, "sha256": cli_sha},
         "transcript": {"sha256": hashlib.sha256(data).hexdigest()},
         "model_attribution": {"models": models, "verified": True},
-        "counter_semantics": {"counter_basis": "native_cumulative", "verified": True},
+        "counter_semantics": {"counter_basis": "native_message_call", "verified": True},
         "missing_values": {"absent_fields": "unknown_never_zero", "verified": True},
         "qualified_by": args.qualified_by,
         "qualified_at": datetime.now(timezone.utc).isoformat(),
