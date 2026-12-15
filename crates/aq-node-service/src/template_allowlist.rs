@@ -31,7 +31,10 @@ pub fn supports_docker_recipe(selected: &aq_admission_sandbox::ArtifactRef) -> b
             && selected.digest.as_str() == recipe.digest
     };
     aq_harness_catalog::catalog().harnesses.iter().any(|h| {
-        matches(&h.recipe) || cfg!(feature = "provider_records") && matches(&h.bundle_recipe)
+        matches(&h.recipe)
+            || cfg!(feature = "provider_records")
+                && (matches(&h.bundle_recipe)
+                    || h.native_terminal_recipe.as_ref().is_some_and(matches))
     })
 }
 

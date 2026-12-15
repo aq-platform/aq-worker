@@ -85,8 +85,21 @@ impl ServerLink {
     }
     /// The live terminal of a queued attempt this node runs.
     pub async fn attempt_terminal_stream(&self, id: uuid::Uuid) -> Result<TerminalStream> {
+        self.attempt_terminal_stream_with_tui(id, false).await
+    }
+    /// Advertise the native keyboard only on this authenticated attachment.
+    pub async fn attempt_terminal_stream_with_tui(
+        &self,
+        id: uuid::Uuid,
+        antigravity_tui: bool,
+    ) -> Result<TerminalStream> {
+        let mode = if antigravity_tui {
+            "?antigravity_tui=1"
+        } else {
+            ""
+        };
         self.terminal_stream_path(&format!(
-            "/v1/worker/attempt-terminals/{id}/terminal-stream"
+            "/v1/worker/attempt-terminals/{id}/terminal-stream{mode}"
         ))
         .await
     }

@@ -23,10 +23,14 @@ pub fn create_private_home(path: &Path) -> Result<PathBuf> {
 }
 
 pub fn install(paths: AntigravityPaths<'_>) -> Result<()> {
-    install_with_login(paths, None)
+    install_with_login(paths, None, false)
 }
 
-pub(crate) fn install_with_login(paths: AntigravityPaths<'_>, token: Option<&[u8]>) -> Result<()> {
+pub(crate) fn install_with_login(
+    paths: AntigravityPaths<'_>,
+    token: Option<&[u8]>,
+    native: bool,
+) -> Result<()> {
     paths.validate()?;
     let home_parent = paths
         .private_home
@@ -63,6 +67,18 @@ pub(crate) fn install_with_login(paths: AntigravityPaths<'_>, token: Option<&[u8
             br#"{"permissions":{"allow":["command(*)"],"deny":["write_file(/tmp)","read_url(*)","execute_url(*)","mcp(*)"]}}"#.as_slice()
         } else {
             SETTINGS_JSON
+        };
+        let native_settings;
+        let settings = if native {
+            let mut value: serde_json::Value = serde_json::from_slice(settings)?;
+            value["showThinking"] = false.into();
+            value["trustedWorkspaces"] = serde_json::json!([paths.workspace]);
+            value["permissions"]["allow"] =
+                serde_json::json!(["command(*)", "read_file(/aq/in/prompt)"]);
+            native_settings = serde_json::to_vec(&value)?;
+            native_settings.as_slice()
+        } else {
+            settings
         };
         write_root_settings(dir, &paths.settings_file(), settings)
     };

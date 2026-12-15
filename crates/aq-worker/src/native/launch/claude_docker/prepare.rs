@@ -117,6 +117,29 @@ impl ClaudeDockerHostProfile {
     }
 }
 impl Launch<'_> {
+    fn antigravity_launch(&self, m: &aq_session_protocol::LaunchManifest) -> Result<HarnessLaunch> {
+        use crate::native::runner::sandbox::confinement::ConfinementMode;
+        use aq_antigravity_mapper::docker_local;
+        let channel = self
+            .entry
+            .result_channel
+            .as_ref()
+            .context("Antigravity result pins absent")?;
+        let materials = provider_material(self.scope, m, "google");
+        let material = docker_local::material(&materials)?;
+        let token = docker_local::read_credential(material.read_private()?)?;
+        let login_lease = docker_local::credential_lease(&token, || login_lease(material, &token))?;
+        let container = ConfinementMode::declared(m)? == ConfinementMode::Container;
+        Ok(HarnessLaunch {
+            token,
+            executable: aq_antigravity_mapper::EXECUTABLE.into(),
+            arguments: docker_local::launch_arguments(channel.recipe(), m, container)?,
+            environment: [("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into())].into(),
+            harness: crate::sandbox_driver::DriverHarness::Antigravity,
+            login_lease,
+            ..Default::default()
+        })
+    }
     fn prepare_driver(&self, git_author: Option<GitAuthor>) -> Result<DriverFiles> {
         let Self {
             scope,
@@ -137,7 +160,7 @@ impl Launch<'_> {
             DockerHarness::Claude => claude_launch(scope, m, profile)?,
             DockerHarness::Codex => codex_launch(scope, m, profile)?,
             DockerHarness::OpenCode => opencode_launch(scope, m, profile)?,
-            DockerHarness::Antigravity => antigravity_launch(scope, m, profile)?,
+            DockerHarness::Antigravity => self.antigravity_launch(m)?,
         };
         #[cfg(feature = "provider_records")]
         if let Some(bundle) = &self.bundle {
