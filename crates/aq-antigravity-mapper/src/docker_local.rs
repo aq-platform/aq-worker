@@ -70,6 +70,16 @@ pub const RECIPE_VERSION: &str = "1";
 pub const RECIPE_VERSION: &str = aq_harness_catalog::BUNDLE_RECIPE_VERSION;
 /// The canonical public Definition body emitted by `aq-worker ms1-definitions`.
 pub fn recipe_body() -> String {
+    recipe(false)
+}
+/// The explicit, additional bundle recipe. The original image and bundle
+/// references always retain their stream-JSON launch and result behavior.
+#[cfg(feature = "provider_records")]
+pub fn native_recipe_body() -> String {
+    recipe(true)
+}
+
+fn recipe(native: bool) -> String {
     let mut value = json!({
         "schema_version": 1,
         "profile": PROFILE,
@@ -81,18 +91,60 @@ pub fn recipe_body() -> String {
         "terminal": "headless_stream_json_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    if native {
+        value["terminal"] = json!("native_prompt_interactive_tmux_v1");
+        value["result_claim"] = json!("node_driver_session_bound_planner_response_v1");
+        value["login_delivery"] = json!("runner_held_google_login_or_gemini_api_key_v1");
+        value["transcript"] = json!("attempt_bound_native_session_projection_v1");
+    }
     #[cfg(feature = "provider_records")]
     aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }
 
+#[cfg(feature = "provider_records")]
+pub fn native_recipe_artifact() -> ArtifactRef {
+    artifact("3", &native_recipe_body())
+}
+
 pub fn recipe_artifact() -> ArtifactRef {
+    artifact(RECIPE_VERSION, &recipe_body())
+}
+
+fn artifact(version: &str, body: &str) -> ArtifactRef {
     ArtifactRef {
         id: Text::new("aq.antigravity-docker-local-result-local-recipe").expect("static id"),
-        version: Text::new(RECIPE_VERSION).expect("static version"),
-        digest: Digest::of(recipe_body().as_bytes()),
+        version: Text::new(version).expect("static version"),
+        digest: Digest::of(body.as_bytes()),
     }
+}
+
+/// Use the attempt's verified recipe. Neither model, credentials nor the
+/// presence of an installed bundle can upgrade a headless launch.
+pub fn launch_arguments(
+    selected: &ArtifactRef,
+    manifest: &aq_session_protocol::LaunchManifest,
+    container: bool,
+) -> Result<Vec<String>> {
+    #[cfg(feature = "provider_records")]
+    if selected == &native_recipe_artifact() {
+        return native_arguments(&manifest.harness, &manifest.model, container);
+    }
+    let catalog = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .context("missing Antigravity catalog")?;
+    let matches = |r: &aq_harness_catalog::ArtifactRef| {
+        selected.id.as_str() == r.id
+            && selected.version.as_str() == r.version
+            && selected.digest.as_str() == r.digest
+    };
+    ensure!(
+        matches(&catalog.recipe)
+            || cfg!(feature = "provider_records") && matches(&catalog.bundle_recipe),
+        "unsupported Antigravity recipe"
+    );
+    arguments(&manifest.harness, &manifest.model, container)
 }
 
 pub fn material<T>(materials: &[T]) -> Result<&T> {
@@ -158,7 +210,7 @@ impl Forwarding {
 pub fn validate_manifest(manifest: &aq_session_protocol::LaunchManifest) -> Result<()> {
     ensure!(
         !manifest.terminal.input_enabled,
-        "Antigravity docker-local requires headless terminal policy"
+        "Antigravity docker-local requires disabled manifest input; owner tmux access is separate"
     );
     validate_settings(&manifest.harness, &manifest.model, true)
 }
