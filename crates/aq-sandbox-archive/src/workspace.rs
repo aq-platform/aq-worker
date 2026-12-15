@@ -504,6 +504,38 @@ mod tests {
         );
     }
 
+    /// A stopped sandbox can no longer compare against a trusted baseline. Even
+    /// unchanged examples and evidence logs must pass its credential check.
+    #[test]
+    fn tracked_worker_files_pass_the_salvage_credential_check() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !root.join(".git").exists() {
+            return; // Source archives have no Git index. CI runs in a checkout.
+        }
+        // Tokens cannot span lines. Keep the scan bounded to candidate lines
+        // and never include their contents in assertion output.
+        let candidates = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["grep", "--cached", "--no-color", "-ahF", "-e"])
+            .arg(aq_agent_channel::CREDENTIAL_PREFIX)
+            .args(["-e", "sk-ant-", "--"])
+            .output()
+            .unwrap();
+        assert!(
+            candidates.status.success(),
+            "expected public prefix examples"
+        );
+        let sample = TreeEntry::File {
+            path: "tracked examples".into(),
+            mode: 0o644,
+            data: candidates.stdout,
+        };
+        assert!(
+            !credential_shaped(&[sample]),
+            "assemble mock credentials at runtime and redact evidence"
+        );
+    }
+
     /// MS1 2026-12-05: recovery holds a salvage its own content refuses (a credential, a
     /// refused copy-back path, under any added context) and retries every other error.
     #[test]

@@ -51,8 +51,8 @@ Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).
      byte-identical to `/aq/main` (`diff -rq /aq/main /aq/work` exited `0`
      before this file was created):
      - `crates/aq-worker/tests/sandbox_runner/login.rs:15` —
-       `sk-ant-oat01-fixture-subscription-token`, an explicit named test
-       fixture used by the sandbox-runner login tests.
+       the `TOKEN` test fixture used by the sandbox-runner login tests
+       (example value redacted after the probe).
      - `crates/aq-handoff-note/src/lib.rs:406-416`,
        `crates/aq-sandbox-archive/src/redact.rs:62` — redaction-logic test
        fixtures (`aqa_` shapes built to exercise the secrets matcher; one
