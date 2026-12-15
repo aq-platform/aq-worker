@@ -463,3 +463,74 @@ fn filesystem_failures_have_specific_diagnosis_gaps() {
     std::os::unix::fs::symlink(&retained, &root).unwrap();
     assert_eq!(f.sample().missing_evidence, Some("slot_state_unavailable"));
 }
+
+#[tokio::test]
+async fn independent_diagnosis_reads_only_a_verified_idle_poll_without_taking_ownership() {
+    const ROOT: &str = "AQ_TEST_POLL_STATE";
+    const BOOT: &str = "AQ_TEST_POLL_BOOT";
+    const REASON: &str = "AQ_TEST_POLL_REASON";
+    let mut f = Fixture::new(8);
+    if let Some(state) = std::env::var_os(ROOT) {
+        f.layout.state_root = state.into();
+        f.query.expected_boot_id = Some(Uuid::new_v4());
+        let result = f.sample();
+        let evidence = result.available_slot.unwrap();
+        assert_eq!(evidence.state, "unknown");
+        assert_eq!(evidence.reason.unwrap(), std::env::var(REASON).unwrap());
+        assert!(evidence.stop_proof_digest.is_none() && evidence.launched.is_none());
+        assert!(evidence.boot_id.is_none() && evidence.reused_by_attempt_id.is_none());
+        f.query.expected_boot_id = Some(std::env::var(BOOT).unwrap().parse().unwrap());
+        assert_eq!(f.sample().missing_evidence, Some("journal_unreadable"));
+        return;
+    }
+    let boot = Uuid::new_v4();
+    let run = |reason| {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("independent_diagnosis_reads_only_a_verified_idle_poll_without_taking_ownership")
+            .env(ROOT, &f.layout.state_root)
+            .env(BOOT, boot.to_string())
+            .env(REASON, reason)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+    };
+    let writer = Journal::create_identity(
+        &f.journal(),
+        WorkerIdentity {
+            node_id: f.identity.node_id,
+            boot_id: boot,
+        },
+        limits(),
+    )
+    .unwrap();
+    let path = f.journal().join("journal.json");
+    let bytes = fs::read(&path).unwrap();
+    run("journal_unreadable"); // The journal lock alone isn't a live poll.
+    let root = f.layout.current(8);
+    let held = aq_node_service::session::own_state_root(&root).unwrap();
+    run("journal_attempt_missing");
+    assert!(lock_state_root(&root).is_err());
+    assert!(Journal::inspect(&f.journal(), f.identity.node_id, limits()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let pending = f.journal().join("journal.pending");
+    write_private(&pending, b"pending").unwrap();
+    run("journal_unreadable");
+    assert_eq!(fs::read(&pending).unwrap(), b"pending");
+    fs::remove_file(&pending).unwrap();
+    let mut damaged: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    damaged["digest"] = serde_json::json!("0".repeat(64));
+    write_private(&path, &serde_json::to_vec(&damaged).unwrap()).unwrap();
+    run("journal_unreadable");
+    write_private(&path, &bytes).unwrap();
+    let archive = f.layout.archive_dir(8).join("unknown");
+    fs::create_dir_all(&archive).unwrap();
+    run("journal_unreadable");
+    fs::remove_dir(archive).unwrap();
+    run("journal_attempt_missing");
+    drop(writer);
+    fs::rename(f.journal(), root.join("previous")).unwrap();
+    f.reserve();
+    let _writer = Journal::open(&f.journal(), f.identity.node_id, limits()).unwrap();
+    run("journal_unreadable");
+    drop(held);
+}
