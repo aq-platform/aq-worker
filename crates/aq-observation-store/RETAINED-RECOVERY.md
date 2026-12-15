@@ -88,6 +88,7 @@ known marker still fails. Leave both files untouched during upgrades.
 | `a90cc889` | `d04d2f59` |
 | `18e5ac20`, `83fe9287`, `71fc9a76` | `51ca720f` |
 | `0d08e774`, `61d4371b` | `1b89982d` |
+| `16ac98e9` | `f98cfac5` |
 
 For each release, reproduce the full digest with its seven source inputs in
 `budget::catalog_digest` order. Review changes to codecs and control parsers
@@ -95,6 +96,12 @@ before retaining a release. These revisions share the same codecs and control
 parsers. The changes after `a90cc889` to the hashed inputs concern transport
 recovery, diagnostics, exports and catalog checks. Observation engine parser
 authorization remains separate.
+
+The [Codex large-record reader](../../docs/implementation/codex-large-records.md)
+changes the source digests of two control parsers. Queued file-change and
+spool-loss records from the retained releases keep their original accounting
+and urgency when audited or acknowledged. New records use the new digests.
+The same parser history and admission limits still apply.
 
 The data file is outside the seven policy inputs so adding a compatible
 release leaves the identity of newly created stores unchanged. The validation

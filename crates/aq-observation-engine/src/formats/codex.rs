@@ -3,6 +3,56 @@ use crate::{lifecycle::*, normalize::*};
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
 
+/// Admit one larger native tool record at a time. Bound the number of
+/// structural JSON tokens as well as the bytes before allocating a value tree.
+/// A 4 MiB string is cheap compared to millions of small array elements.
+pub const MAX_TOOL_RECORD_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) fn parse_tool_record(bytes: &[u8]) -> Option<Value> {
+    let line = bytes.strip_suffix(b"\n")?;
+    let (mut quoted, mut escaped, mut tokens) = (false, false, 0);
+    for &b in line {
+        match b {
+            b'\n' => return None,
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' | b',' if !quoted => {
+                tokens += 1;
+                if tokens > 8192 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let record = crate::json::parse(bytes).ok()?;
+    let p = &record["payload"];
+    match (record["type"].as_str()?, p["type"].as_str()?) {
+        ("event_msg", "item_completed")
+            if p["item"]["type"] == "CommandExecution"
+                && p["item"]["id"].as_str().is_some_and(|s| !s.is_empty())
+                && p["item"]["aggregated_output"].is_string() =>
+        {
+            Some(record)
+        }
+        ("response_item", "function_call_output" | "custom_tool_call_output")
+            if p["output"].is_string()
+                || p["output"].as_array().is_some_and(|parts| {
+                    !parts.is_empty()
+                        && parts.iter().all(|part| match part["type"].as_str() {
+                            Some("input_text") => part["text"].is_string(),
+                            Some("input_image") => part["image_url"].is_string(),
+                            _ => false,
+                        })
+                }) =>
+        {
+            Some(record)
+        }
+        _ => None,
+    }
+}
+
 // The selected CLI emits both the last call and the running total.
 // Older rollouts retain cumulative semantics.
 // The marker is committed with the outgoing record and cursor. Once a chain

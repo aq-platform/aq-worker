@@ -56,9 +56,10 @@ fn acknowledged_history_with_retained_packet(
 #[test]
 fn retained_format_five_catalogs_advance_boot_without_rewriting_history() {
     for catalog in [
-        // a90cc889 and 61d4371b, independently computed from released source.
+        // a90cc889, 61d4371b and 16ac98e9, independently computed from released source.
         "d04d2f59e7b54185920b15a889f092786a6b8141c7533589a82f7ce739744a24",
         "1b89982dd619f750292a6bee17243ab36f3dd5a90bc54ae8b9bf952113f8aa4d",
+        "f98cfac562c82316146caf9dc66c7556c56f2409f322f603fa3a70e92277732c",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let server = Server::on(6);

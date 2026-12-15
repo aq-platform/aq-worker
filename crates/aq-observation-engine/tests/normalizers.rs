@@ -57,7 +57,7 @@ fn codex_current_recorded_session_preserves_messages_turns_and_usage() {
     let pair = format!("{selected}:{}", src.parser().digest.as_str());
     assert_eq!(
         Digest::of(pair.as_bytes()).as_str(),
-        "2a67fac64157365e8f16b82f4cae377fc1d3645e79eb00a37570c899a294ba2c",
+        "18798ff87c915256bd0145f80fb85ea5709f17345bca2d302af557a898e9670c",
         "requalify the selected Codex CLI and parser against native usage before updating this pair"
     );
     let mut state = Normalizer::new(src, 128).unwrap();

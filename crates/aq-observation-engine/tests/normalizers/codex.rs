@@ -134,3 +134,58 @@ fn reset_mixed_model_generation_and_replay_never_rebill_a_call() {
     state.begin_history_replay();
     assert_gap(&mut state, &row(FIRST, FIRST));
 }
+
+#[test]
+fn a_large_codex_record_requires_one_unambiguous_tool_payload() {
+    let output = "x".repeat(MAX_RECORD_BYTES);
+    let valid = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"mock","output":output}});
+    let mut state = session("sample");
+    let events = apply(&mut state, &valid);
+    assert!(
+        matches!(&events[0].body.kind,ObservationKind::ToolResult{content,..} if content.digest==Digest::of(output.as_bytes()))
+    );
+    assert!(apply(&mut state, &valid).is_empty());
+    assert!(!state.context_gap);
+    let bad_type = json!({"type":"event_msg","payload":{"type":"token_count","info":output}});
+    let malformed_output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"mock","output":[{"type":"input_image","other":output}]}});
+    let complex = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"mock","output":output,"meta":vec![0;8193]}});
+    let duplicate = format!(
+        r#"{{"type":"event_msg","type":"response_item","payload":{{"type":"function_call_output","call_id":"mock","output":"{output}"}}}}"#
+    );
+    for row in [
+        bad_type.to_string(),
+        malformed_output.to_string(),
+        complex.to_string(),
+        duplicate,
+        format!("{{{output}"),
+        format!("{valid}\n{valid}"),
+    ] {
+        let frame = Frame {
+            start: 1,
+            bytes: format!("{row}\n").into_bytes(),
+            oversized: false,
+        };
+        let (next, events) = state.apply(&frame, 2).unwrap();
+        assert!(next.context_gap);
+        assert!(matches!(
+            events[0].body.kind,
+            ObservationKind::Gap {
+                reason: GapReason::Malformed,
+                ..
+            }
+        ));
+    }
+    let claude = Normalizer::new(source(Format::ClaudeV1Jsonl9a9b8e8), 128).unwrap();
+    assert!(
+        claude
+            .apply(
+                &Frame {
+                    start: 0,
+                    bytes: valid.to_string().into_bytes(),
+                    oversized: false
+                },
+                1
+            )
+            .is_err()
+    );
+}
