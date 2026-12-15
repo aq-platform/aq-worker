@@ -154,10 +154,7 @@ fn another_process_cannot_read_past_a_writer_even_with_the_same_boot_id() {
     custody::check(&layout, NODE, boot, &candidate(), limits()).unwrap();
 }
 
-#[test]
-fn matching_archived_journal_and_any_current_attempt_are_protected() {
-    let dir = tempfile::tempdir().unwrap();
-    let view = view(dir.path());
+fn reservation(view: &Layout) -> (Journal, Uuid, Vec<aq_session_protocol::Capability>) {
     let fixture: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../vendor/aq-admission-0.1.7/artifacts/control.fixture.json"
@@ -172,8 +169,6 @@ fn matching_archived_journal_and_any_current_attempt_are_protected() {
         qualification: adapter,
     };
     let current = view.fresh_current(1).unwrap();
-    let node = identity.node_id;
-    let boot = identity.boot_id;
     let mut journal =
         Journal::create_identity(&current.join("journal"), identity, limits()).unwrap();
     let attempt = journal
@@ -184,6 +179,22 @@ fn matching_archived_journal_and_any_current_attempt_are_protected() {
             1024,
         )
         .unwrap();
+    let capabilities = serde_json::from_value(
+        fixture["requests"]["accept"]["acceptance"]["advertised_capabilities"].clone(),
+    )
+    .unwrap();
+    (journal, attempt, capabilities)
+}
+
+#[test]
+fn matching_archived_journal_and_any_current_attempt_are_protected() {
+    let dir = tempfile::tempdir().unwrap();
+    let view = view(dir.path());
+    let (journal, attempt, _) = reservation(&view);
+    let WorkerIdentity {
+        node_id: node,
+        boot_id: boot,
+    } = journal.state().identity.clone();
     drop(journal);
     let mut c = candidate();
     assert!(custody::check(&view, node, boot, &c, limits()).is_err());
@@ -219,6 +230,164 @@ fn matching_archived_journal_and_any_current_attempt_are_protected() {
     corrupt.sort_all_objects();
     fs::write(&sealed, serde_json::to_vec(&corrupt).unwrap()).unwrap();
     assert!(custody::check(&view, node, boot, &candidate(), reduced()).is_err());
+}
+
+#[test]
+fn only_fully_valid_unrelated_pending_archive_is_excluded() {
+    use aq_worker::native::journal::{WriteFault, canonical_digest};
+    let dir = tempfile::tempdir().unwrap();
+    let view = view(dir.path());
+    let (mut journal, attempt, capabilities) = reservation(&view);
+    let WorkerIdentity {
+        node_id: node,
+        boot_id: boot,
+    } = journal.state().identity.clone();
+    let launch = journal.state().attempts[&attempt].reservation.launch_id;
+    journal.inject_fault(WriteFault::AfterFileSync);
+    let error = journal.begin_accept(attempt, capabilities).unwrap_err();
+    assert!(error.to_string().contains("after file fsync"), "{error}");
+    drop(journal);
+    let check = |c: &Candidate| custody::check(&view, node, boot, c, limits());
+    let c = candidate();
+    assert_eq!(check(&c).unwrap_err().to_string(), "current: pending write");
+    let archive = view.archive_current(1, false).unwrap().unwrap();
+    let root = archive.join("journal");
+    let pending = root.join("journal.pending");
+    let published = root.join("journal.json");
+    let first = fs::read(&published).unwrap();
+    let second = fs::read(&pending).unwrap();
+    let lock = aq_node_service::session::own_state_root(&root).unwrap();
+    assert!(check(&c).is_err());
+    drop(lock);
+    check(&c).unwrap();
+    assert!(custody::check(&view, Uuid::new_v4(), boot, &c, limits()).is_err());
+    assert!(
+        custody::check(
+            &view,
+            node,
+            boot,
+            &c,
+            Limits {
+                disk_bytes: 1,
+                ..limits()
+            }
+        )
+        .is_err()
+    );
+    let mut same = c.clone();
+    same.guardian.intent.launch_id = launch;
+    assert!(check(&same).is_err());
+    same.attempt_id = attempt;
+    assert!(check(&same).is_err());
+    assert_eq!(fs::read(&published).unwrap(), first);
+    assert_eq!(fs::read(&pending).unwrap(), second);
+    for path in [&published, &pending] {
+        let original = fs::read(path).unwrap();
+        fs::write(path, &original[..original.len() / 2]).unwrap();
+        assert!(check(&c).is_err());
+        fs::write(path, original).unwrap();
+    }
+    for field in [
+        "revision",
+        "kernel",
+        "reservation",
+        "candidate",
+        "nested",
+        "checksum",
+    ] {
+        let mut value: Value = serde_json::from_slice(&second).unwrap();
+        let record = &mut value["state"]["attempts"][attempt.to_string()];
+        match field {
+            "revision" => value["state"]["revision"] = json!(5),
+            "kernel" => value["state"]["kernel_boot_id"] = json!(Uuid::new_v4()),
+            "reservation" => record["reservation"]["launch_id"] = json!(Uuid::new_v4()),
+            "candidate" => record["reservation"]["guardian_id"] = json!(c.attempt_id),
+            "nested" => record["acceptance_digest"] = Value::Null,
+            "checksum" => value["state"]["revision"] = json!(9),
+            _ => unreachable!(),
+        }
+        if field != "checksum" {
+            value["digest"] = json!(canonical_digest(&value["state"]).unwrap());
+        }
+        value.sort_all_objects();
+        fs::write(&pending, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(check(&c).is_err(), "{field}");
+    }
+    fs::write(&pending, second).unwrap();
+    check(&c).unwrap();
+}
+
+#[test]
+fn retained_markers_override_any_archive_and_log_only_fixed_categories() {
+    let dir = tempfile::tempdir().unwrap();
+    let view = view(dir.path());
+    let (journal, attempt, _) = reservation(&view);
+    let WorkerIdentity {
+        node_id: node,
+        boot_id: boot,
+    } = journal.state().identity.clone();
+    let launch = journal.state().attempts[&attempt].reservation.launch_id;
+    drop(journal);
+    let root = view.archive_current(1, false).unwrap().unwrap();
+    let reason = |c: &Candidate| {
+        custody::check(&view, node, boot, c, limits())
+            .unwrap_err()
+            .to_string()
+    };
+    let c = candidate();
+    let id = c.attempt_id;
+    for (name, path) in [
+        ("sandbox", root.join(format!("lost-{id}.json"))),
+        ("proof", root.join(format!("lost-proof-{id}.json"))),
+        (
+            "request",
+            root.join(format!("terminal-retention-{id}.request.json")),
+        ),
+        (
+            "receipt",
+            root.join(format!("terminal-retention-{id}.receipt.json")),
+        ),
+        (
+            "host",
+            root.join("host")
+                .join(c.guardian.intent.launch_id.to_string()),
+        ),
+        ("result", root.join("result").join(id.to_string())),
+        ("worktree", root.join("git/worktrees").join(id.to_string())),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"private").unwrap();
+        assert_eq!(
+            reason(&c),
+            format!("archive 0: retained {name} journal=valid no match")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"private");
+        fs::remove_file(path).unwrap();
+    }
+    let mut same = c;
+    same.attempt_id = attempt;
+    same.guardian.intent.launch_id = launch;
+    fs::create_dir_all(root.join("result").join(attempt.to_string())).unwrap();
+    fs::create_dir_all(root.join("git/worktrees").join(attempt.to_string())).unwrap();
+    assert_eq!(
+        reason(&same),
+        "archive 0: retained result,worktree journal=valid match"
+    );
+    let reduced = Limits {
+        disk_bytes: 1,
+        ..limits()
+    };
+    assert_eq!(
+        custody::check(&view, node, boot, &same, reduced)
+            .unwrap_err()
+            .to_string(),
+        "archive 0: retained result,worktree journal=capacity match"
+    );
+    fs::write(root.join("journal/journal.json"), b"private").unwrap();
+    assert_eq!(
+        reason(&same),
+        "archive 0: retained result,worktree journal=unknown"
+    );
 }
 
 async fn sandbox(dir: &Path, containers: Value, volumes: Value) -> DockerLocalConfig {
