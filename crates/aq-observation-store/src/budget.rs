@@ -51,19 +51,17 @@ pub(super) fn catalog_digest() -> Digest {
     D.clone()
 }
 // Marker and metadata must use the same supported format-5 catalog.
-// Recovery changes validation only. The codecs and control parsers are intact.
+// Keep the list of compatible releases separate from the seven policy inputs.
+// Adding a historical digest alone must not change a new store's identity.
 pub(super) fn supported_catalogs() -> &'static [Digest] {
-    static SUPPORTED: std::sync::LazyLock<[Digest; 3]> = std::sync::LazyLock::new(|| {
-        let digest = |hex: &str| serde_json::from_value(serde_json::json!(hex)).unwrap();
-        [
-            catalog_digest(),
-            // 661f58e7
-            digest("bcb7569a445f458e500301921ac2925008e9ba8a1722d0ce64dc2d3c9c4ae92c"),
-            // 18e5ac20, 83fe9287 and 71fc9a76
-            digest("51ca720f7850c8c44068d53bd9b46716c9587bdc97c2a362cba871ca83eae846"),
-        ]
+    static SUPPORTED: std::sync::LazyLock<Vec<Digest>> = std::sync::LazyLock::new(|| {
+        let mut catalogs: Vec<Digest> =
+            serde_json::from_str(include_str!("retained_catalogs.json"))
+                .expect("invalid retained format-5 catalog");
+        catalogs.push(catalog_digest());
+        catalogs
     });
-    &*SUPPORTED
+    &SUPPORTED
 }
 pub(super) fn supported_catalog(catalog: &Digest) -> bool {
     supported_catalogs().contains(catalog)
