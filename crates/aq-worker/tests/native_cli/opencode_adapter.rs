@@ -305,3 +305,40 @@ fn ollama_recipe_enables_only_the_local_server_and_no_credential() {
     model.provider = Text::new("ollama").unwrap();
     assert!(map(&harness, &model, paths(), ConfinementMode::Container, PROXY).is_err());
 }
+
+#[test]
+fn local_launch_accepts_only_the_empty_store_bound_to_a_provider_record() {
+    use aq_admission::{EMPTY_OPENCODE_STORE, LOCAL_ENDPOINT_PURPOSE, Label, MaterialLease};
+    use aq_session_protocol::{ProfiledOffer, canonical_digest};
+    let case: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../vendor/aq-admission-0.1.13/artifacts/preparation-v2.fixture.json"
+    ))
+    .unwrap();
+    let mut offer: ProfiledOffer =
+        serde_json::from_value(case["proposal"]["original"]["offered"]["offer"].clone()).unwrap();
+    let mut lease: MaterialLease =
+        serde_json::from_value(case["accepted"]["lease"]["materials"][0].clone()).unwrap();
+    let mut secret = offer.manifest.credentials.remove(0);
+    offer.manifest.harness.harness = Text::new("opencode").unwrap();
+    offer.manifest.model.provider = Text::new("ollama").unwrap();
+    offer.binding.launch_manifest_digest = canonical_digest(&offer.manifest).unwrap();
+    lease.binding = offer.binding.clone();
+    lease.provider = Label::new("ollama").unwrap();
+    lease.credential_profile.id =
+        Text::new("aq.provider-record/00000000-0000-0000-0000-000000000007").unwrap();
+    lease.purpose = Label::new(LOCAL_ENDPOINT_PURPOSE).unwrap();
+    lease.material_digest = Digest::of(EMPTY_OPENCODE_STORE);
+    lease.material_bytes = 2;
+    let now = lease.issued_at_ms + 1;
+    lease.validate_offer(&offer, now).unwrap();
+    lease.material_digest = Digest::of(b"[]");
+    assert!(lease.validate_offer(&offer, now).is_err());
+    lease.material_digest = Digest::of(EMPTY_OPENCODE_STORE);
+    lease.purpose = Label::new("provider").unwrap();
+    assert!(lease.validate_offer(&offer, now).is_err());
+    secret.credential_profile = lease.credential_profile.clone();
+    offer.manifest.credentials.push(secret);
+    offer.binding.launch_manifest_digest = canonical_digest(&offer.manifest).unwrap();
+    lease.binding = offer.binding.clone();
+    assert!(lease.validate_offer(&offer, now).is_err());
+}

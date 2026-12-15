@@ -59,6 +59,45 @@ pub struct PriorGone {
     pub unit: String,
 }
 static PRIOR_GONE: OnceLock<PriorGone> = OnceLock::new();
+
+/// Evaluate an original Running guardian returned by the authenticated worker
+/// listener. Never use the registration UUID as the machine boot ID, or treat a
+/// missing PID, a new registration or a missing journal as proof of teardown.
+pub fn service_stop_proof(guardian: &GuardianIdentity) -> Result<Option<StopProof>> {
+    let (boot, namespace) = supervisor::machine()?;
+    let was = uuid::Uuid::parse_str(&guardian.machine_boot_id)?;
+    let now = uuid::Uuid::parse_str(&boot)?;
+    let namespace_id = guardian
+        .pid_namespace
+        .strip_prefix("pid:[")
+        .and_then(|value| value.strip_suffix(']'))
+        .and_then(|value| value.parse::<u64>().ok());
+    if was.is_nil()
+        || now.is_nil()
+        || was.to_string() != guardian.machine_boot_id
+        || guardian.process.pid == 0
+        || guardian.process.start_ticks == 0
+        || namespace_id.is_none_or(|v| v == 0)
+    {
+        return Ok(None);
+    }
+    if was == now {
+        if namespace != guardian.pid_namespace {
+            return Ok(None);
+        }
+        match crate::ownership::process_evidence(guardian.process.pid) {
+            Ok(process) if process == guardian.process => return Ok(None),
+            Ok(_) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(stop_proof(guardian, &boot, PRIOR_GONE.get()))
+}
+
 /// Records the service's attestation. Only the service calls it, once, after it checked that
 /// its unit's cgroup holds only itself and its descendants.
 pub fn attest_prior_invocation_gone(

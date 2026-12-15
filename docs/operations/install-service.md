@@ -59,7 +59,8 @@ repositories as `sha1`.
 
 A slot whose attempt failed is settled at once and comes up again. It reports to the
 server (heartbeat, inventory) while it waits and only asks for no offer until the pause
-has passed. Optional `[retry]` keys in `service.toml` set the pauses, in milliseconds:
+has passed. Configure the pauses and recovery pass limit with the optional `[retry]` keys
+in `service.toml`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -67,6 +68,7 @@ has passed. Optional `[retry]` keys in `service.toml` set the pauses, in millise
 | `offer_pause_max_ms` | 30000 | Ceiling of that pause. It doubles while the same kind of failure repeats and starts again after another kind or a finished attempt. |
 | `fault_backoff_start_ms` | 30000 | After any other failure (the sandbox, the disk, a refused credential) and after a failed recovery. Doubles until an attempt finishes. |
 | `fault_backoff_max_ms` | 300000 | Ceiling of that back-off. |
+| `recovery_pass_limit` | 6 | Failed recovery passes before a hold, with a minimum of 2. Source retention holds one pass earlier and continues retrying transient transfer failures at the capped fault backoff. |
 
 A slot that fails as it starts cannot report; it waits the same time without reporting.
 
@@ -260,7 +262,7 @@ even when every slot is held.
 Recovery errors that are not a hold (`recovery_retry`) are retried at most
 six times in a row (about 12 minutes at the default back-off). After that
 the slot is held as `recovery_exhausted: attempt ATTEMPT: ...` with the last
-error, shown in `service status` (the server sees `local_recovery`). The
+error, shown in `service status` (the server sees `recovery_exhausted`). The
 slot's state and the attempt's sandbox are kept. The held slot is rechecked
 every minute and freed as soon as recovery succeeds; a recheck that fails
 again keeps the hold without another round of retries.
@@ -334,8 +336,12 @@ The report has phase `held_slot_diagnosis` and a `details.status` of
 `observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,
 `unavailable`, `unsupported` or `invalid_scope`. `ok` is true for
 `observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
-when the journal identity matches. An unavailable journal can carry a gap
-when the hold marker names the requested attempt. Repeating a pending
+when the journal identity matches. Every `unavailable` report also includes a
+nonempty `details.missing_evidence`, including setup errors and
+`recovery_in_progress` when a recovery pass owns the current slot. A hold naming
+the requested attempt can include `recovery_failures.count` and
+`recovery_failures.last_cause` from its saved failures file. The last cause is a
+bounded category; private diagnostics stay on the node. Repeating a pending
 operation with the same scope returns its saved report.
 
 Before native recovery, verify the physical stop, retained checkout or sandbox
@@ -653,6 +659,88 @@ implementation (an optional first argument selects another bin directory).
 Point supervisor commands and any existing deployment timer at that installed
 path, using the existing `~/.config/agent-q/ms1-worker-deploy.toml` configuration.
 Rerun setup when updating the checkout so supervisors inherit rollout fixes.
+
+#### Deploy the provider-records worker
+
+1. Pause the scheduled deployer. Record `ms1-worker-deploy.py status` and retain
+   the current image digest, installer digest and bundle digest for rollback.
+   Save the profile's Antigravity and OpenCode opt-in settings before editing them.
+2. Deploy the aq-server catalog and Definitions from the same worker revision
+   first. Confirm that schema 3 control replies request Codex 0.177.3,
+   Antigravity 1.5.25 and OpenCode 1.18.35 by their catalog archive digests.
+   Allow the node to reach the catalog's vendor URLs and confirm the desired
+   set's byte limit covers each archive and extracted executable.
+   Keep the previous workers eligible for their existing Codex jobs until the
+   updated node has verified capacity.
+3. Check the gateway's current bundle. A worker-only rollout reuses its template
+   digest, result adapter Definitions and Codex helpers. The catalog's exact
+   version 1 image recipes and version 2 bundle recipes for this release are
+   accepted by the new worker. The embedded Codex and the packaged helpers
+   must match 0.177.3 for an image launch before a bundle becomes available.
+   If the existing bundle still has the 0.166.0 Definitions, image CLI or helpers,
+   prepare the matching installation using [the CLI update runbook](harness-cli-update.md).
+   Select Antigravity and OpenCode where needed using [the profile opt-in steps](template-rollout.md#6-opt-in-a-hosted-profile).
+4. Set `NEW_WORKER_IMAGE` to the reviewed `ghcr.io/aq-platform/aq-worker@sha256:…`
+   reference. Install this checkout's deployer and apply it on the deployment
+   host. The deployer drains and updates one hosted machine at
+   a time. The receiver checks the candidate native configuration and tests
+   the candidate worker bind and checkpoint command in the pinned sandbox
+   image before installing the candidate.
+
+   ```sh
+   sh scripts/install-ms1-worker-deploy.sh
+   ~/.local/bin/ms1-worker-deploy.py apply --image "$NEW_WORKER_IMAGE"
+   ~/.local/bin/ms1-worker-deploy.py status
+   ```
+
+5. Verify each completed deployment has a `sandbox_checkpoint_worker` receipt
+   with status `passed` and the expected template image. In the server's
+   machine inventory, check fresh worker versions and schema 3 bundle reports
+   with `installed: true` and matching `bundle_digest` for the three CLIs.
+   Start Codex and Antigravity attempts and retain the node and attempt IDs,
+   CLI startup events and template digest before resuming the deploy timer.
+
+If a schema 3 server still requests Codex 0.166.0, the new node reports Codex
+0.166.0 with `installed: false`, no `bundle_digest`, and
+`harness_bundle_catalog_mismatch` naming 0.177.3 as its own version. It fetches
+no Codex bundle for that request. The 0.166.0 offer also fails the new worker's
+closed Codex recipe, so that node stops taking fresh 0.166.0 Codex work even if
+the image contains that executable. Keep the old workers serving those offers
+until the matching server catalog is live. A pre-schema-3 server sends no
+desired bundle set, so the worker uses the template executable subject to the
+same pinned recipe checks.
+
+To collect a credential-free startup record on a qualification node, copy
+`/usr/local/bin/aq-worker` out of the reviewed worker image. Set
+`AQ_QUALIFIED_WORKER` to that executable, `AQ_DOCKER_LOCAL_SOCKET` to the
+qualification node's dedicated sandbox daemon socket, `AQ_SANDBOX_PODMAN`
+to its Podman client, and `AQ_DOCKER_LOCAL_IMAGE` to the already pulled sandbox
+image pinned by digest. Run from the matching source checkout and retain the
+output. The probe uses the node's bundle installer and verifies both hashes
+before launching the CLIs in network-disabled containers. It observes Codex's
+`turn.started` and Antigravity's `init` with an unused loopback endpoint.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+cargo test -p aq-worker --locked --all-features --test docker_local_backend \
+  live_catalog_agents_start_on_the_sandbox_image -- --ignored --nocapture
+```
+
+To go back, keep the timer paused and restore the previous profile opt-ins.
+Set `PREVIOUS_WORKER_IMAGE` to the saved image reference by digest. Reapply it
+if its installer is already recorded in `status`.
+
+```sh
+~/.local/bin/ms1-worker-deploy.py apply --image "$PREVIOUS_WORKER_IMAGE"
+~/.local/bin/ms1-worker-deploy.py status
+```
+
+For an individual machine, use **Update controls** with the retained prior
+installer digest after draining it and waiting for its attempts and manual
+sessions to finish. Verify the old worker revision, template and fresh Codex capacity
+before reopening admission. Coordinate any server catalog rollback with the
+workers that can serve it, and resume the deploy timer only when its configured
+image points to the intended build.
 
 Each newly published installer records `qualified_image` in `state.json`: the
 Docker image ID, repository digests, and verified worker version. If a later

@@ -1,4 +1,5 @@
 use super::*;
+use aq_node_service::ollama_inventory::Inventory;
 impl AcknowledgedInventory {
     pub fn receipt(&self) -> &wire::InventoryReceipt {
         &self.receipt
@@ -72,10 +73,19 @@ impl ScopedPresenceProducer {
             sequence,
             ttl_ms: ttl,
             qualifications: self.harnesses.clone(),
+            template_harness_qualifications: Default::default(),
+            ollama_models: Vec::new(),
             provisionable_only: vec![],
         })
     }
     pub fn begin_inventory(&self, ttl_ms: u64) -> Result<InventoryOperation> {
+        self.begin_with_models(ttl_ms, Inventory::default())
+    }
+    pub(crate) fn begin_with_models(
+        &self,
+        ttl_ms: u64,
+        inventory: Inventory,
+    ) -> Result<InventoryOperation> {
         let mut state = lock(&self.state)?;
         if let Some(old) = &state.inventory {
             ensure!(
@@ -84,7 +94,9 @@ impl ScopedPresenceProducer {
             );
         }
         let sequence = self.pipeline.inventory.next(state.inventory_sequence)?;
-        let request = self.inventory_request(Uuid::new_v4(), sequence, ttl_ms)?;
+        let mut request = self.inventory_request(Uuid::new_v4(), sequence, ttl_ms)?;
+        request.template_harness_qualifications = inventory.routes;
+        request.ollama_models = inventory.models;
         request.validate()?;
         let operation = InventoryOperation {
             inner: Arc::new(InventoryInner {

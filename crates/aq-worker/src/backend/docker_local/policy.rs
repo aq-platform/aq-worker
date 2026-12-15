@@ -68,13 +68,12 @@ pub fn create_body(
         mounts.push(bind(channel, CHANNEL_TARGET, false));
     }
     mounts.extend(config.checkpoint_worker.iter().map(|worker| worker.mount()));
+    #[cfg(feature = "provider_records")]
+    mounts.extend(config.harness_bundle.iter().map(|bundle| bundle.mount()));
     if let Some((host, target)) = &config.transcript {
         mounts.push(bind(host, target, false));
     }
-    for (project, path) in &config.readonly_projects {
-        let target = aq_node_git::workspaces::sandbox_path(*project);
-        mounts.push(bind(path, target, true));
-    }
+    mounts.extend(config.readonly_sources.mounts());
     let mut body = json!({
         "Image": image,
         "Labels": labels(request),
@@ -105,6 +104,9 @@ pub fn create_body(
             "AutoRemove": false,
         },
     });
+    if config.loopback_only && config.antigravity_login_egress {
+        aq_antigravity_mapper::login_egress::confine(&mut body["HostConfig"]);
+    }
     if request.postgres {
         use aq_sandbox_archive::task_postgres as postgres;
         body["HostConfig"]["Tmpfs"] = json!({ (postgres::ROOT): postgres::TMPFS });

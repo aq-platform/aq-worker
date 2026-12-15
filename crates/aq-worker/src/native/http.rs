@@ -33,6 +33,7 @@ pub mod test_clock;
 
 #[derive(Clone)]
 pub struct NativeClient {
+    service_provisioning: Option<crate::native::launch::services::ServiceProvisioning>,
     control: reqwest::Client,
     bulk: reqwest::Client,
     renewal: reqwest::Client,
@@ -195,6 +196,7 @@ impl NativeClient {
                 .build()
         };
         Ok(Self {
+            service_provisioning: None,
             control: client()?,
             bulk: client()?,
             renewal: client()?,
@@ -290,7 +292,7 @@ impl NativeClient {
         let _slot = self.control_slots.try_acquire()?;
         let response = send_json(
             self.profiled_post(&self.control, "started"),
-            request,
+            &self.lifecycle_body(request),
             started::MAX_BYTES,
         )
         .await?;

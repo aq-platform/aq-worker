@@ -32,6 +32,7 @@ mod native;
 mod output_relay;
 mod registry;
 mod root;
+pub mod services;
 #[cfg(any(test, feature = "test-support"))]
 mod synthetic;
 use crate::native::journal::launch::{LaunchFailure, NativeHostHistory, NativeLaunchIntent};
@@ -326,7 +327,13 @@ impl InputPipeline {
                 let result = bootstrap(&owner, &registry, &entry);
                 if let Err(error) = &result {
                     tracing::warn!(attempt_id = %entry.id, "native host bootstrap refused: {error:#}");
-                    entry.retain_bootstrap_failure(&owner);
+                    if error.downcast_ref::<services::ServiceRefusal>().is_some() {
+                        // The guard ran before host configuration: there is no
+                        // process to stop and no uncertain exec observation.
+                        entry.stop.store(true, Ordering::SeqCst);
+                    } else {
+                        entry.retain_bootstrap_failure(&owner);
+                    }
                 }
                 result
             })
@@ -404,8 +411,13 @@ impl InputPipeline {
             !host.entry.stop.load(Ordering::SeqCst),
             "native Started safety fenced"
         );
+        let evidence = services::evidence(&history, true).await?;
         let request = history.running.context("actual Running absent")?.request;
-        let receipt = self.client.started(&request).await?;
+        let receipt = self
+            .client
+            .with_service_provisioning(evidence)
+            .started(&request)
+            .await?;
         let saved = receipt.clone();
         let entry = host.entry.clone();
         self.storage(move |owner| {
@@ -445,6 +457,7 @@ fn bootstrap(owner: &Arc<Mutex<Owned>>, _registry: &Registry, entry: &Arc<Entry>
 /// inode), the profile, the executable, helper, tmux and renderer, and the columns and rows.
 pub(super) struct HostPins {
     pub pid_context: &'static str,
+    pub backend: services::Backend,
     pub root: (std::path::PathBuf, (u64, u64)),
     pub profile_digest: Digest,
     pub programs: [aq_session_protocol::ArtifactRef; 4],
@@ -461,7 +474,14 @@ pub(super) fn launch_intent(
     let grant = accepted.grant;
     let [executable, helper, tmux, renderer] = pins.programs;
     let pid_namespace = std::fs::read_link("/proc/self/ns/pid")?;
+    let provisioning = services::Provisioning::from_plan(
+        a.reservation.workspace_required,
+        &scope.inputs.workspace().workspace().path,
+        pins.backend,
+    )?;
+    provisioning.log(scope.id);
     Ok(NativeLaunchIntent {
+        provisioning: Some(provisioning),
         execution_digest: scope.digest.clone(),
         binding: grant.binding.clone(),
         grant_id: grant.grant_id,

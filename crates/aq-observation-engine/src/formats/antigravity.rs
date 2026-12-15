@@ -1,4 +1,4 @@
-//! Antigravity CLI 1.5.25 `--output-format stream-json`: the attempt's stdout
+//! Antigravity CLI `--output-format stream-json`: the attempt's stdout
 //! NDJSON (docs/implementation/antigravity-cli-qualification.md, sections 7 and
 //! 9). The native transcript under `brain/` holds raw prompt text and is never
 //! read. Retained state keeps only the session model, digests and counters:

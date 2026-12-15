@@ -328,6 +328,22 @@ def test_receipt_recovery_enrolled_receiver_replays_ack_after_worker_restart(hel
     assert len(calls()) == 2
 
 
+def test_receipt_recovery_receiver_accepts_skipped_archive_audit(held_slot_receiver):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    answer["skipped_archives"] = [
+        {"path": str(worker.parent / "archive" / f"older-{index}"), "reason": "history_unreadable"}
+        for index in range(256)
+    ]
+    assert len(json.dumps(answer)) > 4096
+    report = poll(answer)["report"]
+    assert report["ok"] is True
+    assert report["details"]["status"] == "recovered"
+    # Local archive paths stay in the CLI audit, outside the server projection.
+    assert "skipped_archives" not in report["details"]
+    assert len(calls()) == 1
+
+
 def test_receipt_recovery_claim_requires_enrolled_receiver_capability(held_slot_receiver):
     server, job, diagnosis, worker, poll, calls = held_slot_receiver
     recovery_fixture(job, worker, enable=False)
@@ -493,6 +509,10 @@ def test_held_slot_diagnosis_reports_only_scoped_evidence(
     elif case == "bad_output":
         diagnosis["journal_attempt"]["stopped_receipt_digest"] = str(worker)
     expected = {"status": status}
+    if status == "unavailable":
+        expected["missing_evidence"] = {
+            "journal_missing": "journal_missing",
+        }.get(case, "diagnosis_output_invalid")
     if case == "journal_missing":
         expected["diagnosis"] = diagnosis
     assert poll(diagnosis) == {
@@ -501,6 +521,36 @@ def test_held_slot_diagnosis_reports_only_scoped_evidence(
     }
     assert len(calls()) == invocations
     assert len(server["reports"]) == 1
+
+
+@pytest.mark.parametrize("reason", [
+    "profile_unavailable", "service_configuration_unavailable", "native_template_unavailable",
+    "node_not_enrolled", "node_enrollment_unavailable", "node_identity_mismatch",
+    "recovery_in_progress", "current_state_missing", "current_state_unavailable",
+    "slot_state_unavailable", "hold_unreadable", "slot_state_changed", "journal_missing",
+    "recovery_failures_unreadable", "recovery_failures_invalid",
+])
+def test_held_slot_unavailable_always_carries_a_specific_reason(held_slot_receiver, reason):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(journal_attempt=None, missing_evidence=reason, recovery_owner="aq_owner")
+    if reason in {"profile_unavailable", "service_configuration_unavailable",
+                  "native_template_unavailable", "node_not_enrolled",
+                  "node_enrollment_unavailable", "node_identity_mismatch"}:
+        diagnosis.update(hold_code=None, hold_attempt_id=None)
+    details = poll(diagnosis)["report"]["details"]
+    assert details["status"] == "unavailable"
+    assert details["missing_evidence"] == reason
+    assert details["missing_evidence"]
+
+
+def test_held_slot_projects_recovery_failures(held_slot_receiver):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(hold_code="result_source_retention_failed", journal_attempt=None,
+                     missing_evidence="recovery_in_progress", recovery_owner="aq_owner",
+                     recovery_failures={"count": 8, "last_cause": "source_transport_unconfirmed"})
+    details = poll(diagnosis)["report"]["details"]
+    assert details["missing_evidence"] == "recovery_in_progress"
+    assert details["diagnosis"] == diagnosis
 
 
 def test_receiver_handles_v1_diagnostic_poll(held_slot_receiver):
@@ -879,6 +929,9 @@ def test_hosted_install_writes_manual_sessions_with_their_claude_token_file(tmp_
     for _ in range(2):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stderr
+        for name in ("host", "state"):
+            directory = tmp_path / name
+            assert directory.is_dir() and directory.stat().st_mode & 0o777 == 0o700
         written = tomllib.loads(service.read_text())
         assert "measurement" not in written
         if manual_sessions and with_token:
@@ -1022,7 +1075,8 @@ def with_template_image(package, image):
 
 
 @pytest.mark.parametrize("enabled", [(), ("opencode",), ("antigravity",), ("opencode", "antigravity")])
-def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled):
+@pytest.mark.parametrize("provider_records", [False, True])
+def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled, provider_records):
     helper = login_helper()
     package, config, _ = hosted_profile(tmp_path, "a" * 64)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -1058,9 +1112,15 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     for harness in enabled:
         version, adapter_id, _ = settings[harness]
         recipe = ref(f"aq.{harness}-docker-local-result-local-recipe")
-        definition_refs[harness + "_recipe"] = {**recipe, "body": "{}"}
+        compiled = recipe
+        recipe_body = {"cli_version": version}
+        if provider_records:
+            recipe["digest"] = hashlib.sha256(json.dumps(recipe_body, separators=(",", ":")).encode()).hexdigest()
+            compiled = {**recipe, "version": "2", "digest": hashlib.sha256(harness.encode()).hexdigest()}
+            recipe_body["harness_bundle"] = "node_bundle_read_only_mount_sha256_checked_else_image_v1"
+        definition_refs[harness + "_recipe"] = {**compiled, "body": json.dumps(recipe_body)}
         definition = {
-            "schema_version": 1, "profile": f"{harness}-{version}-docker-local-result-local-v1",
+            "schema_version": 1, "profile": f"{harness}-docker-local-result-local-v1",
             "recipe": recipe, "contract": definition_refs["contract"],
             "environment": ref("test-environment"), "runtime": native["runtime"]["runtime"],
             "client_manifest": ref("aq.agent-result-client-installation"), "client_executable": ref("test-client"),
@@ -1129,7 +1189,8 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     assert helper.bundle_template(config, package, origin)[1].encode() == original
 
 
-def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider_records", [False, True])
+def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first(tmp_path, monkeypatch, provider_records):
     """LW2 (2026-11-28): a hosted update replaced the worker but kept the template of its first
     install, so it launched an older image than its environment names."""
     import io
@@ -1176,11 +1237,29 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     monkeypatch.setattr(helper.urllib.request, "build_opener", lambda *_args: Opener())
     pinned = "worker.example/owner/rust-node@sha256:" + "1" * 64
     commands, images, pull_fails = [], set(), [True]
+    assert not (config / "host").exists(), "legacy installs have no template host root"
+    probe_fails = provider_records
+    installed_worker = "old worker"
     def run(argv, **_kwargs):
         argv = [str(a) for a in argv]
         commands.append(argv)
         if argv[-1] == "--version":
             return subprocess.CompletedProcess(argv, 0, "aq-worker 0.6.0\n", "")
+        if argv[-1] == "ms1-definitions":
+            definitions = {"recipe": {"version": "2", "body": json.dumps({"harness_bundle": "fixture"})}} if provider_records else {}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(definitions), "")
+        if "check-native" in argv:
+            candidate = json.loads(Path(argv[-1]).read_text())
+            root = Path(candidate["executor"]["settings"]["host"]["root"])
+            assert root == config / "host"
+            assert root.is_dir() and root.stat().st_mode & 0o777 == 0o700
+            assert (config / "state").stat().st_mode & 0o777 == 0o700
+        if "check-sandbox-worker" in argv:
+            assert pinned in images and argv[-2:] == ["--image", pinned]
+            assert (runtime / "aq-worker").read_text() == installed_worker
+            assert any("check-native" in command for command in commands)
+            if probe_fails:
+                return subprocess.CompletedProcess(argv, 1, "", "sandbox_checkpoint_worker_command_unavailable")
         if argv[-3:-1] == ["image", "exists"]:
             return subprocess.CompletedProcess(argv, 0 if argv[-1] in images else 1, "", "")
         if argv[-2] == "pull":
@@ -1201,6 +1280,14 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     dropin = tmp_path / "xdg-config/systemd/user/aq-node@config.service.d/60-worktree-umask.conf"
     assert "[Service]\nUMask=0022\n" in dropin.read_text()
     assert ["systemctl", "--user", "daemon-reload"] in commands
+    if provider_records:
+        report = helper.run_diagnostic(config, job)
+        assert "sandbox_checkpoint_worker_command_unavailable" in report["details"]["worker"]["error"]
+        assert (runtime / "aq-worker").read_text() == "old worker"
+        assert "rust@sha256:" in native.read_text()
+        assert not any("restart" in c for c in commands)
+        probe_fails = False
+        images.clear()  # the next successful receipt exercises the pull path, too
 
     # Worktrees a worker under the login umask 0002 created (2026-11-28): group-writable.
     state = tmp_path / "state/agent-q/service/config"
@@ -1230,6 +1317,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert all(d.stat().st_mode & 0o777 == 0o755 for d in (worktree, worktree.parent, worktree.parent.parent))
     reload = commands.index(["systemctl", "--user", "daemon-reload"])
     assert worker["image"] == pinned and worker["image_pulled"] and worker["version"] == "aq-worker 0.6.0"
+    assert worker.get("sandbox_checkpoint_worker") == ("passed" if provider_records else None)
     updated = json.loads(native.read_text())
     entry, = updated["executor"]["settings"]["host"]["docker_local"]["templates"]
     assert entry == {"image": pinned, "digest": "sha256:" + "1" * 64}
@@ -1253,6 +1341,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     # An image already present is not pulled again.
     monkeypatch.setattr(helper, "__file__", str(target))
     commands.clear()
+    installed_worker = (newer / "aq-worker").read_text()
     again = helper.run_diagnostic(config, job)["details"]["worker"]
     assert again["image_pulled"] is False
     assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
@@ -1696,8 +1785,9 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
     prepare = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(prepare)
     monkeypatch.setattr(prepare, "GATEWAY_RETRY_SECS", 0)
-    pins = json.loads((ROOT / "packaging/sandbox/pins.json").read_text())["inputs"]
-    assert (pins["opencode"]["version"], pins["antigravity"]["version"]) == ("1.18.35", "1.5.25")
+    import runpy
+    resolve = runpy.run_path(str(ROOT / "packaging/sandbox/catalog_pins.py"))["resolve"]
+    pins = resolve(json.loads((ROOT / "packaging/sandbox/pins.json").read_text()), json.loads((ROOT / "crates/aq-harness-catalog/harness-catalog.json").read_text()))["inputs"]
     gateway = tmp_path / "gateway"
     gateway.mkdir()
     source = ImageRegistry(tmp_path)
@@ -1713,12 +1803,12 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         nginx = tmp_path / "nginx"
         nginx.write_text(f'#!/bin/sh\necho "$@" >> {source.calls}\n')
         nginx.chmod(0o755)
-        harnesses = {"codex": "0.166.0", "claude": "2.1.318", "opencode": "1.18.35", "antigravity": "1.5.25"}
+        harnesses = {name: pins[name]["version"] for name in ("codex", "claude", "opencode", "antigravity")}
         allowlist = tmp_path / "allowlist.json"
         allowlist.write_text(json.dumps({"schema_version": 1, "entries": [
-            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": "0.166.0"}},
+            {"name": "aq-tools", "version": "1", "image_digest": old_digest, "harness_versions": {"codex": harnesses["codex"]}},
             {"name": "aq-tools", "version": "2", "image_digest": new_digest, "harness_versions": harnesses},
-            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "1.5.24"}},
+            {"name": "aq-tools", "version": "3", "image_digest": new_digest, "harness_versions": {**harnesses, "antigravity": "mismatched-version"}},
             {"name": "aq-tools", "version": "4", "image_digest": no_blob_digest, "harness_versions": harnesses},
             {"name": "aq-tools", "version": "5", "image_digest": no_manifest_digest, "harness_versions": harnesses},
             {"name": "aq-tools", "version": "6", "image_digest": old_digest, "harness_versions": harnesses},
@@ -1755,8 +1845,8 @@ def test_restage_replaces_the_template_with_an_allowlisted_build_the_gateway_ser
         before = sorted((gateway / "install").iterdir())
         manifest.write_text("kept")
         refusals = [
-            ("aq-tools@3", new, "does not carry antigravity 1.5.25"),
-            ("aq-tools@1", old, "does not carry opencode 1.18.35"),
+            ("aq-tools@3", new, re.escape(f'does not carry antigravity {harnesses["antigravity"]}')),
+            ("aq-tools@1", old, re.escape(f'does not carry opencode {harnesses["opencode"]}')),
             ("aq-tools@6", old, "already names"),
             ("aq-tools@2", old, "by its allowlisted digest"),
             ("aq-tools@9", new, "no single entry aq-tools@9"),
@@ -1828,7 +1918,9 @@ def test_available_slot_diagnosis_refuses_unproven_stop(held_slot_receiver, case
         evidence.update(state="running", stop_proof_digest=None, inventory_stale=None)
     diagnosis.update(hold_code=None, hold_attempt_id=None, journal_attempt=None,
                      available_slot=evidence, missing_evidence=evidence["reason"])
-    assert poll(diagnosis)["report"]["details"] == {"status": "unavailable"}
+    assert poll(diagnosis)["report"]["details"] == {
+        "status": "unavailable", "missing_evidence": "diagnosis_evidence_invalid",
+    }
 
 
 def test_receiver_capabilities_are_distinct_for_the_same_enrollment(tmp_path, monkeypatch):
@@ -1897,3 +1989,101 @@ def test_unknown_hosted_delivery_is_not_acknowledged_or_cached(tmp_path):
     with pytest.raises(ValueError, match="Unsupported diagnostic delivery"):
         helper.sync_diagnostic(tmp_path, 1, request)
     assert bodies == [{}] and not list(tmp_path.iterdir())
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("configuration", "service_configuration_unavailable"),
+    ("profile", "profile_scope_invalid"),
+    ("spawn", "diagnosis_command_unavailable"),
+    ("timeout", "diagnosis_command_timed_out"),
+    ("exit", "diagnosis_command_failed"),
+    ("large", "diagnosis_output_too_large"),
+    ("json", "diagnosis_output_invalid"),
+    ("fields", "diagnosis_output_invalid"),
+    ("scope", "diagnosis_evidence_invalid"),
+    ("failures", "recovery_failures_invalid"),
+    ("available", "diagnosis_evidence_invalid"),
+])
+def test_hold_diagnosis_failure_paths_keep_nonempty_reasons(monkeypatch, tmp_path, case, reason):
+    spec = importlib.util.spec_from_file_location(
+        "hold_diagnosis_errors", SCRIPT.with_name("worker-install-config.py"),
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    scope = {"node_id": str(uuid.uuid4()), "boot_id": str(uuid.uuid4()), "slot": 1,
+             "expected_attempt_id": str(uuid.uuid4()), "expected_generation": 1}
+    diagnosis = {"schema_version": 1, "node_id": scope["node_id"], "slot": 1,
+                 "expected_attempt_id": scope["expected_attempt_id"], "expected_generation": 1,
+                 "observed_at_ms": 1, "hold_code": None, "hold_attempt_id": None,
+                 "journal_attempt": None, "missing_evidence": "journal_missing",
+                 "recovery_owner": "aq_owner"}
+    config = tmp_path / "agent-q/service/test"
+    monkeypatch.setattr(module, "read_toml", lambda _: {"profile": "test"})
+    if case == "configuration":
+        def missing(_):
+            raise FileNotFoundError("private path")
+        monkeypatch.setattr(module, "read_toml", missing)
+    elif case == "profile":
+        config = tmp_path / "wrong-profile"
+    elif case == "scope":
+        diagnosis["slot"] = 2
+    elif case == "failures":
+        diagnosis["recovery_failures"] = {"count": -1, "last_cause": "private cause"}
+    elif case == "available":
+        diagnosis["available_slot"] = dict.fromkeys(
+            ("state", "reason", "launched", "boot_id", "generation", "journal_revision",
+             "stop_proof_digest", "reused_by_attempt_id", "inventory_stale"))
+    output = json.dumps(diagnosis).encode()
+    if case == "large":
+        output = b"x" * 4097
+    elif case == "json":
+        output = b"private non-json output"
+    elif case == "fields":
+        output = b"{}"
+    def command(*_):
+        if case == "spawn":
+            raise OSError("private executable path")
+        if case == "timeout":
+            raise subprocess.TimeoutExpired("private command", 10)
+        return SimpleNamespace(returncode=1 if case == "exit" else 0,
+                               stderr=b"private command cause", stdout=output)
+    monkeypatch.setattr(module, "run_hold_command", command)
+    details = module.diagnose_held_slot(config, scope, 1)["details"]
+    assert details["status"] == "unavailable"
+    assert details["missing_evidence"] == reason
+    assert details["missing_evidence"]
+    assert "private" not in json.dumps(details)
+
+
+def test_held_slot_legacy_unavailable_receipt_gets_a_reason(held_slot_receiver):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(journal_attempt=None, missing_evidence="journal_missing", recovery_owner="aq_owner")
+    poll(diagnosis)
+    prefix = "hold-diagnostic" if server["config"].name == "ms1" else "diagnostic"
+    receipt = server["config"] / f"{prefix}-receipt-2.json"
+    prior = json.loads(receipt.read_text())
+    prior["report"]["details"].pop("missing_evidence")
+    receipt.write_text(json.dumps(prior))
+    details = poll({"invalid": "must reuse the saved observation"})["report"]["details"]
+    assert details["status"] == "unavailable"
+    assert details["missing_evidence"] == "legacy_diagnosis_unavailable"
+    assert len(calls()) == 1
+
+
+def test_held_slot_missing_enrollment_has_a_reason(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "hold_diagnosis_enrollment", SCRIPT.with_name("worker-install-config.py"),
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    job = {"kind": "held_slot_diagnosis_v1", "operation_id": str(uuid.uuid4()),
+           "node_id": str(uuid.uuid4()), "boot_id": str(uuid.uuid4()), "slot": 1,
+           "expected_attempt_id": str(uuid.uuid4()), "expected_generation": 1}
+    answers = []
+    def request(value):
+        if not value:
+            return job
+        answers.append(value)
+    module.sync_diagnostic(tmp_path, 1, request)
+    assert answers[0]["report"]["details"] == {
+        "status": "unavailable", "missing_evidence": "node_enrollment_unavailable",
+    }

@@ -15,7 +15,20 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use zeroize::Zeroizing;
 
 pub const MAX_HEAD: usize = 16384;
+/// The largest request body read into memory, and the largest response body.
+/// A registry command body above it is streamed instead ([`streams`]).
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
+/// Registry commands: the only requests whose body may exceed [`MAX_BODY`].
+const COMMANDS: &str = "/api/v1/commands/";
+
+/// Whether the channel streams a body larger than [`MAX_BODY`] to `path`.
+/// Only registry commands do (a file hand-in such as `result.present`):
+/// aq-server's own request limit, not a constant here, decides how large an
+/// upload may be, and its refusal reaches the caller. Paths the channel
+/// answers or rewrites itself (`/v1/agent/...`) always have bounded bodies.
+fn streams(rules: &Rules, path: &str) -> bool {
+    rules.agent_paths && path.starts_with(COMMANDS)
+}
 
 /// Agent-facing prefixes the channel forwards (0006 §5.1). New commands live
 /// under `/api/v1/commands`, so they never need a change here.
@@ -296,6 +309,8 @@ struct Request {
     url: Url,
     headers: HeaderMap,
     body: Vec<u8>,
+    /// Body bytes still on the caller's socket: a streamed upload ([`streams`]).
+    streamed: usize,
 }
 
 impl Forwarder<'_> {
@@ -339,7 +354,53 @@ impl Forwarder<'_> {
         } else {
             None
         };
+        if request.streamed > 0 {
+            return self.stream(request, socket).await;
+        }
         self.dispatch(request).await
+    }
+
+    /// Sends a streamed upload as it arrives, with its declared length. The
+    /// credential is taken before the body is read and the request is never
+    /// resent: its body is gone. When aq-server answers before the body ends
+    /// (an upload over its limit), the rest is read and dropped so the caller
+    /// can finish writing and read that answer. A caller that stops short
+    /// aborts the upstream request, so no partial body is ever complete.
+    async fn stream<S: AsyncRead + Unpin>(
+        &self,
+        mut request: Request,
+        socket: &mut S,
+    ) -> Result<Forwarded, Failure> {
+        let length = request.streamed;
+        request
+            .headers
+            .insert(reqwest::header::CONTENT_LENGTH, HeaderValue::from(length));
+        let (mut sender, body) =
+            http_body_util::channel::Channel::<bytes::Bytes, std::io::Error>::new(4);
+        let pump = async move {
+            let mut left = length;
+            let mut chunk = vec![0; 64 * 1024];
+            let mut open = true;
+            while left > 0 {
+                match socket.read(&mut chunk[..left.min(64 * 1024)]).await {
+                    Ok(n) if n > 0 => {
+                        left -= n;
+                        let data = bytes::Bytes::copy_from_slice(&chunk[..n]);
+                        open = open && sender.send_data(data).await.is_ok();
+                    }
+                    _ => {
+                        sender.abort(std::io::ErrorKind::UnexpectedEof.into());
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        let taken = self.credentials.take().ok_or(Failure::Upstream)?;
+        let send = request.send_body(self.upstream, &taken, reqwest::Body::wrap(body));
+        let (complete, done) = tokio::join!(pump, send);
+        check(complete, Failure::Framing)?;
+        done
     }
 
     async fn dispatch(&self, request: Request) -> Result<Forwarded, Failure> {
@@ -389,7 +450,10 @@ impl Forwarder<'_> {
         let mut lines = text.split("\r\n");
         let (method, target) = request_line(lines.next().unwrap_or_default(), self.rules, seen)?;
         let (headers, length) = request_headers(lines, self.rules)?;
-        let mut body = vec![0; length];
+        let path = target.split('?').next().unwrap_or_default();
+        let streamed = if length > MAX_BODY { length } else { 0 };
+        check(streamed == 0 || streams(self.rules, path), Failure::Framing)?;
+        let mut body = vec![0; length - streamed];
         socket
             .read_exact(&mut body)
             .await
@@ -400,6 +464,7 @@ impl Forwarder<'_> {
             url,
             headers,
             body,
+            streamed,
         })
     }
 }
@@ -471,7 +536,7 @@ fn request_headers<'a>(
         }
         headers.append(name, value);
     }
-    check(host && length <= MAX_BODY, Failure::Framing)?;
+    check(host, Failure::Framing)?;
     filter_request_headers(&mut headers, rules)?;
     Ok((headers, length))
 }
@@ -527,6 +592,16 @@ impl Upstream {
 
 impl Request {
     async fn send(&self, upstream: &Upstream, taken: &Taken) -> Result<Forwarded, Failure> {
+        self.send_body(upstream, taken, self.body.clone().into())
+            .await
+    }
+
+    async fn send_body(
+        &self,
+        upstream: &Upstream,
+        taken: &Taken,
+        body: reqwest::Body,
+    ) -> Result<Forwarded, Failure> {
         let mut sent = self.headers.clone();
         for (name, value) in &taken.headers {
             sent.insert(name.clone(), value.clone());
@@ -535,7 +610,7 @@ impl Request {
             .client
             .request(self.method.clone(), self.url.clone())
             .headers(sent)
-            .body(self.body.clone())
+            .body(body)
             .send()
             .await
             .map_err(|_| Failure::Upstream)?;

@@ -9,7 +9,7 @@ aq-manual-session = { path = "../aq-manual-session", version = "=0.1.0" }
 aq-observation = { path = "../aq-observation", version = "=0.1.0" }
 aq-observation-engine = { path = "../aq-observation-engine", version = "=0.0.1" }
 aq-observation-store = { path = "../aq-observation-store", version = "=0.0.5" }
-aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.2" }
+aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.6" }
 aq-agent-client = { path = "../aq-agent-client", version = "=0.1.0" }
 aq-agent-channel = { path = "../aq-agent-channel", version = "=0.1.0" }
 aq-machine-load = { path = "../aq-machine-load", version = "=0.1.0" }
@@ -62,8 +62,11 @@ async-trait = "0.1"
 
 aq-node-git = { path = "../aq-node-git" }
 aq-environment-builder = { path = "../aq-environment-builder", optional = true }
+aq-harness-catalog = { path = "../aq-harness-catalog" }
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+aq-harness-catalog = { path = "../aq-harness-catalog" }
 aq-node-git = { path = "../aq-node-git", features = ["test-support"] }
 # Lets plain `cargo test` integration tests reach conformance and the test clock.
 aq-worker = { path = ".", features = ["test-support"] }
@@ -75,12 +78,16 @@ aq-observation-admission = { path = "../../vendor/aq-observation-admission-0.1.0
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
+# Spec 0022, off by default: catalog checks, the node's desired harness set with bundle fetch,
+# install and removal (aq-node-service), and launches from the installed bundles: the bundle
+# mount, its in-sandbox check and the version 2 recipes.
+provider_records = ["aq-node-service/provider_records", "aq-codex-mapper/provider_records", "aq-antigravity-mapper/provider_records", "aq-opencode-mapper/provider_records"]
 # Historical M2/M3 synthetic execution harness; never enabled by production builds.
 synthetic-runtime = []
 # spec 0017 (sandbox environments), off by default
-project_environments = ["dep:aq-environment-builder", "aq-environment-builder/project_environments", "aq-node-service/project_environments", "aq-agent-channel/environment-try", "aq-node-git/environment-try"]
+project_environments = ["aq-sandbox-archive/project_environments", "dep:aq-environment-builder", "aq-environment-builder/project_environments", "aq-node-service/project_environments", "aq-agent-channel/environment-try", "aq-node-git/environment-try"]
 backend-conformance = ["aq-responses-transport/test-support"]
-test-support = ["synthetic-runtime","backend-conformance", "aq-responses-transport/test-support","aq-terminal-bridge/test-support","aq-worker-protocol/test-support", "aq-session-host/test-support"]
+test-support = ["aq-sandbox-archive/test-support", "synthetic-runtime","backend-conformance", "aq-responses-transport/test-support","aq-terminal-bridge/test-support","aq-worker-protocol/test-support", "aq-session-host/test-support"]
 
 [[bin]]
 name = "aq-worker"

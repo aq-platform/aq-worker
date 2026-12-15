@@ -123,13 +123,9 @@ impl Admission {
                 })
                 .await?;
         }
-        let producer = pipeline
-            .scoped_presence(
-                profile,
-                config.inventory_qualifications(template.as_ref()),
-                0,
-            )
-            .await?;
+        let (harnesses, ollama) = config.inventory_profile(template.as_ref());
+        let mut producer = pipeline.scoped_presence(profile, harnesses, 0).await?;
+        producer.ollama = ollama;
         Ok(Self {
             config,
             git,
@@ -216,6 +212,14 @@ impl Admission {
         // and durable evidence. Its guardian enforces the original execution caps.
         executor.execute(pipeline.clone(), grant, shutdown).await?;
         check_completed(&config, &pipeline, id).await?;
+        // Spec 0022 §3: the stopped attempt no longer holds its harness bundle.
+        #[cfg(feature = "provider_records")]
+        if let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal {
+            settings, ..
+        }) = &config.executor
+        {
+            settings.host.docker_local.harness_bundles.release(id);
+        }
         if let Some(h) = &heartbeat {
             h.check()?;
         }

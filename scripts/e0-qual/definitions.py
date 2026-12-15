@@ -19,6 +19,8 @@ from pathlib import Path
 import subprocess
 import tomllib
 
+CLI_VERSION = json.loads(Path(__file__).with_name("pins.json").read_text())["worker_i0"]["programs"]["codex"]["version"]
+
 RUNTIME_DIR = "/opt/aq-runtime"
 STATE = "/state"
 ENVIRONMENT = "aq-e0-qual-desktop-i0"
@@ -168,7 +170,7 @@ def measured(stack):
                   "expected exactly the three bounded measurement calls")
     model = stack.PINS["model"]
     stack.require(raw["model"] == model["model"] and raw["native_reasoning"] == model["native_reasoning"]
-                  and raw["codex_version"] == "codex-cli 0.166.0", "measurement is not for the selected model")
+                  and raw["codex_version"] == f"codex-cli {CLI_VERSION}", "measurement is not for the selected model")
     rows = []
     windows = set()
     for c in calls:
@@ -218,7 +220,7 @@ def build(stack):
 
     worker, codex, host, tmux, client = (
         pinned_program(stack, n) for n in ("aq-worker", "codex", "aq-session-host", "tmux", "aq-agent"))
-    stack.require(codex["bytes"] == 319346888 and programs["codex"]["version"] == "0.166.0", "Codex 0.166.0 pin")
+    stack.require(codex["bytes"] == 319346888 and programs["codex"]["version"] == CLI_VERSION, "historical Codex pin")
 
     permissions = [{"operation": "task.read", "scope_reference": f"project:{project}"},
                    {"operation": "knowledge.read", "scope_reference": f"project:{project}"},
@@ -272,7 +274,7 @@ def build(stack):
         "schema_version": 1, "runtime": runtime, "qualification": qualification, "adapter": adapter,
         "environment": environment, "codex": codex, "host": host, "tmux": tmux, "scope": scope,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
-        "max_output_tokens_basis": "AQ planning reservation only; Codex 0.166.0 keeps its default output limit "
+        "max_output_tokens_basis": f"AQ planning reservation only; Codex {CLI_VERSION} keeps its default output limit "
                                    "(owner decision), so this is not a Codex or provider setting"}, image_version)
     # owner-chatgpt-codex@1 is immutable once registered (the server refuses a changed definition at
     # the same identity/version), so its scope keeps the image it was registered with; the image the
@@ -289,7 +291,7 @@ def build(stack):
         "schema_version": 1, "adapter": adapter, "runtime": runtime, "qualification": qualification,
         "harness_qualification": harness_q, "scope": scope, "rendering": rendering,
         "maximum_tokens_per_utf8_byte": TOKENS_PER_BYTE, "fixed_overhead_tokens": FIXED_OVERHEAD_TOKENS,
-        "basis": "measured: three bounded Codex 0.166.0 exec calls in the I0 image (gpt-6.1-sol, high); "
+        "basis": f"measured: three bounded Codex {CLI_VERSION} exec calls in the I0 image (gpt-6.1-sol, high); "
                  "provider-reported input_tokens include Codex's own prompt and tools; every call satisfies "
                  "input_tokens <= prompt_utf8_bytes * 1 + 16384",
         "measurements": rows}, image_version)
@@ -300,7 +302,7 @@ def build(stack):
         "observed_windows": [r["rollout_model_context_windows"] for r in rows]}, image_version)
     fact = {"schema_version": 1,
             "subject": {"runtime": runtime, "runtime_qualification": qualification, "harness": "codex",
-                        "cli_version": "0.166.0", "adapter": adapter, "environment": environment,
+                        "cli_version": CLI_VERSION, "adapter": adapter, "environment": environment,
                         "harness_qualification": harness_q, "provider": model["provider"], "model": model["model"],
                         "native_reasoning": model["native_reasoning"],
                         "reasoning_configuration_reference": REASONING_REFERENCE, "credential_profile": credential,
@@ -368,7 +370,7 @@ def build(stack):
     sizes = [len(d["body"].encode()) for d in definitions]
     stack.require(len(definitions) <= 64 and max(sizes) <= 2 * 1024 * 1024 and sum(sizes) <= 8 * 1024 * 1024,
                   "definition bounds")
-    harness = {"harness": "codex", "cli_version": "0.166.0", "adapter": adapter, "environment": environment,
+    harness = {"harness": "codex", "cli_version": CLI_VERSION, "adapter": adapter, "environment": environment,
                "qualification": harness_q,
                "models": [{"provider": model["provider"], "model": model["model"],
                            "reasoning_configuration_reference": REASONING_REFERENCE,
@@ -412,7 +414,7 @@ def build(stack):
                      "composite_definition": f"{STATE}/config/composite.json", "terminal_clock_skew_ms": 1000,
                      "settings": {"host_root": f"{STATE}/host", "columns": 80, "rows": 24,
                                   "permissions_digest": permission_digest,
-                                  "harness": {"harness": "codex", "cli_version": "0.166.0", "adapter": adapter,
+                                  "harness": {"harness": "codex", "cli_version": CLI_VERSION, "adapter": adapter,
                                               "environment": environment, "required_capabilities": CAPABILITIES[2:]}}}}
     files = {"native.json": canonical(native), "adapter.json": canonical(primary), "client.json": canonical(client_manifest),
              "composite.json": canonical(composite), "inventory.json": canonical(presence)}

@@ -3,7 +3,7 @@
 use aq_handoff_note::Secrets;
 use aq_worker::backend::docker_local::{DockerLocalConfig, tar::TreeEntry};
 use aq_worker::sandbox_driver::{
-    CHANNEL_NOTE, DriverConfig, channel_ready, input_entries, run, token_leak,
+    CHANNEL_NOTE, DriverConfig, RUNNER_NOTE, channel_ready, input_entries, run, token_leak,
 };
 use std::io::Write;
 
@@ -70,6 +70,12 @@ fn channel_is_required_named_in_env_and_its_credential_guarded() {
     let prompt = text("prompt");
     let channel_notes = [CHANNEL_NOTE, aq_handoff_note::harness::SUSPENSION_NOTE].concat();
     assert!(prompt.ends_with(&channel_notes));
+    // The capture method follows the runner note; the closing-line rule is unchanged.
+    let runner_capture = [RUNNER_NOTE, aq_handoff_note::harness::CAPTURE_NOTE].concat();
+    assert_eq!(prompt.matches(&runner_capture).count(), 1);
+    assert!(
+        RUNNER_NOTE.contains("End with exactly one line: Changes: ...; Checks: exact commands")
+    );
     let credential = format!("aqa_{}", "Q".repeat(43));
     let file = |data: &str| TreeEntry::File {
         path: "f".into(),
@@ -253,6 +259,10 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
         "settings_json": "{}", "result_dir": null, "max_workspace_bytes": 1,
     }))
     .unwrap();
+    assert!(
+        !config.read_only_git,
+        "old driver configurations keep Git disabled"
+    );
     config.workspace = path.clone();
     let prompt = match input_entries(&config, b"p")
         .unwrap()
@@ -264,4 +274,5 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
     };
     assert!(prompt.contains(&format!("commit {main}")) && prompt.contains("/aq/main"));
     assert!(!prompt.contains(dir.path().to_str().unwrap()));
+    assert!(!prompt.contains(aq_sandbox_archive::git_source::NOTE));
 }

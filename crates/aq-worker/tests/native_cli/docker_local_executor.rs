@@ -21,7 +21,7 @@ fn executor(codex: Option<Value>) -> Value {
     let pinned = |id: &str, path: &str| json!({"artifact": artifact(id), "path": path});
     let template = format!("sha256:{}", "5".repeat(64));
     let mut wire = json!({
-        "kind": "claude-2.1.318-docker-local-result-local-v1",
+        "kind": "claude-docker-local-result-local-v1",
         "composite_definition": "/var/lib/aq/composite.json",
         "settings": {
             "environment": artifact("environment"),
@@ -160,7 +160,7 @@ fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
     let mut config = native(&dir, executor, &["claude", "codex"]);
     let default = load(&dir, &config).unwrap();
     assert_eq!(
-        default.inventory_qualifications(Some(&digest)),
+        default.inventory_profile(Some(&digest)).0,
         default.harness_qualifications
     );
     config["template_allowlist"] = json!({
@@ -178,12 +178,12 @@ fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
     allowlist("1.5.25");
     let opted_in = load(&dir, &config).unwrap();
     assert_eq!(
-        opted_in.inventory_qualifications(Some(&digest)),
+        opted_in.inventory_profile(Some(&digest)).0,
         ["claude", "codex", "antigravity"].map(reference)
     );
     for resolved in [None, Some(&wrong)] {
         assert_eq!(
-            opted_in.inventory_qualifications(resolved),
+            opted_in.inventory_profile(resolved).0,
             default.harness_qualifications
         );
     }
@@ -195,6 +195,105 @@ fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
         .unwrap()
         .remove("antigravity");
     assert!(load(&dir, &config).is_err());
+}
+
+/// OpenCode on Ollama is advertised (its own inventory qualification) only by a
+/// node whose OpenCode settings name an Ollama endpoint; a node without one cannot
+/// advertise it, so it is never offered such an attempt.
+#[test]
+fn opencode_on_ollama_is_advertised_only_with_an_ollama_endpoint() {
+    use aq_opencode_mapper::ollama::QUALIFICATION;
+    use aq_worker::backend::TemplateDigest;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let opencode = |ollama: Option<&str>| {
+        let mut executor = executor(Some(codex()));
+        executor["settings"]["opencode"] = json!({
+            "adapter": artifact("aq.opencode-result-local-adapter"),
+            "environment": artifact("environment"),
+            "composite_definition": dir.join("opencode-composite.json"),
+            "executable": "/opt/aq/bin/opencode",
+        });
+        if let Some(endpoint) = ollama {
+            executor["settings"]["opencode"]["ollama"] = json!(endpoint);
+        }
+        executor
+    };
+    let image = opencode(None)["settings"]["host"]["template"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let digest = TemplateDigest::parse(image.clone()).unwrap();
+    std::fs::write(dir.join("template-allowlist.json"), json!({
+        "schema_version": 1, "entries": [{"name":"qualified", "version":"2", "image_digest":image,
+           "harness_versions":{"opencode":"1.18.35"}}]
+    }).to_string()).unwrap();
+    let node = |ollama: Option<&str>, qualifications: &[&str]| {
+        let mut config = native(&dir, opencode(ollama), &["claude", "codex"]);
+        config["template_allowlist"] = json!({
+            "path": "template-allowlist.json", "opencode": true,
+            "advertise": [{"environment": "qualified@2", "estimated_cold_start_ms": 0,
+                           "estimated_cold_start_cost": {"currency":"USD", "micros":0}}]
+        });
+        let named: serde_json::Map<_, _> = qualifications
+            .iter()
+            .map(|q| {
+                (
+                    q.to_string(),
+                    if *q == QUALIFICATION {
+                        json!(aq_node_service::ollama_inventory::qualification())
+                    } else {
+                        artifact(q)
+                    },
+                )
+            })
+            .collect();
+        config["template_harness_qualifications"] = json!(named);
+        load(&dir, &config)
+    };
+    // The desktop: an Ollama endpoint, so it advertises OpenCode on Ollama.
+    let desktop = node(Some("127.0.0.1:11434"), &["opencode", QUALIFICATION]).unwrap();
+    assert_eq!(
+        desktop.inventory_profile(Some(&digest)).0,
+        ["claude", "codex", "opencode"].map(reference)
+    );
+    assert!(
+        node(Some("127.0.0.1:11434"), &["opencode"]).is_err(),
+        "endpoint, not advertised"
+    );
+    assert!(desktop.inventory_profile(Some(&digest)).1.is_some());
+    assert!(desktop.inventory_profile(None).1.is_none());
+    let bundled = "aq.provider-record-harness-qualification/opencode";
+    let config = native(
+        &dir,
+        opencode(Some("127.0.0.1:11434")),
+        &["claude", "codex", bundled],
+    );
+    let node_with_bundle = load(&dir, &config).unwrap();
+    let (pins, endpoint) = node_with_bundle.inventory_profile(Some(&digest));
+    assert!(endpoint.is_some());
+    assert_eq!(pins, ["claude", "codex", bundled].map(reference));
+    assert_eq!(
+        node_with_bundle.inventory_profile(None).0,
+        ["claude", "codex"].map(reference)
+    );
+    // The laptop: no endpoint, so the Ollama qualification is refused at load.
+    let refused = node(None, &["opencode", QUALIFICATION]).err().unwrap();
+    assert!(
+        format!("{refused:#}").contains(QUALIFICATION),
+        "{refused:#}"
+    );
+    let laptop = node(None, &["opencode"]).unwrap();
+    let advertised = laptop.inventory_profile(Some(&digest)).0;
+    assert!(!advertised.contains(&reference(QUALIFICATION)));
+    // The endpoint's origin rule holds at load: no routable address or name.
+    for bad in ["192.168.1.20:11434", "localhost:11434", "127.0.0.1:0"] {
+        assert!(
+            node(Some(bad), &["opencode", QUALIFICATION]).is_err(),
+            "{bad}"
+        );
+    }
 }
 
 fn pins(adapter: &str) -> ResultInstallationPins {
@@ -337,6 +436,13 @@ fn opencode_offer_uses_preflighted_native_executor_pins() {
         "executable": "/opt/aq/bin/opencode",
     });
     config["executor"]["settings"]["opencode"] = opencode_settings;
+    // OpenCode with no model route enabled is refused at preflight.
+    let refused = preflight(&config).err().unwrap();
+    assert!(
+        format!("{refused:#}").contains("no model route"),
+        "{refused:#}"
+    );
+    config["executor"]["settings"]["opencode"]["ollama"] = json!("127.0.0.1:11434");
     let installed = preflight(&config).unwrap();
     assert_eq!(
         installed.select_launch_pins(&offered).unwrap(),
@@ -462,4 +568,89 @@ fn an_offer_in_an_admitted_environment_takes_the_pins_of_its_definition() {
         pins,
         ResultInstallationPins::of(&adapter(&foreign), &foreign, plan)
     );
+}
+
+#[test]
+fn native_commands_name_missing_installation_paths() {
+    use aq_worker::native::adapter::result_profile::ResultAdapterKind;
+    use aq_worker::native::runner::{InstalledExecutor, NativeExecutor};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host = dir.join("host");
+    std::fs::create_dir(&host).unwrap();
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let program = dir.join("program");
+    std::fs::write(&program, b"test program").unwrap();
+    let mut definition = super::result_profile::definition();
+    definition.profile = ResultAdapterKind::Claude2318DockerLocalV1;
+    definition.recipe = definition.recipe_artifact();
+    let composite = dir.join("composite.json");
+    super::write_private(&composite, &definition.encode().unwrap());
+    let mut config = native(&dir, executor(None), &["aq.harness/claude-docker-local"]);
+    config["adapter"] = json!(definition.artifact().unwrap());
+    config["executor"]["composite_definition"] = json!(composite);
+    config["executor"]["settings"]["host"]["root"] = json!(host);
+    for name in ["helper", "tmux"] {
+        config["executor"]["settings"]["host"][name]["path"] = json!(program);
+        config["executor"]["settings"]["host"][name]["artifact"]["digest"] =
+            json!(Digest::of(b"test program"));
+    }
+    let worker = dir.join("worker.toml");
+    super::write_worker_config(&worker);
+    let loaded = load(&dir, &config).unwrap();
+    let worker_config = aq_worker::config::WorkerConfig::load(&worker).unwrap();
+    InstalledExecutor::configured(&worker_config, &loaded)
+        .unwrap()
+        .unwrap()
+        .preflight(&loaded)
+        .unwrap();
+
+    for pointer in [
+        "/state_dir",
+        "/executor/composite_definition",
+        "/executor/settings/host/root",
+        "/executor/settings/host/helper/path",
+        "/executor/settings/host/tmux/path",
+    ] {
+        let missing = dir.join(format!("missing-{}", pointer.replace('/', "-")));
+        let mut broken = config.clone();
+        *broken.pointer_mut(pointer).unwrap() = json!(missing);
+        super::write_private(
+            &dir.join("native.json"),
+            &serde_json::to_vec(&broken).unwrap(),
+        );
+        super::assert_refusal(&worker, &dir.join("native.json"), missing.to_str().unwrap());
+    }
+}
+
+#[test]
+fn inventory_preserves_receipt_digest_and_serializes_local_route_separately() {
+    use aq_admission::scoped_presence::{InventoryV2, inventory_schema};
+    let fixture = include_str!(
+        "../../../../vendor/aq-admission-0.1.13/artifacts/scoped-presence-inventory.fixture.json"
+    );
+    let mut report: InventoryV2 = serde_json::from_str(fixture).unwrap();
+    assert_eq!(
+        report.digest().unwrap().as_str(),
+        "8aa4e53f52c880268557d0982c2ac7aa19d63ce2189c193e14fe4f791ca44ebb"
+    );
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../vendor/aq-admission-0.1.13/artifacts/scoped-presence-inventory.schema.json"
+    ))
+    .unwrap();
+    assert_eq!(inventory_schema(), schema);
+    let key = aq_opencode_mapper::ollama::QUALIFICATION;
+    let route = aq_node_service::ollama_inventory::qualification();
+    report
+        .template_harness_qualifications
+        .insert(key.to_owned(), route.clone());
+    report.ollama_models = vec!["qwen3.8:27b-96k".into(), "qwen3.5:9b".into()];
+    report.validate().unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["template_harness_qualifications"][key], json!(route));
+    assert!(!report.qualifications.contains(&route));
+    report.ollama_models.push("qwen3.5:9b".into());
+    assert!(report.validate().is_err());
 }

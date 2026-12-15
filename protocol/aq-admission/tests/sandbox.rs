@@ -81,6 +81,19 @@ fn registration() -> Registration {
     }
 }
 #[test]
+fn sandbox_registration_accepts_empty_template_harnesses() {
+    let mut reg = registration();
+    reg.backend.templates[0].harnesses.clear();
+    reg.validate().unwrap();
+    let bytes = serde_json::to_vec(&SandboxDocument::Register(reg)).unwrap();
+    decode_document(&bytes).unwrap();
+    let schema = sandbox::schema();
+    let harnesses = &schema["$defs"]["TemplateAdvertisement"]["properties"]["harnesses"];
+    assert!(harnesses.get("minItems").is_none());
+    assert_eq!(harnesses["maxItems"], 32);
+}
+
+#[test]
 fn sandbox_registration_rejects_duplicates_bounds_and_false_capabilities() {
     let mut reg = registration();
     reg.validate().unwrap();

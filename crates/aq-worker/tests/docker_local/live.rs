@@ -3,6 +3,173 @@
 
 const LIVE_IMAGE: &str = "docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
 
+#[cfg(feature = "provider_records")]
+async fn install_live_catalog() -> (
+    tempfile::TempDir,
+    aq_node_service::harness_bundles::HarnessBundles,
+) {
+    use aq_node_service::harness_bundles::HarnessBundles;
+    use aq_protocol::{DesiredHarness, DesiredHarnessSet};
+    let state = tempfile::tempdir().unwrap();
+    let catalog = aq_harness_catalog::catalog().clone();
+    let harnesses = ["codex", "antigravity", "opencode"].map(|name| catalog.harness(name).unwrap());
+    let desired = DesiredHarnessSet {
+        harnesses: harnesses
+            .iter()
+            .map(|h| DesiredHarness {
+                name: h.name.clone(),
+                version: h.cli_version.clone(),
+                bundle_digest: h.bundle.archive_sha256.clone(),
+            })
+            .collect(),
+        max_bundle_bytes: 512 << 20,
+        fetch_timeout_ms: 300_000,
+    };
+    let bundles = HarnessBundles::new(state.path().join("harnesses"), catalog.clone()).unwrap();
+    let report = bundles.apply(&desired).await;
+    assert_eq!(report, bundles.report());
+    assert_eq!(report.len(), harnesses.len());
+    for (status, harness) in report.iter().zip(harnesses) {
+        assert!(status.installed && status.waiting.is_none(), "{status:?}");
+        assert_eq!(
+            status.bundle_digest.as_deref(),
+            Some(harness.bundle.archive_sha256.as_str())
+        );
+        let mount = bundles
+            .launch(Uuid::new_v4(), &status.name, &status.version)
+            .unwrap();
+        let binary = mount.source.join(format!("{}.payload", mount.executable));
+        let (digest, bytes) =
+            aq_sandbox_archive::hash_file(&binary, desired.max_bundle_bytes).unwrap();
+        assert_eq!(digest, harness.bundle.binary_sha256);
+        assert_eq!(bytes, harness.bundle.installed_size_bytes);
+        println!(
+            "installed {} {} archive={} binary={digest}",
+            status.name, status.version, harness.bundle.archive_sha256
+        );
+    }
+    (state, bundles)
+}
+
+#[cfg(feature = "provider_records")]
+#[tokio::test]
+#[ignore = "downloads the real catalog bundles from the vendors"]
+async fn live_catalog_downloads_and_verifies_worker_harness_bundles() {
+    install_live_catalog().await;
+}
+
+#[cfg(feature = "provider_records")]
+#[tokio::test]
+#[ignore = "needs the release worker, a dedicated Podman daemon and the pinned sandbox image"]
+async fn live_catalog_agents_start_on_the_sandbox_image() {
+    use std::process::Command;
+    let socket = PathBuf::from(live_env("AQ_DOCKER_LOCAL_SOCKET"));
+    aq_sandbox_archive::docker_engine::validate_socket(&socket).unwrap();
+    let image = live_env("AQ_DOCKER_LOCAL_IMAGE");
+    let worker = PathBuf::from(live_env("AQ_QUALIFIED_WORKER"))
+        .canonicalize()
+        .unwrap();
+    let podman = live_env("AQ_SANDBOX_PODMAN");
+    let (_state, bundles) = install_live_catalog().await;
+    let status = Command::new(&worker)
+        .args([
+            "service",
+            "check-sandbox-worker",
+            "--image",
+            &image,
+            "--socket",
+        ])
+        .arg(&socket)
+        .status()
+        .unwrap();
+    assert!(status.success(), "sandbox self-check for {image}");
+    let checkpoint_worker = CheckpointWorker {
+        digest: aq_sandbox_archive::hash_file(&worker, 512 << 20).unwrap().0,
+        source: worker,
+    };
+    println!("{image} worker_sha256={}", checkpoint_worker.digest);
+    for (name, event, args) in [
+        (
+            "codex",
+            r#""type":"turn.started""#,
+            r#"exec --json --skip-git-repo-check
+            -c 'model_provider="fixture"' -c 'model_providers.fixture.name="Fixture"'
+            -c 'model_providers.fixture.base_url="http://127.0.0.1:1/v1"'
+            -c 'model_providers.fixture.env_key="OPENAI_API_KEY"'"#,
+        ),
+        (
+            "antigravity",
+            r#""event":"init""#,
+            r#"--settings '{"modelProvider":"gemini"}'
+            --model gemini-3.8-flash-medium --disable-slash-commands --print-timeout=10s
+            --output-format stream-json -p"#,
+        ),
+    ] {
+        let catalog = aq_harness_catalog::catalog().harness(name).unwrap();
+        let bundle = bundles
+            .launch(Uuid::new_v4(), name, &catalog.cli_version)
+            .unwrap();
+        let args = args.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        let runner = format!(
+            r#"
+            set -eu
+            export HOME=/tmp/home CODEX_HOME=/tmp/codex-home
+            export AGY_CLI_DISABLE_AUTO_UPDATE=true GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:1
+            export OPENAI_API_KEY=local-test-only GEMINI_API_KEY=local-test-only
+            mkdir -p "$HOME" "$CODEX_HOME" /tmp/work
+            cd /tmp/work
+            mkfifo "$HOME/events"
+            "$bundle_executable" {args} 'Reply OK.' < /dev/null > "$HOME/events" 2>"$HOME/stderr" &
+            agent=$!
+            if ! grep -m1 -F '{event}' "$HOME/events" >/dev/null; then
+                cat "$HOME/stderr" >&2
+                exit 1
+            fi
+            kill "$agent" 2>/dev/null || true
+            wait "$agent" 2>/dev/null || true
+            echo '{name} {version} started ({event})'
+        "#,
+            version = catalog.cli_version
+        );
+        let command = bundle
+            .guard(&checkpoint_worker.guard(&runner).unwrap())
+            .unwrap();
+        let status = Command::new(&podman)
+            .args(["--remote", "--url", &format!("unix://{}", socket.display())])
+            .args([
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network=none",
+                "--read-only",
+                "--security-opt=no-new-privileges",
+                "--cap-drop=ALL",
+                "--pids-limit=256",
+                "--tmpfs=/tmp:rw,exec,mode=1777",
+                "--entrypoint=/bin/bash",
+            ])
+            .args([
+                "--mount",
+                &format!(
+                    "type=bind,src={},dst=/opt/aq/bin/aq-worker,ro",
+                    checkpoint_worker.source.display()
+                ),
+            ])
+            .args([
+                "--mount",
+                &format!(
+                    "type=bind,src={},dst={},ro",
+                    bundle.source.display(),
+                    bundle.target()
+                ),
+            ])
+            .args([&image, "-c", &command])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} sandbox startup");
+    }
+}
+
 fn live_env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set for live docker-local tests"))
 }

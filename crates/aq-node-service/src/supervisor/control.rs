@@ -9,6 +9,10 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         }
     }
     async fn tick(self: &Arc<Self>, state: &mut ControlState) {
+        #[cfg(feature = "provider_records")]
+        if let Some(bundles) = self.sup.harness_bundles() {
+            self.sup.control.report_harnesses(bundles.report());
+        }
         match self.sup.control.control().await {
             Ok(resp) => {
                 self.mark_accepted(state);
@@ -61,6 +65,16 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
     /// model an offer names, under the template's renderer.
     async fn apply(&self, resp: ControlResponse) -> Result<()> {
         let layout = &self.sup.layout;
+        // Refresh on every reply. Bundle reconciliation runs in the background and refreshes
+        // again when it publishes its installed report.
+        #[cfg(feature = "provider_records")]
+        if let Some(bundles) = self.sup.harness_bundles() {
+            bundles.refresh_template_allowlist();
+            if let Some(set) = &resp.harnesses {
+                let (set, bundles) = (set.clone(), bundles.clone());
+                tokio::spawn(async move { bundles.apply_if_idle(&set).await });
+            }
+        }
         if layout.node.is_some() {
             self.apply_node_slots(&resp).await?;
         }

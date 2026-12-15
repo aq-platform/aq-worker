@@ -801,5 +801,7 @@ fn salvage_of_unstarted_launch_is_not_started() {
     send(salvage_interrupted(&worker, &c, Uuid::new_v4())); // the service runs it on its tasks
 }
 include!("../../../../tests/support/recovery_dependency_link.rs");
+#[path = "../../../../tests/support/recovery_services.rs"]
+mod services;
 #[path = "../../../../tests/support/recovery_source.rs"]
 mod source_retention;

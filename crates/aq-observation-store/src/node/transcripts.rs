@@ -124,7 +124,22 @@ fn antigravity_init(
         framing::MAX_READ_BYTES,
         source::{Cursor, ReadOutcome},
     };
-    let name = engine::ANTIGRAVITY_TRANSCRIPT_FILE;
+    // The login runner creates its live member before starting the CLI. Prefer
+    // it even after publication, so a late attach reads exactly one stream.
+    // API-key and older runners have only the original stdout member.
+    let stdout = engine::ANTIGRAVITY_TRANSCRIPT_FILE;
+    let live = engine::ANTIGRAVITY_LOGIN_OBSERVATIONS;
+    let missing = |name: &str| {
+        spec.transcript
+            .join(name)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let name = if !missing(stdout) && missing(live) {
+        stdout
+    } else {
+        live
+    };
     let path = spec.transcript.join(name);
     let mut permit = match SourceFile::inspect(
         source.source_id,

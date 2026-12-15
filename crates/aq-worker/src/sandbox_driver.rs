@@ -33,16 +33,16 @@ use crate::backend::{
     RunnerExit, SandboxIdentity, SandboxState, TemplateDigest,
 };
 use anyhow::{Context, Result, bail, ensure};
-use aq_antigravity_mapper::{docker_local as antigravity, gemini_proxy::GeminiApiProxy};
+use aq_antigravity_mapper::{docker_local as antigravity, login as agy_login};
 use aq_handoff_note::Secrets;
 pub use aq_handoff_note::harness::{CHANNEL_NOTE, CLAUDE_RUNNER as RUNNER, RUNNER_NOTE};
-use aq_handoff_note::harness::{STOP_MARKER, stop_stream};
+use aq_handoff_note::harness::{STOP_MARKER, checked_stop_stream};
 pub use aq_handoff_note::{
     CopyBackIncomplete, HANDOFF_MARKER, HandoffMarker, PRESERVED_MARKER, conclusion, conclusion_of,
     fold_claim, handoff_note, holds_secret, holds_token, parse_token, proven_success,
     read_handoff_marker,
 };
-use aq_handoff_note::{final_message, now_ms, preserved_claim, read_private, write_exit};
+use aq_handoff_note::{final_message, now_ms, preserved_claim, read_private, say, write_exit};
 pub use aq_sandbox_archive::pane::{self, Pane};
 use aq_sandbox_archive::task_postgres as postgres;
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,9 @@ pub struct DriverConfig {
     /// This task's admitted PostgreSQL service, frozen by the launch owner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub postgres: bool,
+    /// Per-attempt offline Git source, built only from the frozen head and base.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_git: bool,
     /// Worker-private outbox. The sandbox can write only its own provider file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_outbox: Option<PathBuf>,
@@ -110,6 +113,13 @@ pub struct DriverConfig {
     pub build_cache: Option<aq_sandbox_archive::build_cache::SlotCache>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_worker: Option<crate::backend::docker_local::CheckpointWorker>,
+    /// Spec 0022 §3: the attempt's harness bundle, bound read-only and checked in the sandbox.
+    #[cfg(feature = "provider_records")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_bundle: Option<aq_node_service::harness_bundles::BundleMount>,
+    /// OpenCode's Ollama route: the endpoint its relay (OpenCode mount only) reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
 }
 
 impl DriverConfig {
@@ -159,6 +169,7 @@ pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEnt
             executable: &config.executable,
             agent_channel: config.agent_channel,
             postgres: config.postgres,
+            read_only_git: config.read_only_git,
         },
         prompt,
     )
@@ -199,34 +210,30 @@ where
 {
     let (config, mut login) = read_launch(config_path)?;
     let prompt = read_prompt(session)?;
-    println!(
-        "aq-sandbox-harness: attempt {} template {}",
-        config.owner.attempt_id,
-        config.template.as_str()
-    );
+    let (attempt, template) = (config.owner.attempt_id, config.template.as_str());
+    println!("aq-sandbox-harness: attempt {attempt} template {template}");
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut signals = drive::Signals { term, hup };
-    let (docker, request, cache, workspace_budget) = config.sandbox_request()?;
-    let _proxy = if config.harness == DriverHarness::Antigravity {
-        let (directory, target) = docker
-            .transcript
-            .as_ref()
-            .context("Antigravity transcript mount absent")?;
-        ensure!(
-            target == antigravity::TRANSCRIPT_DIR
-                && docker.material_path == "/aq/private/material"
-                && docker.material_uid == 0,
-            "Antigravity requires the fixed transcript mount and private material path"
-        );
-        let proxy = GeminiApiProxy::unix(&login.token, directory, antigravity::AUTHORITY)?;
-        login.token = Zeroizing::new(proxy.local_capability().as_bytes().to_vec());
-        login.redact.push(login.token.clone());
-        Some(proxy)
-    } else {
-        None
-    };
-
+    let (mut docker, request, cache, workspace_budget) =
+        config.sandbox_request(config_path).inspect_err(|error| {
+            write_exit(config_path, false);
+            submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
+        })?;
+    let _forwarding = (config.harness == DriverHarness::Antigravity)
+        .then(|| {
+            docker.antigravity_login_egress = agy_login::is_login(&login.token);
+            antigravity::Forwarding::start(
+                docker.transcript.as_ref(),
+                &docker.material_path,
+                docker.material_uid,
+                &mut login.token,
+                &mut login.redact,
+            )
+        })
+        .transpose()?;
+    let relay = |e| aq_opencode_mapper::ollama::NodeRelay::start(docker.transcript.as_ref(), e);
+    let _ollama = config.ollama.map(relay).transpose()?;
     let mut backend = connect(docker).await.context("connect sandbox daemon")?;
     let sandbox = match backend.create(&request).await {
         Ok(s) => s,
@@ -271,8 +278,7 @@ where
     drop(login);
     drove.write_transcript(config_path, &config);
     let stopped = backend.stop(&sandbox).await;
-    // The node destroys the stopped sandbox once it sees the claim: the host stop may kill
-    // this driver right after the claim, and an unclaimed attempt keeps its sandbox for salvage.
+    // A claim lets the node destroy the stopped sandbox; without one it is kept for salvage.
     let code = drove.claim(config_path, &config, note);
     println!(
         "aq-sandbox-harness: sandbox {} stopped={}; changed: {}",
@@ -312,8 +318,8 @@ fn submit_claim(config: &DriverConfig, text: String) {
         Ok(client.submit(input)?.exit_code)
     })();
     match result {
-        Ok(code) => println!("aq-sandbox-harness: result claim submitted (exit {code})"),
-        Err(error) => println!("aq-sandbox-harness: result claim refused: {error:#}"),
+        Ok(code) => say!("aq-sandbox-harness: result claim submitted (exit {code})"),
+        Err(error) => say!("aq-sandbox-harness: result claim refused: {error:#}"),
     }
 }
 
@@ -322,7 +328,7 @@ fn submit_claim(config: &DriverConfig, text: String) {
 struct Drove {
     rc: Option<i32>,
     changed: Vec<String>,
-    /// The final `result` event, from the harness's stop hook.
+    /// The final `result` event, or a redacted, bounded CLI failure diagnostic.
     stream: Vec<u8>,
     leak: Option<&'static str>,
     handoff: Option<aq_handoff_note::Stop>,
@@ -404,41 +410,27 @@ fn read_launch(config_path: &Path) -> Result<(DriverConfig, Login)> {
         ]);
     }
     // The private material and the secrets that must never leave the sandbox.
-    let (token, secrets) = match config.harness {
-        DriverHarness::Claude => {
-            let token = parse_token(&raw?)?;
-            let secrets = vec![token.clone()];
-            (token, secrets)
-        }
-        DriverHarness::Antigravity => {
-            let key = aq_antigravity_mapper::gemini_proxy::parse_key(&raw?)?;
-            let token = Zeroizing::new(key.as_bytes().to_vec());
-            let secrets = vec![token.clone()];
-            (token, secrets)
-        }
+    let raw = raw?;
+    let token = match config.harness {
+        DriverHarness::Claude => parse_token(&raw)?,
+        DriverHarness::Antigravity => antigravity::read_credential(raw)?,
         harness => {
-            let raw = raw?;
             if harness == DriverHarness::OpenCode {
-                crate::native::adapter::opencode::validate_chatgpt_auth_json(&raw)?;
+                aq_opencode_mapper::docker_local::validate_material(&raw, config.ollama.is_some())?;
             } else {
                 aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&raw)?;
             }
-            let secrets = harness.login_secrets(&raw)?;
-            (raw, secrets)
+            raw
         }
     };
-    Ok((
-        config,
-        Login {
-            token,
-            redact: secrets,
-        },
-    ))
+    let redact = config.harness.login_secrets(&token)?;
+    Ok((config, Login { token, redact }))
 }
 
 impl DriverConfig {
     fn sandbox_request(
         &self,
+        driver_file: &Path,
     ) -> Result<(
         DockerLocalConfig,
         CreateRequest,
@@ -446,26 +438,30 @@ impl DriverConfig {
         u64,
     )> {
         let mut docker = self.docker_local.clone();
-        let workspace_budget = projects::stage_readonly(
+        let workspace_budget = docker.readonly_sources.stage(
             &self.workspace,
             self.max_workspace_bytes,
             docker.workspace_bind_paths.as_ref(),
-            &mut docker.readonly_projects,
+            self.read_only_git
+                .then_some((self.owner.attempt_id, driver_file)),
         )?;
         docker.runner_tty = true;
         if self.harness == DriverHarness::Antigravity {
             docker.loopback_only = true;
         }
-        let mut harness = runner(self.harness).to_owned();
+        let harness = aq_sandbox_archive::cli_error::capture(runner(self.harness), self.harness);
+        let mut harness = aq_opencode_mapper::ollama::with_bridge(&harness, self.ollama.is_some());
         if let Some(worker) = &self.checkpoint_worker {
             harness = worker.guard(&harness)?;
             docker.checkpoint_worker = Some(worker.clone());
         }
-        docker.runner_command = Some(if self.postgres {
-            postgres::command(&harness)
-        } else {
-            vec!["/bin/bash".into(), "-c".into(), harness]
-        });
+        // Checked first: no runner step, so no credential read, precedes it.
+        #[cfg(feature = "provider_records")]
+        if let Some(bundle) = &self.harness_bundle {
+            harness = bundle.guard(&harness)?;
+            docker.harness_bundle = Some(bundle.clone());
+        }
+        docker.runner_command = Some(postgres::command(harness, self.postgres));
         let mut request = CreateRequest::new(
             self.owner.clone(),
             self.template.clone(),

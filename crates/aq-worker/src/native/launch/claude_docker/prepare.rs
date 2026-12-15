@@ -5,8 +5,15 @@ use aq_session_host::observed::{ObservedStartup, ReleasedObservedSession};
 use aq_session_host::terminal_output::OutputObserver;
 use aq_worker_protocol::git_author::GitAuthor;
 
+/// Spec 0022 §3: the installed harness bundle the attempt launches from, held for its life.
+#[cfg(feature = "provider_records")]
+type Bundle = Option<aq_node_service::harness_bundles::BundleMount>;
+#[cfg(not(feature = "provider_records"))]
+type Bundle = ();
 struct Launch<'a> {
     entry: &'a Arc<Entry>,
+    #[cfg_attr(not(feature = "provider_records"), allow(dead_code))]
+    bundle: Bundle,
     scope: &'a LaunchExecutionScope,
     offer: &'a NativeOffer,
     intent: &'a NativeLaunchIntent,
@@ -37,7 +44,7 @@ pub(in super::super) fn bootstrap(
     profile: &Arc<ClaudeDockerHostProfile>,
 ) -> Result<()> {
     let scope = entry.scope.as_ref().context("native launch scope absent")?;
-    let (offer, git_author, allocation) = profile.record_intent(owner, entry, scope)?;
+    let (offer, git_author, allocation, bundle) = profile.record_intent(owner, entry, scope)?;
     profile.verify_installation()?;
     let h = lock(&entry.history)?
         .clone()
@@ -45,6 +52,7 @@ pub(in super::super) fn bootstrap(
     let i = &h.intent;
     let launch = Launch {
         entry,
+        bundle,
         scope,
         offer: &offer,
         intent: i,
@@ -60,7 +68,12 @@ impl ClaudeDockerHostProfile {
         owner: &Mutex<Owned>,
         entry: &Entry,
         scope: &LaunchExecutionScope,
-    ) -> Result<(NativeOffer, Option<GitAuthor>, Option<serde_json::Value>)> {
+    ) -> Result<(
+        NativeOffer,
+        Option<GitAuthor>,
+        Option<serde_json::Value>,
+        Bundle,
+    )> {
         let mut owner = lock(owner)?;
         entry.current(&owner)?;
         let state = owner.journal.state();
@@ -74,20 +87,33 @@ impl ClaudeDockerHostProfile {
             .as_ref()
             .and_then(|source| source.operations.get("create")?.result.clone());
         let c = &self.config;
+        #[cfg(feature = "provider_records")]
+        let (bundle, profile_digest) = {
+            let h = &offer.offered.offer.manifest.harness;
+            let at = (h.harness.as_str(), h.cli_version.as_str());
+            let bundle = c.docker_local.harness_bundles.launch(entry.id, at.0, at.1);
+            // The per-launch host profile digest covers the bundle the launch binds.
+            let digest = crate::native::journal::canonical_digest(&(&self.digest, &bundle))?;
+            (bundle.clone(), bundle.map(|_| digest))
+        };
+        #[cfg(not(feature = "provider_records"))]
+        let (bundle, profile_digest) = ((), None);
         let [executable, helper, tmux] =
             [&self.driver, &c.helper, &c.tmux].map(|p| p.artifact.clone());
         let pins = HostPins {
+            backend: services::Backend::DockerLocal,
             pid_context: "PID namespace text",
             root: (c.root.clone(), self.root.identity()),
-            profile_digest: self.digest.clone(),
+            profile_digest: profile_digest.unwrap_or_else(|| self.digest.clone()),
             programs: [executable, helper, tmux, c.renderer.clone()],
             size: (c.columns, c.rows),
         };
         let intent = launch_intent(scope, state.revision, a, pins)?;
         owner.journal.begin_native_launch(entry.id, intent)?;
         entry.snapshot(&owner.journal)?;
+        entry.require_services()?;
         entry.current(&owner)?;
-        Ok((offer, git_author, allocation))
+        Ok((offer, git_author, allocation, bundle))
     }
 }
 impl Launch<'_> {
@@ -101,7 +127,8 @@ impl Launch<'_> {
         } = *self;
         let m = &offer.offered.offer.manifest;
         let (codex, opencode) = (profile.codex.is_some(), profile.opencode.is_some());
-        let launch = match select_harness(
+        #[cfg_attr(not(feature = "provider_records"), allow(unused_mut))]
+        let mut launch = match select_harness(
             m.harness.harness.as_str(),
             codex,
             opencode,
@@ -112,6 +139,10 @@ impl Launch<'_> {
             DockerHarness::OpenCode => opencode_launch(scope, m, profile)?,
             DockerHarness::Antigravity => antigravity_launch(scope, m, profile)?,
         };
+        #[cfg(feature = "provider_records")]
+        if let Some(bundle) = &self.bundle {
+            launch.executable = bundle.launch_path(launch.codex_runtime_bundle.is_some());
+        }
         let (node_id, boot_id) = match &i.binding.session {
             aq_session_protocol::SessionIdentity::Remote {
                 node_id, boot_id, ..
@@ -175,9 +206,11 @@ impl Launch<'_> {
             .map(|channel| channel.root().to_owned());
         let template = admission.template;
         let workspace = self.scope.inputs.workspace().workspace().path.clone();
-        let postgres = aq_node_git::workspaces::load(&workspace)?
-            .services
-            .contains(&aq_node_git::workspaces::Service::Postgres);
+        let provisioning = self
+            .intent
+            .provisioning
+            .as_ref()
+            .context("service decision absent")?;
         #[cfg_attr(not(feature = "project_environments"), allow(unused_mut))]
         let mut driver = crate::sandbox_driver::DriverConfig {
             docker_local,
@@ -203,16 +236,20 @@ impl Launch<'_> {
             result_dir,
             max_workspace_bytes: self.profile.config.max_workspace_bytes,
             agent_channel: admission.agent_channel,
-            postgres,
+            postgres: provisioning.postgres_gate,
+            read_only_git: provisioning.read_only_git,
             conversation_outbox: self.profile.conversation_outbox.clone(),
             transcript_bound: self.profile.transcript_bound,
             harness: launch.harness,
             codex_runtime_bundle: launch.codex_runtime_bundle,
+            ollama: launch.ollama,
             build_cache: (self.profile.config.build_cache.as_ref())
                 .and_then(|c| c.slot(m.bindings.project_id, m.bindings.task_id, template.as_str())),
             checkpoint_worker: (admission.agent_channel
                 && launch.harness != crate::sandbox_driver::DriverHarness::OpenCode)
                 .then(|| self.profile.driver.checkpoint_worker()),
+            #[cfg(feature = "provider_records")]
+            harness_bundle: self.bundle.clone(),
         };
         #[cfg(feature = "project_environments")]
         if let (Some(cache), Some(held)) = (
@@ -263,6 +300,7 @@ impl Launch<'_> {
             scope,
             offer,
             ref allocation,
+            ..
         } = *self;
         let mut docker_local = profile.config.docker_local.clone();
         docker_local.workspace_bind_paths = docker_local.project_bind_paths();

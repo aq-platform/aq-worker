@@ -24,11 +24,10 @@ impl ResultInstallationPins {
         d: &crate::native::adapter::result_profile::ResultAdapterDefinition,
         permission_digest: Digest,
     ) -> Self {
-        let (contract, client_manifest) = (d.contract.clone(), d.client_manifest.clone());
         Self {
             adapter: adapter.clone(),
-            contract,
-            client_manifest,
+            contract: d.contract.clone(),
+            client_manifest: d.client_manifest.clone(),
             client_executable: d.client_executable.clone(),
             environment: d.environment.clone(),
             recipe: d.recipe.clone(),
@@ -59,10 +58,7 @@ impl ResultInstallationPins {
         ensure!(
             self.recipe == aq_codex_mapper::result_local_recipe_artifact()
                 || self.recipe == aq_codex_mapper::interactive_result_local_recipe_artifact()
-                || self.recipe == crate::native::adapter::claude::docker_local_recipe_artifact()
-                || self.recipe == aq_codex_mapper::docker_local::recipe_artifact()
-                || self.recipe == aq_antigravity_mapper::docker_local::recipe_artifact()
-                || self.recipe == crate::native::adapter::opencode::docker_local_recipe_artifact(),
+                || aq_node_service::template_allowlist::supports_docker_recipe(&self.recipe),
             "result recipe identity"
         );
         Ok(())

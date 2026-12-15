@@ -21,6 +21,16 @@ and up to 256 archive entries. It locks the selected historical root and checks
 its sealed journal digest throughout recovery. The slot's current occupant and
 hold are left alone, including when a different attempt now owns `current`.
 
+Unreadable archive journals (including older formats) are skipped and logged
+with their path and the fixed reason `history_unreadable`. The local JSON audit
+includes each in `skipped_archives`, including when recovery subsequently fails.
+Only a fully validated target journal can supply receipts. An unreadable exact
+terminal custody directory refuses recovery; if no readable target is found
+and archives were skipped, recovery also refuses with `history_unreadable`.
+Archive names do not identify attempts, so this refusal cannot identify which
+skipped archive held the target. Selected history and receipts still undergo
+all seal, binding, lineage and acknowledgment checks.
+
 ## Enrolled server contract
 
 The worker first sends the enrolled `POST /v1/worker/probe` request. The reply
@@ -90,3 +100,20 @@ Deploy the aq-server companion for `receipt-inventory-v2` before enabling this
 workflow on enrolled machines. Server implementation and deployment are tracked
 in aq-server task `feed834b-3690-4322-99d4-c976e5cc4ec5`. The worker checks exercise
 the enrolled adapter against an isolated loopback peer with synthetic history.
+
+## Receiver deployment follow-up (2026-12-13)
+
+The current enrolled hosted and local receivers advertise `receipt_recovery_v1`
+only after the pinned installed worker answers `service receipt-recovery-contract`
+with `receipt-inventory-v2`. Both dispatch recovery and persist acknowledgments
+for redelivery; the service installer tests cover these paths. The server-facing
+projection excludes local archive paths; the full skipped archive audit remains
+in the CLI output and the slot's receipt-recovery JSON file.
+
+The reported desktop request `0e536d7b-cdc1-4be7-9cd6-b1dbf6dc6b5e`
+returned `receiver_unsupported`. Follow-up for the deployment owner: check the
+installed desktop receiver revision, pinned worker contract, and the server's
+per-receiver feature filtering, update the receiver/worker if stale, then verify
+an enrolled receipt-recovery dispatch. This sandbox cannot inspect or update
+that live installation; local receiver coverage does not establish its deployed
+capabilities.

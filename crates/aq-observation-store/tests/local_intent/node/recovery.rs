@@ -1,7 +1,7 @@
 //! Synthetic format-5 redb history, including the pre-upgrade native-key output.
 use super::*;
 use aq_observation_engine::framing::Frame;
-use aq_observation_store::{Limits, SourceRow};
+use aq_observation_store::{Limits, RetainedRange, SourceRow};
 use redb::{Database, ReadableTable, TableDefinition};
 use serde_json::Value;
 
@@ -13,6 +13,331 @@ const SOURCES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("sources");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const OUTBOX: TableDefinition<u64, &[u8]> = TableDefinition::new("outbox");
 const IDS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("event_ids");
+
+fn acknowledged_prefix_with_retained_packet(temp: &tempfile::TempDir, server: &Server) -> Packet {
+    acknowledged_history_with_retained_packet(temp, server, 3, 2)
+}
+
+fn acknowledged_history_with_retained_packet(
+    temp: &tempfile::TempDir,
+    server: &Server,
+    acknowledged: u64,
+    retained: u64,
+) -> Packet {
+    let root = transcripts(temp, "observations").join(NODE.to_string());
+    let mut peer = server.clone();
+    let mut intent = LocalIntent::create(
+        &root,
+        Limits::fixture(),
+        Uuid::from_u128(401),
+        Uuid::from_u128(402),
+    )
+    .unwrap();
+    intent.prepare(&mut peer).unwrap();
+    intent.create_store(&mut peer).unwrap();
+    intent.activate(&mut peer, Uuid::from_u128(403)).unwrap();
+    intent
+        .with_active(|store| {
+            store.attach(crate::support::source(8))?;
+            for call in 1..=acknowledged {
+                crate::support::append(store, call);
+            }
+            while let Some(prefix) = store.prepare()? {
+                store.acknowledge(&peer.batch(&prefix)?.receipt)?;
+            }
+            for call in acknowledged + 1..=acknowledged + retained {
+                crate::support::append(store, call);
+            }
+            Ok(store.prepare()?.unwrap())
+        })
+        .unwrap()
+}
+
+#[test]
+fn server_behind_worker_refuses_boot_and_logs_cursor_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    acknowledged_prefix_with_retained_packet(&temp, &server);
+    {
+        let mut state = server.state();
+        assert_eq!(state.through, 3);
+        state.through = 1;
+        state.events.truncate(1);
+        state.boot = Uuid::from_u128(60);
+    }
+    let (node, _, log) = start(&temp, 60, &server);
+    wait("boot cursor refusal", || {
+        log.lock().unwrap().iter().any(|line| {
+            line.contains(
+                "transport owner not active: boot accepted cursor outside retained prefix",
+            )
+        })
+    });
+    node.shutdown();
+
+    let state = server.state();
+    let receipt = state
+        .receipts
+        .values()
+        .find(|receipt| receipt.resulting_owner.revision == 3)
+        .unwrap();
+    let lines = log.lock().unwrap();
+    let refusal = lines
+        .iter()
+        .find(|line| line.contains("boot accepted cursor outside retained prefix"))
+        .unwrap();
+    for field in [
+        "operation=advance_boot",
+        &format!("operation_id={}", receipt.operation_id),
+        "expected_owner_revision=2",
+        "receipt_owner_revision=3",
+        "server_owner_revision=3",
+        "server_cursor=1",
+        "local_acknowledged_cursor=3",
+        "retained_range=4..=5",
+    ] {
+        assert!(refusal.contains(field), "missing {field} in {refusal}");
+    }
+    assert_eq!(state.through, 1);
+    assert_eq!(state.posts.len(), 1);
+}
+
+#[test]
+fn authorized_baseline_drains_the_original_packet_and_replaying_boot_is_a_noop() {
+    for (boot, server_revision) in [(6, 2), (60, 3)] {
+        let temp = tempfile::tempdir().unwrap();
+        let server = Server::on(6);
+        let packet = acknowledged_prefix_with_retained_packet(&temp, &server);
+        {
+            let mut state = server.state();
+            assert_eq!(state.through, 3);
+            state.through = 1;
+            state.events.truncate(1);
+            state.boot = Uuid::from_u128(boot);
+            state.conflict_next_gap_report = true;
+        }
+        let (node, _, log) = start(&temp, boot, &server);
+        wait("cursor gap report retried after conflict", || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("report accepted"))
+        });
+        {
+            let mut state = server.state();
+            let (first_read, _) = &state.gap_reports[0];
+            let (next_read, gap) = &state.gap_reports[1];
+            assert!(next_read > first_read, "report retry requires fresh status");
+            assert_eq!(
+                *gap,
+                CursorGap {
+                    node_id: NODE,
+                    owner_id: Uuid::from_u128(400),
+                    store_id: Uuid::from_u128(402),
+                    admitted_boot_id: Uuid::from_u128(boot),
+                    server_owner_revision: server_revision,
+                    worker_owner_revision: 2,
+                    server_through: 1,
+                    worker_acknowledged_through: 3,
+                    retained: Some(RetainedRange { first: 4, last: 5 }),
+                }
+            );
+            assert_eq!(state.through, 1);
+            assert_eq!(state.posts.len(), 1);
+            // Model the owner-authorized transaction. The ledger records the
+            // loss of 2..=3 while publishing baseline 3 through Status/Reply.
+            state.through = gap.worker_acknowledged_through;
+        }
+        wait("retained packet accepted after recovery", || {
+            server.state().through == 5
+        });
+        node.shutdown();
+
+        assert_eq!(sequences(&server), [1, 4, 5]);
+        {
+            let state = server.state();
+            assert_eq!(state.posts.len(), 2);
+            assert_eq!(state.posts[1], serde_json::to_vec(&packet).unwrap());
+            if boot == 60 {
+                assert_eq!(state.calls, ["prepare", "activate", "boot"]);
+                assert!(state.boot_requests.len() >= 3);
+                let original = &state.boot_requests[0];
+                assert!(
+                    state
+                        .boot_requests
+                        .iter()
+                        .all(|request| request == original)
+                );
+                assert_eq!(
+                    state.receipts[&original.operation_id]
+                        .resulting_owner
+                        .revision,
+                    3
+                );
+            } else {
+                assert_eq!(state.calls, ["prepare", "activate"]);
+                assert!(state.boot_requests.is_empty());
+            }
+        }
+        let lines = log.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("report failed: cursor gap report HTTP status 409"))
+        );
+        let recovered = lines
+            .iter()
+            .find(|line| line.contains("transport cursor recovered"))
+            .unwrap();
+        for field in [
+            "operation=resume",
+            "worker_owner_revision=2",
+            &format!("server_owner_revision={server_revision}"),
+            "previous_server_cursor=1",
+            "server_cursor=3",
+            "local_acknowledged_cursor=3",
+            "retained_range=4..=5",
+        ] {
+            assert!(recovered.contains(field), "missing {field} in {recovered}");
+        }
+        drop(lines);
+
+        let (node, _, log) = start(&temp, boot, &server);
+        wait("recovered store reopens", || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.ends_with("transport owner active"))
+        });
+        node.shutdown();
+        let state = server.state();
+        assert_eq!(state.through, 5);
+        assert_eq!(state.posts.len(), 2);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["node observations: transport owner active"]
+        );
+    }
+}
+
+// Translate the incident's 76733/76834/76835..77094 cursors by 76732:
+// server 1, local ACK 102. Retain 32 records within the raw fixture quota.
+// The missing 101 records were
+// acknowledged and deleted locally, so only the server can authorize the loss.
+#[test]
+fn server_behind_ack_by_101_blocks_fresh_attempt_until_authorized_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let packet = acknowledged_history_with_retained_packet(&temp, &server, 102, 32);
+    {
+        let mut state = server.state();
+        assert_eq!(state.through, 102);
+        state.through = 1;
+        state.events.truncate(1);
+        state.boot = Uuid::from_u128(60);
+    }
+    let fresh = spec(
+        20,
+        60,
+        &transcripts(&temp, "fresh").join("fresh.jsonl"),
+        "fresh-native",
+    );
+    let source = fresh.source().unwrap();
+    append(&fresh.transcript, &line("fresh-native", 1, false));
+    let (node, observations, log) = start(&temp, 60, &server);
+    let handle = observations.register(fresh).unwrap();
+    wait("101-record cursor gap reported", || {
+        !server.state().gap_reports.is_empty()
+    });
+    {
+        let mut state = server.state();
+        let gap = state.gap_reports.last().unwrap().1.clone();
+        assert_eq!(gap.server_through, 1);
+        assert_eq!(gap.worker_acknowledged_through, 102);
+        assert_eq!(
+            gap.retained,
+            Some(RetainedRange {
+                first: 103,
+                last: 134
+            })
+        );
+        assert_eq!(
+            (gap.worker_owner_revision, gap.server_owner_revision),
+            (2, 3)
+        );
+        assert_eq!(state.through, 1, "a report alone cannot authorize loss");
+        assert_eq!(state.posts.len(), 4, "transport must hold all uploads");
+        assert!(
+            !state
+                .events
+                .iter()
+                .any(|e| e.body.provenance.source_id == source.source_id)
+        );
+        // Model the companion server's authorized, ledger-backed baseline.
+        // Reporting a gap is deliberately separate from applying that decision.
+        state.through = gap.worker_acknowledged_through;
+    }
+    wait(
+        "fresh attempt events delivered after cursor recovery",
+        || {
+            server
+                .state()
+                .events
+                .iter()
+                .any(|e| e.body.provenance.source_id == source.source_id)
+        },
+    );
+    node.shutdown();
+
+    assert_eq!(handle.status(), Some(SourceStatus::Collecting));
+    let state = server.state();
+    assert_eq!(state.posts[4], serde_json::to_vec(&packet).unwrap());
+    let delivered: Vec<_> = state.events.iter().map(|e| e.body.sequence).collect();
+    let expected: Vec<_> = std::iter::once(1).chain(103..=state.through).collect();
+    assert_eq!(
+        delivered, expected,
+        "missing ACKed records must never be fabricated or replayed"
+    );
+    assert!(
+        state.through > 134,
+        "new attempt must progress beyond retained history"
+    );
+    assert!(state.events.iter().any(|e| e.body.provenance.source_id == source.source_id && kind(e) == "text_reference"));
+    assert!(
+        state
+            .events
+            .iter()
+            .any(|e| e.body.provenance.source_id == source.source_id && kind(e) == "tool_started")
+    );
+    let lines = log.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("transport cursor recovered"))
+    );
+}
+
+#[test]
+fn consistent_boot_delivers_the_retained_packet_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let packet = acknowledged_prefix_with_retained_packet(&temp, &server);
+    server.state().boot = Uuid::from_u128(60);
+    let (node, _, log) = start(&temp, 60, &server);
+    wait("retained packet accepted", || server.state().through == 5);
+    node.shutdown();
+
+    assert_eq!(sequences(&server), [1, 2, 3, 4, 5]);
+    let state = server.state();
+    assert_eq!(state.calls, ["prepare", "activate", "boot"]);
+    assert!(state.gap_reports.is_empty());
+    assert_eq!(state.posts.len(), 2);
+    assert_eq!(state.posts[1], serde_json::to_vec(&packet).unwrap());
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["node observations: transport owner active"]
+    );
+}
 
 struct Fixture {
     temp: tempfile::TempDir,

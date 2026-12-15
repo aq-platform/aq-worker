@@ -467,6 +467,9 @@ impl LocalIntent {
         Ok(())
     }
     pub fn resume(&mut self, peer: &mut impl AuthenticatedOwnerPeer) -> Result<()> {
+        self.resume_cursor(peer).map(|_| ())
+    }
+    pub(super) fn resume_cursor(&mut self, peer: &mut impl AuthenticatedOwnerPeer) -> Result<u64> {
         self.files.check()?;
         ensure!(
             matches!(
@@ -490,7 +493,10 @@ impl LocalIntent {
         let projection = store.snapshot()?;
         ensure!(
             s.accepted_through >= projection.acked && s.accepted_through < projection.next,
-            "central cursor outside existing store"
+            "central cursor outside existing store (operation=resume local_owner_revision={} server_owner_revision={} {})",
+            stored.owner.revision,
+            owner.revision,
+            cursor_evidence(s.accepted_through, &projection)
         );
         if self.state.stage == LocalStage::ActivationPending {
             ensure!(
@@ -503,7 +509,59 @@ impl LocalIntent {
                 "status cannot invent missing boot fence"
             );
         }
-        self.install_active(owner)
+        self.install_active(owner)?;
+        Ok(s.accepted_through)
+    }
+    /// Read current evidence for a gap report without touching the spool or the
+    /// pending boot operation. Only the server can raise its cursor.
+    pub(super) fn cursor_gap(
+        &self,
+        peer: &mut impl AuthenticatedOwnerPeer,
+    ) -> Result<Option<CursorGap>> {
+        if !matches!(
+            self.state.stage,
+            LocalStage::Active | LocalStage::BootPending
+        ) {
+            return Ok(None);
+        }
+        self.files.check()?;
+        let store = self.store.as_ref().context("existing store required")?;
+        let local = store.snapshot()?;
+        if local.acked == 0 {
+            return Ok(None);
+        }
+        let stored = store.managed()?.owner;
+        let LiveStatus(s) = self
+            .files
+            .step(|| status(peer, self.state.limits.node_id))?;
+        let Some(owner) = s.owner else {
+            return Ok(None);
+        };
+        let owns_admitted_boot = owner.current_boot_id == s.admitted_node_boot_id;
+        if s.admitted_node_boot_id != self.host_boot
+            || owner.phase != Phase::Active
+            || owner.marker != stored.marker
+            || (owner != stored
+                && !(owns_admitted_boot && stored.revision.checked_add(1) == Some(owner.revision)))
+            || s.accepted_through >= local.acked
+        {
+            return Ok(None);
+        }
+        ensure!(
+            local.next <= i64::MAX as u64 && local.queued <= admission::MAX_PENDING_DISTANCE,
+            "cursor gap sequence bounds"
+        );
+        Ok(Some(CursorGap {
+            node_id: s.node_id,
+            owner_id: owner.marker.owner_id,
+            store_id: owner.marker.store_id,
+            admitted_boot_id: s.admitted_node_boot_id,
+            server_owner_revision: owner.revision,
+            worker_owner_revision: stored.revision,
+            server_through: s.accepted_through,
+            worker_acknowledged_through: local.acked,
+            retained: RetainedRange::from_snapshot(&local),
+        }))
     }
     pub fn advance_boot(
         &mut self,
@@ -570,16 +628,9 @@ impl LocalIntent {
         );
         let request = self.state.boot.as_ref().context("boot request")?;
         let LiveReply(r) = self.files.step(|| reply(peer, request))?;
-        // A request applied for a host boot that has since ended is still adopted
-        // (its receipt is the owner's state); `with_active` stays closed until a
-        // further advance reaches this host's boot.
-        ensure!(
-            r.current_owner == r.receipt.resulting_owner
-                && r.admitted_node_boot_id == self.host_boot,
-            "boot owner advanced; recovery required"
-        );
         let Operation::AdvanceBoot {
             expected_boot_id,
+            expected_revision,
             new_boot_id,
             next_sequence,
             ..
@@ -590,9 +641,29 @@ impl LocalIntent {
         let fence = self.fence_at_boot;
         let store = self.store.as_ref().context("existing store required")?;
         let projection = store.snapshot()?;
+        let evidence = || {
+            format!(
+                "operation=advance_boot operation_id={} expected_owner_revision={} receipt_owner_revision={} server_owner_revision={} {}",
+                request.operation_id,
+                expected_revision,
+                r.receipt.resulting_owner.revision,
+                r.current_owner.revision,
+                cursor_evidence(r.accepted_through, &projection)
+            )
+        };
+        // A request applied for a host boot that has since ended is still adopted
+        // (its receipt is the owner's state); `with_active` stays closed until a
+        // further advance reaches this host's boot.
+        ensure!(
+            r.current_owner == r.receipt.resulting_owner
+                && r.admitted_node_boot_id == self.host_boot,
+            "boot owner advanced; recovery required ({})",
+            evidence()
+        );
         ensure!(
             r.accepted_through >= projection.acked && r.accepted_through < *next_sequence,
-            "boot accepted cursor outside retained prefix"
+            "boot accepted cursor outside retained prefix ({})",
+            evidence()
         );
         let plan = aq_observation::BootTransition {
             operation_id: request.operation_id,
@@ -633,6 +704,67 @@ impl LocalIntent {
         );
         f(store)
     }
+}
+/// Worker evidence for the authenticated transport cursor-gap endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorGap {
+    pub node_id: Uuid,
+    pub owner_id: Uuid,
+    pub store_id: Uuid,
+    pub admitted_boot_id: Uuid,
+    pub server_owner_revision: u64,
+    pub worker_owner_revision: u64,
+    pub server_through: u64,
+    pub worker_acknowledged_through: u64,
+    pub retained: Option<RetainedRange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedRange {
+    pub first: u64,
+    pub last: u64,
+}
+
+impl RetainedRange {
+    fn from_snapshot(local: &Snapshot) -> Option<Self> {
+        (local.queued != 0).then(|| Self {
+            first: local.acked + 1,
+            last: local.next - 1,
+        })
+    }
+}
+
+impl CursorGap {
+    pub(super) fn evidence(&self, server_cursor: u64) -> String {
+        format!(
+            "worker_owner_revision={} server_owner_revision={} {}",
+            self.worker_owner_revision,
+            self.server_owner_revision,
+            format_cursors(
+                server_cursor,
+                self.worker_acknowledged_through,
+                self.retained.as_ref()
+            )
+        )
+    }
+}
+
+fn cursor_evidence(server_cursor: u64, local: &Snapshot) -> String {
+    format_cursors(
+        server_cursor,
+        local.acked,
+        RetainedRange::from_snapshot(local).as_ref(),
+    )
+}
+
+fn format_cursors(server_cursor: u64, acked: u64, retained: Option<&RetainedRange>) -> String {
+    let retained = retained.map_or_else(
+        || "empty".to_owned(),
+        |range| format!("{}..={}", range.first, range.last),
+    );
+    format!(
+        "server_cursor={server_cursor} local_acknowledged_cursor={acked} retained_range={retained}"
+    )
 }
 fn receipt_artifact(receipt: &admission::Receipt) -> Result<ArtifactRef> {
     Ok(ArtifactRef {

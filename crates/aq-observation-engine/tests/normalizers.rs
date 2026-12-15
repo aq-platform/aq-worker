@@ -41,6 +41,45 @@ fn usages(events: &[ObservationRecord]) -> Vec<&Usage> {
         .collect()
 }
 #[test]
+fn codex_current_recorded_session_preserves_messages_turns_and_usage() {
+    let rows: Vec<Value> = include_str!("../../aq-worker/tests/fixtures/codex-real-0.177.3.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut src = source(Format::CodexRollout67f0994);
+    src.native_session_key = Text::new(rows[0]["payload"]["id"].as_str().unwrap()).unwrap();
+    let mut state = Normalizer::new(src, 128).unwrap();
+    let events: Vec<_> = rows.iter().flat_map(|row| apply(&mut state, row)).collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.body.kind, ObservationKind::Gap { .. }))
+    );
+    let roles: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.body.kind {
+            ObservationKind::TextReference { role, .. } => Some(role.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(roles, [TextRole::User, TextRole::Assistant]);
+    let boundaries: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e.body.kind {
+            ObservationKind::TurnBoundary { in_turn } => Some(in_turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(boundaries, [true, false]);
+    let usage = usages(&events);
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].call.model.as_str(), "gpt-6.3-astra");
+    assert_eq!(usage[0].counters.input, Counter::Known { value: 11484 });
+    assert_eq!(usage[0].counters.output, Counter::Known { value: 10 });
+    assert_eq!(usage[0].counters.cache_read, Counter::Known { value: 9472 });
+}
+
+#[test]
 fn codex_cumulative_native_counts_unknown_zero_and_repeated_last_are_distinct() {
     let mut s = Normalizer::new(source(Format::CodexRollout67f0994), 128).unwrap();
     let rows = fixtures()["codex"].as_array().unwrap().clone();

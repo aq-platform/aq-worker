@@ -418,7 +418,7 @@ async fn archived_lookup_ignores_locked_reused_current_and_preserves_its_hold() 
     write_private(&layout.slot_held(3), hold.as_bytes()).unwrap();
     let _live = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
     let original = std::fs::read(archive.join("journal/journal.json")).unwrap();
-    let found = history::locate(&layout, &binding, limits).unwrap();
+    let found = history::locate(&layout, &binding, limits, &mut vec![]).unwrap();
     assert!(found.state.attempts.contains_key(&binding.attempt_id));
     found.check().unwrap();
     // The same core action works when a different attempt occupies current.
@@ -446,7 +446,7 @@ fn archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history()
     binding.attempt_id = Uuid::new_v4();
     assert_eq!(
         reason(
-            &history::locate(&layout, &binding, limits.clone())
+            &history::locate(&layout, &binding, limits.clone(), &mut vec![])
                 .err()
                 .unwrap()
         ),
@@ -469,14 +469,14 @@ fn archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history()
     .unwrap();
     assert_eq!(
         reason(
-            &history::locate(&layout, &binding, limits.clone())
+            &history::locate(&layout, &binding, limits.clone(), &mut vec![])
                 .err()
                 .unwrap()
         ),
         "ambiguous_attempt_history"
     );
     std::fs::remove_dir_all(&duplicate).unwrap();
-    let found = history::locate(&layout, &binding, limits.clone()).unwrap();
+    let found = history::locate(&layout, &binding, limits.clone(), &mut vec![]).unwrap();
     assert_eq!(
         reason(&history::plan(&found.state, binding.clone()).err().unwrap()),
         "launch_evidence_missing"
@@ -501,7 +501,11 @@ fn archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history()
     assert_eq!(reason(&found.check().err().unwrap()), "history_changed");
     drop(found);
     assert_eq!(
-        reason(&history::locate(&layout, &binding, limits).err().unwrap()),
+        reason(
+            &history::locate(&layout, &binding, limits, &mut vec![])
+                .err()
+                .unwrap()
+        ),
         "history_unreadable"
     );
 }
@@ -577,7 +581,7 @@ fn plan_joins_original_started_launch_stop_and_exact_acknowledged_result() {
     use serde_json::json;
     for refresh in [false, true] {
         let (_temp, layout, binding, limits, _) = reserved_archive();
-        let retained = history::locate(&layout, &binding, limits).unwrap();
+        let retained = history::locate(&layout, &binding, limits, &mut vec![]).unwrap();
         // Plain synthetic historical data for the planner, never written into
         // a live journal or used to construct execution authority.
         let mut state = retained.state.clone();
@@ -684,5 +688,76 @@ async fn result_waits_for_stopped_even_if_central_inventory_changes_during_recov
             .map(|c| c.0)
             .collect::<Vec<_>>(),
         [Kind::Stopped]
+    );
+}
+
+#[tokio::test]
+async fn unreadable_older_archive_is_reported_and_readable_target_recovers() {
+    use std::os::unix::fs::DirBuilderExt;
+    let (_temp, layout, binding, limits, archive) = reserved_archive();
+    let older = layout
+        .archive_dir(binding.slot)
+        .join("20000101T000000Z-old");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&older)
+        .unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(older.join("journal"))
+        .unwrap();
+    write_private(
+        &older.join("journal/journal.json"),
+        br#"{"state":{"format":0}}"#,
+    )
+    .unwrap();
+    let mut skipped = vec![];
+    let retained = history::locate(&layout, &binding, limits.clone(), &mut skipped).unwrap();
+    assert!(retained.state.attempts.contains_key(&binding.attempt_id));
+    assert_eq!(
+        skipped,
+        [SkippedArchive {
+            path: older.clone(),
+            reason: "history_unreadable"
+        }]
+    );
+    // Use the exact terminal outbox fixture with the selected journal's seal
+    // checks, as in the reused-current recovery test above.
+    let mut plan = plan_fixture(false);
+    plan.binding = binding.clone();
+    let fake = Fake::new();
+    let mut report = recover(&fake, &plan, || retained.check()).await.unwrap();
+    report.skipped_archives = skipped;
+    assert!(report.receipts_verified);
+    assert_eq!(report.replayed, [Kind::Stopped, Kind::Result]);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["skipped_archives"][0]["path"], older.to_str().unwrap());
+    assert_eq!(json["skipped_archives"][0]["reason"], "history_unreadable");
+    drop(retained);
+    write_private(&archive.join("journal/journal.json"), b"unreadable target").unwrap();
+    let error = history::locate(&layout, &binding, limits, &mut vec![])
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<Refusal>().unwrap().0,
+        "history_unreadable"
+    );
+}
+
+#[test]
+fn unreadable_exact_terminal_custody_refuses_even_with_readable_archive() {
+    use std::os::unix::fs::DirBuilderExt;
+    let (_temp, layout, binding, limits, _) = reserved_archive();
+    let custody = layout.terminal_custody(binding.slot, binding.attempt_id, binding.generation);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&custody)
+        .unwrap();
+    let error = history::locate(&layout, &binding, limits, &mut vec![])
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<Refusal>().unwrap().0,
+        "history_unreadable"
     );
 }

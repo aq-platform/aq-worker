@@ -5,8 +5,8 @@ use std::path::Path;
 mod preserve;
 mod secret_file;
 pub use preserve::{
-    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, platform_failed, preserved,
-    preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
+    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, mark_preserved, platform_failed,
+    preserved, preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
     write_platform_failure, write_transcript,
 };
 pub mod claim;
@@ -15,6 +15,17 @@ pub mod harness;
 mod stream;
 pub use secret_file::{parse_token, read_private};
 pub use stream::{conclusion, conclusion_of, final_text, proven_success};
+
+/// `println!` for a driver line on the pane, without its panic. The pane may be what
+/// failed (a broken pane write ends the attempt): a line that cannot be written is
+/// dropped, so the driver still reaches its exit marker and claim.
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
 
 /// Review R2-M3, R3-M2: a character the result text keeps. Dropped: control
 /// characters other than tab; every Unicode format (Cf) character (bidi embeddings,

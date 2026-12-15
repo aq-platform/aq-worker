@@ -20,7 +20,7 @@ pub(crate) fn boot_ns() -> anyhow::Result<u64> {
     super::super::http::boot_ns()
 }
 pub mod channels;
-pub mod disk_watch;
+pub use aq_sandbox_archive::disk_watch;
 pub mod output;
 mod output_runtime;
 mod startup;

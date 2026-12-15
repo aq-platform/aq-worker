@@ -2,7 +2,253 @@
 //! (`SourceRetentionUnknown`): bounded retries, its own hold reasons in `service status`, and
 //! the other attempts of its slot recovered regardless.
 use super::*;
-use recovery::{SOURCE_RETRY_BOUND, SlotRecovery, recover_slot, source_retries};
+use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+use recovery::{SlotRecovery, recover_slot};
+
+const SOURCE_RETRY_BOUND: u32 = aq_node_service::RECOVERY_RETRY_BOUND - 1;
+
+async fn source_retries(
+    state: &Path,
+    attempt: Uuid,
+    recover: impl Future<Output = Result<RecoverOutcome>> + Send,
+) -> Result<RecoverOutcome> {
+    recovery::source_retries(state, attempt, SOURCE_RETRY_BOUND, recover, async {
+        panic!("only a refusal needs a server release lookup")
+    })
+    .await
+}
+
+async fn serve(app: Router, node_id: Uuid) -> (WorkerConfig, tokio::task::JoinHandle<()>) {
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = WorkerConfig {
+        server_url: format!("http://{}", socket.local_addr().unwrap()),
+        node_id,
+        credential: Uuid::from_u128(47).to_string(),
+        cf_client_id: None,
+        cf_client_secret: None,
+    };
+    let handle = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    (worker, handle)
+}
+
+#[tokio::test]
+async fn source_transfer_recovers_after_more_than_five_503_passes() {
+    use aq_worker::transfer_client::{TransferClient, TransferHttpError};
+    use aq_worker_protocol::{
+        CentralRetentionReceipt, NodeIdentity, ObjectAlgorithm, ObjectId, TransferStatus,
+        TransferStatusRequest,
+    };
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let node_id = Uuid::new_v4();
+    let request = TransferStatusRequest {
+        identity: NodeIdentity {
+            node_id,
+            boot_id: Uuid::new_v4(),
+        },
+        operation_id: Uuid::new_v4(),
+        transfer_id: Uuid::new_v4(),
+    };
+    let expected = request.clone();
+    let calls = Arc::new(AtomicU32::new(0));
+    let endpoint_calls = calls.clone();
+    const OUTAGE_PASSES: u32 = 8;
+    let app = Router::new().route(
+        "/v1/execution/sources/finalize",
+        post(move |Json(got): Json<TransferStatusRequest>| {
+            let expected = expected.clone();
+            let endpoint_calls = endpoint_calls.clone();
+            async move {
+                assert_eq!(
+                    got, expected,
+                    "each retry reuses the original transfer and operation"
+                );
+                if endpoint_calls.fetch_add(1, Ordering::SeqCst) < OUTAGE_PASSES {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Json(TransferStatus {
+                    transfer_id: got.transfer_id,
+                    manifest_offset: 3,
+                    bundle_offset: 0,
+                    receipt: Some(CentralRetentionReceipt {
+                        receipt_id: Uuid::new_v4(),
+                        transfer_id: got.transfer_id,
+                        repository_id: Uuid::new_v4(),
+                        binding_generation: 1,
+                        source: ObjectId {
+                            algorithm: ObjectAlgorithm::Sha1,
+                            hex: "a".repeat(40),
+                        },
+                        retention_handle: Uuid::new_v4(),
+                        manifest_digest: "b".repeat(64),
+                    }),
+                })
+                .into_response()
+            }
+        }),
+    );
+    let (worker, server) = serve(app, node_id).await;
+    let transfer = TransferClient::from_config(&worker, 1).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let attempt = Uuid::new_v4();
+    let pass = || async {
+        let status = transfer.finalize(&request).await?;
+        assert!(status.receipt.is_some());
+        Ok(RecoverOutcome::Salvaged)
+    };
+    let expected = RecoverOutcome::RetryHeld(format!(
+        "result_source_retention_failed: attempt {attempt}: source transfer endpoint returned 503 Service Unavailable"
+    ));
+    for _ in 1..SOURCE_RETRY_BOUND {
+        let error = source_retries(dir.path(), attempt, pass())
+            .await
+            .unwrap_err();
+        assert!(error.is::<TransferHttpError>());
+    }
+    assert_eq!(
+        source_retries(dir.path(), attempt, pass()).await.unwrap(),
+        expected
+    );
+    // Resume from the untagged file written by the older worker at the same bound.
+    std::fs::write(
+        dir.path().join(format!("result-source-{attempt}.failures")),
+        "5\nsource transfer endpoint returned 503 Service Unavailable",
+    )
+    .unwrap();
+    for _ in SOURCE_RETRY_BOUND..OUTAGE_PASSES {
+        assert_eq!(
+            source_retries(dir.path(), attempt, pass()).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        source_retries(dir.path(), attempt, pass()).await.unwrap(),
+        RecoverOutcome::Salvaged
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), OUTAGE_PASSES + 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_saved_git_403_releases_only_an_attempt_aq_confirms_released() {
+    use aq_admission::{
+        ArtifactRef, Digest, LaunchBinding, SessionIdentity, Text,
+        control::{
+            ControlReply, CurrentAuthority, CurrentPhase, LaunchOwner, ReconcileEntry,
+            ReconcilePage, Versions,
+        },
+        transport::{JournalEvidence, Reconcile, ReconcileAttempt, WorkerIdentity},
+    };
+    use aq_worker::native::http::NativeClient;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/terminal-retention-v1.json"
+    )))
+    .unwrap();
+    let stopped = &fixture["request"];
+    let binding: LaunchBinding = serde_json::from_value(stopped["binding"].clone()).unwrap();
+    let SessionIdentity::Remote {
+        node_id, boot_id, ..
+    } = binding.session
+    else {
+        panic!("remote binding")
+    };
+    let owner: LaunchOwner = serde_json::from_value(stopped["owner"].clone()).unwrap();
+    let grant_id = serde_json::from_value(stopped["grant_id"].clone()).unwrap();
+    let stopped_receipt: ArtifactRef =
+        serde_json::from_value(stopped["stopped_receipt"].clone()).unwrap();
+    let attempt = binding.attempt_id;
+    let request = Reconcile {
+        schema_version: 1,
+        operation_id: Uuid::new_v4(),
+        identity: WorkerIdentity { node_id, boot_id },
+        after_attempt: None,
+        limit: 1,
+        attempts: vec![ReconcileAttempt {
+            binding: binding.clone(),
+            guardian_id: owner.guardian_id,
+            launch_id: owner.launch_id,
+            last_grant_id: Some(grant_id),
+            journal: JournalEvidence::Recorded {
+                revision: 8,
+                digest: Digest::of(b"journal"),
+            },
+        }],
+    };
+    let calls = Arc::new(AtomicU32::new(0));
+    let app = Router::new().route(
+        "/v1/worker/profiled/reconcile",
+        post(
+            move |headers: axum::http::HeaderMap, Json(got): Json<Reconcile>| {
+                let phase = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    CurrentPhase::Stopped {
+                        owner: owner.clone(),
+                        grant_id,
+                        stopped_receipt: stopped_receipt.clone(),
+                    }
+                } else {
+                    CurrentPhase::Released {
+                        release: ArtifactRef {
+                            id: Text::new(format!("release/{attempt}")).unwrap(),
+                            version: Text::new("1").unwrap(),
+                            digest: Digest::of(b"released"),
+                        },
+                    }
+                };
+                let binding = binding.clone();
+                async move {
+                    assert_eq!(got.attempts[0].binding, binding);
+                    assert_eq!(got.attempts[0].last_grant_id, Some(grant_id));
+                    Json(ControlReply::Reconciled(ReconcilePage {
+                        schema_version: 1,
+                        operation_id: got.operation_id,
+                        identity: got.identity,
+                        delivery_nonce: headers["aq-delivery-nonce"]
+                            .to_str()
+                            .unwrap()
+                            .parse()
+                            .unwrap(),
+                        server_time_ms: 10_000,
+                        attempts: vec![ReconcileEntry::Current {
+                            authority: Box::new(CurrentAuthority {
+                                binding,
+                                versions: Versions {
+                                    record_revision: 3,
+                                    authority_revision: 2,
+                                    grant_revision: 1,
+                                },
+                                phase,
+                            }),
+                        }],
+                        next_after: None,
+                    }))
+                }
+            },
+        ),
+    );
+    let (worker, server) = serve(app, node_id).await;
+    let client = NativeClient::from_config(&worker).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(format!("result-source-{attempt}.failures")),
+        "5\ngit ls-remote failed: The requested URL returned error: 403",
+    )
+    .unwrap();
+    let check = || {
+        recovery::source_retries(
+            dir.path(),
+            attempt,
+            SOURCE_RETRY_BOUND,
+            async { panic!("the refused Git operation is not repeated") },
+            recovery::confirmed_release(&client, &request),
+        )
+    };
+    assert!(matches!(check().await.unwrap(), RecoverOutcome::Held(why) if why.contains("403")));
+    assert_eq!(check().await.unwrap(), RecoverOutcome::Released);
+    server.abort();
+}
 
 fn layout(dir: &Path) -> Layout {
     Layout {
@@ -150,4 +396,36 @@ async fn a_held_or_failed_attempt_does_not_stop_the_others_in_its_slot() {
         slot.add(Ok(outcome));
     }
     assert_eq!(slot.finish().unwrap(), RecoverOutcome::Salvaged);
+}
+
+#[tokio::test]
+async fn an_interrupted_salvage_hold_is_reported_and_rechecked_without_using_the_error_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let attempt = Uuid::new_v4();
+    let recovered = recovery::disposition(
+        attempt,
+        Ok(SalvageDisposition::Unsalvageable(
+            "no_sandbox_executor",
+            None,
+        )),
+    )
+    .unwrap();
+    let result = source_retries(dir.path(), attempt, async { Ok(recovered) })
+        .await
+        .unwrap();
+    let RecoverOutcome::Held(why) = &result else {
+        panic!("a permanent salvage hold")
+    };
+    assert_eq!(
+        aq_machine_load::slot_availability::public_code(why),
+        "no_sandbox_executor"
+    );
+    let saved =
+        std::fs::read_to_string(dir.path().join(format!("result-source-{attempt}.failures")))
+            .unwrap();
+    assert_eq!(saved, "0\n");
+    let again = source_retries(dir.path(), attempt, async { Ok(RecoverOutcome::Salvaged) })
+        .await
+        .unwrap();
+    assert_eq!(again, RecoverOutcome::Salvaged);
 }

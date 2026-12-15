@@ -48,10 +48,7 @@ pub(super) async fn release_lost(
         claim_unreported,
         why,
     } = loss;
-    let held = |why: String| {
-        tracing::error!(%attempt, "recovery held: {why}");
-        RecoverOutcome::Held(why)
-    };
+    let held = RecoverOutcome::Held;
     if let Err(e) = stop().await {
         return held(format!(
             "the lost attempt's sandbox could not be stopped: {e:#}; {why}"
@@ -76,10 +73,9 @@ pub(super) async fn release_lost(
             "the lost-attempt record was not written: {e:#}; {why}"
         ));
     }
-    match &outcome {
-        RecoverOutcome::Lost => tracing::warn!(%attempt, %record,
-            "lost attempt released: its unsaved work was not salvaged; its sandbox is kept for release-sandbox"),
-        _ => tracing::error!(%attempt, %record, "lost attempt not released; the slot is held"),
+    if outcome == RecoverOutcome::Lost {
+        tracing::warn!(%attempt, %record,
+            "lost attempt released: its unsaved work was not salvaged; its sandbox is kept for release-sandbox");
     }
     outcome
 }
