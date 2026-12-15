@@ -1394,9 +1394,11 @@ def test_relay_reconciles_stale_process_without_restarting_a_matching_relay(tmp_
     marker.write_text(json.dumps({"bundle_sha256": digest}))
     worker = helper.bundle_directory(digest) / "aq-worker"
     worker.parent.mkdir(parents=True)
-    shutil.copy2(shutil.which("sleep"), worker)
+    # A copied multi-call coreutils binary refuses to run as aq-worker.
+    shutil.copy2(shutil.which("bash"), worker)
     calls = []
-    process = subprocess.Popen([worker, "30"])
+    process = subprocess.Popen([worker, "-c", "echo ready; read -r -t 30"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def run(args, **kwargs):
         calls.append(args)
@@ -1404,6 +1406,7 @@ def test_relay_reconciles_stale_process_without_restarting_a_matching_relay(tmp_
 
     monkeypatch.setattr(helper.subprocess, "run", run)
     try:
+        assert process.stdout.readline().strip() == "ready"
         for expected in (True, False):
             calls.clear()
             helper.ensure_terminal_relay(tmp_path, config)
@@ -1411,13 +1414,14 @@ def test_relay_reconciles_stale_process_without_restarting_a_matching_relay(tmp_
             assert helper.terminal_relay_report(config) == "current"
         # Simulate an interrupted rollout with the old process still alive.
         worker.unlink()
-        shutil.copy2(shutil.which("sleep"), worker)
+        shutil.copy2(shutil.which("bash"), worker)
         assert helper.terminal_relay_report(config) == "stale"
         calls.clear()
         helper.ensure_terminal_relay(tmp_path, config)
         assert calls[-1] == ["systemctl", "--user", "restart", "aq-terminal-relay-local.service"]
     finally:
-        process.terminate()
+        process.stdin.close()
+        process.stdout.close()
         process.wait(timeout=5)
     # Invalid metadata and missing binaries cannot select an earlier package.
     calls.clear()
@@ -1429,7 +1433,7 @@ def test_relay_reconciles_stale_process_without_restarting_a_matching_relay(tmp_
     assert not calls
 
     marker.write_text(json.dumps({"bundle_sha256": digest}))
-    worker.symlink_to(shutil.which("sleep"))
+    worker.symlink_to(shutil.which("bash"))
     host_checks = []
     monkeypatch.setattr(helper, "poll_slots", lambda *_: False)
     monkeypatch.setattr(helper, "ensure_host_terminal", host_checks.append)
