@@ -601,11 +601,18 @@ def release_refused_slots(config):
     return released
 
 
+def bundle_directory(digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Invalid installed worker bundle digest.")
+    root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "agent-q/installer"
+    return root / digest
+
+
 def unpacked_bundle(archive, digest):
     """The bundle's package directory, as the bootstrap unpacks it: the native template names its
     definitions and programs by their paths there."""
-    root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "agent-q/installer"
-    package = root / digest
+    package = bundle_directory(digest)
+    root = package.parent
     if package.is_dir():
         return package
     root.mkdir(parents=True, exist_ok=True)
@@ -1188,6 +1195,7 @@ def worker_service_report(config):
         "active": run("systemctl", "--user", "is-active", unit).strip()[:32],
         "version": run(str(Path.home() / ".local/share/agent-q/runtime/aq-worker"), "--version").strip()[:96],
         "umask": service_umask(unit, run),
+        "terminal_relay": terminal_relay_report(config),
     }
     try:
         add_worker_template_report(config, report)
@@ -1896,12 +1904,13 @@ def sync_logins(package, config):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     failed = poll_slots(package, config, slots)
-    # The worker process owns agent lifetime; its separate relay owns disposable
-    # terminal attachments. Hosted installs must start both, including workers
-    # whose manual settings arrived later through Push Claude token.
+    # A broken attempt relay must not block repair of the independent host shell.
     if state is not None:
         try:
             ensure_terminal_relay(package, config)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            failed = True
+        try:
             ensure_host_terminal(config)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             failed = True
@@ -1933,7 +1942,7 @@ def host_bundle_files(archive, destination):
         raise ValueError("Host terminal companion is missing from the pinned bundle.")
 
 
-def enable_relay(target, unit, name):
+def enable_relay(target, unit, name, worker=None):
     changed = not target.exists() or target.read_text() != unit
     if changed:
         atomic_text(target, unit)
@@ -1944,6 +1953,9 @@ def enable_relay(target, unit, name):
         ).returncode
         == 0
     )
+    if not changed and active and worker is not None and relay_process(name, worker) == "stale":
+        # Recover a missed restart, even when the unit file is already up to date.
+        changed = True
     if changed or not active:
         subprocess.run(["systemctl", "--user", "enable", name], check=True, capture_output=True, timeout=15)
         subprocess.run(
@@ -2030,22 +2042,56 @@ def ensure_host_terminal(config):
     enable_relay(target, unit, name)
 
 
+def terminal_bundle(config):
+    # The login timer can still name its first package. The receiver commits
+    # this digest after replacing the runtime and template on a successful update.
+    marker = json.loads((config / "hosted-install.json").read_text())
+    return bundle_directory(marker.get("bundle_sha256") if isinstance(marker, dict) else None)
+
+
+def relay_process(name, worker):
+    """Only compare the process executable. Never read terminal bytes or arguments."""
+    result = subprocess.run(["systemctl", "--user", "show", name, "--property=MainPID", "--value"],
+                            capture_output=True, text=True, timeout=10)
+    pid = result.stdout.strip()
+    if result.returncode or not pid.isdecimal():
+        return "unknown"
+    if int(pid) <= 1:
+        return "inactive"
+    try:
+        return "current" if worker.samefile(Path("/proc") / pid / "exe") else "stale"
+    except OSError:
+        return "unknown"
+
+
+def terminal_relay_report(config):
+    try:
+        profile = checked_profile(config.name)
+        return relay_process("aq-terminal-relay-" + profile + ".service", terminal_bundle(config) / "aq-worker")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+
+
 def ensure_terminal_relay(package, config):
     state = read_toml(config / "service.toml")
-    if not state.get("manual"):
+    # Queued attempts use the same companion without requiring a manual login.
+    if not state.get("manual") and not state.get("native_template"):
         return
     profile = checked_profile(state["profile"])
+    if (config / "hosted-install.json").exists():
+        package = terminal_bundle(config)
     worker = package / "aq-worker"
-    if not worker.is_file() or not os.access(worker, os.X_OK):
+    if package.is_symlink() or worker.is_symlink() or not worker.is_file() or not os.access(worker, os.X_OK):
         raise ValueError("The installed worker terminal runtime is missing.")
-    (Path(state["state_root"]) / "manual-agents").mkdir(parents=True, mode=0o700, exist_ok=True)
+    if state.get("manual"):
+        (Path(state["state_root"]) / "manual-agents").mkdir(parents=True, mode=0o700, exist_ok=True)
     root = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "systemd/user"
     root.mkdir(parents=True, exist_ok=True)
     name = "aq-terminal-relay-" + profile + ".service"
     target = root / name
     command = " ".join(systemd_argument(value) for value in (worker, "terminal-relay", "--service-config", config / "service.toml"))
     unit = "[Unit]\nDescription=AQ interactive terminal transport (" + profile + ")\nAfter=aq-node@" + profile + ".service\n[Service]\nType=simple\nUMask=0077\nExecStart=" + command + "\nRestart=always\nRestartSec=2\nTimeoutStopSec=10\nKillMode=mixed\n[Install]\nWantedBy=default.target\n"
-    enable_relay(target, unit, name)
+    enable_relay(target, unit, name, worker)
 
 
 def sync_slot(package, config, slot):
