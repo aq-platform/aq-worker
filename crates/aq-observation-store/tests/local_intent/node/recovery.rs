@@ -103,6 +103,84 @@ fn server_behind_worker_refuses_boot_and_logs_cursor_evidence() {
 }
 
 #[test]
+fn gap_survives_another_restart_after_the_previous_boot_committed() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let packet = acknowledged_prefix_with_retained_packet(&temp, &server);
+    let root = temp.path().join("observations").join(NODE.to_string());
+    stamp_catalog(
+        &root,
+        "51ca720f7850c8c44068d53bd9b46716c9587bdc97c2a362cba871ca83eae846",
+    );
+    let marker = root.join("store/store.format");
+    let original = std::fs::read(&marker).unwrap();
+    {
+        let mut state = server.state();
+        state.through = 1;
+        state.events.truncate(1);
+        state.boot = Uuid::from_u128(60);
+    }
+    let (node, _, _) = start(&temp, 60, &server);
+    wait("first boot applied", || {
+        !server.state().gap_reports.is_empty()
+    });
+    node.shutdown();
+    let (pending, receipt) = {
+        let mut state = server.state();
+        state.boot = Uuid::from_u128(61);
+        state.gap_reports.clear();
+        let request = state.boot_requests[0].clone();
+        let receipt = state.receipts.remove(&request.operation_id).unwrap();
+        (request, receipt)
+    };
+    let (node, _, log) = start(&temp, 61, &server);
+    wait("matching owner without its receipt refused", || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("transport owner not active"))
+    });
+    {
+        let mut state = server.state();
+        assert!(state.gap_reports.is_empty());
+        assert_eq!((state.through, state.posts.len()), (1, 1));
+        state.receipts.insert(pending.operation_id, receipt);
+    }
+    wait("new registration reports its stale committed boot", || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("report accepted"))
+    });
+    {
+        let mut state = server.state();
+        let gap = &state.gap_reports.last().unwrap().1;
+        assert_eq!(gap.admitted_boot_id, state.boot);
+        assert_eq!(gap.worker_owner_revision, 2);
+        assert_eq!(gap.server_owner_revision, 3);
+        assert_eq!(gap.worker_acknowledged_through, 3);
+        assert_eq!(gap.retained, Some(RetainedRange { first: 4, last: 5 }));
+        assert!(state.boot_requests.iter().all(|r| r == &pending));
+        assert_eq!(
+            state.owner.as_ref().unwrap().current_boot_id,
+            Uuid::from_u128(60)
+        );
+        assert_eq!((state.through, state.posts.len()), (1, 1));
+        // Only the separately authorized server recovery can change this.
+        state.through = 3;
+    }
+    wait("new boot and retained packet", || {
+        server.state().through == 5
+    });
+    node.shutdown();
+    let state = server.state();
+    assert_eq!(state.calls, ["prepare", "activate", "boot", "boot"]);
+    assert_eq!(state.owner.as_ref().unwrap().current_boot_id, state.boot);
+    assert_eq!(state.posts[1], serde_json::to_vec(&packet).unwrap());
+    assert_eq!(std::fs::read(&marker).unwrap(), original);
+}
+
+#[test]
 fn authorized_baseline_drains_the_original_packet_and_replaying_boot_is_a_noop() {
     for (boot, server_revision) in [(6, 2), (60, 3)] {
         let temp = tempfile::tempdir().unwrap();

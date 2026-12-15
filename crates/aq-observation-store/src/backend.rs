@@ -387,8 +387,9 @@ pub(super) fn verify_format(directory: &File, expected: Option<&super::Digest>) 
         if let Some(catalog) = expected {
             super::budget::supported_catalog(catalog) && bytes == format_bytes(catalog)
         } else {
-            bytes == format_bytes(&super::budget::catalog_digest())
-                || bytes == format_bytes(&super::budget::retained_catalog())
+            super::budget::supported_catalogs()
+                .iter()
+                .any(|c| bytes == format_bytes(c))
         },
         "unknown store format/control catalog; preserve without engine open"
     );

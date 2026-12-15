@@ -50,16 +50,23 @@ pub(super) fn catalog_digest() -> Digest {
     });
     D.clone()
 }
-// Exact format-5 catalog at worker 661f58e750e6ea4a6b2f1479581409d4eae722b7.
-// Recovery changes validation only; retained codecs and control parsers stay intact.
-pub(super) fn retained_catalog() -> Digest {
-    serde_json::from_value(serde_json::json!(
-        "bcb7569a445f458e500301921ac2925008e9ba8a1722d0ce64dc2d3c9c4ae92c"
-    ))
-    .unwrap()
+// Marker and metadata must use the same supported format-5 catalog.
+// Recovery changes validation only. The codecs and control parsers are intact.
+pub(super) fn supported_catalogs() -> &'static [Digest] {
+    static SUPPORTED: std::sync::LazyLock<[Digest; 3]> = std::sync::LazyLock::new(|| {
+        let digest = |hex: &str| serde_json::from_value(serde_json::json!(hex)).unwrap();
+        [
+            catalog_digest(),
+            // 661f58e7
+            digest("bcb7569a445f458e500301921ac2925008e9ba8a1722d0ce64dc2d3c9c4ae92c"),
+            // 18e5ac20, 83fe9287 and 71fc9a76
+            digest("51ca720f7850c8c44068d53bd9b46716c9587bdc97c2a362cba871ca83eae846"),
+        ]
+    });
+    &*SUPPORTED
 }
 pub(super) fn supported_catalog(catalog: &Digest) -> bool {
-    *catalog == catalog_digest() || *catalog == retained_catalog()
+    supported_catalogs().contains(catalog)
 }
 pub(super) fn reserved_parser(parser: &ArtifactRef) -> bool {
     matches!(
