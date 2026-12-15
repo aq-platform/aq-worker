@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
     net::SocketAddrV4,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -322,13 +322,25 @@ async fn run_cli(
     };
     let record = async {
         let mut terminal = None;
+        let pane = std::io::stdout();
+        let mut progress = pane.is_terminal().then(TerminalProgress::default);
         while let Some(line) = stdout.next_line().await? {
             // Keep the terminal event until stderr drains so AGY_ERROR arrives with it.
             let event = serde_json::from_str::<Value>(&line).ok();
             if event.as_ref().is_some_and(|e| e["event"] == "result") {
                 terminal = event;
+                progress = None;
             } else {
                 stream.line(&line, event.as_ref())?;
+                if let (Some(progress), Some(event)) = (&mut progress, event.as_ref())
+                    && let Some(message) = progress.update(event)
+                    && login
+                        .as_ref()
+                        .is_none_or(|original| safe_line(paths.private_home, original, &message))
+                {
+                    // A disconnected pane cannot change the process outcome.
+                    let _ = writeln!(pane.lock(), "{message}");
+                }
             }
         }
         Ok::<_, std::io::Error>(terminal)
@@ -404,6 +416,65 @@ async fn run_cli(
     fs::write(output.join("stop.tmp"), marker.to_string())?;
     fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
     Ok(rc)
+}
+
+/// Only worker-authored text and a local counter may reach the terminal.
+/// The native index and conversation digest are used for deduplication only.
+#[derive(Default)]
+struct TerminalProgress {
+    conversation: Option<Digest>,
+    index: Option<u64>,
+    ended: bool,
+    count: u32,
+}
+
+impl TerminalProgress {
+    fn update(&mut self, event: &Value) -> Option<String> {
+        let session = |row: &Value| {
+            let id = row["conversation_id"].as_str()?;
+            (!id.is_empty() && id.len() <= 128).then(|| Digest::of(id.as_bytes()))
+        };
+        match event["event"].as_str()? {
+            "init" if self.conversation.is_none() && event["init"].is_object() => {
+                self.conversation = Some(session(event)?);
+                return Some("Antigravity started".into());
+            }
+            "step_update" if self.conversation.is_some() => {}
+            _ => return None,
+        }
+        let step = &event["step_update"];
+        if !matches!(
+            step["step_type"].as_str()?,
+            "agent_response" | "tool" | "checkpoint"
+        ) || self.conversation.as_ref()? != &session(step)?
+        {
+            return None;
+        }
+        let (ended, state) = match step["state"].as_str()? {
+            "ACTIVE" => (false, "in progress"),
+            "DONE" => (true, "finished"),
+            "ERROR" => (true, "failed"),
+            _ => return None,
+        };
+        let index = step["step_index"].as_u64()?;
+        match self.index {
+            Some(last) if index < last => return None,
+            Some(last) if index == last => {
+                if self.ended || !ended {
+                    return None;
+                }
+            }
+            _ => {
+                self.index = Some(index);
+                self.count = self.count.saturating_add(1);
+            }
+        }
+        self.ended = ended;
+        // At most two lines for each of the first eight steps and then each
+        // power of two. Repeated text deltas never generate more output.
+        (self.count <= 8 || self.count.is_power_of_two())
+            .then(|| format!("Antigravity step {} {state}", self.count))
+    }
 }
 
 enum Transcript<'a> {
@@ -652,4 +723,100 @@ fn login_refresh_drains_private_records_in_order_and_filters_new_markers() {
     assert_eq!(rows[0], init);
     assert_eq!(rows[1]["step_update"]["step_index"], 2);
     assert_eq!(rows[2]["step_update"]["step_index"], 3);
+}
+
+#[test]
+fn terminal_progress_uses_only_local_counts_and_fixed_labels() {
+    let mut progress = TerminalProgress::default();
+    let init = json!({"event":"init","conversation_id":"private-id","init":{"model":"private-model","tools":["private-tool"]}});
+    let step = |index: u64, state: &str| {
+        json!({
+            "event":"step_update", "step_update":{
+                "conversation_id":"private-id","step_type":"tool","step_index":index,
+                "state":state, "text_delta":"private-response", "tool_name":"private-tool",
+                "tool_info":{"parameters":"private-command","output":"private-output"},
+                "usage":{"input_tokens":9999}
+            }
+        })
+    };
+    assert!(progress.update(&step(90, "ACTIVE")).is_none());
+    assert_eq!(
+        progress.update(&init).as_deref(),
+        Some("Antigravity started")
+    );
+    assert!(progress.update(&init).is_none());
+    for (key, value) in [
+        ("conversation_id", "other-conversation"),
+        ("step_type", "unrecognized"),
+        ("state", "ACTIVE\nprivate-data"),
+        ("step_index", "private-id"),
+    ] {
+        let mut bad = step(90, "ACTIVE");
+        bad["step_update"][key] = value.into();
+        assert!(progress.update(&bad).is_none());
+    }
+    assert_eq!(
+        progress.update(&step(90, "ACTIVE")).as_deref(),
+        Some("Antigravity step 1 in progress")
+    );
+    assert!(progress.update(&step(90, "ACTIVE")).is_none());
+    assert_eq!(
+        progress.update(&step(90, "DONE")).as_deref(),
+        Some("Antigravity step 1 finished")
+    );
+    assert!(progress.update(&step(90, "ERROR")).is_none());
+    assert!(progress.update(&step(89, "DONE")).is_none());
+    assert_eq!(
+        progress.update(&step(u64::MAX, "ERROR")).as_deref(),
+        Some("Antigravity step 2 failed")
+    );
+    assert!(
+        progress
+            .update(
+                &json!({"event":"result","result":{"status":"SUCCESS","response":"private-final"}})
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn terminal_progress_samples_long_streams_and_skips_text_deltas() {
+    let mut progress = TerminalProgress::default();
+    progress.update(&json!({"event":"init","conversation_id":"offline","init":{}}));
+    let mut step = json!({"event":"step_update","step_update":{
+        "conversation_id":"offline", "step_type":"agent_response","text_delta":"private"
+    }});
+    let mut lines = Vec::new();
+    for index in 1..=1024 {
+        step["step_update"]["step_index"] = index.into();
+        for state in ["ACTIVE", "ACTIVE", "DONE", "DONE"] {
+            step["step_update"]["state"] = state.into();
+            lines.extend(progress.update(&step));
+        }
+    }
+    assert_eq!(lines.len(), 2 * (8 + 7));
+    assert_eq!(lines.last().unwrap(), "Antigravity step 1024 finished");
+    assert!(lines.iter().all(|line| !line.contains("private")));
+}
+
+#[test]
+fn terminal_progress_replays_the_qualified_workspace_write_stream() {
+    let recording = include_str!(
+        "../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/03-tool-write-workspace.stream.jsonl"
+    );
+    let mut progress = TerminalProgress::default();
+    let lines: Vec<_> = recording
+        .lines()
+        .filter_map(|line| progress.update(&serde_json::from_str(line).unwrap()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "Antigravity started",
+            "Antigravity step 1 finished",
+            "Antigravity step 2 in progress",
+            "Antigravity step 2 finished",
+            "Antigravity step 3 finished",
+        ]
+    );
 }
