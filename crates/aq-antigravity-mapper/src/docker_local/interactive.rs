@@ -1,4 +1,4 @@
-//! Native agy 1.5.25 TUI. Only this attempt's bound workspace, model,
+//! Native TUI for the catalog-pinned agy CLI. Only this attempt's bound workspace, model,
 //! and root conversation can finish the task. The terminal is never parsed.
 use super::{AntigravityPaths, INTERACTIVE_PROMPT, Transcript, login, pty};
 use anyhow::{Context, Result, ensure};
