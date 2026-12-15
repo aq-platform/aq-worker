@@ -103,8 +103,29 @@ fn main() -> Result<()> {
     let mut offset = 0;
     let mut discarding = false;
     while offset < bytes.len() {
-        let end = (offset + MAX_READ_BYTES).min(bytes.len());
-        let batch = frame(&bytes[offset..end], offset as u64, discarding)?;
+        let batch = if claude {
+            let end = (offset + MAX_READ_BYTES).min(bytes.len());
+            frame(&bytes[offset..end], offset as u64, discarding)?
+        } else {
+            // Match the admitted file reader's single complete Codex record limit.
+            let end =
+                (offset + aq_observation_engine::MAX_CODEX_TOOL_RECORD_BYTES).min(bytes.len());
+            let len = bytes[offset..end]
+                .iter()
+                .position(|b| *b == b'\n')
+                .context("Codex record incomplete or over the tool record limit")?
+                + 1;
+            Framed {
+                records: vec![Frame {
+                    start: offset as u64,
+                    bytes: bytes[offset..offset + len].to_vec(),
+                    oversized: false,
+                }],
+                consumed: len,
+                partial: false,
+                discarding_oversized: false,
+            }
+        };
         ensure!(batch.consumed > 0, "rollout has an incomplete final record");
         for record in batch.records {
             let delta = normalize(&context, &memory, &record, 1)?;
