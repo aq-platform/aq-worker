@@ -57,6 +57,13 @@ items. The CLI offers one archived attempt per invocation.
   base64). All three must match the archived Started request and acknowledgment.
   Null acknowledgment fields yield `started_lineage_unverified`. Started is used
   only for verification.
+- Newer servers also return `stopped` evidence with the same three fields
+  when they retain a Stopped receipt. The worker decodes this receipt under
+  the original terminal profile and validates it against the exact archived
+  request. It checks the original acknowledgment against the result's archived
+  Stopped reference. The central receipt may differ from the original only in
+  its recording timestamp and authority revision at recording. Every later
+  inventory read in the operation must retain that same central receipt.
 - `release` has `state` (`held`, `released`, `none`) and `at_ms`. `handoff` has
   `state` (`pending`, `delivered`, `none`) and `report_id`. Success requires
   matching terminal inventory, `released` compute and a `delivered` handoff for
@@ -67,9 +74,13 @@ each publication. It sends the original bodies to
 `POST /v1/worker/profiled-v2/stopped` and `POST /v1/worker/profiled/results` with
 the saved `AQ-Pushed-Ref` and `AQ-Pushed-Head` headers on the result. An exact retry
 is a server no-op. Stopped must be present before the result can be published.
-The worker validates the replay response against the archived acknowledgment and
-reads inventory again to verify final state. A retry after a lost response uses
-the same command and original binding.
+When the server records a missing Stopped request again, the returned receipt
+must exactly match its inventory acknowledgment. The result acknowledgment
+must match the archive except for a new recording timestamp and the exact
+reference derived from that verified Stopped receipt. Neither request nor the
+archived receipts change. Servers without Stopped evidence still require
+byte-identical replay acknowledgments. The worker rechecks final inventory.
+A retry after a lost response uses the same command and original binding.
 
 ## Recovery outcomes
 
@@ -88,8 +99,8 @@ when available, verified facts, confirmed replays and a fixed reason code.
 | `server_receipt_conflict`, `server_outbox_entry_unknown` | The server reported a digest conflict or could not identify a submitted outbox entry. A delivered handoff for another result is a digest conflict. |
 | `started_lineage_unverified`, `started_lineage_mismatch` | The server lacks exact Started evidence or its Started request/acknowledgment differs from the archive. |
 | `archived_attempt_missing`, `ambiguous_attempt_history`, `history_changed` | The worker lacks a unique archive or the locked journal failed its seal recheck. |
-| `central_terminal_lineage_conflict`, `central_stopped_receipt_missing_before_result` | Server inventory has a result without its Stopped predecessor, or Stopped disappeared before result replay. |
-| `replayed_receipt_conflict`, `central_receipt_missing_after_replay` | The replay acknowledgment differs from the archive or final inventory still lacks a receipt. |
+| `central_terminal_lineage_conflict`, `central_stopped_receipt_missing_before_result` | Server inventory has a result without its Stopped predecessor, inconsistent Stopped evidence or a changed receipt. |
+| `replayed_receipt_conflict`, `central_receipt_missing_after_replay` | The replay acknowledgment cannot be verified against the archive and inventory or a receipt is still missing. |
 | `compute_release_held`, `compute_release_unverified` | Receipts match and compute release is held or unverified. |
 | `handoff_pending`, `delivery_handoff_unverified`, `handoff_report_conflict` | Delivery is pending, missing, or bound to a different report. |
 

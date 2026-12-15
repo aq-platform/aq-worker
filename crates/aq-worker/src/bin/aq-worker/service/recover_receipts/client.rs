@@ -62,7 +62,8 @@ struct InventoryItem {
     status: InventoryStatus,
     missing: Option<MissingReceipts>,
     refusal: Option<WireRefusal>,
-    started: Option<StartedEvidence>,
+    started: Option<TerminalEvidence>,
+    stopped: Option<TerminalEvidence>,
     release: Option<Release>,
     handoff: Option<Handoff>,
 }
@@ -83,7 +84,7 @@ struct MissingReceipts {
 }
 
 #[derive(Deserialize)]
-struct StartedEvidence {
+struct TerminalEvidence {
     request_digest: Digest,
     ack_digest: Option<Digest>,
     ack_body_b64: Option<String>,
@@ -155,6 +156,7 @@ impl WireRefusal {
 
 pub(super) struct ServerReceipts {
     pub missing: Vec<Kind>,
+    pub stopped: Option<VerifiedStop>,
     pub release: Release,
     pub handoff: Handoff,
 }
@@ -297,6 +299,21 @@ fn inventory_reply(bytes: &[u8], plan: &Plan, report_id: Uuid) -> Result<ServerR
     {
         return Err(refuse("started_lineage_mismatch"));
     }
+    let stopped = if let Some(evidence) = &item.stopped {
+        let conflict = || refuse("central_terminal_lineage_conflict");
+        let ack = STANDARD
+            .decode(evidence.ack_body_b64.as_deref().ok_or_else(conflict)?)
+            .map_err(|_| conflict())?;
+        if missing.stopped
+            || evidence.request_digest != plan.outboxes[0].digest
+            || evidence.ack_digest.as_ref() != Some(&inventory_digest(&ack))
+        {
+            return Err(conflict());
+        }
+        Some(VerifiedStop::new(plan, ack).map_err(|_| conflict())?)
+    } else {
+        None
+    };
     let release = item.release.as_ref().ok_or_else(invalid)?;
     let handoff = item.handoff.as_ref().ok_or_else(invalid)?;
     if handoff.report_id.is_some_and(|id| id != report_id)
@@ -306,6 +323,7 @@ fn inventory_reply(bytes: &[u8], plan: &Plan, report_id: Uuid) -> Result<ServerR
     }
     Ok(ServerReceipts {
         missing: kinds,
+        stopped,
         release: *release,
         handoff: *handoff,
     })
@@ -324,7 +342,12 @@ fn inventory_http_error(error: anyhow::Error) -> anyhow::Error {
 #[async_trait::async_trait]
 pub(super) trait ReceiptClient {
     async fn inventory(&self, plan: &Plan) -> Result<ServerReceipts>;
-    async fn replay(&self, plan: &Plan, outbox: &Outbox) -> Result<Vec<u8>>;
+    async fn replay(
+        &self,
+        plan: &Plan,
+        outbox: &Outbox,
+        stopped: Option<&VerifiedStop>,
+    ) -> Result<Vec<u8>>;
 }
 
 pub(super) struct EnrolledClient {
@@ -375,7 +398,12 @@ impl ReceiptClient for EnrolledClient {
             .map_err(inventory_http_error)?;
         inventory_reply(&response, plan, report_id)
     }
-    async fn replay(&self, plan: &Plan, outbox: &Outbox) -> Result<Vec<u8>> {
+    async fn replay(
+        &self,
+        plan: &Plan,
+        outbox: &Outbox,
+        stopped: Option<&VerifiedStop>,
+    ) -> Result<Vec<u8>> {
         use aq_phase_terminal_protocol as frozen;
         use frozen::refresh_v1 as refresh;
         // Deserializing and reserializing is allowed only when byte-identical.
@@ -417,7 +445,7 @@ impl ReceiptClient for EnrolledClient {
                         .report(
                             &q,
                             &expected.expected_outcome,
-                            &expected.stopped_receipt,
+                            stopped.map_or(&expected.stopped_receipt, |s| &s.reference),
                             outbox.headers.clone(),
                         )
                         .await?,

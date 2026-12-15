@@ -20,6 +20,7 @@ pub(super) struct Peer {
     status: StatusCode,
     outboxes: Vec<Outbox>,
     replayed: Mutex<Vec<Kind>>,
+    stopped_evidence: Option<Value>,
     lose_stopped_reply: bool,
     reads: AtomicUsize,
     probes: AtomicUsize,
@@ -107,6 +108,7 @@ impl Peer {
             status: StatusCode::OK,
             outboxes: plan.outboxes.clone(),
             replayed: Mutex::new(vec![]),
+            stopped_evidence: None,
             lose_stopped_reply: false,
             reads: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
@@ -129,6 +131,9 @@ impl Peer {
         match outbox.kind {
             Kind::Stopped => {
                 missing["stopped"] = json!(false);
+                if let Some(evidence) = &self.stopped_evidence {
+                    item["stopped"] = evidence.clone();
+                }
                 item["release"] = json!({"state": "released", "at_ms": 531});
             }
             Kind::Result => {
@@ -146,6 +151,8 @@ impl Peer {
         outbox.receipt.clone()
     }
 }
+
+mod restored;
 
 struct EnrolledPeer {
     peer: Arc<Peer>,

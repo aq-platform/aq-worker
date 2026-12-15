@@ -370,6 +370,13 @@ recorded operation yields `invalid_scope`. If the hold clears before acknowledgm
 the server can request `receipt_recovery_cached_v1`. The receiver returns its
 saved report or `unavailable` if the report is missing. This request never runs recovery.
 
+Updated receivers advertise `receipt_recovery_ack_v1` alongside the existing
+features only when the pinned worker confirms support with
+`service receipt-recovery-contract --features`. The ordinary contract probe
+still returns only `receipt-inventory-v2`. A server can use the new feature
+to select a receiver capable of checking regenerated acknowledgments against
+[the archived requests and the server's retained Stopped receipt](recover-worker-receipts.md).
+
 ### Stopped output uploads
 
 A stopped journal can have a frozen output checkpoint and upload with a missing

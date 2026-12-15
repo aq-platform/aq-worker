@@ -105,6 +105,12 @@ import json, os, pathlib, sys
 root = pathlib.Path(__file__).parent
 if sys.argv[2:] == ["diagnose-hold", "--help"]:
     sys.exit(2 if (root / "unsupported").exists() else 0)
+if sys.argv[2:] == ["receipt-recovery-contract", "--features"]:
+    if not (root / "ack-supported").exists():
+        sys.exit(2)
+    print("receipt-inventory-v2")
+    print("receipt_recovery_ack_v1")
+    sys.exit(0)
 if sys.argv[2:] == ["receipt-recovery-contract"]:
     if not (root / "recovery-supported").exists():
         sys.exit(2)
@@ -326,6 +332,19 @@ def test_receipt_recovery_enrolled_receiver_replays_ack_after_worker_restart(hel
     server["job"] = {**job, "slot": 5}
     assert poll(answer)["report"]["details"]["status"] == "invalid_scope"
     assert len(calls()) == 2
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_receipt_recovery_ack_feature_requires_pinned_support(held_slot_receiver, supported):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    if supported:
+        (worker.parent / "ack-supported").touch()
+    assert poll(answer)["report"]["ok"]
+    features = server["polls"][-1]["x-aq-receiver-features"].split(",")
+    assert "receipt_recovery_v1" in features
+    assert ("receipt_recovery_ack_v1" in features) == supported
+    assert len(calls()) == 1
 
 
 def test_receipt_recovery_receiver_accepts_skipped_archive_audit(held_slot_receiver):
