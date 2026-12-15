@@ -95,21 +95,52 @@ pub(super) fn check(
     let inspect = |root: &Path| -> Result<()> {
         check_directory(root)?;
         let journal = root.join("journal");
-        for path in [
-            journal.join("journal.pending"),
-            preserved_sandbox_record(root, attempt),
-            root.join(format!("lost-proof-{attempt}.json")),
-            root.join(format!("terminal-retention-{attempt}.request.json")),
-            root.join(format!("terminal-retention-{attempt}.receipt.json")),
-            root.join("host").join(&launch),
-            root.join("result").join(attempt.to_string()),
-            root.join("git/worktrees").join(attempt.to_string()),
+        let mut markers = vec![];
+        for (name, path) in [
+            ("sandbox", preserved_sandbox_record(root, attempt)),
+            ("proof", root.join(format!("lost-proof-{attempt}.json"))),
+            (
+                "request",
+                root.join(format!("terminal-retention-{attempt}.request.json")),
+            ),
+            (
+                "receipt",
+                root.join(format!("terminal-retention-{attempt}.receipt.json")),
+            ),
+            ("host", root.join("host").join(&launch)),
+            ("result", root.join("result").join(attempt.to_string())),
+            (
+                "worktree",
+                root.join("git/worktrees").join(attempt.to_string()),
+            ),
         ] {
-            ensure!(!present(&path)?, "unresolved local custody");
+            if present(&path)? {
+                markers.push(name);
+            }
+        }
+        let pending = present(&journal.join("journal.pending"))?;
+        let launch_id = candidate.guardian.intent.launch_id;
+        if !markers.is_empty() {
+            if pending {
+                markers.push("pending");
+            }
+            let markers = markers.join(",");
+            ensure!(root != current, "retained {markers}");
+            check_directory(&journal).with_context(|| format!("retained {markers} no journal"))?;
+            let detail =
+                journal_snapshot::describe(&journal, node, attempt, launch_id, pending, &limits)
+                    .unwrap_or_else(|_| "unknown".into());
+            bail!("retained {markers} journal={detail}");
         }
         check_directory(&journal).context("journal directory unavailable")?;
         if root == current {
+            ensure!(!pending, "pending write");
             return journal_snapshot::confirm_own_idle(&journal, node, boot);
+        }
+        if pending {
+            return journal_snapshot::unrelated_pending(
+                &journal, node, attempt, launch_id, &limits,
+            );
         }
         match Journal::inspect(&journal, node, limits.clone()) {
             Ok(history) => ensure!(
@@ -117,12 +148,7 @@ pub(super) fn check(
                 "matching journal retained"
             ),
             Err(error) if error.is::<RecoveryHold>() => {
-                journal_snapshot::unrelated(
-                    &journal,
-                    node,
-                    attempt,
-                    Some(candidate.guardian.intent.launch_id),
-                )?;
+                journal_snapshot::unrelated(&journal, node, attempt, Some(launch_id))?;
             }
             Err(_) => bail!("archive locked or unreadable"),
         }

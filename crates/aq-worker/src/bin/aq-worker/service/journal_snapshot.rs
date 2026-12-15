@@ -1,11 +1,13 @@
-//! Check a published identity only. This never opens a writer or returns a
+//! Check sealed identities only. This never opens a writer or returns a
 //! recoverable Journal. In particular, it cannot grant permission to execute.
 use super::*;
+mod archive;
 mod diagnostic;
 use aq_admission::transport::WorkerIdentity;
 use aq_node_service::session::{check_state_root, own_state_root};
 use aq_session_protocol::{Digest, LaunchBinding, SessionIdentity, Validate};
 use aq_worker::native::journal::{FORMAT, MAX_BYTES, canonical_digest};
+pub(super) use archive::{describe, unrelated_pending};
 pub(super) use diagnostic::observe_poll;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,18 +37,37 @@ struct Index {
     attempts: BTreeMap<Uuid, Value>,
 }
 
-fn read(dir: &fs::File, limit: usize) -> Result<Vec<u8>> {
+#[derive(Clone, Copy, PartialEq)]
+enum Member {
+    Only,
+    Published,
+    Pending,
+}
+
+fn read(dir: &fs::File, limit: usize, member: Member) -> Result<Vec<u8>> {
     let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let mut published = false;
+    let mut pending = false;
     for entry in root.read_dir()? {
-        ensure!(
-            entry?.file_name() == "journal.json",
-            "unexpected journal member"
-        );
+        match entry?.file_name().as_encoded_bytes() {
+            b"journal.json" if !published => published = true,
+            b"journal.pending" if !pending => pending = true,
+            _ => bail!("unexpected journal member"),
+        }
     }
+    ensure!(
+        published && pending == (member != Member::Only),
+        "journal members changed"
+    );
+    let name = if member == Member::Pending {
+        "journal.pending"
+    } else {
+        "journal.json"
+    };
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(root.join("journal.json"))?;
+        .open(root.join(name))?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file()
@@ -62,9 +83,15 @@ fn read(dir: &fs::File, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn index(path: &Path, dir: &fs::File, limit: usize, node: Uuid) -> Result<Index> {
+fn index(
+    path: &Path,
+    dir: &fs::File,
+    limit: usize,
+    node: Uuid,
+    member: Member,
+) -> Result<(Index, Vec<u8>)> {
     check_state_root(path, dir).context("journal directory identity")?;
-    let raw = read(dir, limit).context("journal read or bounds")?;
+    let raw = read(dir, limit, member).context("journal read or bounds")?;
     let snapshot: Snapshot = serde_json::from_slice(&raw).context("journal shape")?;
     // The writer emits canonical sorted JSON. This also rejects duplicate keys.
     let mut canonical = serde_json::to_value(&snapshot)?;
@@ -84,11 +111,11 @@ fn index(path: &Path, dir: &fs::File, limit: usize, node: Uuid) -> Result<Index>
         "journal identity"
     );
     ensure!(
-        read(dir, limit).context("journal reread")? == raw,
+        read(dir, limit, member).context("journal reread")? == raw,
         "journal changed"
     );
     check_state_root(path, dir).context("journal directory changed")?;
-    Ok(state)
+    Ok((state, raw))
 }
 
 // On Linux a flock belongs to an open file description. Checking the
@@ -142,7 +169,7 @@ pub(super) fn confirm_own_idle(path: &Path, node: Uuid, boot: Uuid) -> Result<()
 }
 
 fn idle_registration(path: &Path, dir: &fs::File, node: Uuid) -> Result<Uuid> {
-    let state = index(path, dir, 1024, node)?;
+    let (state, _) = index(path, dir, 1024, node, Member::Only)?;
     let machine = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     ensure!(
         state.kernel_boot_id.to_string() == machine.trim(),
@@ -166,7 +193,11 @@ pub(super) fn unrelated(
 ) -> Result<()> {
     ensure!(path.canonicalize()? == path, "archive directory changed");
     let dir = own_state_root(path).context("archive locked")?;
-    let state = index(path, &dir, MAX_BYTES, node)?;
+    let (state, _) = index(path, &dir, MAX_BYTES, node, Member::Only)?;
+    exclude(&state, node, attempt, launch)
+}
+
+fn exclude(state: &Index, node: Uuid, attempt: Uuid, launch: Option<Uuid>) -> Result<()> {
     ensure!(
         state.revision > 1 && state.attempts.len() == 1,
         "archive assignment count"
