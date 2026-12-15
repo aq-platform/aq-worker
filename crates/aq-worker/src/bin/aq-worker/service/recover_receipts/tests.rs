@@ -521,6 +521,21 @@ mod result_fixture {
             "/tests/support/result_history.rs"
         ));
     }
+    pub(super) fn retired(h: &mut history::ResultHistory) {
+        let entries: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/native/result/acknowledged-installations.json"
+        )))
+        .unwrap();
+        let get = |name: &str| serde_json::from_value(entries[0][name].clone()).unwrap();
+        let pins = &mut h.scope.installation;
+        pins.adapter = get("adapter");
+        pins.recipe = get("recipe");
+        pins.environment = get("environment");
+        pins.client_manifest = get("client_manifest");
+        pins.client_executable = get("client_executable");
+        h.scope.runtime.runtime = get("runtime");
+    }
     pub(super) fn acknowledged(plan: &super::Plan) -> history::ResultHistory {
         use aq_agent_result_local::{Conclusion, Submission, SubmissionInput};
         use aq_session_protocol::Digest;
@@ -573,6 +588,51 @@ mod result_fixture {
         h.validate().unwrap();
         h
     }
+}
+
+#[test]
+fn retired_result_requires_exact_installation_and_complete_acknowledged_history() {
+    let mut h = result_fixture::acknowledged(&plan_fixture(true));
+    result_fixture::retired(&mut h);
+    assert_eq!(
+        h.scope.installation.recipe.digest.as_str(),
+        "16f60ca10678169804096f15c0c98f0e935f6ba53784d3086fc7bcf55f633524"
+    );
+    assert_eq!(
+        h.scope.installation.adapter.digest.as_str(),
+        "b02bb1c8773256f234d5abc1e805f419b9aa78156e8a710b1f6b2790f59d4d2e"
+    );
+    // Launch validation stays strict. Reading history never upgrades its pins.
+    assert!(h.scope.installation.validate().is_err());
+    let bytes = serde_json::to_vec(&h).unwrap();
+    h.validate().unwrap();
+    assert_eq!(serde_json::to_vec(&h).unwrap(), bytes);
+    for index in 0..6 {
+        let mut changed = h.clone();
+        let p = &mut changed.scope.installation;
+        let pin = [
+            &mut p.adapter,
+            &mut p.recipe,
+            &mut p.environment,
+            &mut p.client_manifest,
+            &mut p.client_executable,
+            &mut changed.scope.runtime.runtime,
+        ]
+        .into_iter()
+        .nth(index)
+        .unwrap();
+        pin.digest = Digest::of(b"another revision");
+        assert!(changed.validate().is_err());
+    }
+    for field in ["claim", "stop", "report", "receipt"] {
+        let mut changed = serde_json::to_value(&h).unwrap();
+        changed[field] = serde_json::Value::Null;
+        let result: aq_worker::native::result::history::ResultHistory =
+            serde_json::from_value(changed).unwrap();
+        assert!(result.validate().is_err(), "{field}");
+    }
+    h.receipt.as_mut().unwrap().report_digest = Digest::of(b"unverified");
+    assert!(h.validate().is_err());
 }
 
 #[test]
@@ -631,6 +691,26 @@ fn plan_joins_original_started_launch_stop_and_exact_acknowledged_result() {
             result.report.as_ref().unwrap().bytes
         );
         assert_eq!(plan.outboxes[1].headers, result.source.pushed_headers());
+        let mut archived = state.clone();
+        let old = archived
+            .attempts
+            .get_mut(&expected.binding.attempt_id)
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap();
+        result_fixture::retired(old);
+        let before = serde_json::to_vec(&archived).unwrap();
+        let recovered = history::plan(&archived, expected.binding.clone()).unwrap();
+        assert_eq!(recovered.started_request, plan.started_request);
+        assert_eq!(recovered.started_receipt, plan.started_receipt);
+        for (a, b) in recovered.outboxes.iter().zip(&plan.outboxes) {
+            assert_eq!(a.bytes, b.bytes);
+            assert_eq!(a.receipt, b.receipt);
+            assert_eq!(a.headers, b.headers);
+        }
+        assert_eq!(recovered.outboxes.len(), 2);
+        assert_eq!(serde_json::to_vec(&archived).unwrap(), before);
         for mutation in 0..3 {
             let mut changed = state.clone();
             let a = changed
