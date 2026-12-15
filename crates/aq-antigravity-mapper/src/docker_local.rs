@@ -25,6 +25,12 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+mod interactive;
+mod pty;
+
+pub const INTERACTIVE_PROMPT: &str =
+    "Use read_file to read /aq/in/prompt in full and carry out the task in it.";
+
 pub const TRANSCRIPT_DIR: &str = "/aq/events/antigravity";
 pub use aq_observation_engine::ANTIGRAVITY_TRANSCRIPT_FILE as TRANSCRIPT_FILE;
 pub const SOCKET: &str = "gemini.sock";
@@ -166,6 +172,15 @@ pub fn arguments(
     crate::arguments(model, paths())
 }
 
+pub fn native_arguments(
+    harness: &HarnessSettings,
+    model: &ModelSettings,
+    container: bool,
+) -> Result<Vec<String>> {
+    validate_settings(harness, model, container)?;
+    interactive::arguments(paths(), model.model.as_str())
+}
+
 fn paths() -> AntigravityPaths<'static> {
     AntigravityPaths {
         workspace: Path::new("/aq/work"),
@@ -218,7 +233,13 @@ pub async fn run_at(
             .context("Antigravity proxy capability refused")?;
         (None, Some(capability))
     };
-    crate::home::install_with_login(paths, login.as_ref().map(|_| bytes.as_slice()))?;
+    let args = fs::read_to_string(input.join("args"))?;
+    let native = interactive::model(&args, paths)?;
+    crate::home::install_with_login(
+        paths,
+        login.as_ref().map(|_| bytes.as_slice()),
+        native.is_some(),
+    )?;
     fs::create_dir_all(&output)?;
     let mut bridges = JoinSet::new();
     if login.is_some() {
@@ -235,7 +256,13 @@ pub async fn run_at(
         bridges.spawn(bridge(listener, transcript.join(SOCKET), None));
     }
     run_cli(
-        &input, &output, paths, transcript, authority, capability, login,
+        (&input, &args, native),
+        &output,
+        paths,
+        transcript,
+        authority,
+        capability,
+        login,
     )
     .await
 }
@@ -261,7 +288,7 @@ async fn bridge(listener: TcpListener, socket: PathBuf, login_route: Option<u8>)
 }
 
 async fn run_cli(
-    input: &Path,
+    (input, args, native): (&Path, &str, Option<&str>),
     output: &Path,
     paths: AntigravityPaths<'_>,
     transcript: &Path,
@@ -270,7 +297,6 @@ async fn run_cli(
     login: Option<login::Login>,
 ) -> Result<i32> {
     let executable = fs::read_to_string(input.join("executable"))?;
-    let args = fs::read_to_string(input.join("args"))?;
     let env = fs::read_to_string(input.join("env"))?;
     let staged: BTreeMap<_, _> = env
         .lines()
@@ -295,13 +321,53 @@ async fn run_cli(
     if let Some(path) = path {
         env.insert("PATH".into(), path);
     }
-    let prompt = fs::read_to_string(input.join("prompt"))?;
     let mut stream = Transcript::new(transcript, paths.private_home, login.as_ref())?;
-    let mut child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .args(args.lines())
         .env_clear()
         .envs(env)
-        .current_dir(paths.workspace)
+        .current_dir(paths.workspace);
+    let (status, terminal) = if let Some(model) = native {
+        ensure!(
+            input == Path::new("/aq/in"),
+            "unexpected Antigravity task location"
+        );
+        let prompt = fs::File::open(input.join("prompt"))?.metadata()?;
+        ensure!(
+            prompt.is_file() && prompt.len() > 0,
+            "missing Antigravity task"
+        );
+        interactive::run(
+            command,
+            paths,
+            model,
+            login.as_ref(),
+            capability,
+            &mut stream,
+        )
+        .await?
+    } else {
+        let prompt = fs::read_to_string(input.join("prompt"))?;
+        headless(command, prompt, paths, login.as_ref(), &mut stream).await?
+    };
+    finish(
+        output,
+        transcript,
+        stream,
+        status.code().unwrap_or(1),
+        terminal,
+    )
+}
+
+async fn headless(
+    mut command: Command,
+    prompt: String,
+    paths: AntigravityPaths<'_>,
+    login: Option<&login::Login>,
+    stream: &mut Transcript<'_>,
+) -> Result<(std::process::ExitStatus, Option<Value>)> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -335,7 +401,6 @@ async fn run_cli(
                 if let (Some(progress), Some(event)) = (&mut progress, event.as_ref())
                     && let Some(message) = progress.update(event)
                     && login
-                        .as_ref()
                         .is_none_or(|original| safe_line(paths.private_home, original, &message))
                 {
                     // A disconnected pane cannot change the process outcome.
@@ -348,10 +413,7 @@ async fn run_cli(
     let diagnostics = async {
         let mut error = None;
         while let Some(line) = stderr.next_line().await? {
-            if login
-                .as_ref()
-                .is_none_or(|original| safe_line(paths.private_home, original, &line))
-            {
+            if login.is_none_or(|original| safe_line(paths.private_home, original, &line)) {
                 eprintln!("{line}");
             }
             if let Some(status) = AgyError::from_stderr(line.as_bytes()) {
@@ -361,12 +423,21 @@ async fn run_cli(
         Ok::<_, std::io::Error>(error)
     };
     let (_, terminal, error, status) = tokio::try_join!(send, record, diagnostics, child.wait())?;
-    let rc = status.code().unwrap_or(1);
     let mut terminal = terminal;
-    if let Some(event) = terminal.as_mut() {
-        if let Some(error) = error {
-            event["aq_agy_error"] = serde_json::to_value(error)?;
-        }
+    if let (Some(event), Some(error)) = (terminal.as_mut(), error) {
+        event["aq_agy_error"] = serde_json::to_value(error)?;
+    }
+    Ok((status, terminal))
+}
+
+fn finish(
+    output: &Path,
+    transcript: &Path,
+    mut stream: Transcript<'_>,
+    rc: i32,
+    terminal: Option<Value>,
+) -> Result<i32> {
+    if let Some(event) = &terminal {
         stream.line(&event.to_string(), Some(event))?;
     }
     let published = stream.publish(transcript);
@@ -395,7 +466,7 @@ async fn run_cli(
             .flatten()
             .find(|s| !s.trim().is_empty())
         });
-        // Exit 0 alone does not prove that stream-json delivered a final message.
+        // An early exit cannot substitute for a verified terminal message.
         // A normalized typed failure survives stop_stream and driver diagnostics.
         let missing = result.is_none_or(|result| result["status"] == "SUCCESS");
         let marker = json!({
