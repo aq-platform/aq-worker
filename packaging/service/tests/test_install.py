@@ -1240,6 +1240,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     shutil.copytree(package, newer)
     with_template_image(newer, new_image)
     (newer / "aq-worker").write_text("#!/bin/sh\necho aq-worker 0.6.0\n")
+    (newer / "aq-worker").chmod(0o755)
     archive = tmp_path / "bundle.tar.gz"
     with tarfile.open(archive, "w:gz") as bundle:
         for item in sorted(newer.iterdir()):
@@ -1365,6 +1366,77 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert again["image_pulled"] is False
     assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
     assert not any("pull" in c for c in commands)
+
+    # A timer installed before the upgrade still passes the original package.
+    # On its next tick the newly installed helper must use the committed bundle
+    # for queued terminals, even on a machine without a manual Claude login.
+    installed = helper.installed_receiver(target)
+    monkeypatch.setattr(installed, "poll_slots", lambda *_: False)
+    commands.clear()
+    installed.sync_logins(package, config)
+    unit = tmp_path / "xdg-config/systemd/user/aq-terminal-relay-local.service"
+    assert str(unpacked / "aq-worker") in unit.read_text()
+    assert str(package / "aq-worker") not in unit.read_text()
+    assert [c for c in commands if "restart" in c] == [
+        ["systemctl", "--user", "restart", "aq-terminal-relay-local.service"]
+    ]
+
+
+def test_relay_reconciles_stale_process_without_restarting_a_matching_relay(tmp_path, monkeypatch):
+    helper = login_helper()
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    config = tmp_path / "local"
+    config.mkdir()
+    (config / "service.toml").write_text('profile = "local"\nnative_template = "/fixture/native.json"\n')
+    marker = config / "hosted-install.json"
+    digest = "d" * 64
+    marker.write_text(json.dumps({"bundle_sha256": digest}))
+    worker = helper.bundle_directory(digest) / "aq-worker"
+    worker.parent.mkdir(parents=True)
+    shutil.copy2(shutil.which("sleep"), worker)
+    calls = []
+    process = subprocess.Popen([worker, "30"])
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, str(process.pid), "")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    try:
+        for expected in (True, False):
+            calls.clear()
+            helper.ensure_terminal_relay(tmp_path, config)
+            assert any("restart" in c for c in calls) == expected
+            assert helper.terminal_relay_report(config) == "current"
+        # Simulate an interrupted rollout with the old process still alive.
+        worker.unlink()
+        shutil.copy2(shutil.which("sleep"), worker)
+        assert helper.terminal_relay_report(config) == "stale"
+        calls.clear()
+        helper.ensure_terminal_relay(tmp_path, config)
+        assert calls[-1] == ["systemctl", "--user", "restart", "aq-terminal-relay-local.service"]
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+    # Invalid metadata and missing binaries cannot select an earlier package.
+    calls.clear()
+    worker.unlink()
+    for bad in [digest, "../outside", None, ["invalid"]]:
+        marker.write_text(json.dumps({"bundle_sha256": bad}))
+        with pytest.raises(ValueError):
+            helper.ensure_terminal_relay(tmp_path, config)
+    assert not calls
+
+    marker.write_text(json.dumps({"bundle_sha256": digest}))
+    worker.symlink_to(shutil.which("sleep"))
+    host_checks = []
+    monkeypatch.setattr(helper, "poll_slots", lambda *_: False)
+    monkeypatch.setattr(helper, "ensure_host_terminal", host_checks.append)
+    with pytest.raises(ValueError, match="Worker controls"):
+        helper.sync_logins(tmp_path, config)
+    assert host_checks == [config]
+    assert not calls
 
 
 def test_worker_umask_dropin_makes_new_worktrees_pass_the_result_source_check(tmp_path, monkeypatch):
