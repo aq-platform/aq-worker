@@ -432,7 +432,7 @@ fn claude_driver_config_has_no_harness_key_and_codex_round_trips() {
 #[tokio::test]
 async fn sandbox_driver_relays_typing_and_masks_a_login_token_on_the_pane() {
     let run = run_codex_driver_on(
-        "Done.\nChanges: none; Checks: none; Limits: none",
+        "Done.\nChanges: fixture-output; Checks: none; Limits: none",
         &[],
         b"ready\r\n",
         b"also update the README\r",

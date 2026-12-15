@@ -2,7 +2,7 @@
 use crate::{
     docker_engine::WorkspaceBindPaths,
     tar::TreeEntry,
-    workspace::{check_tree_in, collect_tree, sync_tree},
+    workspace::{changes_since, check_tree_in, collect_tree, sync_tree},
 };
 use anyhow::{Context, Result};
 use aq_node_git::workspaces::{self, Access};
@@ -72,6 +72,51 @@ pub struct ProjectTree {
     /// Where the sandbox gets the tree: `/aq/projects/<project>`, or
     /// `/aq/main` for the view of main (project nil, never copied back).
     pub target: String,
+}
+
+/// Source uploaded for one attempt and used to measure the retained changes.
+pub struct LaunchTrees {
+    pub home: Vec<TreeEntry>,
+    pub siblings: Vec<ProjectTree>,
+}
+
+impl LaunchTrees {
+    pub fn collect(primary: &Path, limit: u64) -> Result<Self> {
+        let home = collect_tree(primary, limit)?;
+        let siblings = upload_trees(primary, after_tree(limit, &home)?)?;
+        Ok(Self { home, siblings })
+    }
+
+    /// Validate all returned trees before writing. Measure the retained source
+    /// against what was uploaded so a repeated copy-back reports the same edits.
+    pub fn copy_back(
+        &self,
+        primary: &Path,
+        home: &[TreeEntry],
+        siblings: &[ProjectTree],
+    ) -> Result<Vec<String>> {
+        let originals = siblings
+            .iter()
+            .map(|tree| {
+                self.siblings
+                    .iter()
+                    .find(|original| original.project == tree.project)
+                    .context("returned project was absent at launch")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        check(siblings)?;
+        sync_tree(primary, home)?;
+        let mut changed = changes_since(primary, &self.home)?;
+        for (tree, original) in siblings.iter().zip(originals) {
+            sync_tree(&tree.path, &tree.entries)?;
+            changed.extend(
+                changes_since(&tree.path, &original.entries)?
+                    .into_iter()
+                    .map(|path| format!("{}/{path}", tree.target)),
+            );
+        }
+        Ok(changed)
+    }
 }
 
 pub fn after_tree(mut remaining: u64, entries: &[TreeEntry]) -> Result<u64> {
@@ -235,6 +280,45 @@ pub fn refuse_credentials(primary: &[TreeEntry], siblings: &[ProjectTree]) -> Re
 mod check_tests {
     use super::*;
     use crate::workspace::CopyBackRefused;
+
+    #[test]
+    fn copy_back_reports_changes_against_launch_for_home_and_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let sibling = dir.path().join("sibling");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(home.join("old.txt"), "before").unwrap();
+        std::fs::write(sibling.join("changed.txt"), "before").unwrap();
+        let project = uuid::Uuid::new_v4();
+        let snapshot = || ProjectTree {
+            project,
+            path: sibling.clone(),
+            entries: collect_tree(&sibling, 1024).unwrap(),
+            target: "/aq/projects/sibling".into(),
+        };
+        let launch = LaunchTrees {
+            home: collect_tree(&home, 1024).unwrap(),
+            siblings: vec![snapshot()],
+        };
+        std::fs::remove_file(home.join("old.txt")).unwrap();
+        std::fs::write(home.join("readme-task.txt"), "added").unwrap();
+        std::fs::write(sibling.join("changed.txt"), "after").unwrap();
+        let captured = collect_tree(&home, 1024).unwrap();
+        let captured_sibling = snapshot();
+        for _ in 0..2 {
+            assert_eq!(
+                launch
+                    .copy_back(&home, &captured, std::slice::from_ref(&captured_sibling))
+                    .unwrap(),
+                [
+                    "old.txt",
+                    "readme-task.txt",
+                    "/aq/projects/sibling/changed.txt"
+                ]
+            );
+        }
+    }
 
     /// One sibling's refused path leaves every sibling checkout as it was.
     #[test]

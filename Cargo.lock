@@ -492,6 +492,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aq-agent-channel",
+ "aq-agent-result-local",
  "aq-codex-mapper",
  "aq-handoff-note",
  "aq-harness-catalog",

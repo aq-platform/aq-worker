@@ -67,6 +67,37 @@ fn channel_is_required_named_in_env_and_its_credential_guarded() {
     let env = "PATH=/opt/aq/bin:/usr/bin:/bin\nAQ_CHANNEL=unix:/aq/channel/aq.sock\n";
     assert_eq!(text("env"), env);
 
+    // Every docker-local harness gets only the node-owned result protocol.
+    let task = "Keep this task text.\n";
+    // Renderers may omit the module's final newline.
+    let startup = format!("{task}{}", aq_agent_result_local::STARTUP_TEXT.trim_end());
+    for harness in [
+        aq_worker::sandbox_driver::DriverHarness::OpenCode,
+        aq_worker::sandbox_driver::DriverHarness::Codex,
+        aq_worker::sandbox_driver::DriverHarness::Claude,
+        aq_worker::sandbox_driver::DriverHarness::Antigravity,
+    ] {
+        let mut candidate = config.clone();
+        candidate.harness = harness;
+        let inputs = input_entries(&candidate, startup.as_bytes()).unwrap();
+        let file = |name: &str| match inputs.iter().find(|e| e.path() == name).unwrap() {
+            TreeEntry::File { data, .. } => std::str::from_utf8(data).unwrap(),
+            _ => panic!("not a file"),
+        };
+        assert!(file("prompt").starts_with(task));
+        assert!(!file("prompt").contains("$AQ_AGENT_RESULT_DIR/submissions/request.json"));
+        assert!(!file("prompt").contains("result submit --request-file"));
+        assert!(file("prompt").contains(RUNNER_NOTE));
+        assert!(!file("env").contains("AQ_AGENT_RESULT_"));
+        for name in ["AQ_AGENT_RESULT_DIR", "AQ_AGENT_RESULT_COMMAND"] {
+            candidate
+                .environment
+                .insert(name.into(), "/aq/work/result".into());
+            assert!(input_entries(&candidate, startup.as_bytes()).is_err());
+            candidate.environment.remove(name);
+        }
+    }
+
     let prompt = text("prompt");
     let channel_notes = [CHANNEL_NOTE, aq_handoff_note::harness::SUSPENSION_NOTE].concat();
     assert!(prompt.ends_with(&channel_notes));
