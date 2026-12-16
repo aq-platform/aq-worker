@@ -292,20 +292,13 @@ impl<T: DockerTransport> Drive<'_, T> {
             .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
             .await
             .unwrap_or_default();
-        // Read-only mounts consume staging space but never come back. As in
-        // stopped-workspace recovery, share the return limit across writable trees.
+        // Read-only mounts consume staging space but never come back.
         let max = config.max_workspace_bytes;
-        let archive = self
+        let entries = self
             .backend
-            .get_archive(
-                self.sandbox,
-                "/aq/work",
-                usize::try_from(max)?.saturating_mul(2),
-            )
+            .stopped_work_tree(self.sandbox, max)
             .await
             .context("workspace copy-back")?;
-        let entries = read_tree(&archive, max)?;
-        drop(archive);
         let (backend, sandbox) = (&*self.backend, self.sandbox);
         let siblings = projects::returned_trees(
             &config.workspace,
