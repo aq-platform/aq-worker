@@ -249,3 +249,33 @@ an image cannot contain unknown secret formats. Package updates fail closed
 when their new content matches. Credentials must never be build inputs.
 Public registry publication and the C3c GHCR authorization blocker are outside
 this scanner task. No architecture/spec files are modified.
+
+## Playwright 1.64.1 and Chromium 1248 on Linux x64
+
+The browser recipe installed 14 Playwright files and two Chrome executables
+that match the credential detector. The matches include CSS token classes,
+Babel parser tokens, HTTP credential options and binary strings. Distinct
+CodeMirror modules appear at three different paths.
+
+For the 2026-12-16 review, each flagged OCI member matched the size and
+SHA-256 of its upstream archive member. The scanner records these in
+`OCI_PUBLIC_FILE_CONSTANTS` under `opt/aq-browser/`. The check covers the
+entire file and its exact path. It gives no exemption to a moved file,
+a snapshot, or a future version with different bytes.
+
+To reproduce the comparison, download the following public artifacts.
+
+* Fetch `https://registry.npmjs.org/<package>/-/<package>-1.64.1.tgz` for
+  `playwright` and `playwright-core`. Verify the SHA-512 integrity fields
+  against aq-dashboard's pnpm lockfile at `baeaa69d35ac5168d029e97fb3ccace389dac12c`.
+  Map `package/<file>` to `node_modules/<package>/<file>`.
+* From `https://cdn.playwright.dev/builds/cft/156.0.8078.4/linux64/`, verify
+  `chrome-linux64.zip` (SHA-256 `43fd31766c7533a02dda2ded5ad50c2f861cd5400be7509c0abad71129f79d79`)
+  and `chrome-headless-shell-linux64.zip` (SHA-256
+  `c3e50596aef52c58f8fda3c6b3411c33d34c88b177b3ed1c2243359fd3b8ba20`).
+  Map each archive member under `browsers/chromium-1248/` or
+  `browsers/chromium_headless_shell-1248/`, respectively.
+
+Hash the original, unmodified members. Both executables also matched a
+separate installation of revision 1248. Keep the offline Chromium render
+and screenshot test alongside the full OCI layer scan.
