@@ -523,6 +523,30 @@ fn antigravity_result_profile_and_long_phase_admit_the_same_headless_manifest() 
     };
     loaded.validate_manifest(&offered).unwrap();
     policy.validate_for_manifest(&offered).unwrap();
+    let argv = docker_local::launch_arguments(&loaded.recipe, &offered, true).unwrap();
+    assert!(!argv.iter().any(|a| a == "--prompt-interactive"));
+    assert!(argv.iter().any(|a| a == "stream-json"));
+    #[cfg(feature = "provider_records")]
+    {
+        let mut v3 = loaded.clone();
+        v3.recipe = docker_local::native_recipe_artifact();
+        let mut native = offered.clone();
+        native.harness.adapter = v3.artifact().unwrap();
+        v3.validate_manifest(&native).unwrap();
+        policy.validate_for_manifest(&native).unwrap();
+        assert!(v3.validate_manifest(&offered).is_err());
+        assert!(loaded.validate_manifest(&native).is_err());
+        let argv = docker_local::launch_arguments(&v3.recipe, &native, true).unwrap();
+        assert!(argv.iter().any(|a| a == "--prompt-interactive"));
+        assert!(!argv.iter().any(|a| a == "stream-json"));
+        assert!(docker_local::launch_arguments(&v3.recipe, &native, false).is_err());
+        let mut drift = v3.recipe.clone();
+        drift.digest = loaded.recipe.digest.clone();
+        assert!(docker_local::launch_arguments(&drift, &native, true).is_err());
+        native.terminal.input_enabled = true;
+        assert!(v3.validate_manifest(&native).is_err());
+        assert!(policy.validate_for_manifest(&native).is_err());
+    }
     offered.terminal.input_enabled = true;
     assert!(loaded.validate_manifest(&offered).is_err());
     assert!(policy.validate_for_manifest(&offered).is_err());
@@ -723,6 +747,15 @@ fn ms1_definitions_retains_the_compiled_recipe_bytes() {
     ] {
         expected[key] = serde_json::json!({"id": recipe.id, "version": recipe.version, "digest": recipe.digest, "body": body});
     }
+    #[cfg(feature = "provider_records")]
+    {
+        use aq_antigravity_mapper::docker_local;
+        let native = docker_local::native_recipe_artifact();
+        expected["antigravity_native_recipe"] = serde_json::json!({
+            "id":native.id, "version":native.version, "digest":native.digest,
+            "body":docker_local::native_recipe_body()
+        });
+    }
     assert_eq!(actual, expected);
     assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
 }
@@ -737,5 +770,57 @@ fn version_bearing_profile_ids_have_no_compatibility_aliases() {
     ] {
         let old = format!("{harness}-{version}-docker-local-result-local-v1");
         assert!(serde_json::from_value::<ResultAdapterKind>(serde_json::json!(old)).is_err());
+    }
+}
+
+#[test]
+fn antigravity_native_terminal_requires_an_exact_opt_in_and_preserves_headless_recipes() {
+    use aq_antigravity_mapper::docker_local;
+    let ag = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap();
+    let native = ag.native_terminal_recipe.as_ref().unwrap();
+    let artifact = |r: &aq_harness_catalog::ArtifactRef| -> ArtifactRef {
+        serde_json::from_value(serde_json::to_value(r).unwrap()).unwrap()
+    };
+    let mut selected = definition();
+    selected.profile = ResultAdapterKind::Antigravity1525DockerLocalV1;
+    let load = |adapter: &ResultAdapterDefinition| {
+        ResultAdapterDefinition::decode(&adapter.encode().unwrap())
+    };
+    for (recipe, accepted) in [
+        (&ag.recipe, true),
+        (&ag.bundle_recipe, cfg!(feature = "provider_records")),
+        (native, cfg!(feature = "provider_records")),
+    ] {
+        selected.recipe = artifact(recipe);
+        assert_eq!(load(&selected).is_ok(), accepted, "{}", recipe.version);
+    }
+    for other in [&ag.recipe, &ag.bundle_recipe] {
+        selected.recipe = ArtifactRef {
+            digest: artifact(other).digest,
+            ..artifact(native)
+        };
+        assert!(load(&selected).is_err());
+        selected.recipe = ArtifactRef {
+            version: artifact(other).version,
+            ..artifact(native)
+        };
+        assert!(load(&selected).is_err());
+    }
+    selected.recipe = artifact(native);
+    selected.profile = ResultAdapterKind::Claude2318DockerLocalV1;
+    assert!(load(&selected).is_err());
+    let body = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+    assert_eq!(
+        body(docker_local::recipe_body())["terminal"],
+        "headless_stream_json_v1"
+    );
+    #[cfg(feature = "provider_records")]
+    {
+        assert_eq!(artifact(native), docker_local::native_recipe_artifact());
+        let launch = body(docker_local::native_recipe_body());
+        assert_eq!(launch["terminal"], "native_prompt_interactive_tmux_v1");
+        assert_eq!(launch["harness_bundle"], aq_harness_catalog::BUNDLE_LAUNCH);
     }
 }

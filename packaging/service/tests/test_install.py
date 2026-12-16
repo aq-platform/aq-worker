@@ -105,6 +105,12 @@ import json, os, pathlib, sys
 root = pathlib.Path(__file__).parent
 if sys.argv[2:] == ["diagnose-hold", "--help"]:
     sys.exit(2 if (root / "unsupported").exists() else 0)
+if sys.argv[2:] == ["receipt-recovery-contract", "--features"]:
+    if not (root / "ack-supported").exists():
+        sys.exit(2)
+    print("receipt-inventory-v2")
+    print("receipt_recovery_ack_v1")
+    sys.exit(0)
 if sys.argv[2:] == ["receipt-recovery-contract"]:
     if not (root / "recovery-supported").exists():
         sys.exit(2)
@@ -326,6 +332,35 @@ def test_receipt_recovery_enrolled_receiver_replays_ack_after_worker_restart(hel
     server["job"] = {**job, "slot": 5}
     assert poll(answer)["report"]["details"]["status"] == "invalid_scope"
     assert len(calls()) == 2
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_receipt_recovery_ack_feature_requires_pinned_support(held_slot_receiver, supported):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    if supported:
+        (worker.parent / "ack-supported").touch()
+    assert poll(answer)["report"]["ok"]
+    features = server["polls"][-1]["x-aq-receiver-features"].split(",")
+    assert "receipt_recovery_v1" in features
+    assert ("receipt_recovery_ack_v1" in features) == supported
+    assert len(calls()) == 1
+
+
+def test_receipt_recovery_receiver_accepts_skipped_archive_audit(held_slot_receiver):
+    server, job, _, worker, poll, calls = held_slot_receiver
+    answer = recovery_fixture(job, worker)
+    answer["skipped_archives"] = [
+        {"path": str(worker.parent / "archive" / f"older-{index}"), "reason": "history_unreadable"}
+        for index in range(256)
+    ]
+    assert len(json.dumps(answer)) > 4096
+    report = poll(answer)["report"]
+    assert report["ok"] is True
+    assert report["details"]["status"] == "recovered"
+    # Local archive paths stay in the CLI audit, outside the server projection.
+    assert "skipped_archives" not in report["details"]
+    assert len(calls()) == 1
 
 
 def test_receipt_recovery_claim_requires_enrolled_receiver_capability(held_slot_receiver):
@@ -913,6 +948,9 @@ def test_hosted_install_writes_manual_sessions_with_their_claude_token_file(tmp_
     for _ in range(2):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stderr
+        for name in ("host", "state"):
+            directory = tmp_path / name
+            assert directory.is_dir() and directory.stat().st_mode & 0o777 == 0o700
         written = tomllib.loads(service.read_text())
         assert "measurement" not in written
         if manual_sessions and with_token:
@@ -1202,6 +1240,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     shutil.copytree(package, newer)
     with_template_image(newer, new_image)
     (newer / "aq-worker").write_text("#!/bin/sh\necho aq-worker 0.6.0\n")
+    (newer / "aq-worker").chmod(0o755)
     archive = tmp_path / "bundle.tar.gz"
     with tarfile.open(archive, "w:gz") as bundle:
         for item in sorted(newer.iterdir()):
@@ -1218,6 +1257,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     monkeypatch.setattr(helper.urllib.request, "build_opener", lambda *_args: Opener())
     pinned = "worker.example/owner/rust-node@sha256:" + "1" * 64
     commands, images, pull_fails = [], set(), [True]
+    assert not (config / "host").exists(), "legacy installs have no template host root"
     probe_fails = provider_records
     installed_worker = "old worker"
     def run(argv, **_kwargs):
@@ -1228,6 +1268,12 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
         if argv[-1] == "ms1-definitions":
             definitions = {"recipe": {"version": "2", "body": json.dumps({"harness_bundle": "fixture"})}} if provider_records else {}
             return subprocess.CompletedProcess(argv, 0, json.dumps(definitions), "")
+        if "check-native" in argv:
+            candidate = json.loads(Path(argv[-1]).read_text())
+            root = Path(candidate["executor"]["settings"]["host"]["root"])
+            assert root == config / "host"
+            assert root.is_dir() and root.stat().st_mode & 0o777 == 0o700
+            assert (config / "state").stat().st_mode & 0o777 == 0o700
         if "check-sandbox-worker" in argv:
             assert pinned in images and argv[-2:] == ["--image", pinned]
             assert (runtime / "aq-worker").read_text() == installed_worker
@@ -1320,6 +1366,81 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert again["image_pulled"] is False
     assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
     assert not any("pull" in c for c in commands)
+
+    # A timer installed before the upgrade still passes the original package.
+    # On its next tick the newly installed helper must use the committed bundle
+    # for queued terminals, even on a machine without a manual Claude login.
+    installed = helper.installed_receiver(target)
+    monkeypatch.setattr(installed, "poll_slots", lambda *_: False)
+    commands.clear()
+    installed.sync_logins(package, config)
+    unit = tmp_path / "xdg-config/systemd/user/aq-terminal-relay-local.service"
+    assert str(unpacked / "aq-worker") in unit.read_text()
+    assert str(package / "aq-worker") not in unit.read_text()
+    assert [c for c in commands if "restart" in c] == [
+        ["systemctl", "--user", "restart", "aq-terminal-relay-local.service"]
+    ]
+
+
+def test_relay_reconciles_stale_process_without_restarting_a_matching_relay(tmp_path, monkeypatch):
+    helper = login_helper()
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    config = tmp_path / "local"
+    config.mkdir()
+    (config / "service.toml").write_text('profile = "local"\nnative_template = "/fixture/native.json"\n')
+    marker = config / "hosted-install.json"
+    digest = "d" * 64
+    marker.write_text(json.dumps({"bundle_sha256": digest}))
+    worker = helper.bundle_directory(digest) / "aq-worker"
+    worker.parent.mkdir(parents=True)
+    # A copied multi-call coreutils binary refuses to run as aq-worker.
+    shutil.copy2(shutil.which("bash"), worker)
+    calls = []
+    process = subprocess.Popen([worker, "-c", "echo ready; read -r -t 30"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, str(process.pid), "")
+
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    try:
+        assert process.stdout.readline().strip() == "ready"
+        for expected in (True, False):
+            calls.clear()
+            helper.ensure_terminal_relay(tmp_path, config)
+            assert any("restart" in c for c in calls) == expected
+            assert helper.terminal_relay_report(config) == "current"
+        # Simulate an interrupted rollout with the old process still alive.
+        worker.unlink()
+        shutil.copy2(shutil.which("bash"), worker)
+        assert helper.terminal_relay_report(config) == "stale"
+        calls.clear()
+        helper.ensure_terminal_relay(tmp_path, config)
+        assert calls[-1] == ["systemctl", "--user", "restart", "aq-terminal-relay-local.service"]
+    finally:
+        process.stdin.close()
+        process.stdout.close()
+        process.wait(timeout=5)
+    # Invalid metadata and missing binaries cannot select an earlier package.
+    calls.clear()
+    worker.unlink()
+    for bad in [digest, "../outside", None, ["invalid"]]:
+        marker.write_text(json.dumps({"bundle_sha256": bad}))
+        with pytest.raises(ValueError):
+            helper.ensure_terminal_relay(tmp_path, config)
+    assert not calls
+
+    marker.write_text(json.dumps({"bundle_sha256": digest}))
+    worker.symlink_to(shutil.which("bash"))
+    host_checks = []
+    monkeypatch.setattr(helper, "poll_slots", lambda *_: False)
+    monkeypatch.setattr(helper, "ensure_host_terminal", host_checks.append)
+    with pytest.raises(ValueError, match="Worker controls"):
+        helper.sync_logins(tmp_path, config)
+    assert host_checks == [config]
+    assert not calls
 
 
 def test_worker_umask_dropin_makes_new_worktrees_pass_the_result_source_check(tmp_path, monkeypatch):
@@ -2061,3 +2182,35 @@ def test_held_slot_missing_enrollment_has_a_reason(tmp_path):
     assert answers[0]["report"]["details"] == {
         "status": "unavailable", "missing_evidence": "node_enrollment_unavailable",
     }
+
+
+def test_slim_template_ignores_obsolete_opt_in_file(tmp_path):
+    helper = login_helper()
+    package = tmp_path / "package"
+    config = tmp_path / "config"
+    package.mkdir()
+    config.mkdir()
+    (package / "template-allowlist.json").write_text(json.dumps({
+        "schema_version": 1, "entries": [{"name": "slim", "version": "1", "image_digest": "sha256:" + "a" * 64}]}))
+    # A stale, even malformed opt-in cannot enable legacy routes on a slim template.
+    (config / "template-harnesses.json").write_text("obsolete invalid JSON")
+    native = {"executor": {"settings": {}}}
+    helper.configure_template_harnesses(package, config, native, {})
+    assert native == {"executor": {"settings": {}}}
+
+
+def test_slim_template_replacement_needs_no_baked_harness_versions(tmp_path):
+    spec = importlib.util.spec_from_file_location("prepare_slim", SCRIPT.with_name("prepare-worker-install.py"))
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    digest = "sha256:" + "b" * 64
+    entry = {"name": "slim", "version": "1", "image_digest": digest}
+    allowlist = tmp_path / "allowlist.json"
+    allowlist.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
+    image = "127.0.0.1:28081/owner/slim@" + digest
+    native = {"executor": {"settings": {"host": {"docker_local": {"templates": [
+        {"digest": "sha256:" + "a" * 64}]}}}}}
+    args = argparse.Namespace(template="slim@1", template_allowlist=allowlist, template_image=image)
+    selected, bundled = prepare.replacement_template(args, native)
+    assert selected == {"image": image, "digest": digest}
+    assert bundled == {"schema_version": 1, "entries": [entry]}

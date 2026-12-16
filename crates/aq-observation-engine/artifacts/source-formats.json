@@ -38,7 +38,7 @@
       "unavailable": [
         "invoice cost; no provider charge receipt"
       ],
-      "semantics": "Codex native cumulative total basis; unchanged totals suppressed; mixed-model cumulative attribution unknown",
+      "semantics": "Codex 0.177.3 native last call verified against consecutive totals; unchanged totals suppressed; ambiguous chains gap. Older rollouts preserve cumulative semantics.",
       "boundaries": "source fields absent => unknown; no fabricated zero or token/cost inference from text"
     },
     {

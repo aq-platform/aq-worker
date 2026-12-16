@@ -1,4 +1,5 @@
 //! Replay original JSONL bytes and emit only usage and gap metadata.
+//! With --claude, read a dedicated native Claude Code session instead.
 #[allow(dead_code)]
 #[path = "../tests/support/mod.rs"]
 mod support;
@@ -10,7 +11,7 @@ use std::io::{self, Read};
 use support::Memory;
 use uuid::Uuid;
 
-fn source(native_key: &str) -> Result<Source> {
+fn source(native_key: &str, claude: bool) -> Result<Source> {
     Ok(Source {
         binding: Binding {
             project_id: Uuid::from_u128(1),
@@ -29,8 +30,12 @@ fn source(native_key: &str) -> Result<Source> {
         source_id: Uuid::from_u128(8),
         generation: 1,
         native_session_key: Text::new(native_key)?,
-        format: Format::CodexRollout67f0994,
-        provider: Text::new("openai")?,
+        format: if claude {
+            Format::ClaudeV1Jsonl9a9b8e8
+        } else {
+            Format::CodexRollout67f0994
+        },
+        provider: Text::new(if claude { "anthropic" } else { "openai" })?,
         account_reference: Text::new("qualification-account")?,
         registered_session_key: Some(Text::new("aq.attempt/qualification/1")?),
     })
@@ -63,6 +68,11 @@ fn refusals(context: &Context, meta: &Frame) -> Result<Value> {
 }
 
 fn main() -> Result<()> {
+    let claude = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [flag] if flag == "--claude" => true,
+        _ => anyhow::bail!("usage: codex_qualification_replay [--claude] < native.jsonl"),
+    };
     const MAX_BYTES: u64 = 32 << 20;
     let mut bytes = Vec::new();
     io::stdin().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
@@ -74,14 +84,18 @@ fn main() -> Result<()> {
     let meta = initial.records.first().context("rollout has no records")?;
     ensure!(!meta.oversized, "oversized session metadata");
     let row: Value = serde_json::from_slice(&meta.bytes)?;
-    ensure!(
-        row["type"] == "session_meta",
-        "first row is not session metadata"
-    );
-    let native_key = row["payload"]["id"]
-        .as_str()
-        .context("missing session ID")?;
-    let mut context = Context::new(source(native_key)?, 4096)?;
+    let native_key = if claude {
+        &row["sessionId"]
+    } else {
+        ensure!(
+            row["type"] == "session_meta",
+            "first row is not session metadata"
+        );
+        &row["payload"]["id"]
+    }
+    .as_str()
+    .context("missing session ID")?;
+    let mut context = Context::new(source(native_key, claude)?, 4096)?;
     let refused = refusals(&context, meta)?;
     let mut memory = Memory::default();
     let mut usage_rows = Vec::new();
@@ -89,8 +103,29 @@ fn main() -> Result<()> {
     let mut offset = 0;
     let mut discarding = false;
     while offset < bytes.len() {
-        let end = (offset + MAX_READ_BYTES).min(bytes.len());
-        let batch = frame(&bytes[offset..end], offset as u64, discarding)?;
+        let batch = if claude {
+            let end = (offset + MAX_READ_BYTES).min(bytes.len());
+            frame(&bytes[offset..end], offset as u64, discarding)?
+        } else {
+            // Match the admitted file reader's single complete Codex record limit.
+            let end =
+                (offset + aq_observation_engine::MAX_CODEX_TOOL_RECORD_BYTES).min(bytes.len());
+            let len = bytes[offset..end]
+                .iter()
+                .position(|b| *b == b'\n')
+                .context("Codex record incomplete or over the tool record limit")?
+                + 1;
+            Framed {
+                records: vec![Frame {
+                    start: offset as u64,
+                    bytes: bytes[offset..offset + len].to_vec(),
+                    oversized: false,
+                }],
+                consumed: len,
+                partial: false,
+                discarding_oversized: false,
+            }
+        };
         ensure!(batch.consumed > 0, "rollout has an incomplete final record");
         for record in batch.records {
             let delta = normalize(&context, &memory, &record, 1)?;

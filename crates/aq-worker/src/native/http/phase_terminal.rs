@@ -44,3 +44,31 @@ impl NativeClient {
     }
 }
 crate::native::phase_profile_shared::http_terminal! { aq_phase_terminal_protocol, phase_terminal_started, phase_terminal_stopped, phase_terminal_closure }
+
+impl NativeClient {
+    /// Scope additive evidence to this one transport call; frozen DTOs and digests stay unchanged.
+    pub fn with_service_provisioning(
+        &self,
+        evidence: Option<crate::native::launch::services::ServiceProvisioning>,
+    ) -> Self {
+        let mut client = self.clone();
+        client.service_provisioning = evidence;
+        client
+    }
+    pub(super) fn lifecycle_body<'a, T: Serialize>(
+        &'a self,
+        request: &'a T,
+    ) -> impl Serialize + 'a {
+        #[derive(Serialize)]
+        struct Body<'a, T> {
+            #[serde(flatten)]
+            request: &'a T,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            service_provisioning: Option<&'a crate::native::launch::services::ServiceProvisioning>,
+        }
+        Body {
+            request,
+            service_provisioning: self.service_provisioning.as_ref(),
+        }
+    }
+}

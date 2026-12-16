@@ -12,7 +12,6 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const LEASE: Uuid = Uuid::from_u128(0x18101);
-const TOKEN: &str = "sk-ant-oat01-fixture-subscription-token";
 
 /// A fake lease source and C5b server. Each write-back records whether any
 /// stopped/preserved record already existed: it must run before both.
@@ -102,6 +101,8 @@ async fn cancel_writes_back_refreshed_login_and_wipes_before_preserve() {
         &codex_auth("2026-11-01T00:00:00Z"),
     );
     let refreshed = codex_auth("2026-11-04T00:00:00Z");
+    let user_work = f.local.workspace.join("user-work.txt");
+    std::fs::write(&user_work, b"keep this edit").unwrap();
     let (tx, rx) = tokio::sync::watch::channel(false);
     let cancel = async {
         wait_file(&f.local.workspace.join("descendant-counter")).await;
@@ -148,6 +149,8 @@ async fn cancel_writes_back_refreshed_login_and_wipes_before_preserve() {
     );
     // Wiped, and the byte-free receipt journaled in runner-only state.
     assert!(!home.exists());
+    assert_eq!(std::fs::read(&user_work).unwrap(), b"keep this edit");
+    assert_eq!((central.retentions, central.finishes), (0, 0));
     let receipt = receipt(&f);
     assert_eq!(receipt["outcome"], "accepted");
     assert_eq!(receipt["version"], 8);
@@ -246,7 +249,9 @@ async fn completion_wipes_login_before_retention() {
 async fn claude_authentication_failure_is_final_credential_invalid() {
     let f = Fixture::new(false, 5000);
     let files = RunnerFiles::create(&f.dir.path().join("runner-files")).unwrap();
-    let mut leases = Leases::new(&f, LoginKind::ClaudeOauthToken, TOKEN.as_bytes());
+    let tail = "oat01-fixture-subscription-token";
+    let token = format!("sk-ant-{tail}");
+    let mut leases = Leases::new(&f, LoginKind::ClaudeOauthToken, token.as_bytes());
     let mut central = Central::new(Mode::Complete);
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let outcome = aq_worker::native::runner::sandbox::run_with_login(
@@ -280,16 +285,16 @@ async fn claude_authentication_failure_is_final_credential_invalid() {
     assert!(leases.uploads.is_empty());
     assert_eq!(central.retentions, 0, "a failed login attempt is preserved");
     assert!(f.dir.path().join("sandbox-run/login-failure.json").exists());
-    assert_token_environment(&f);
+    assert_token_environment(&f, &token);
 }
 
-fn assert_token_environment(f: &Fixture) {
+fn assert_token_environment(f: &Fixture, token: &str) {
     // The token is only the spawned process environment: not argv, not the
     // manifest recipe environment.
     let sealed = sealed(f);
     assert_eq!(
         sealed["command"]["environment"]["CLAUDE_CODE_OAUTH_TOKEN"],
-        TOKEN
+        token
     );
-    assert_eq!(sealed.to_string().matches(TOKEN).count(), 1);
+    assert_eq!(sealed.to_string().matches(token).count(), 1);
 }

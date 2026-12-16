@@ -391,8 +391,14 @@ impl Normalizer<'_> {
         frame: &Frame,
         observed_at_ms: u64,
     ) -> Result<(Self, Vec<ObservationRecord>)> {
+        let large = frame.bytes.len() > crate::framing::MAX_RECORD_BYTES;
         ensure!(
-            !frame.bytes.is_empty() && frame.bytes.len() <= crate::framing::MAX_RECORD_BYTES,
+            !frame.bytes.is_empty()
+                && (!large
+                    || (self.source.format == Format::CodexRollout67f0994
+                        && !frame.oversized
+                        && self.oversized_chain.is_none()
+                        && frame.bytes.len() <= crate::MAX_CODEX_TOOL_RECORD_BYTES)),
             "frame byte bound"
         );
         self.source.validate()?;
@@ -448,8 +454,13 @@ impl Normalizer<'_> {
                 format!("oversized:{}:{}", self.source.generation, frame.start),
             )]
         } else {
-            match crate::json::parse(&frame.bytes) {
-                Ok(value) => {
+            let parsed = if large {
+                formats::codex::parse_tool_record(&frame.bytes)
+            } else {
+                crate::json::parse(&frame.bytes).ok()
+            };
+            match parsed {
+                Some(value) => {
                     let result = match next.source.format {
                         Format::CodexRollout67f0994 => {
                             formats::codex::normalize(&mut next, &value, &raw_digest)
@@ -484,7 +495,7 @@ impl Normalizer<'_> {
                         }
                     }
                 }
-                Err(_) => vec![gap(
+                None => vec![gap(
                     GapReason::Malformed,
                     format!("malformed:{}:{}", self.source.generation, frame.start),
                 )],

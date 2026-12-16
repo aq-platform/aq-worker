@@ -417,13 +417,17 @@ def bundle_harnesses(value):
     require(isinstance(value, dict) and (value.get('schema_version'), value.get('platform')) == (1, 'linux/amd64'),
             'unsupported bundle manifest')
     harnesses = value.get('harnesses')
-    require(isinstance(harnesses, list) and 1 <= len(harnesses) <= 32, 'invalid bundle harnesses')
+    require(isinstance(harnesses, list) and (0 if value.get('runtime_variant') == 'slim' else 1) <= len(harnesses) <= 32, 'invalid bundle harnesses')
     return harnesses
 
 
 def validate_bundle(value):
     harnesses = bundle_harnesses(value)
-    for item in [value.get(k) for k in ['runner', 'session_host', 'aq_git', 'node']] + harnesses:
+    slim = value.get('runtime_variant') == 'slim'
+    if slim:
+        require(not harnesses and 'node' not in value, 'slim bundle contains an agent runtime')
+    keys = ['runner', 'session_host', 'aq_git'] + ([] if slim else ['node'])
+    for item in [value.get(k) for k in keys] + harnesses:
         validate_artifact(item)
     require(len({item['name'] for item in harnesses}) == len(harnesses), 'duplicate harness')
     return value

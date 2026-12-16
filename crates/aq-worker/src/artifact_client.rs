@@ -24,13 +24,8 @@ impl ArtifactClient {
         })
     }
     async fn post(&self, path: &str, body: &impl Serialize) -> Result<ArtifactTransferStatus> {
-        self.status(
-            self.transport
-                .at(Method::POST, path)
-                .header("x-aq-request", "1")
-                .json(body),
-        )
-        .await
+        self.status(self.transport.at(Method::POST, path).json(body))
+            .await
     }
     async fn status(&self, request: reqwest::RequestBuilder) -> Result<ArtifactTransferStatus> {
         let bytes = TransferClient::bytes(request, JSON_LIMIT).await?;
@@ -53,7 +48,6 @@ impl ArtifactRoutes for ArtifactClient {
         self.status(
             self.transport
                 .at(Method::PUT, &format!("{PREFIX}/{transfer}/data"))
-                .header("x-aq-request", "1")
                 .query(&[
                     ("operation_id", operation_id.to_string()),
                     ("offset", offset.to_string()),

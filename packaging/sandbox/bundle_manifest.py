@@ -18,7 +18,7 @@ def manifest(root):
     pins = json.loads((root / 'pins.json').read_text())
     source = json.loads((root / 'source.json').read_text())
     inputs = pins['inputs']
-    return {
+    result = {
         'schema_version': 1,
         'platform': pins['platform'],
         'source': source,
@@ -29,16 +29,23 @@ def manifest(root):
         'agent_client': artifact(root, 'aq', inputs['aqv2']['version'], 'bin/aq'),
         'agent_client_wrapper': artifact(root, 'aq-agent', inputs['aqv2']['version'], 'bin/aq-agent'),
         'aq_git': artifact(root, 'aq-git', inputs['aq-git']['version'], 'bin/aq-git'),
-        'node': artifact(root, 'node', inputs['node.tar.xz']['version'], 'node/bin/node'),
-        'harnesses': [artifact(root, 'codex', inputs['codex']['version'], 'harnesses/codex/codex'),
-                      artifact(root, 'claude', inputs['claude']['version'], 'harnesses/claude/claude'),
-                      artifact(root, 'opencode', inputs['opencode']['version'], 'harnesses/opencode/opencode'),
-                      artifact(root, 'antigravity', inputs['antigravity']['version'], 'harnesses/antigravity/agy'),
-                      # npm bundle run only by the bundle Node (/opt/aq/node).
-                      artifact(root, 'gemini', inputs['gemini.tgz']['version'], 'harnesses/gemini/bundle/gemini.js')],
+        'harnesses': [],
         'proxies': {'responses': 'in-process:aq-worker', 'gemini': 'in-process:aq-worker',
                     'aq_loopback': 'in-process:aq-worker'},
     }
+    if pins.get('runtime_variant') == 'slim':
+        result['runtime_variant'] = 'slim'
+    else:
+        result.update({
+            'node': artifact(root, 'node', inputs['node.tar.xz']['version'], 'node/bin/node'),
+            'harnesses': [artifact(root, 'codex', inputs['codex']['version'], 'harnesses/codex/codex'),
+                          artifact(root, 'claude', inputs['claude']['version'], 'harnesses/claude/claude'),
+                          artifact(root, 'opencode', inputs['opencode']['version'], 'harnesses/opencode/opencode'),
+                          artifact(root, 'antigravity', inputs['antigravity']['version'], 'harnesses/antigravity/agy'),
+                          # npm bundle run only by the bundle Node (/opt/aq/node).
+                          artifact(root, 'gemini', inputs['gemini.tgz']['version'], 'harnesses/gemini/bundle/gemini.js')],
+        })
+    return result
 
 
 if __name__ == '__main__':

@@ -17,11 +17,19 @@ plan from the retained original manifest. The worker keeps checking the
 adapter, environment, runtime, result client and contract, and the manifest's
 own validity. Sharing a worker does not require sharing project permissions.
 
-A granted execution the worker closes before any launch intent (for example a
-manifest it refuses) no longer holds its slot: recovery archives the attempt's
-state and frees the slot, with an ERROR log line naming the attempt. The worker
-cannot report that closure yet, so the server keeps the attempt until an
-operator settles it.
+When a worker refuses a manifest after receiving a grant but before recording
+a launch intent, host or result, recovery archives the journal, frees the local
+slot and logs the attempt ID. Keep the archive. The server checks the task
+claim independently after the grant expires or the launch deadline passes,
+whichever comes first. The deadline defaults to five minutes from the grant
+and follows `launch_deadline_ms` in Settings under Selection defaults.
+
+Allow time for the next settlement sweep. If the server verifies that the
+agent never started, the source export is intact and no effects were recorded,
+it revokes the grant, records `aq.granted-never-started/<attempt>` and releases
+the claim and compute. A new attempt still requires normal scheduling checks.
+If the claim remains held, inspect the server's receipts and preserve the
+journal for investigation. Fix the original launch refusal before retrying.
 
 Idle polls reuse the acknowledged capability snapshot until it is within five
 seconds of expiry. Replacing it on every work check invalidated an offer whose

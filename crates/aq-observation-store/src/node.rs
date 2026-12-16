@@ -47,10 +47,17 @@ pub trait NodePeer: AuthenticatedOwnerPeer {
     /// The receipt covers the whole batch; `refused_sources` lists the sources
     /// whose records the server dropped.
     fn batch(&mut self, packet: &Packet) -> Result<BatchReply>;
+    /// Report a server-behind cursor. Success records evidence on the server.
+    fn report_cursor_gap(&mut self, _gap: &CursorGap) -> Result<()> {
+        anyhow::bail!("cursor gap reporting unavailable")
+    }
 }
 impl NodePeer for HttpOwnerPeer {
     fn batch(&mut self, packet: &Packet) -> Result<BatchReply> {
         HttpOwnerPeer::batch(self, packet)
+    }
+    fn report_cursor_gap(&mut self, gap: &CursorGap) -> Result<()> {
+        HttpOwnerPeer::report_cursor_gap(self, gap)
     }
 }
 
@@ -352,6 +359,7 @@ impl Node {
             turn: 0,
             transport: Retry::default(),
             delivery: Retry::default(),
+            cursor_gap: None,
             note: String::new(),
         };
         let stopped = stop.clone();
@@ -367,7 +375,7 @@ impl Node {
     pub fn observations(&self) -> Observations {
         self.observations.clone()
     }
-    /// Stops and waits for the thread (at most one server call).
+    /// Stops and waits for the thread to finish its current round.
     pub fn shutdown(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -436,6 +444,7 @@ struct Service<P> {
     turn: usize,
     transport: Retry,
     delivery: Retry,
+    cursor_gap: Option<CursorGap>,
     note: String,
 }
 
@@ -561,31 +570,67 @@ impl<P: NodePeer> Service<P> {
         intent.resume_sources_after_boot();
         loop {
             let peer = &mut self.peer;
-            match intent.stage() {
-                LocalStage::PreparePending => intent.prepare(peer)?,
-                LocalStage::Prepared | LocalStage::CreationStarted => intent.create_store(peer)?,
-                LocalStage::StoreCreated => intent.activate(peer, Uuid::new_v4())?,
+            let step = match intent.stage() {
+                LocalStage::PreparePending => intent.prepare(peer),
+                LocalStage::Prepared | LocalStage::CreationStarted => intent.create_store(peer),
+                LocalStage::StoreCreated => intent.activate(peer, Uuid::new_v4()),
                 LocalStage::ActivationPending => {
                     let operation = intent.pending_activation().context("activation absent")?;
-                    if intent.activate(peer, operation).is_err() {
-                        intent.resume(peer)?;
-                    }
+                    intent
+                        .activate(peer, operation)
+                        .or_else(|_| intent.resume(peer))
                 }
                 LocalStage::Active if intent.owner_boot() == Some(boot) => {
-                    intent.resume(peer)?;
-                    self.resume_orphans(&intent)?;
-                    return Ok(intent);
+                    match intent.resume_cursor(peer) {
+                        Ok(server_cursor) => {
+                            self.resume_orphans(&intent)?;
+                            if let Some(gap) = self.cursor_gap.take() {
+                                (self.log)(format!(
+                                    "node observations: transport cursor recovered (operation=resume previous_server_cursor={} {})",
+                                    gap.server_through,
+                                    gap.evidence(server_cursor)
+                                ));
+                            }
+                            return Ok(intent);
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
-                LocalStage::Active => intent.advance_boot(peer, Uuid::new_v4(), boot, now)?,
+                LocalStage::Active => intent.advance_boot(peer, Uuid::new_v4(), boot, now),
                 LocalStage::BootPending => {
                     if intent.pending_boot() != Some(boot) {
                         // Refused when the server applied the old request; the
                         // replay below then adopts it and the loop advances again.
                         let _ = intent.retarget_boot(peer, Uuid::new_v4());
                     }
-                    intent.recover_boot(peer, now)?;
+                    intent.recover_boot(peer, now)
                 }
+            };
+            if let Err(error) = step {
+                return Err(self.report_cursor_gap(&intent, error));
             }
+        }
+    }
+    fn report_cursor_gap(&mut self, intent: &LocalIntent, refusal: anyhow::Error) -> anyhow::Error {
+        // Sample fresh status for every report attempt, including after HTTP
+        // 409. A report never changes the checks on the next status or replay.
+        let gap = match intent.cursor_gap(&mut self.peer) {
+            Ok(Some(gap)) => gap,
+            Ok(None) => return refusal,
+            Err(error) => {
+                return anyhow::anyhow!("{refusal:#}; cursor gap status failed: {error:#}");
+            }
+        };
+        let report = self.peer.report_cursor_gap(&gap);
+        let evidence = gap.evidence(gap.server_through);
+        self.cursor_gap = Some(gap);
+        match report {
+            Ok(()) => {
+                anyhow::anyhow!("{refusal:#} (operation=cursor_gap {evidence}, report accepted)")
+            }
+            Err(error) => anyhow::anyhow!(
+                "{refusal:#} (operation=cursor_gap {evidence}, report failed: {error:#})"
+            ),
         }
     }
     fn resume_orphans(&mut self, intent: &LocalIntent) -> Result<()> {

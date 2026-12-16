@@ -123,13 +123,9 @@ impl Admission {
                 })
                 .await?;
         }
-        let producer = pipeline
-            .scoped_presence(
-                profile,
-                config.inventory_qualifications(template.as_ref()),
-                0,
-            )
-            .await?;
+        let (harnesses, ollama) = config.inventory_profile(template.as_ref());
+        let mut producer = pipeline.scoped_presence(profile, harnesses, 0).await?;
+        producer.ollama = ollama;
         Ok(Self {
             config,
             git,

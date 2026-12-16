@@ -546,7 +546,11 @@ async fn close_unstarted(
         return Ok(ReconcileDisposition::LaunchClosed);
     }
     let client = NativeClient::from_config(worker)?;
-    let receipt = client.launch_closure(&request).await?;
+    let evidence = crate::native::launch::services::evidence(h, false).await?;
+    let receipt = client
+        .with_service_provisioning(evidence)
+        .launch_closure(&request)
+        .await?;
     check_root(config, held)?;
     journal.native_closure_receipt(attempt_id, receipt)?;
     tracing::warn!(%attempt_id, "granted launch closed before Started; awaiting server settlement");

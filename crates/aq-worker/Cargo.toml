@@ -9,7 +9,7 @@ aq-manual-session = { path = "../aq-manual-session", version = "=0.1.0" }
 aq-observation = { path = "../aq-observation", version = "=0.1.0" }
 aq-observation-engine = { path = "../aq-observation-engine", version = "=0.0.1" }
 aq-observation-store = { path = "../aq-observation-store", version = "=0.0.5" }
-aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.6" }
+aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.7" }
 aq-agent-client = { path = "../aq-agent-client", version = "=0.1.0" }
 aq-agent-channel = { path = "../aq-agent-channel", version = "=0.1.0" }
 aq-machine-load = { path = "../aq-machine-load", version = "=0.1.0" }
@@ -85,9 +85,9 @@ provider_records = ["aq-node-service/provider_records", "aq-codex-mapper/provide
 # Historical M2/M3 synthetic execution harness; never enabled by production builds.
 synthetic-runtime = []
 # spec 0017 (sandbox environments), off by default
-project_environments = ["dep:aq-environment-builder", "aq-environment-builder/project_environments", "aq-node-service/project_environments", "aq-agent-channel/environment-try", "aq-node-git/environment-try"]
+project_environments = ["aq-sandbox-archive/project_environments", "dep:aq-environment-builder", "aq-environment-builder/project_environments", "aq-node-service/project_environments", "aq-agent-channel/environment-try", "aq-node-git/environment-try"]
 backend-conformance = ["aq-responses-transport/test-support"]
-test-support = ["synthetic-runtime","backend-conformance", "aq-responses-transport/test-support","aq-terminal-bridge/test-support","aq-worker-protocol/test-support", "aq-session-host/test-support"]
+test-support = ["aq-sandbox-archive/test-support", "synthetic-runtime","backend-conformance", "aq-responses-transport/test-support","aq-terminal-bridge/test-support","aq-worker-protocol/test-support", "aq-session-host/test-support"]
 
 [[bin]]
 name = "aq-worker"

@@ -4,8 +4,8 @@ use aq_worker::native::launch::services::*;
 use uuid::Uuid;
 fn plan() -> Workspaces {
     Workspaces {
-        workspaces: vec![],
         services: vec![Service::Postgres],
+        ..Workspaces::default()
     }
 }
 #[test]
@@ -74,6 +74,7 @@ fn launch_logs_structured_service_attribution() {
             Backend::NativeHost,
             vec![
                 "workspace_required=true",
+                "read_only_git=false",
                 "services=[{\"service\":\"postgres\"}]",
                 "backend=\"native_host\"",
                 "postgres_gate=false",
@@ -83,10 +84,14 @@ fn launch_logs_structured_service_attribution() {
         ),
         (
             true,
-            plan(),
+            Workspaces {
+                read_only_git: true,
+                ..plan()
+            },
             Backend::DockerLocal,
             vec![
                 "workspace_required=true",
+                "read_only_git=true",
                 "services=[{\"service\":\"postgres\"}]",
                 "backend=\"docker_local\"",
                 "postgres_gate=true",
@@ -100,6 +105,7 @@ fn launch_logs_structured_service_attribution() {
             Backend::DockerLocal,
             vec![
                 "workspace_required=false",
+                "read_only_git=false",
                 "services=[]",
                 "backend=\"docker_local\"",
                 "postgres_gate=false",
@@ -146,5 +152,60 @@ fn docker_postgres_gate_and_absent_service_evidence() {
         assert!(decision.services.is_empty());
         assert!(!decision.postgres_gate);
         assert_eq!(decision.postgres, PostgresProvisioning::NotRequired);
+    }
+}
+
+// Server schema example pinned by supervisor comment 09669046 at deployed
+// ee480b65 (bd9a1c5e, PR #679); the frozen local protocol schemas stay intact.
+#[test]
+fn provisioning_matches_deployed_server_golden_and_final_gate_outcome() {
+    let plan = Provisioning::decide_for_test(true, plan(), Backend::DockerLocal, true);
+    let golden: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../fixtures/service-provisioning.json")).unwrap();
+    assert_eq!(
+        serde_json::json!({"service_provisioning":plan.evidence(None)}),
+        golden
+    );
+    use aq_sandbox_archive::task_postgres::GateOutcome;
+    for (status, version, provided) in [
+        (b"0\n".as_slice(), b"PostgreSQL 17.7\n".as_slice(), true),
+        (b"95\n".as_slice(), b"".as_slice(), false),
+    ] {
+        let gate = GateOutcome::observed(status, version);
+        let evidence = serde_json::to_value(plan.evidence(Some(&gate))).unwrap();
+        let service = &evidence["services"][0];
+        assert_eq!(
+            service["status"],
+            if provided { "provided" } else { "unavailable" }
+        );
+        if provided {
+            assert_eq!(service["version"], "PostgreSQL 17.7");
+            assert!(service.get("reason").is_none());
+        } else {
+            assert_eq!(service["reason"], "required_service_unavailable");
+        }
+    }
+    for version in [b"".as_slice(), b"invalid\x01version".as_slice()] {
+        let gate = GateOutcome::observed(b"0\n", version);
+        assert!(gate.provided);
+        assert!(gate.version.is_none());
+    }
+}
+
+#[test]
+fn provisioning_no_service_omission_follows_deployed_absent_none_rule() {
+    for required in [false, true] {
+        let plan = Provisioning::decide_for_test(
+            required,
+            Workspaces::default(),
+            Backend::DockerLocal,
+            true,
+        );
+        let evidence = plan.evidence(None);
+        if required {
+            assert!(evidence.unwrap().services.is_empty());
+        } else {
+            assert!(evidence.is_none());
+        }
     }
 }

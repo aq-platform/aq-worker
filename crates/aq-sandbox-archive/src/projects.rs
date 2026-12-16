@@ -1,8 +1,8 @@
-//! The sandbox receives source trees. Git and its authority stay on the node.
+//! Sandbox source trees and optional offline Git history. Git authority stays on the node.
 use crate::{
     docker_engine::WorkspaceBindPaths,
     tar::TreeEntry,
-    workspace::{check_tree_in, collect_tree, sync_tree},
+    workspace::{changes_since, check_tree_in, collect_tree, sync_tree},
 };
 use anyhow::{Context, Result};
 use aq_node_git::workspaces::{self, Access};
@@ -11,30 +11,58 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn stage_readonly(
-    primary: &Path,
-    limit: u64,
-    mapping: Option<&WorkspaceBindPaths>,
-    mounts: &mut BTreeMap<uuid::Uuid, PathBuf>,
-) -> Result<u64> {
-    let plan = workspaces::load(primary)?;
-    let mut remaining = limit;
-    for entry in plan
-        .workspaces
-        .into_iter()
-        .filter(|entry| entry.access == Access::Read)
-    {
-        let checkout = workspaces::checkout_path(primary, entry.project_id);
-        let snapshot = workspaces::readonly_path(primary, entry.project_id);
-        let entries = collect_tree(&checkout, remaining)?;
-        remaining = after_tree(remaining, &entries)?;
-        std::fs::create_dir_all(&snapshot)?;
-        sync_tree(&snapshot, &entries)?;
-        let target =
-            mapping.context("read-only projects require a worker-to-daemon path mapping")?;
-        mounts.insert(entry.project_id, target.on_daemon(&snapshot)?);
+/// Only the staging code can choose bind targets and daemon paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadOnlySources(BTreeMap<String, PathBuf>);
+
+impl ReadOnlySources {
+    pub fn mounts(&self) -> impl Iterator<Item = serde_json::Value> + '_ {
+        self.0
+            .iter()
+            .map(|(target, path)| crate::docker_engine::bind(path, target, true))
     }
-    Ok(remaining)
+
+    /// Charge all read-only sources before uploading Home and the optional main view.
+    pub fn stage(
+        &mut self,
+        primary: &Path,
+        mut remaining: u64,
+        mapping: Option<&WorkspaceBindPaths>,
+        git: Option<(uuid::Uuid, &Path)>,
+    ) -> Result<u64> {
+        let plan = workspaces::load(primary)?;
+        let mut mounts = BTreeMap::new();
+        let daemon =
+            || mapping.context("read-only sources require a worker-to-daemon path mapping");
+        for entry in plan
+            .workspaces
+            .into_iter()
+            .filter(|entry| entry.access == Access::Read)
+        {
+            let checkout = workspaces::checkout_path(primary, entry.project_id);
+            let snapshot = workspaces::readonly_path(primary, entry.project_id);
+            let entries = collect_tree(&checkout, remaining)?;
+            remaining = after_tree(remaining, &entries)?;
+            std::fs::create_dir_all(&snapshot)?;
+            sync_tree(&snapshot, &entries)?;
+            mounts.insert(
+                workspaces::sandbox_path(entry.project_id),
+                daemon()?.on_daemon(&snapshot)?,
+            );
+        }
+        if let Some((attempt, driver_file)) = git {
+            let mapping = daemon()?;
+            let private = driver_file.parent().context("sandbox driver directory")?;
+            let (snapshot, left) = crate::git_source::stage(primary, attempt, private, remaining)?;
+            mounts.insert(
+                crate::git_source::TARGET.into(),
+                mapping.on_daemon(&snapshot)?,
+            );
+            remaining = left;
+        }
+        self.0 = mounts;
+        Ok(remaining)
+    }
 }
 
 pub struct ProjectTree {
@@ -44,6 +72,51 @@ pub struct ProjectTree {
     /// Where the sandbox gets the tree: `/aq/projects/<project>`, or
     /// `/aq/main` for the view of main (project nil, never copied back).
     pub target: String,
+}
+
+/// Source uploaded for one attempt and used to measure the retained changes.
+pub struct LaunchTrees {
+    pub home: Vec<TreeEntry>,
+    pub siblings: Vec<ProjectTree>,
+}
+
+impl LaunchTrees {
+    pub fn collect(primary: &Path, limit: u64) -> Result<Self> {
+        let home = collect_tree(primary, limit)?;
+        let siblings = upload_trees(primary, after_tree(limit, &home)?)?;
+        Ok(Self { home, siblings })
+    }
+
+    /// Validate all returned trees before writing. Measure the retained source
+    /// against what was uploaded so a repeated copy-back reports the same edits.
+    pub fn copy_back(
+        &self,
+        primary: &Path,
+        home: &[TreeEntry],
+        siblings: &[ProjectTree],
+    ) -> Result<Vec<String>> {
+        let originals = siblings
+            .iter()
+            .map(|tree| {
+                self.siblings
+                    .iter()
+                    .find(|original| original.project == tree.project)
+                    .context("returned project was absent at launch")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        check(siblings)?;
+        sync_tree(primary, home)?;
+        let mut changed = changes_since(primary, &self.home)?;
+        for (tree, original) in siblings.iter().zip(originals) {
+            sync_tree(&tree.path, &tree.entries)?;
+            changed.extend(
+                changes_since(&tree.path, &original.entries)?
+                    .into_iter()
+                    .map(|path| format!("{}/{path}", tree.target)),
+            );
+        }
+        Ok(changed)
+    }
 }
 
 pub fn after_tree(mut remaining: u64, entries: &[TreeEntry]) -> Result<u64> {
@@ -207,6 +280,45 @@ pub fn refuse_credentials(primary: &[TreeEntry], siblings: &[ProjectTree]) -> Re
 mod check_tests {
     use super::*;
     use crate::workspace::CopyBackRefused;
+
+    #[test]
+    fn copy_back_reports_changes_against_launch_for_home_and_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let sibling = dir.path().join("sibling");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(home.join("old.txt"), "before").unwrap();
+        std::fs::write(sibling.join("changed.txt"), "before").unwrap();
+        let project = uuid::Uuid::new_v4();
+        let snapshot = || ProjectTree {
+            project,
+            path: sibling.clone(),
+            entries: collect_tree(&sibling, 1024).unwrap(),
+            target: "/aq/projects/sibling".into(),
+        };
+        let launch = LaunchTrees {
+            home: collect_tree(&home, 1024).unwrap(),
+            siblings: vec![snapshot()],
+        };
+        std::fs::remove_file(home.join("old.txt")).unwrap();
+        std::fs::write(home.join("readme-task.txt"), "added").unwrap();
+        std::fs::write(sibling.join("changed.txt"), "after").unwrap();
+        let captured = collect_tree(&home, 1024).unwrap();
+        let captured_sibling = snapshot();
+        for _ in 0..2 {
+            assert_eq!(
+                launch
+                    .copy_back(&home, &captured, std::slice::from_ref(&captured_sibling))
+                    .unwrap(),
+                [
+                    "old.txt",
+                    "readme-task.txt",
+                    "/aq/projects/sibling/changed.txt"
+                ]
+            );
+        }
+    }
 
     /// One sibling's refused path leaves every sibling checkout as it was.
     #[test]

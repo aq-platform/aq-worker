@@ -55,6 +55,22 @@ parsed without that rewrite (a hand-written one) is refused with a message that 
 remove them. Object format: the offer's binding does not carry one, so the worker registers
 repositories as `sha1`.
 
+### Sandbox disk headroom
+
+When sandbox storage falls below the node's configured free space, the worker
+looks for rebuildable project caches on the affected filesystem before declining
+work. Within each configured project it removes idle task slots in order of last
+use, then sealed generations with no remaining overlays, oldest first. Even the
+last toolchain key can lose its cached outputs under disk pressure. A future build
+can repopulate them. Normal cleanup when opening a slot still uses the configured
+key, size and age limits.
+
+One sweep can run per cache root. It skips busy projects and locked slots, keeps
+unfinished generations and preserves a project when overlay markers are unclear.
+It checks free space before each removal and rechecks sandbox admission after
+reclaiming space. Other filesystems, workspaces and journal evidence are outside
+the sweep. If headroom remains insufficient the worker continues to defer work.
+
 ### After a failed attempt
 
 A slot whose attempt failed is settled at once and comes up again. It reports to the
@@ -369,6 +385,13 @@ same scope, including after a service restart. Changing the scope of a
 recorded operation yields `invalid_scope`. If the hold clears before acknowledgment,
 the server can request `receipt_recovery_cached_v1`. The receiver returns its
 saved report or `unavailable` if the report is missing. This request never runs recovery.
+
+Updated receivers advertise `receipt_recovery_ack_v1` alongside the existing
+features only when the pinned worker confirms support with
+`service receipt-recovery-contract --features`. The ordinary contract probe
+still returns only `receipt-inventory-v2`. A server can use the new feature
+to select a receiver capable of checking regenerated acknowledgments against
+[the archived requests and the server's retained Stopped receipt](recover-worker-receipts.md).
 
 ### Stopped output uploads
 
