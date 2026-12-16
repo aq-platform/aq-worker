@@ -26,8 +26,9 @@ pub(super) fn arguments(paths: AntigravityPaths<'_>, model: &str) -> Result<Vec<
     Ok([
         "--prompt-interactive",
         INTERACTIVE_PROMPT,
-        "--mode",
-        "accept-edits",
+        // AQ supplies the container boundary. CLI auto mode needs a nested sandbox
+        // and can fall back to asking for permission on a mounted task input.
+        "--dangerously-skip-permissions",
         "--disable-slash-commands",
         "--model",
         model,
@@ -46,7 +47,11 @@ pub(super) fn model<'a>(args: &'a str, paths: AntigravityPaths<'_>) -> Result<Op
     if argv.first() == Some(&"--input-format") {
         return Ok(None);
     }
-    let model = *argv.get(6).context("Antigravity launch arguments")?;
+    let model = argv
+        .windows(2)
+        .find(|pair| pair[0] == "--model")
+        .map(|pair| pair[1])
+        .context("Antigravity launch arguments")?;
     ensure!(
         !model.is_empty()
             && model
