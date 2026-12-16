@@ -276,6 +276,14 @@ fn config(
     };
     let mut provider =
         serde_json::json!({ "openai": { "models": { settings.model.as_str(): options } } });
+    // A cold local model can take over five minutes. Keep both OpenCode timers
+    // together so its stream timer cannot expire while waiting for headers.
+    // The worker still enforces the task deadline.
+    let local_options = |url: String| {
+        serde_json::json!({
+            "baseURL": url, "timeout": false, "headerTimeout": 1_800_000, "chunkTimeout": 1_800_000,
+        })
+    };
     let mut enabled = route.provider();
     match route {
         OpenCodeRoute::ResponsesProxy { port } => {
@@ -286,15 +294,10 @@ fn config(
             if let Some(raw) = model.strip_prefix(magnitude::PREFIX) =>
         {
             enabled = "magnitude";
-            // Local model preparation can exceed OpenCode's five-minute
-            // header and SSE timers. The worker still enforces the task deadline.
             provider = serde_json::json!({ "magnitude": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "Magnitude",
-                "options": {
-                    "baseURL": format!("http://{host}:{port}/inference/v1"),
-                    "timeout": false, "headerTimeout": 1_800_000, "chunkTimeout": 1_800_000,
-                },
+                "options": local_options(format!("http://{host}:{port}/inference/v1")),
                 "models": { raw: {"limit":{"context":65536,"output":16384}} },
             } });
         }
@@ -302,7 +305,7 @@ fn config(
             provider = serde_json::json!({ "ollama": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "Ollama",
-                "options": { "baseURL": format!("http://{host}:{port}/v1") },
+                "options": local_options(format!("http://{host}:{port}/v1")),
                 "models": { settings.model.as_str(): {} },
             } });
         }
