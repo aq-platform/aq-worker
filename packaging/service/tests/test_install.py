@@ -2182,3 +2182,35 @@ def test_held_slot_missing_enrollment_has_a_reason(tmp_path):
     assert answers[0]["report"]["details"] == {
         "status": "unavailable", "missing_evidence": "node_enrollment_unavailable",
     }
+
+
+def test_slim_template_ignores_obsolete_opt_in_file(tmp_path):
+    helper = login_helper()
+    package = tmp_path / "package"
+    config = tmp_path / "config"
+    package.mkdir()
+    config.mkdir()
+    (package / "template-allowlist.json").write_text(json.dumps({
+        "schema_version": 1, "entries": [{"name": "slim", "version": "1", "image_digest": "sha256:" + "a" * 64}]}))
+    # A stale, even malformed opt-in cannot enable legacy routes on a slim template.
+    (config / "template-harnesses.json").write_text("obsolete invalid JSON")
+    native = {"executor": {"settings": {}}}
+    helper.configure_template_harnesses(package, config, native, {})
+    assert native == {"executor": {"settings": {}}}
+
+
+def test_slim_template_replacement_needs_no_baked_harness_versions(tmp_path):
+    spec = importlib.util.spec_from_file_location("prepare_slim", SCRIPT.with_name("prepare-worker-install.py"))
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    digest = "sha256:" + "b" * 64
+    entry = {"name": "slim", "version": "1", "image_digest": digest}
+    allowlist = tmp_path / "allowlist.json"
+    allowlist.write_text(json.dumps({"schema_version": 1, "entries": [entry]}))
+    image = "127.0.0.1:28081/owner/slim@" + digest
+    native = {"executor": {"settings": {"host": {"docker_local": {"templates": [
+        {"digest": "sha256:" + "a" * 64}]}}}}}
+    args = argparse.Namespace(template="slim@1", template_allowlist=allowlist, template_image=image)
+    selected, bundled = prepare.replacement_template(args, native)
+    assert selected == {"image": image, "digest": digest}
+    assert bundled == {"schema_version": 1, "entries": [entry]}

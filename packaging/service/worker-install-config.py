@@ -149,6 +149,12 @@ def template_executor_pins(config, native, definitions, harness, selection):
 
 def configure_template_harnesses(package, config, native, entry):
     """Apply the same machine-local opt-in during install and receiver update."""
+    # Bundle-only allowlists do not participate in the legacy template opt-in.
+    allowlist_path = package / TEMPLATE_ALLOWLIST
+    if allowlist_path.is_file():
+        entries = json.loads(allowlist_path.read_text())["entries"]
+        if len(entries) == 1 and "harness_versions" not in entries[0]:
+            return
     policy = config / "template-harnesses.json"
     if not policy.exists():
         return

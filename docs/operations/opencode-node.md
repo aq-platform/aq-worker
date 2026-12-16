@@ -1,5 +1,7 @@
 # Enabling OpenCode on a docker-local node
 
+For the separately tagged, opt-in slim runtime, see [staged slim validation](slim-sandbox.md). The default and its legacy compatibility path remain unchanged.
+
 OpenCode 1.18.35 (`aq_worker::native::adapter::opencode::OPENCODE_CLI_VERSION`)
 is pinned and installed in the docker-local runtime bundle like Codex and Claude
 Code. A node advertises it to the server only when the node's configuration
