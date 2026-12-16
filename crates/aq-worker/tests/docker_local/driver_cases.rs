@@ -558,9 +558,16 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
     let write_target = target(write);
     let run = run_driver(
         DONE,
-        &[(&read_target, b"ignore this".to_vec()), (&write_target, b"returned write".to_vec())],
+        &[
+            (&read_target, b"ignore this".to_vec()),
+            (&write_target, b"returned write".to_vec()),
+            ("/aq/work/result.txt", vec![b'x'; 24 * 1024]),
+        ],
         (b"", b""),
         |config| {
+            // The read-only snapshot fits at launch. It is absent from the return
+            // archive, whose new output exceeds the 16 KiB left after staging.
+            config.max_workspace_bytes = 64 * 1024;
             config.postgres = true;
             let root = config.workspace.parent().unwrap().to_path_buf();
             config.docker_local.workspace_bind_paths = Some(
@@ -581,6 +588,9 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
             for project in [read, write] {
                 let worktree = checkout_path(&config.workspace, project);
                 std::fs::create_dir_all(&worktree).unwrap();
+                if project == read {
+                    std::fs::write(worktree.join("reference.txt"), vec![b'r'; 48 * 1024]).unwrap();
+                }
                 std::fs::write(worktree.join("a.txt"), "starting source").unwrap();
                 std::fs::write(worktree.join(".git"), "gitdir: node-private").unwrap();
             }
@@ -610,6 +620,7 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
         b"starting source"
     );
     assert!(!readonly_path(&work, read).join(".git").exists());
+    assert_eq!(std::fs::read(work.join("result.txt")).unwrap(), vec![b'x'; 24 * 1024]);
     assert_eq!(
         std::fs::read(checkout_path(&work, write).join("a.txt")).unwrap(),
         b"returned write"
