@@ -30,13 +30,18 @@ impl Retained {
     }
 }
 
-pub(super) fn locate(layout: &Layout, binding: &Binding, limits: Limits) -> Result<Retained> {
+pub(super) fn locate(
+    layout: &Layout,
+    binding: &Binding,
+    limits: Limits,
+    skipped: &mut Vec<SkippedArchive>,
+) -> Result<Retained> {
     // Never inspect or lock `current`: an unrelated live occupant is immaterial.
     // Only this node/slot's retained roots can supply original acknowledged history.
     let mut roots = vec![];
     let custody = layout.terminal_custody(binding.slot, binding.attempt_id, binding.generation);
     if custody.try_exists()? {
-        roots.push(custody);
+        roots.push(custody.clone());
     }
     match std::fs::read_dir(layout.archive_dir(binding.slot)) {
         Ok(entries) => {
@@ -60,8 +65,22 @@ pub(super) fn locate(layout: &Layout, binding: &Binding, limits: Limits) -> Resu
         if root.join("EMPTY").exists() {
             continue;
         }
-        let state = Journal::inspect(&root.join("journal"), binding.node_id, limits.clone())
-            .map_err(|_| refuse("history_unreadable"))?;
+        let state = match Journal::inspect(&root.join("journal"), binding.node_id, limits.clone()) {
+            Ok(state) => state,
+            Err(_) if root == custody => return Err(refuse("history_unreadable")),
+            Err(_) => {
+                // Archive names carry no attempt identity. An unreadable archive
+                // cannot supply evidence; only a fully validated match can.
+                let reason = "history_unreadable";
+                // Keep stdout as a single JSON report for the enrolled receiver.
+                eprintln!(
+                    "receipt recovery: skipping archive {}: {reason}",
+                    root.display()
+                );
+                skipped.push(SkippedArchive { path: root, reason });
+                continue;
+            }
+        };
         if !state.attempts.contains_key(&binding.attempt_id) {
             continue;
         }
@@ -75,7 +94,13 @@ pub(super) fn locate(layout: &Layout, binding: &Binding, limits: Limits) -> Resu
             limits: limits.clone(),
         });
     }
-    matched.ok_or_else(|| refuse("archived_attempt_missing"))
+    matched.ok_or_else(|| {
+        refuse(if skipped.is_empty() {
+            "archived_attempt_missing"
+        } else {
+            "history_unreadable"
+        })
+    })
 }
 
 pub(super) fn plan(state: &State, binding: Binding) -> Result<Plan> {

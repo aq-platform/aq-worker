@@ -85,8 +85,21 @@ impl ServerLink {
     }
     /// The live terminal of a queued attempt this node runs.
     pub async fn attempt_terminal_stream(&self, id: uuid::Uuid) -> Result<TerminalStream> {
+        self.attempt_terminal_stream_with_tui(id, false).await
+    }
+    /// Advertise the native keyboard only on this authenticated attachment.
+    pub async fn attempt_terminal_stream_with_tui(
+        &self,
+        id: uuid::Uuid,
+        antigravity_tui: bool,
+    ) -> Result<TerminalStream> {
+        let mode = if antigravity_tui {
+            "?antigravity_tui=1"
+        } else {
+            ""
+        };
         self.terminal_stream_path(&format!(
-            "/v1/worker/attempt-terminals/{id}/terminal-stream"
+            "/v1/worker/attempt-terminals/{id}/terminal-stream{mode}"
         ))
         .await
     }
@@ -225,11 +238,11 @@ impl ServerLink {
     }
     /// Read recovery receipt inventory under the original node's enrollment.
     pub async fn receipt_inventory(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        // The CLI offers one attempt. Allow for a 64 KiB Started ACK in base64.
+        // One attempt, with two bounded 64 KiB ACKs (Started and Stopped) in base64.
         self.bounded_json(
             "/v1/worker/profiled-v2/receipt-inventory",
             bytes,
-            128 * 1024,
+            192 * 1024,
             "receipt inventory",
         )
         .await
@@ -266,6 +279,13 @@ impl ServerLink {
     ) -> Result<Vec<u8>> {
         ensure!(bytes.len() <= limit, "{operation} request size");
         let response = self.send(path, "application/json", bytes).await?;
+        Self::bounded_reply(response, limit, operation).await
+    }
+    async fn bounded_reply(
+        response: reqwest::Response,
+        limit: usize,
+        operation: &str,
+    ) -> Result<Vec<u8>> {
         let status = response.status();
         if status != reqwest::StatusCode::OK {
             return Err(LinkError {
@@ -285,6 +305,31 @@ impl ServerLink {
         Ok(crate::native_transport::body(response, limit)
             .await?
             .to_vec())
+    }
+    /// The authenticated node can only ask about its own current registration.
+    /// Older servers expose only POST and have no candidate for the daemon.
+    pub async fn lost_candidate(&self, boot: uuid::Uuid) -> Result<Option<Vec<u8>>> {
+        let path = format!("/v1/worker/lost-attempts?boot_id={boot}");
+        let request = self.authenticated(self.http.get(self.origin.join(path.as_str())?))?;
+        let response = request.send().await.map_err(|e| e.without_url())?;
+        if matches!(response.status().as_u16(), 404 | 405) {
+            return Ok(None);
+        }
+        Self::bounded_reply(response, 16_384, "lost attempt")
+            .await
+            .map(Some)
+    }
+    /// A journal-less release must revalidate the same registration on the server.
+    pub async fn release_candidate(
+        &self,
+        boot: uuid::Uuid,
+        request: &aq_protocol::LostAttemptRelease,
+    ) -> Result<aq_protocol::LostAttemptReleased> {
+        let path = format!("/v1/worker/lost-attempts?boot_id={boot}");
+        let reply = self
+            .bounded_json(&path, serde_json::to_vec(request)?, 16_384, "lost attempt")
+            .await?;
+        Ok(serde_json::from_slice(&reply)?)
     }
     /// D2 ruling C: releases an attempt whose host was lost, with an outside stop proof.
     pub async fn lost_attempt(
@@ -393,15 +438,25 @@ impl ServerLink {
         content_type: &'static str,
         body: Vec<u8>,
     ) -> Result<reqwest::Response> {
+        let request = self
+            .http
+            .post(self.origin.join(path)?)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(body);
+        let request = self.authenticated(request)?;
+        let path = path.split('?').next().unwrap_or(path);
+        crate::transport_health::observe(request.send().await).map_err(|e| {
+            anyhow::anyhow!(
+                "request to {path} failed: {}",
+                crate::transport_health::chain(e)
+            )
+        })
+    }
+    fn authenticated(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
         let mut bearer = header::HeaderValue::from_str(&format!("Bearer {}", &*self.credential))
             .map_err(|_| anyhow::anyhow!("invalid node credential"))?;
         bearer.set_sensitive(true);
-        let mut request = self
-            .http
-            .post(self.origin.join(path)?)
-            .header(header::AUTHORIZATION, bearer)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(body);
+        let mut request = request.header(header::AUTHORIZATION, bearer);
         if let Some((id, secret)) = &self.access {
             let mut secret = header::HeaderValue::from_str(secret)
                 .map_err(|_| anyhow::anyhow!("invalid Access secret"))?;
@@ -410,13 +465,7 @@ impl ServerLink {
                 .header("cf-access-client-id", id)
                 .header("cf-access-client-secret", secret);
         }
-        let path = path.split('?').next().unwrap_or(path);
-        crate::transport_health::observe(request.send().await).map_err(|e| {
-            anyhow::anyhow!(
-                "request to {path} failed: {}",
-                crate::transport_health::chain(e)
-            )
-        })
+        Ok(request)
     }
 }
 pub fn validate_control(reply: &ControlResponse) -> Result<()> {
@@ -705,6 +754,37 @@ mod tests {
         assert!(ServerLink::new("https://aq.example.com", "c", None).is_ok());
         assert!(ServerLink::new("https://u:p@aq.example.com", "c", None).is_err());
         assert!(ServerLink::new("https://aq.example.com/x", "c", None).is_err());
+    }
+    #[tokio::test]
+    async fn candidate_get_is_authenticated_scoped_bounded_and_optional_on_old_servers() {
+        use axum::{extract::Query, routing::get};
+        let boot = uuid::Uuid::new_v4();
+        let app = Router::new().route(
+            "/v1/worker/lost-attempts",
+            get(move |headers: HeaderMap, Query(query): Query<std::collections::BTreeMap<String, String>>| async move {
+                assert_eq!(headers["authorization"], "Bearer node-cred");
+                assert_eq!(headers["cf-access-client-id"], "cid");
+                assert_eq!(headers["cf-access-client-secret"], "csecret");
+                let id = &query["boot_id"];
+                if id == &boot.to_string() {
+                    Json(serde_json::json!({"schema_version":1,"candidate":null}))
+                } else {
+                    Json(serde_json::json!("x".repeat(16_384)))
+                }
+            }),
+        );
+        let old = Router::new().route("/v1/worker/lost-attempts", post(|| async {}));
+        for (app, legacy) in [(app, false), (old, true), (Router::new(), true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let link = ServerLink::new(&origin, "node-cred", Some(("cid", "csecret"))).unwrap();
+            assert_eq!(link.lost_candidate(boot).await.unwrap().is_none(), legacy);
+            if !legacy {
+                assert!(link.lost_candidate(uuid::Uuid::nil()).await.is_err());
+            }
+            server.abort();
+        }
     }
     #[tokio::test]
     async fn sends_bearer_and_access_headers() {

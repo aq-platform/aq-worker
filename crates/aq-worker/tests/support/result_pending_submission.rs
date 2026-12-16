@@ -2,6 +2,42 @@
 use super::*;
 use crate::native::result::stopped::stopped_submission;
 
+pub(super) fn directories() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&workspace)
+        .unwrap();
+    let channel = temp.path().join("result");
+    (temp, workspace, channel)
+}
+pub(crate) fn pending_submission(h: &mut ResultHistory) -> (tempfile::TempDir, wire::Submission) {
+    let (temp, workspace, root) = directories();
+    let storage = ChannelStorage::create(&root, &workspace).unwrap();
+    let submission = wire::Submission::new(
+        h.scope.binding.clone(),
+        wire::SubmissionInput {
+            schema_version: 1,
+            conclusion: wire::Conclusion::new(
+                "Outcome: blocked; Result: disposable PostgreSQL unavailable",
+            )
+            .unwrap(),
+        },
+    )
+    .unwrap();
+    let file = storage.submissions().join(wire::SUBMISSION_FILE);
+    std::fs::write(&file, wire::encode(&submission).unwrap()).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    h.scope.root = root;
+    h.scope.storage = StorageStage::Ready {
+        pins: storage.pins().clone(),
+        recorded_revision: h.scope.recorded_revision + 1,
+    };
+    (temp, submission)
+}
+
 #[test]
 fn pane_exit_keeps_the_exact_unpolled_claim_after_intake_closes() {
     let mut history = history();

@@ -22,6 +22,22 @@ use std::{
 
 const MAX_ALLOWLIST_BYTES: u64 = 16 * 1024 * 1024;
 
+/// A provider-records worker can still use installed image-recipe Definitions
+/// from the same catalog. Compare the complete reference, including its digest.
+pub fn supports_docker_recipe(selected: &aq_admission_sandbox::ArtifactRef) -> bool {
+    let matches = |recipe: &aq_harness_catalog::ArtifactRef| {
+        selected.id.as_str() == recipe.id
+            && selected.version.as_str() == recipe.version
+            && selected.digest.as_str() == recipe.digest
+    };
+    aq_harness_catalog::catalog().harnesses.iter().any(|h| {
+        matches(&h.recipe)
+            || cfg!(feature = "provider_records")
+                && (matches(&h.bundle_recipe)
+                    || h.native_terminal_recipe.as_ref().is_some_and(matches))
+    })
+}
+
 /// Operator selection of allowlisted templates to advertise on this node.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +50,71 @@ pub struct TemplateAllowlistConfig {
     pub opencode: bool,
     #[serde(default)]
     pub antigravity: bool,
+}
+
+impl TemplateAllowlistConfig {
+    /// Cross-check operator settings and the selected image before inventory.
+    pub fn validate_qualifications(
+        &self,
+        ad: &TemplateAdvertisement,
+        configured: &[(&str, bool)],
+        endpoints: Option<aq_opencode_mapper::ollama::Endpoints>,
+        base: &[aq_session_protocol::ArtifactRef],
+        qualifications: &BTreeMap<String, aq_session_protocol::ArtifactRef>,
+    ) -> Result<()> {
+        use aq_session_protocol::Validate;
+        // OpenCode on Ollama only with a named Ollama endpoint.
+        use aq_opencode_mapper::{magnitude, ollama};
+        let ollama = self.opencode && endpoints.is_some();
+        let magnitude = self.opencode && endpoints.and_then(|e| e.magnitude).is_some();
+        let advertised = [
+            ("opencode", self.opencode),
+            ("antigravity", self.antigravity),
+            (ollama::QUALIFICATION, ollama),
+            (magnitude::QUALIFICATION, magnitude),
+        ];
+        for (harness, enabled) in advertised {
+            ensure!(
+                qualifications.contains_key(harness) == enabled
+                    && (!enabled
+                        || matches!(harness, ollama::QUALIFICATION | magnitude::QUALIFICATION)
+                        || (configured
+                            .iter()
+                            .any(|(name, enabled)| *name == harness && *enabled)
+                            && ad.harnesses.iter().any(|h| h.harness == harness))),
+                "allowlisted {harness} requires matching executor settings and qualification"
+            );
+        }
+        ensure!(
+            qualifications.len() == advertised.iter().filter(|(_, on)| *on).count(),
+            "unknown template harness qualification"
+        );
+        if ollama {
+            ensure!(
+                qualifications[aq_opencode_mapper::ollama::QUALIFICATION]
+                    == crate::ollama_inventory::qualification(),
+                "incorrect OpenCode Ollama route qualification"
+            );
+        }
+        if magnitude {
+            ensure!(
+                qualifications[magnitude::QUALIFICATION]
+                    == crate::ollama_inventory::magnitude_qualification(),
+                "incorrect OpenCode Magnitude route qualification"
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for qualification in base.iter().chain(qualifications.values()) {
+            qualification.id.validate()?;
+            qualification.version.validate()?;
+            ensure!(
+                seen.insert((&qualification.id, &qualification.version)),
+                "duplicate inventory qualification"
+            );
+        }
+        ensure!(seen.len() <= 16, "too many inventory qualifications");
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

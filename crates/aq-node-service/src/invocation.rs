@@ -20,6 +20,10 @@ pub fn own_cgroup_procs(proc_self_cgroup: &str, cgroup_root: &Path) -> Option<Pa
 /// True when every pid in `procs` is `own` or descends from it (`parent` gives a pid's parent;
 /// None ends the walk: the process is gone or unreadable, so it is not ours).
 pub fn holds_only(procs: &str, own: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
+    // An empty or incomplete listing cannot attest our unit's teardown.
+    if !procs.split_whitespace().any(|pid| pid.parse() == Ok(own)) {
+        return false;
+    }
     procs.split_whitespace().all(|pid| {
         let Ok(mut pid) = pid.parse::<u32>() else {
             return false;
@@ -111,6 +115,8 @@ mod tests {
             _ => None,
         };
         assert!(holds_only("100\n", 100, parents));
+        assert!(!holds_only("", 100, parents));
+        assert!(!holds_only("200\n201\n", 100, parents));
         assert!(holds_only("100\n200\n201\n", 100, parents));
         assert!(!holds_only("100\n200\n300\n", 100, parents));
         assert!(!holds_only("100\n999\n", 100, parents), "unreadable");

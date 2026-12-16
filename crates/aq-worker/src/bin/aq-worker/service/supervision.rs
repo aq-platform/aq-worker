@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use tokio::task::{JoinHandle, JoinSet};
 
+#[cfg(feature = "provider_records")]
+mod legacy_holds;
+mod lost_attempts;
+
 /// D2, proof (b): before any slot starts a process, check that the unit's cgroup holds only
 /// this invocation; then a lost guardian older than this process is known dead. The proof is
 /// named when such a slot is held (the stopped contract cannot carry it yet).
@@ -192,6 +196,13 @@ impl Supervisors<'_> {
         let worker = WorkerConfig::load(&view.slot_enrollment(1))?;
         let session = self.backend.sessions[&worker.node_id].clone();
         let history = session.recovery_slots.clone();
+        let losses = tokio::spawn(lost_attempts::run(
+            worker.node_id,
+            view.clone(),
+            self.backend.clone(),
+            node_link.clone(),
+            node_rx.clone(),
+        ));
         let reporting = tokio::spawn(report_node(
             worker.node_id,
             node == 1,
@@ -238,6 +249,7 @@ impl Supervisors<'_> {
             forwarding.abort();
             heartbeat.abort();
             reporting.abort();
+            losses.abort();
             conversations.abort();
             repositories.abort();
             #[cfg(feature = "project_environments")]
@@ -338,6 +350,8 @@ pub(crate) async fn run_service(service_config: &Path) -> Result<()> {
     tracing::info!(profile = %config.profile, machine = %config.machine_key, nodes = config.nodes,
         runtime = %layout.runtime_root.display(), "worker service starting");
     let mut nodes = Nodes::load(&layout, &config)?;
+    #[cfg(feature = "provider_records")]
+    legacy_holds::prune(&config, &nodes.views).await;
     let manual = nodes.start_manual(&config, &layout, &rx);
     let conversations = config.state_root.join("attempt-conversations");
     let (backend, observations) = nodes.start_native(&config, &conversations)?;

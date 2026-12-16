@@ -1,6 +1,7 @@
 //! Bounded recovery of acknowledged terminal outboxes. Never grants execution or settlement.
 mod client;
 mod history;
+mod restored;
 #[cfg(test)]
 mod tests;
 
@@ -8,6 +9,7 @@ use super::*;
 use aq_session_protocol::Digest;
 pub(super) use client::CONTRACT as INVENTORY_CONTRACT;
 use client::{Handoff, HandoffState, ReceiptClient, Release, ReleaseState, WireRefusal};
+use restored::VerifiedStop;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,21 +78,23 @@ impl RecoverReceipts {
         let mut limits = NativeConfig::load(&config.native_template)?.capacity;
         limits.slots = 1;
         let client = client::EnrolledClient::new(&worker)?;
+        let mut skipped_archives = vec![];
         let outcome = async {
-            let retained = history::locate(&layout, &binding, limits)?;
+            let retained = history::locate(&layout, &binding, limits, &mut skipped_archives)?;
             let plan = history::plan(&retained.state, binding.clone())?;
             recover(&client, &plan, || retained.check()).await
         }
         .await;
         // The audit is separate from sealed history and from the slot's current hold.
-        // It carries only binding, fixed reason codes and verified facts, never outbox data.
-        let report = match &outcome {
+        // It carries binding, skipped paths, fixed reason codes and verified facts, never outbox data.
+        let mut report = match &outcome {
             Ok(report) => report.clone(),
             Err(e) if e.is::<RecoveryFailure>() => {
                 e.downcast_ref::<RecoveryFailure>().unwrap().0.clone()
             }
             Err(e) => Report {
                 binding,
+                skipped_archives: vec![],
                 reason: reason(e),
                 refusal: e.downcast_ref::<WireRefusal>().copied(),
                 replayed: vec![],
@@ -102,6 +106,7 @@ impl RecoverReceipts {
                 handoff: None,
             },
         };
+        report.skipped_archives = skipped_archives;
         let slot_state = layout.slot_state(self.slot);
         if report.journal_digest.is_some() || slot_state.is_dir() {
             let path = slot_state.join(format!("receipt-recovery-{}.json", self.attempt_id));
@@ -113,9 +118,16 @@ impl RecoverReceipts {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct SkippedArchive {
+    path: PathBuf,
+    reason: &'static str,
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct Report {
     binding: Binding,
+    skipped_archives: Vec<SkippedArchive>,
     reason: &'static str,
     refusal: Option<WireRefusal>,
     replayed: Vec<Kind>,
@@ -190,6 +202,7 @@ async fn recover(
 ) -> Result<Report> {
     let mut report = Report {
         binding: plan.binding.clone(),
+        skipped_archives: vec![],
         reason: "verified",
         refusal: None,
         replayed: vec![],
@@ -203,9 +216,11 @@ async fn recover(
     let outcome: Result<()> = async {
         check()?;
         let inventory = client.inventory(plan).await?;
+        let mut stopped = inventory.stopped;
         for kind in inventory.missing {
             check()?;
             let current = client.inventory(plan).await?;
+            restored::observe(&mut stopped, current.stopped)?;
             let current_missing = current.missing;
             if !current_missing.contains(&kind) {
                 continue;
@@ -218,19 +233,19 @@ async fn recover(
             if Digest::of(&outbox.bytes) != outbox.digest {
                 return Err(refuse("outbox_changed"));
             }
-            let receipt = client.replay(plan, outbox).await?;
-            if receipt != outbox.receipt {
-                return Err(refuse("replayed_receipt_conflict"));
-            }
+            let receipt = client.replay(plan, outbox, stopped.as_ref()).await?;
             // Re-read central inventory after every effect, including partially recovered retries.
             let observed = client.inventory(plan).await?;
             if observed.missing.contains(&kind) {
                 return Err(refuse("central_receipt_missing_after_replay"));
             }
+            restored::observe(&mut stopped, observed.stopped)?;
+            restored::verify(outbox, &receipt, stopped.as_ref())?;
             report.replayed.push(kind);
         }
         check()?;
         let final_state = client.inventory(plan).await?;
+        restored::observe(&mut stopped, final_state.stopped)?;
         if !final_state.missing.is_empty() {
             return Err(refuse("central_receipt_missing_after_replay"));
         }

@@ -50,16 +50,21 @@ pub(super) fn catalog_digest() -> Digest {
     });
     D.clone()
 }
-// Exact format-5 catalog at worker 661f58e750e6ea4a6b2f1479581409d4eae722b7.
-// Recovery changes validation only; retained codecs and control parsers stay intact.
-pub(super) fn retained_catalog() -> Digest {
-    serde_json::from_value(serde_json::json!(
-        "bcb7569a445f458e500301921ac2925008e9ba8a1722d0ce64dc2d3c9c4ae92c"
-    ))
-    .unwrap()
+// Marker and metadata must use the same supported format-5 catalog.
+// Keep the list of compatible releases separate from the seven policy inputs.
+// Adding a historical digest alone must not change a new store's identity.
+pub(super) fn supported_catalogs() -> &'static [Digest] {
+    static SUPPORTED: std::sync::LazyLock<Vec<Digest>> = std::sync::LazyLock::new(|| {
+        let mut catalogs: Vec<Digest> =
+            serde_json::from_str(include_str!("retained_catalogs.json"))
+                .expect("invalid retained format-5 catalog");
+        catalogs.push(catalog_digest());
+        catalogs
+    });
+    &SUPPORTED
 }
 pub(super) fn supported_catalog(catalog: &Digest) -> bool {
-    *catalog == catalog_digest() || *catalog == retained_catalog()
+    supported_catalogs().contains(catalog)
 }
 pub(super) fn reserved_parser(parser: &ArtifactRef) -> bool {
     matches!(
@@ -67,15 +72,25 @@ pub(super) fn reserved_parser(parser: &ArtifactRef) -> bool {
         "row-spool-loss-monitor" | "row-file-source-monitor" | "row-store-source-fence"
     )
 }
+// These two control parser identities hash their entire source file. Every
+// retained format-5 catalog used the same prior digest for each. Preserve the
+// original urgency of already queued loss and file-change records during audit
+// and acknowledgement. New records still use the current control references.
+const RETAINED_LOSS: &str = "c4b4cf19fa9e668370bb9b9e176dabf96b533c704a878860036275ee61042e59";
+const RETAINED_FILE: &str = "a35824a7b3f6a40156b4411d450f6de69f0928e0c32005786d08072586529ccb";
+fn monitor(p: &ArtifactRef, current: &ArtifactRef, previous: &str) -> bool {
+    p == current
+        || (p.id == current.id && p.version == current.version && p.digest.as_str() == previous)
+}
 pub(super) fn is_urgent(event: &ObservationRecord) -> bool {
     if !matches!(event.body.kind, ObservationKind::Gap { .. }) {
         return false;
     }
     let p = &event.body.provenance.parser;
-    if p == &controls()[0] || p == &controls()[2] {
+    if monitor(p, &controls()[0], RETAINED_LOSS) || p == &controls()[2] {
         return true;
     }
-    p == &controls()[1]
+    monitor(p, &controls()[1], RETAINED_FILE)
         && matches!(&event.body.provenance.cursor,SourceCursor::Record{id}if id.as_str().starts_with("source-change:"))
 }
 pub(super) fn source_policy(row: &SourceRow) -> Result<()> {
@@ -186,8 +201,21 @@ mod tests {
                 affected: None,
             },
         };
-        let event = ObservationRecord::seal(Uuid::from_u128(9), body).unwrap();
+        let mut event = ObservationRecord::seal(Uuid::from_u128(9), body).unwrap();
         assert!(!is_urgent(&event));
+        let parser = &mut event.body.provenance.parser;
+        parser.digest = serde_json::from_value(serde_json::json!(RETAINED_LOSS)).unwrap();
+        assert!(is_urgent(&event));
+        event.body.provenance.parser.version = Text::new("unknown").unwrap();
+        assert!(!is_urgent(&event));
+        event.body.provenance.parser = controls()[1].clone();
+        event.body.provenance.parser.digest =
+            serde_json::from_value(serde_json::json!(RETAINED_FILE)).unwrap();
+        assert!(!is_urgent(&event));
+        event.body.provenance.cursor = SourceCursor::Record {
+            id: Text::new("source-change:1:0").unwrap(),
+        };
+        assert!(is_urgent(&event));
     }
     /// The server admits control records by these IDs (the mirrored contract).
     #[test]

@@ -291,3 +291,44 @@ fn refuses_every_forbidden_environment_key_and_prefix() {
         }
     }
 }
+
+#[test]
+fn claude_opus_on_antigravity_resolves_to_google_and_keeps_its_launch_model() {
+    let harness = harness();
+    let catalog = aq_harness_catalog::catalog()
+        .harness(harness.harness.as_str())
+        .unwrap();
+    let route = catalog
+        .routes
+        .iter()
+        .find(|r| r.credential_kind == "antigravity_oauth_token")
+        .unwrap();
+    assert_eq!(catalog.name, "antigravity");
+    assert_eq!(route.provider, "google");
+    assert_eq!(
+        route.transport,
+        aq_harness_catalog::Transport::GoogleLoginEgress
+    );
+    let model = ModelSettings {
+        provider: text(&route.provider),
+        model: text("claude-opus-5-5-high"),
+        ..model()
+    };
+    assert!(catalog.supports_model_on_route(
+        harness.cli_version.as_str(),
+        &route.provider,
+        &route.credential_kind,
+        model.model.as_str()
+    ));
+    let args = docker_local::arguments(&harness, &model, true).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--model", "claude-opus-5-5-high"])
+    );
+    assert_eq!(EXECUTABLE, "/opt/aq/harnesses/antigravity/agy");
+    let wrong_provider = ModelSettings {
+        provider: text("anthropic"),
+        ..model
+    };
+    assert!(docker_local::arguments(&harness, &wrong_provider, true).is_err());
+}

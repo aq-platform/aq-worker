@@ -24,11 +24,10 @@ impl ResultInstallationPins {
         d: &crate::native::adapter::result_profile::ResultAdapterDefinition,
         permission_digest: Digest,
     ) -> Self {
-        let (contract, client_manifest) = (d.contract.clone(), d.client_manifest.clone());
         Self {
             adapter: adapter.clone(),
-            contract,
-            client_manifest,
+            contract: d.contract.clone(),
+            client_manifest: d.client_manifest.clone(),
             client_executable: d.client_executable.clone(),
             environment: d.environment.clone(),
             recipe: d.recipe.clone(),
@@ -37,6 +36,9 @@ impl ResultInstallationPins {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.check(None)
+    }
+    pub(super) fn check(&self, acknowledged_runtime: Option<&ArtifactRef>) -> Result<()> {
         for value in [
             &self.adapter,
             &self.contract,
@@ -59,12 +61,35 @@ impl ResultInstallationPins {
         ensure!(
             self.recipe == aq_codex_mapper::result_local_recipe_artifact()
                 || self.recipe == aq_codex_mapper::interactive_result_local_recipe_artifact()
-                || self.recipe == crate::native::adapter::claude::docker_local_recipe_artifact()
-                || self.recipe == aq_codex_mapper::docker_local::recipe_artifact()
-                || self.recipe == aq_antigravity_mapper::docker_local::recipe_artifact()
-                || self.recipe == crate::native::adapter::opencode::docker_local_recipe_artifact(),
+                || aq_node_service::template_allowlist::supports_docker_recipe(&self.recipe)
+                || acknowledged_runtime.is_some_and(|r| self.historical(r)),
             "result recipe identity"
         );
         Ok(())
+    }
+    // Immutable public references from the retired adapter Definition. This
+    // exception never applies to a launch or a report still awaiting its receipt.
+    fn historical(&self, runtime: &ArtifactRef) -> bool {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Installation {
+            adapter: ArtifactRef,
+            recipe: ArtifactRef,
+            runtime: ArtifactRef,
+            environment: ArtifactRef,
+            client_manifest: ArtifactRef,
+            client_executable: ArtifactRef,
+        }
+        let bytes = include_bytes!("acknowledged-installations.json");
+        serde_json::from_slice::<Vec<Installation>>(bytes).is_ok_and(|pins| {
+            pins.iter().any(|p| {
+                p.recipe == self.recipe
+                    && p.adapter == self.adapter
+                    && &p.runtime == runtime
+                    && p.environment == self.environment
+                    && p.client_manifest == self.client_manifest
+                    && p.client_executable == self.client_executable
+            })
+        })
     }
 }

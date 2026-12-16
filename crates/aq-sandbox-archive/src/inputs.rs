@@ -18,6 +18,7 @@ pub struct LaunchInputs<'a> {
     pub executable: &'a str,
     pub agent_channel: bool,
     pub postgres: bool,
+    pub read_only_git: bool,
 }
 
 /// The non-secret runner inputs under `/aq/in`.
@@ -40,9 +41,11 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
         mode: 0o600,
         data,
     };
-    // The startup context tells the agent to run the AQ result client; inside
-    // the sandbox the node driver submits the claim from the final message.
-    let mut prompt = prompt.to_vec();
+    // Remove the central result-client instructions. The node driver submits from the
+    // final message, as described by RUNNER_NOTE.
+    let mut prompt = std::str::from_utf8(prompt)?
+        .replace(aq_agent_result_local::STARTUP_TEXT.trim(), "")
+        .into_bytes();
     prompt.extend(
         aq_node_git::checkout_note(config.workspace)
             .unwrap_or_default()
@@ -56,6 +59,9 @@ pub fn entries(config: &LaunchInputs<'_>, prompt: &[u8]) -> Result<Vec<TreeEntry
     );
     prompt.extend_from_slice(RUNNER_NOTE.as_bytes());
     prompt.extend_from_slice(CAPTURE_NOTE.as_bytes());
+    if config.read_only_git {
+        prompt.extend_from_slice(crate::git_source::NOTE.as_bytes());
+    }
     if config.postgres {
         prompt.extend_from_slice(postgres::NOTE.as_bytes());
     }
@@ -85,6 +91,10 @@ fn input_environment(config: &LaunchInputs<'_>) -> Result<String> {
     for (k, v) in config.environment {
         ensure!(
             !config.forbidden_environment.contains(&k.as_str())
+                && !matches!(
+                    k.as_str(),
+                    "AQ_AGENT_RESULT_DIR" | "AQ_AGENT_RESULT_COMMAND"
+                )
                 && !k.contains('=')
                 && !k.is_empty()
                 && !v.contains('\n'),

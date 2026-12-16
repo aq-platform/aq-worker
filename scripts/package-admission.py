@@ -10,10 +10,10 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / "protocol/releases"
-VERSION = "0.3.5"
+VERSION = "0.3.7"
 PUBLICATIONS = [
     ("aq-admission", VERSION, ROOT / "protocol/aq-admission"),
-    ("aq-harness-catalog", "0.1.1", ROOT / "crates/aq-harness-catalog"),
+    ("aq-harness-catalog", "0.1.3", ROOT / "crates/aq-harness-catalog"),
 ]
 
 

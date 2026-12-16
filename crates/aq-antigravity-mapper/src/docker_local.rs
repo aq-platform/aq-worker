@@ -4,14 +4,14 @@ use crate::{
     validate_settings,
 };
 use anyhow::{Context, Result, ensure};
-use aq_observation_engine::AgyError;
+use aq_observation_engine::{ANTIGRAVITY_LOGIN_OBSERVATIONS, AgyError};
 use aq_session_protocol::{ArtifactRef, Digest, HarnessSettings, ModelSettings, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
     net::SocketAddrV4,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -24,6 +24,12 @@ use tokio::{
     task::JoinSet,
 };
 use zeroize::Zeroizing;
+
+mod interactive;
+mod pty;
+
+pub const INTERACTIVE_PROMPT: &str =
+    "Use read_file to read /aq/in/prompt in full and carry out the task in it.";
 
 pub const TRANSCRIPT_DIR: &str = "/aq/events/antigravity";
 pub use aq_observation_engine::ANTIGRAVITY_TRANSCRIPT_FILE as TRANSCRIPT_FILE;
@@ -64,6 +70,16 @@ pub const RECIPE_VERSION: &str = "1";
 pub const RECIPE_VERSION: &str = aq_harness_catalog::BUNDLE_RECIPE_VERSION;
 /// The canonical public Definition body emitted by `aq-worker ms1-definitions`.
 pub fn recipe_body() -> String {
+    recipe(false)
+}
+/// The explicit, additional bundle recipe. The original image and bundle
+/// references always retain their stream-JSON launch and result behavior.
+#[cfg(feature = "provider_records")]
+pub fn native_recipe_body() -> String {
+    recipe(true)
+}
+
+fn recipe(native: bool) -> String {
     let mut value = json!({
         "schema_version": 1,
         "profile": PROFILE,
@@ -75,18 +91,60 @@ pub fn recipe_body() -> String {
         "terminal": "headless_stream_json_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    if native {
+        value["terminal"] = json!("native_prompt_interactive_tmux_v1");
+        value["result_claim"] = json!("node_driver_session_bound_planner_response_v1");
+        value["login_delivery"] = json!("runner_held_google_login_or_gemini_api_key_v1");
+        value["transcript"] = json!("attempt_bound_native_session_projection_v1");
+    }
     #[cfg(feature = "provider_records")]
     aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }
 
+#[cfg(feature = "provider_records")]
+pub fn native_recipe_artifact() -> ArtifactRef {
+    artifact("3", &native_recipe_body())
+}
+
 pub fn recipe_artifact() -> ArtifactRef {
+    artifact(RECIPE_VERSION, &recipe_body())
+}
+
+fn artifact(version: &str, body: &str) -> ArtifactRef {
     ArtifactRef {
         id: Text::new("aq.antigravity-docker-local-result-local-recipe").expect("static id"),
-        version: Text::new(RECIPE_VERSION).expect("static version"),
-        digest: Digest::of(recipe_body().as_bytes()),
+        version: Text::new(version).expect("static version"),
+        digest: Digest::of(body.as_bytes()),
     }
+}
+
+/// Use the attempt's verified recipe. Neither model, credentials nor the
+/// presence of an installed bundle can upgrade a headless launch.
+pub fn launch_arguments(
+    selected: &ArtifactRef,
+    manifest: &aq_session_protocol::LaunchManifest,
+    container: bool,
+) -> Result<Vec<String>> {
+    #[cfg(feature = "provider_records")]
+    if selected == &native_recipe_artifact() {
+        return native_arguments(&manifest.harness, &manifest.model, container);
+    }
+    let catalog = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .context("missing Antigravity catalog")?;
+    let matches = |r: &aq_harness_catalog::ArtifactRef| {
+        selected.id.as_str() == r.id
+            && selected.version.as_str() == r.version
+            && selected.digest.as_str() == r.digest
+    };
+    ensure!(
+        matches(&catalog.recipe)
+            || cfg!(feature = "provider_records") && matches(&catalog.bundle_recipe),
+        "unsupported Antigravity recipe"
+    );
+    arguments(&manifest.harness, &manifest.model, container)
 }
 
 pub fn material<T>(materials: &[T]) -> Result<&T> {
@@ -152,7 +210,7 @@ impl Forwarding {
 pub fn validate_manifest(manifest: &aq_session_protocol::LaunchManifest) -> Result<()> {
     ensure!(
         !manifest.terminal.input_enabled,
-        "Antigravity docker-local requires headless terminal policy"
+        "Antigravity docker-local requires disabled manifest input; owner tmux access is separate"
     );
     validate_settings(&manifest.harness, &manifest.model, true)
 }
@@ -164,6 +222,15 @@ pub fn arguments(
 ) -> Result<Vec<String>> {
     validate_settings(harness, model, container)?;
     crate::arguments(model, paths())
+}
+
+pub fn native_arguments(
+    harness: &HarnessSettings,
+    model: &ModelSettings,
+    container: bool,
+) -> Result<Vec<String>> {
+    validate_settings(harness, model, container)?;
+    interactive::arguments(paths(), model.model.as_str())
 }
 
 fn paths() -> AntigravityPaths<'static> {
@@ -218,7 +285,13 @@ pub async fn run_at(
             .context("Antigravity proxy capability refused")?;
         (None, Some(capability))
     };
-    crate::home::install_with_login(paths, login.as_ref().map(|_| bytes.as_slice()))?;
+    let args = fs::read_to_string(input.join("args"))?;
+    let native = interactive::model(&args, paths)?;
+    crate::home::install_with_login(
+        paths,
+        login.as_ref().map(|_| bytes.as_slice()),
+        native.is_some(),
+    )?;
     fs::create_dir_all(&output)?;
     let mut bridges = JoinSet::new();
     if login.is_some() {
@@ -235,7 +308,13 @@ pub async fn run_at(
         bridges.spawn(bridge(listener, transcript.join(SOCKET), None));
     }
     run_cli(
-        &input, &output, paths, transcript, authority, capability, login,
+        (&input, &args, native),
+        &output,
+        paths,
+        transcript,
+        authority,
+        capability,
+        login,
     )
     .await
 }
@@ -261,7 +340,7 @@ async fn bridge(listener: TcpListener, socket: PathBuf, login_route: Option<u8>)
 }
 
 async fn run_cli(
-    input: &Path,
+    (input, args, native): (&Path, &str, Option<&str>),
     output: &Path,
     paths: AntigravityPaths<'_>,
     transcript: &Path,
@@ -270,7 +349,6 @@ async fn run_cli(
     login: Option<login::Login>,
 ) -> Result<i32> {
     let executable = fs::read_to_string(input.join("executable"))?;
-    let args = fs::read_to_string(input.join("args"))?;
     let env = fs::read_to_string(input.join("env"))?;
     let staged: BTreeMap<_, _> = env
         .lines()
@@ -295,13 +373,53 @@ async fn run_cli(
     if let Some(path) = path {
         env.insert("PATH".into(), path);
     }
-    let prompt = fs::read_to_string(input.join("prompt"))?;
-    let mut stream = Transcript::new(transcript, login.is_some())?;
-    let mut child = Command::new(executable)
+    let mut stream = Transcript::new(transcript, paths.private_home, login.as_ref())?;
+    let mut command = Command::new(executable);
+    command
         .args(args.lines())
         .env_clear()
         .envs(env)
-        .current_dir(paths.workspace)
+        .current_dir(paths.workspace);
+    let (status, terminal) = if let Some(model) = native {
+        ensure!(
+            input == Path::new("/aq/in"),
+            "unexpected Antigravity task location"
+        );
+        let prompt = fs::File::open(input.join("prompt"))?.metadata()?;
+        ensure!(
+            prompt.is_file() && prompt.len() > 0,
+            "missing Antigravity task"
+        );
+        interactive::run(
+            command,
+            paths,
+            model,
+            login.as_ref(),
+            capability,
+            &mut stream,
+        )
+        .await?
+    } else {
+        let prompt = fs::read_to_string(input.join("prompt"))?;
+        headless(command, prompt, paths, login.as_ref(), &mut stream).await?
+    };
+    finish(
+        output,
+        transcript,
+        stream,
+        status.code().unwrap_or(1),
+        terminal,
+    )
+}
+
+async fn headless(
+    mut command: Command,
+    prompt: String,
+    paths: AntigravityPaths<'_>,
+    login: Option<&login::Login>,
+    stream: &mut Transcript<'_>,
+) -> Result<(std::process::ExitStatus, Option<Value>)> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -322,13 +440,24 @@ async fn run_cli(
     };
     let record = async {
         let mut terminal = None;
+        let pane = std::io::stdout();
+        let mut progress = pane.is_terminal().then(TerminalProgress::default);
         while let Some(line) = stdout.next_line().await? {
             // Keep the terminal event until stderr drains so AGY_ERROR arrives with it.
             let event = serde_json::from_str::<Value>(&line).ok();
-            if let Some(event) = event.filter(|e| e["event"] == "result") {
-                terminal = Some(event);
+            if event.as_ref().is_some_and(|e| e["event"] == "result") {
+                terminal = event;
+                progress = None;
             } else {
-                stream.line(&line)?;
+                stream.line(&line, event.as_ref())?;
+                if let (Some(progress), Some(event)) = (&mut progress, event.as_ref())
+                    && let Some(message) = progress.update(event)
+                    && login
+                        .is_none_or(|original| safe_line(paths.private_home, original, &message))
+                {
+                    // A disconnected pane cannot change the process outcome.
+                    let _ = writeln!(pane.lock(), "{message}");
+                }
             }
         }
         Ok::<_, std::io::Error>(terminal)
@@ -336,6 +465,9 @@ async fn run_cli(
     let diagnostics = async {
         let mut error = None;
         while let Some(line) = stderr.next_line().await? {
+            if login.is_none_or(|original| safe_line(paths.private_home, original, &line)) {
+                eprintln!("{line}");
+            }
             if let Some(status) = AgyError::from_stderr(line.as_bytes()) {
                 error = Some(status);
             }
@@ -343,72 +475,215 @@ async fn run_cli(
         Ok::<_, std::io::Error>(error)
     };
     let (_, terminal, error, status) = tokio::try_join!(send, record, diagnostics, child.wait())?;
-    let rc = status.code().unwrap_or(1);
     let mut terminal = terminal;
-    if let Some(event) = terminal.as_mut() {
-        if let Some(error) = error {
-            event["aq_agy_error"] = serde_json::to_value(error)?;
-        }
-        stream.line(&event.to_string())?;
+    if let (Some(event), Some(error)) = (terminal.as_mut(), error) {
+        event["aq_agy_error"] = serde_json::to_value(error)?;
     }
-    stream.publish(transcript, paths.private_home, login)?;
-    if rc == 0
-        && let Some(event) = terminal
-        && event["result"]["status"] == "SUCCESS"
-        && let Some(response) = event["result"]["response"].as_str()
-    {
-        fs::write(
-            output.join("stop.tmp"),
-            json!({"last_assistant_message":response}).to_string(),
-        )?;
+    Ok((status, terminal))
+}
+
+fn finish(
+    output: &Path,
+    transcript: &Path,
+    mut stream: Transcript<'_>,
+    rc: i32,
+    terminal: Option<Value>,
+) -> Result<i32> {
+    if let Some(event) = &terminal {
+        stream.line(&event.to_string(), Some(event))?;
+    }
+    let published = stream.publish(transcript);
+    if terminal.is_none() && rc != 0 {
+        // Preserve the driver's stderr diagnostic path for CLI process failures.
+        return published.map(|()| rc);
+    }
+    let result = terminal.as_ref().map(|event| &event["result"]);
+    let response = result
+        .filter(|result| result["status"] == "SUCCESS")
+        .and_then(|result| result["response"].as_str())
+        .filter(|response| !response.trim().is_empty());
+    let marker = if let Some(response) = response {
+        // Never publish assistant text when the login transcript was withheld.
+        published?;
+        json!({"last_assistant_message":response})
+    } else {
+        let message = result.and_then(|result| {
+            [
+                result["error"]["message"].as_str(),
+                result["error"].as_str(),
+                result["message"].as_str(),
+                result["response"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|s| !s.trim().is_empty())
+        });
+        // An early exit cannot substitute for a verified terminal message.
+        // A normalized typed failure survives stop_stream and driver diagnostics.
+        let missing = result.is_none_or(|result| result["status"] == "SUCCESS");
+        let marker = json!({
+            "type":"result", "is_error":true,
+            "subtype": if missing { "error_missing_final_message" } else { "error_antigravity_result" },
+            "result":message.unwrap_or(if missing {
+                "Antigravity missing_final_message: CLI ended without a nonblank final response"
+            } else {
+                "Antigravity unsuccessful terminal result without a diagnostic"
+            })
+        });
+        // The driver redacts this private marker even if the transcript was withheld.
+        fs::write(output.join("stop.tmp"), marker.to_string())?;
         fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
-    }
+        published?;
+        return Ok(if rc == 0 { 1 } else { rc });
+    };
+    fs::write(output.join("stop.tmp"), marker.to_string())?;
+    fs::rename(output.join("stop.tmp"), output.join("stop.json"))?;
     Ok(rc)
 }
 
-enum Transcript {
-    Live(fs::File),
-    // Keep login output private until the final on-disk tokens can be checked.
-    Pending(Zeroizing<String>),
+/// Only worker-authored text and a local counter may reach the terminal.
+/// The native index and conversation digest are used for deduplication only.
+#[derive(Default)]
+struct TerminalProgress {
+    conversation: Option<Digest>,
+    index: Option<u64>,
+    ended: bool,
+    count: u32,
 }
 
-impl Transcript {
-    fn open(directory: &Path) -> std::io::Result<fs::File> {
+impl TerminalProgress {
+    fn update(&mut self, event: &Value) -> Option<String> {
+        let session = |row: &Value| {
+            let id = row["conversation_id"].as_str()?;
+            (!id.is_empty() && id.len() <= 128).then(|| Digest::of(id.as_bytes()))
+        };
+        match event["event"].as_str()? {
+            "init" if self.conversation.is_none() && event["init"].is_object() => {
+                self.conversation = Some(session(event)?);
+                return Some("Antigravity started".into());
+            }
+            "step_update" if self.conversation.is_some() => {}
+            _ => return None,
+        }
+        let step = &event["step_update"];
+        if !matches!(
+            step["step_type"].as_str()?,
+            "agent_response" | "tool" | "checkpoint"
+        ) || self.conversation.as_ref()? != &session(step)?
+        {
+            return None;
+        }
+        let (ended, state) = match step["state"].as_str()? {
+            "ACTIVE" => (false, "in progress"),
+            "DONE" => (true, "finished"),
+            "ERROR" => (true, "failed"),
+            _ => return None,
+        };
+        let index = step["step_index"].as_u64()?;
+        match self.index {
+            Some(last) if index < last => return None,
+            Some(last) if index == last => {
+                if self.ended || !ended {
+                    return None;
+                }
+            }
+            _ => {
+                self.index = Some(index);
+                self.count = self.count.saturating_add(1);
+            }
+        }
+        self.ended = ended;
+        // At most two lines for each of the first eight steps and then each
+        // power of two. Repeated text deltas never generate more output.
+        (self.count <= 8 || self.count.is_power_of_two())
+            .then(|| format!("Antigravity step {} {state}", self.count))
+    }
+}
+
+enum Transcript<'a> {
+    Live(fs::File),
+    // Keep login output private until the final on-disk tokens can be checked.
+    Pending {
+        buf: Zeroizing<String>,
+        observations: fs::File,
+        deferred: Option<usize>,
+        original: &'a login::Login,
+        home: &'a Path,
+    },
+}
+
+impl<'a> Transcript<'a> {
+    fn open(directory: &Path, name: &str) -> std::io::Result<fs::File> {
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(directory.join(TRANSCRIPT_FILE))
+            .open(directory.join(name))
     }
 
-    fn new(directory: &Path, login: bool) -> Result<Self> {
-        if login {
-            Ok(Self::Pending(Zeroizing::default()))
+    fn new(directory: &Path, home: &'a Path, login: Option<&'a login::Login>) -> Result<Self> {
+        if let Some(original) = login {
+            Ok(Self::Pending {
+                buf: Zeroizing::default(),
+                observations: Self::open(directory, ANTIGRAVITY_LOGIN_OBSERVATIONS)?,
+                deferred: None,
+                original,
+                home,
+            })
         } else {
-            Ok(Self::Live(Self::open(directory)?))
+            Ok(Self::Live(Self::open(directory, TRANSCRIPT_FILE)?))
         }
     }
 
-    fn line(&mut self, line: &str) -> std::io::Result<()> {
+    fn line(&mut self, line: &str, event: Option<&Value>) -> std::io::Result<()> {
         match self {
             Self::Live(file) => writeln!(file, "{line}"),
-            Self::Pending(buf) => {
+            Self::Pending {
+                buf,
+                observations,
+                deferred,
+                original,
+                home,
+            } => {
                 if buf.len() + line.len() + 1 > 8 * 1024 * 1024 {
                     return Err(std::io::Error::other(
                         "Antigravity login transcript exceeded 8 MiB",
                     ));
                 }
+                let start = buf.len();
                 buf.push_str(line);
                 buf.push('\n');
+                if let Some(record) = event.and_then(observation_record) {
+                    // A refresh can temporarily leave an unreadable login. Keep
+                    // the cursor in the bounded private buffer until we can
+                    // check the entire pending prefix against both logins.
+                    let Ok(current) = crate::home::read_login(home) else {
+                        deferred.get_or_insert(start);
+                        return Ok(());
+                    };
+                    let markers = [original.markers(), current.markers()].concat();
+                    let from = deferred.take().unwrap_or(start);
+                    write_observations(observations, &buf[from..start], Some(record), &markers)?;
+                }
                 Ok(())
             }
         }
     }
 
-    fn publish(self, directory: &Path, home: &Path, original: Option<login::Login>) -> Result<()> {
-        if let (Self::Pending(buf), Some(original)) = (self, original) {
+    fn publish(self, directory: &Path) -> Result<()> {
+        if let Self::Pending {
+            buf,
+            original,
+            home,
+            mut observations,
+            deferred,
+        } = self
+        {
             let current = crate::home::read_login(home)?;
-            let tokens = [original.tokens(), current.tokens()].concat();
+            let tokens = [original.markers(), current.markers()].concat();
+            if let Some(from) = deferred {
+                write_observations(&mut observations, &buf[from..], None, &tokens)?;
+            }
             ensure!(
                 !tokens.iter().any(|token| buf.contains(token))
                     && !buf
@@ -417,10 +692,106 @@ impl Transcript {
                         .any(|value| json_holds_token(&value, &tokens)),
                 "Antigravity transcript withheld because it contained a login secret"
             );
-            Self::open(directory)?.write_all(buf.as_bytes())?;
+            Self::open(directory, TRANSCRIPT_FILE)?.write_all(buf.as_bytes())?;
         }
         Ok(())
     }
+}
+
+fn write_observations(
+    file: &mut impl Write,
+    deferred: &str,
+    latest: Option<String>,
+    markers: &[&str],
+) -> std::io::Result<()> {
+    let earlier = deferred
+        .lines()
+        .filter_map(|line| observation_record(&serde_json::from_str(line).ok()?));
+    for record in earlier.chain(latest) {
+        if !markers.iter().any(|marker| record.contains(marker)) {
+            writeln!(file, "{record}")?;
+        }
+    }
+    Ok(())
+}
+
+// Keep prompt, text deltas, tool arguments/output and all free-form diagnostics
+// out of the live file. Only the existing parser interprets steps and charges.
+fn observation_record(event: &Value) -> Option<String> {
+    fn identifier(value: &Value) -> Option<&str> {
+        value.as_str().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    }
+    fn usage(row: &Value) -> Option<Value> {
+        let usage = row.get("usage")?.as_object()?;
+        let mut counters = json!({});
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "thinking_tokens",
+            "cache_read_tokens",
+        ] {
+            if let Some(n) = usage.get(key).and_then(Value::as_u64) {
+                counters[key] = n.into();
+            }
+        }
+        Some(counters)
+    }
+
+    let record = match event["event"].as_str()? {
+        "init" => json!({
+            "event":"init", "conversation_id":identifier(&event["conversation_id"])?,
+            "init":{"model":identifier(&event["init"]["model"])}
+        }),
+        "step_update" => {
+            let step = &event["step_update"];
+            let kind = identifier(&step["step_type"])?;
+            let state = identifier(&step["state"])?;
+            if state == "ACTIVE" && kind == "agent_response" {
+                return None;
+            }
+            let mut row = json!({
+                "conversation_id":identifier(&step["conversation_id"])?,
+                "step_index":step["step_index"].as_u64()?,
+                "step_type":kind, "state":state, "usage":usage(step),
+            });
+            if kind == "tool" {
+                row["tool_name"] = identifier(&step["tool_name"])
+                    .or_else(|| identifier(&step["tool_info"]["name"]))?
+                    .into();
+            }
+            json!({"event":"step_update", "step_update":row})
+        }
+        "result" => {
+            let result = &event["result"];
+            let error = &event["aq_agy_error"];
+            json!({"event":"result", "result":{
+                "conversation_id":identifier(&result["conversation_id"])?,
+                "status":identifier(&result["status"])?,
+                "finished_reason":identifier(&result["finished_reason"]),
+                "usage":usage(result),
+            }, "aq_agy_error":{
+                "status":identifier(&error["status"]), "retryable":error["retryable"].as_bool()
+            }})
+        }
+        _ => return None,
+    };
+    Some(record.to_string())
+}
+
+// Withhold output when a refresh is in progress and the current file cannot be checked.
+fn safe_line(home: &Path, original: &login::Login, line: &str) -> bool {
+    crate::home::read_login(home).is_ok_and(|current| {
+        original
+            .markers()
+            .into_iter()
+            .chain(current.markers())
+            .all(|marker| !line.contains(marker))
+    })
 }
 
 fn json_holds_token(value: &Value, tokens: &[&str]) -> bool {
@@ -447,4 +818,133 @@ pub fn validate_environment<'a>(names: impl IntoIterator<Item = &'a str>) -> Res
         );
     }
     Ok(())
+}
+
+#[test]
+fn login_refresh_drains_private_records_in_order_and_filters_new_markers() {
+    let marker = ["generated", "during", "refresh"].join("-");
+    let init = json!({"event":"init","conversation_id":"session","init":{"model":"model"}});
+    let step = |index, name: &str| {
+        json!({
+            "event":"step_update", "step_update":{
+                "conversation_id":"session", "step_type":"tool", "state":"DONE",
+                "step_index":index, "tool_name":name, "tool_info":{"output":marker}
+            }
+        })
+    };
+    let deferred = format!("{init}\n{}\n{}\n", step(1, &marker), step(2, "write_file"));
+    let latest = observation_record(&step(3, "read_file"));
+    let mut file = Vec::new();
+    write_observations(&mut file, &deferred, latest, &[&marker]).unwrap();
+    let rows = String::from_utf8(file).unwrap();
+    assert!(!rows.contains(&marker));
+    let rows: Vec<Value> = rows
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], init);
+    assert_eq!(rows[1]["step_update"]["step_index"], 2);
+    assert_eq!(rows[2]["step_update"]["step_index"], 3);
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_progress_uses_only_local_counts_and_fixed_labels() {
+        let mut progress = TerminalProgress::default();
+        let init = json!({"event":"init","conversation_id":"private-id","init":{"model":"private-model","tools":["private-tool"]}});
+        let step = |index: u64, state: &str| {
+            json!({
+                "event":"step_update", "step_update":{
+                    "conversation_id":"private-id","step_type":"tool","step_index":index,
+                    "state":state, "text_delta":"private-response", "tool_name":"private-tool",
+                    "tool_info":{"parameters":"private-command","output":"private-output"},
+                    "usage":{"input_tokens":9999}
+                }
+            })
+        };
+        assert!(progress.update(&step(90, "ACTIVE")).is_none());
+        assert_eq!(
+            progress.update(&init).as_deref(),
+            Some("Antigravity started")
+        );
+        assert!(progress.update(&init).is_none());
+        for (key, value) in [
+            ("conversation_id", "other-conversation"),
+            ("step_type", "unrecognized"),
+            ("state", "ACTIVE\nprivate-data"),
+            ("step_index", "private-id"),
+        ] {
+            let mut bad = step(90, "ACTIVE");
+            bad["step_update"][key] = value.into();
+            assert!(progress.update(&bad).is_none());
+        }
+        assert_eq!(
+            progress.update(&step(90, "ACTIVE")).as_deref(),
+            Some("Antigravity step 1 in progress")
+        );
+        assert!(progress.update(&step(90, "ACTIVE")).is_none());
+        assert_eq!(
+            progress.update(&step(90, "DONE")).as_deref(),
+            Some("Antigravity step 1 finished")
+        );
+        assert!(progress.update(&step(90, "ERROR")).is_none());
+        assert!(progress.update(&step(89, "DONE")).is_none());
+        assert_eq!(
+            progress.update(&step(u64::MAX, "ERROR")).as_deref(),
+            Some("Antigravity step 2 failed")
+        );
+        assert!(
+        progress
+            .update(
+                &json!({"event":"result","result":{"status":"SUCCESS","response":"private-final"}})
+            )
+            .is_none()
+    );
+    }
+
+    #[test]
+    fn terminal_progress_samples_long_streams_and_skips_text_deltas() {
+        let mut progress = TerminalProgress::default();
+        progress.update(&json!({"event":"init","conversation_id":"offline","init":{}}));
+        let mut step = json!({"event":"step_update","step_update":{
+            "conversation_id":"offline", "step_type":"agent_response","text_delta":"private"
+        }});
+        let mut lines = Vec::new();
+        for index in 1..=1024 {
+            step["step_update"]["step_index"] = index.into();
+            for state in ["ACTIVE", "ACTIVE", "DONE", "DONE"] {
+                step["step_update"]["state"] = state.into();
+                lines.extend(progress.update(&step));
+            }
+        }
+        assert_eq!(lines.len(), 2 * (8 + 7));
+        assert_eq!(lines.last().unwrap(), "Antigravity step 1024 finished");
+        assert!(lines.iter().all(|line| !line.contains("private")));
+    }
+
+    #[test]
+    fn terminal_progress_replays_the_qualified_workspace_write_stream() {
+        let recording = include_str!(
+            "../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/03-tool-write-workspace.stream.jsonl"
+        );
+        let mut progress = TerminalProgress::default();
+        let lines: Vec<_> = recording
+            .lines()
+            .filter_map(|line| progress.update(&serde_json::from_str(line).unwrap()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Antigravity started",
+                "Antigravity step 1 finished",
+                "Antigravity step 2 in progress",
+                "Antigravity step 2 finished",
+                "Antigravity step 3 finished",
+            ]
+        );
+    }
 }

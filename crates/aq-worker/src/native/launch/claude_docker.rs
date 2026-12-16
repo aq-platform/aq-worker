@@ -26,7 +26,7 @@ pub struct PinnedFile {
     pub artifact: ArtifactRef,
 }
 impl PinnedFile {
-    pub(crate) fn checkpoint_worker(&self) -> crate::backend::docker_local::CheckpointWorker {
+    pub fn checkpoint_worker(&self) -> crate::backend::docker_local::CheckpointWorker {
         crate::backend::docker_local::CheckpointWorker {
             source: self.path.clone(),
             digest: self.artifact.digest.as_str().to_owned(),
@@ -121,10 +121,7 @@ impl ClaudeDockerHostProfile {
         for pin in [&config.helper, &config.tmux] {
             pin.artifact.id.validate()?;
             pin.artifact.version.validate()?;
-            ensure!(
-                pin.path.is_absolute() && std::fs::canonicalize(&pin.path)? == pin.path,
-                "pinned program path canonical"
-            );
+            crate::native::require_canonical_path(&pin.path, "pinned program", None)?;
         }
         ensure!(
             config
@@ -430,7 +427,7 @@ struct HarnessLaunch {
     codex_runtime_bundle: Option<PathBuf>,
     /// The public half of a leased Codex login, kept for its write-back.
     login_lease: Option<aq_agent_channel::login::LoginLease>,
-    ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+    ollama: Option<aq_opencode_mapper::ollama::Target>,
 }
 /// Exactly one material of `provider` that this manifest asks for.
 fn provider_material<'a>(
@@ -615,38 +612,6 @@ fn opencode_launch(
         ollama,
     })
 }
-fn antigravity_launch(
-    scope: &LaunchExecutionScope,
-    m: &aq_session_protocol::LaunchManifest,
-    profile: &ClaudeDockerHostProfile,
-) -> Result<HarnessLaunch> {
-    use aq_antigravity_mapper::docker_local;
-    let host = profile
-        .antigravity
-        .as_ref()
-        .context("Antigravity docker-local settings absent")?;
-    let materials = provider_material(scope, m, "google");
-    let material = docker_local::material(&materials)?;
-    let token = docker_local::read_credential(material.read_private()?)?;
-    let login_lease = docker_local::credential_lease(&token, || login_lease(material, &token))?;
-    let container = crate::native::runner::sandbox::confinement::ConfinementMode::declared(m)?
-        == crate::native::runner::sandbox::confinement::ConfinementMode::Container;
-    Ok(HarnessLaunch {
-        token,
-        executable: host
-            .executable
-            .to_str()
-            .context("Antigravity executable UTF-8")?
-            .into(),
-        arguments: docker_local::arguments(&m.harness, &m.model, container)?,
-        environment: [("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into())].into(),
-        settings_json: String::new(),
-        harness: crate::sandbox_driver::DriverHarness::Antigravity,
-        login_lease,
-        ..Default::default()
-    })
-}
-
 /// Registers the launched attempt's transcript with the node's observation store;
 /// `account` is the account reference of the launch's login lease of a provider.
 /// Nothing here can fail the launch: an attempt without a source runs unobserved.
@@ -671,15 +636,15 @@ pub fn observe(
     let registered = (|| {
         let account = account(provider).context("login lease absent")?;
         let binding = aq_admission::transport::lifecycle_binding(offer)?;
-        let (store, modules) = (observations, &m.modules);
-        let spec = SourceSpec::of_launch(binding, modules, harness, transcript, provider, &account);
-        let registered = spec?.and_then(|spec| Some(store?.register(spec)));
-        registered.transpose()
+        let store = observations.context("node observation store absent")?;
+        let spec =
+            SourceSpec::of_launch(binding, &m.modules, harness, transcript, provider, &account)?;
+        spec.map(|s| store.register(s)).transpose()
     })();
     match &registered {
-        Ok(None) => tracing::info!(%attempt_id, "no observation store or catalog entry"),
+        Ok(None) => tracing::info!(%attempt_id, harness, "no observation source in launch modules"),
         Err(error) => tracing::warn!(%attempt_id, "transcript not observed: {error:#}"),
-        Ok(Some(_)) => {}
+        Ok(Some(h)) => tracing::info!(%attempt_id, source = %h.source_id(), "registered source"),
     }
     registered.ok().flatten()
 }

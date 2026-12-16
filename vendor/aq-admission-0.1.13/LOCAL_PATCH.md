@@ -86,3 +86,21 @@ The worker's long-phase admission table admits OpenCode 1.18.35 under
 confinement. The row pins the public recipe from `aq-worker ms1-definitions`.
 Server result startup needs the same row for the OpenCode subscription route.
 The wire schema and transport contracts keep their existing digests.
+
+## Catalog 0.1.2 dependency
+
+Advance the active legacy vendor's exact aq-harness-catalog dependency from
+0.1.1 to 0.1.2 so it resolves with the workspace catalog release. No admission
+source, CLI pin, wire schema or contract digest changes. The catalog adds
+route-specific Antigravity model lists and per-model quota pools.
+
+## 0.1.13, optional local provider inventory
+
+Mirror the InventoryV2 additions and scoped inventory schema from aq-server
+2b7b3ee9d2d15a59488d682c2b36a9eede2cd3e6. Both optional fields are
+omitted when empty, preserving the request digest on existing nodes.
+
+Mirror aq-server's endpoint-only OpenCode grant validation. An Ollama launch
+has an empty credential list and a single local-endpoint lease bound to the
+provider record, the length and digest of the public empty JSON store. It
+cannot carry login material. Other providers retain credential matching.

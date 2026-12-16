@@ -1,5 +1,7 @@
 use aq_observation_admission::{self as a, Operation, Request};
-use aq_observation_store::{AuthenticatedOwnerPeer, HttpOwnerConfig, HttpOwnerPeer};
+use aq_observation_store::{
+    AuthenticatedOwnerPeer, CursorGap, HttpOwnerConfig, HttpOwnerPeer, node::NodePeer,
+};
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -113,6 +115,67 @@ fn exact_http_route_auth_and_bounded_valid_reply() {
             .contains("authorization: bearer aqn_synthetic_owner_token_0123456789")
     );
     assert!(raw.to_ascii_lowercase().contains("cache-control: no-store"));
+}
+#[test]
+fn cursor_gap_uses_authenticated_report_route_and_requires_204() {
+    let gap = CursorGap {
+        node_id: Uuid::from_u128(5),
+        owner_id: Uuid::from_u128(400),
+        store_id: Uuid::from_u128(402),
+        admitted_boot_id: Uuid::from_u128(6),
+        server_owner_revision: 2,
+        worker_owner_revision: 2,
+        server_through: 1,
+        worker_acknowledged_through: 3,
+        retained: None,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let bearer = format!("fixture-{}", Uuid::new_v4());
+    let expected_auth = format!("authorization: Bearer {bearer}");
+    let server = std::thread::spawn(move || {
+        for code in ["204 No Content", "409 Conflict"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = String::from_utf8(read_request(&mut stream)).unwrap();
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(
+                headers
+                    .starts_with("POST /v1/worker/observations/transport/cursor-gap HTTP/1.1\r\n")
+            );
+            assert!(headers.lines().any(|line| line == expected_auth));
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line == "content-type: application/json")
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({
+                    "node_id": Uuid::from_u128(5),
+                    "owner_id": Uuid::from_u128(400),
+                    "store_id": Uuid::from_u128(402),
+                    "admitted_boot_id": Uuid::from_u128(6),
+                    "server_owner_revision": 2,
+                    "worker_owner_revision": 2,
+                    "server_through": 1,
+                    "worker_acknowledged_through": 3,
+                    "retained": null
+                })
+            );
+            stream.write_all(&response(code, "", &[])).unwrap();
+        }
+    });
+    let mut peer =
+        HttpOwnerPeer::for_node(&origin, gap.node_id, &bearer, &[], Duration::from_secs(1))
+            .unwrap();
+    NodePeer::report_cursor_gap(&mut peer, &gap).unwrap();
+    assert_eq!(
+        NodePeer::report_cursor_gap(&mut peer, &gap)
+            .unwrap_err()
+            .to_string(),
+        "cursor gap report HTTP status 409"
+    );
+    server.join().unwrap();
 }
 #[test]
 fn dropped_reply_never_retries_and_errors_do_not_expose_credentials() {

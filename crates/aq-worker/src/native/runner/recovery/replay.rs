@@ -41,6 +41,7 @@ async fn replay_terminal(
     profile: TerminalProfile,
     retain: &mut impl FnMut(Receipt) -> Result<()>,
 ) -> Result<()> {
+    let evidence = crate::native::launch::services::evidence(host, false);
     match profile {
         TerminalProfile::Frozen => {
             let terminal = host.terminal.as_ref().unwrap();
@@ -51,6 +52,7 @@ async fn replay_terminal(
             if terminal.started.receipt.is_none() {
                 retain(Receipt::Started(
                     client
+                        .with_service_provisioning(evidence.await?)
                         .phase_terminal_started(&terminal.started.request)
                         .await?,
                 ))?;
@@ -70,6 +72,7 @@ async fn replay_terminal(
             if terminal.started.receipt.is_none() {
                 retain(Receipt::RefreshStarted(
                     client
+                        .with_service_provisioning(evidence.await?)
                         .refresh_terminal_started(&terminal.started.request)
                         .await?,
                 ))?;

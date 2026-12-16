@@ -12,7 +12,7 @@ pub const CATALOG_JSON: &str = include_str!("../harness-catalog.json");
 /// against the catalog's `binary_sha256` before it reads any credential; a node without the
 /// bundle runs the image's CLI.
 pub const BUNDLE_LAUNCH: &str = "node_bundle_read_only_mount_sha256_checked_else_image_v1";
-/// The version of every recipe that carries [`BUNDLE_LAUNCH`].
+/// The initial bundle recipe version, retained for all four harnesses.
 pub const BUNDLE_RECIPE_VERSION: &str = "2";
 /// Makes an image recipe body (a JSON object) the bundle recipe's body.
 pub fn bundle_recipe_body(body: &mut serde_json::Value) {
@@ -41,6 +41,9 @@ pub struct Harness {
     /// The recipe a node runs with `provider_records` (spec 0022 §3): the image recipe with
     /// [`BUNDLE_LAUNCH`], at [`BUNDLE_RECIPE_VERSION`].
     pub bundle_recipe: ArtifactRef,
+    /// Additional exact opt-in for the native Antigravity terminal on bundle workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_terminal_recipe: Option<ArtifactRef>,
     pub routes: Vec<Route>,
     pub model_constraints: ModelConstraints,
     pub reasoning_levels: Vec<String>,
@@ -103,6 +106,9 @@ pub struct Route {
     pub credential_kind: String,
     pub transport: Transport,
     pub local_endpoint: Option<LocalEndpoint>,
+    /// Route-specific exhaustive allowlist; absent means use the harness constraints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +137,9 @@ pub struct ModelConstraints {
     /// Exact model IDs requiring a minimum stable CLI. Missing entries have no known floor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub minimum_cli_versions: BTreeMap<String, String>,
+    /// Exact model ID to provider quota pool name (shared weekly and five-hour windows).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quota_pools: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,6 +163,51 @@ impl Catalog {
 }
 
 impl Harness {
+    /// Resolves a model using an explicit provider/credential route, never its name prefix.
+    pub fn supports_model_on_route(
+        &self,
+        installed_version: &str,
+        provider: &str,
+        credential_kind: &str,
+        model: &str,
+    ) -> bool {
+        self.route(provider, credential_kind).is_some_and(|route| {
+            route
+                .allowed_models
+                .as_ref()
+                .is_none_or(|models| models.iter().any(|m| m == model))
+                && self.supports_model(installed_version, model)
+        })
+    }
+
+    /// Route-aware list for admission. Harness-wide reports use the union across routes.
+    pub fn runnable_models_on_route(
+        &self,
+        installed_version: &str,
+        provider: &str,
+        credential_kind: &str,
+    ) -> Option<Vec<String>> {
+        let route = self.route(provider, credential_kind)?;
+        route
+            .allowed_models
+            .as_ref()
+            .or(self.model_constraints.allowed_models.as_ref())
+            .map(|models| {
+                models
+                    .iter()
+                    .filter(|model| {
+                        self.supports_model_on_route(
+                            installed_version,
+                            provider,
+                            credential_kind,
+                            model,
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            })
+    }
+
     /// Conservative for malformed or prerelease versions; only numeric stable triples qualify.
     pub fn supports_model(&self, installed_version: &str, model: &str) -> bool {
         if self
@@ -244,6 +298,14 @@ mod tests {
             assert_eq!(h.bundle_recipe.id, h.recipe.id);
             assert_eq!(h.bundle_recipe.version, BUNDLE_RECIPE_VERSION);
             assert_ne!(h.bundle_recipe.digest, h.recipe.digest);
+            assert_eq!(h.native_terminal_recipe.is_some(), h.name == "antigravity");
+            if let Some(native) = &h.native_terminal_recipe {
+                assert_eq!(native.id, h.recipe.id);
+                assert_eq!(native.version, "3");
+                assert_digest(&native.digest);
+                assert_ne!(native.digest, h.recipe.digest);
+                assert_ne!(native.digest, h.bundle_recipe.digest);
+            }
             for digest in [
                 &h.bundle.archive_sha256,
                 &h.bundle.binary_sha256,
@@ -294,13 +356,99 @@ mod tests {
             .allowed_models
             .as_ref()
             .unwrap();
-        assert_eq!(models.len(), 25);
+        assert_eq!(models.len(), 34);
         assert!(models.iter().any(|m| m == "gemini-3.8-flash-medium"));
         assert!(models.iter().all(|m| {
             m.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         }));
         assert_eq!(models.iter().collect::<BTreeSet<_>>().len(), models.len());
+    }
+
+    #[test]
+    fn antigravity_route_lists_and_quota_pools_are_exhaustive() {
+        let h = catalog().harness("antigravity").unwrap();
+        let mut signed = Vec::new();
+        for (family, levels) in [
+            ("neon", vec!["high", "xhigh", "medium", "low"]),
+            ("carbon", vec!["medium", "high", "low"]),
+            ("hydrogen", vec!["high", "xhigh", "medium", "low"]),
+        ] {
+            for level in levels {
+                signed.push(format!("gemini-4-{family}-{level}"));
+            }
+        }
+        signed.extend(
+            [
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-argon",
+            ]
+            .map(str::to_owned),
+        );
+        for family in ["opus", "sonnet"] {
+            for level in ["low", "medium", "high"] {
+                signed.push(format!("claude-{family}-5-5-{level}"));
+            }
+        }
+        assert_eq!(
+            h.runnable_models_on_route(&h.cli_version, "google", "antigravity_oauth_token"),
+            Some(signed.clone())
+        );
+        let api = h
+            .runnable_models_on_route(&h.cli_version, "google", "api_key")
+            .unwrap();
+        assert_eq!(api.len(), 25);
+        let excluded: Vec<_> = [
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.7-flash",
+            "gemini-3.6-flash",
+        ]
+        .into_iter()
+        .flat_map(|family| ["high", "medium", "low"].map(|level| format!("{family}-{level}")))
+        .chain(["gemini-3.1-pro-high", "gemini-3.1-pro-low"].map(str::to_owned))
+        .collect();
+        let expected_api: BTreeSet<_> = signed
+            .iter()
+            .filter(|m| m.starts_with("gemini-4-"))
+            .chain(excluded.iter())
+            .collect();
+        assert_eq!(api.iter().collect::<BTreeSet<_>>(), expected_api);
+        let union: BTreeSet<_> = api.iter().chain(signed.iter()).collect();
+        assert_eq!(
+            h.runnable_models(&h.cli_version)
+                .unwrap()
+                .iter()
+                .collect::<BTreeSet<_>>(),
+            union
+        );
+        assert_eq!(h.model_constraints.quota_pools.len(), union.len());
+        for model in union {
+            let expected = if model.starts_with("claude-") {
+                "Claude and GPT models"
+            } else {
+                "Gemini Models"
+            };
+            assert_eq!(h.model_constraints.quota_pools[model], expected);
+            for (kind, list) in [("api_key", &api), ("antigravity_oauth_token", &signed)] {
+                assert_eq!(
+                    h.supports_model_on_route(&h.cli_version, "google", kind, model),
+                    list.contains(model)
+                );
+            }
+        }
+        for (provider, kind, model) in [
+            (
+                "anthropic",
+                "antigravity_oauth_token",
+                "claude-opus-5-5-high",
+            ),
+            ("google", "unknown", "gemini-4-neon-high"),
+            ("google", "antigravity_oauth_token", "unknown-model"),
+        ] {
+            assert!(!h.supports_model_on_route(&h.cli_version, provider, kind, model));
+        }
     }
 
     #[test]

@@ -1,11 +1,13 @@
 //! Bounded decoding and sanitization for files retrieved from an agent sandbox.
 
 pub mod build_cache;
+pub mod cli_error;
 pub mod codex_runtime;
 pub mod conversation;
 pub mod dependency_links;
 pub mod disk_watch;
 pub mod docker_engine;
+pub mod git_source;
 mod ignored_paths;
 pub mod inputs;
 pub mod pane;
@@ -13,6 +15,7 @@ pub mod placement_api;
 pub mod projects;
 pub mod query_replies;
 pub mod redact;
+pub mod services;
 pub mod staging;
 pub mod tar;
 pub mod task_postgres;

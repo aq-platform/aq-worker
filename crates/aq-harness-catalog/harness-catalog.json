@@ -240,18 +240,72 @@
         "version": "2",
         "digest": "f414c3014c6334f05a8b5c6867eb735bf9d73555c5928f430167ecaa2a488873"
       },
+      "native_terminal_recipe": {
+        "id": "aq.antigravity-docker-local-result-local-recipe",
+        "version": "3",
+        "digest": "d864b114869624c74039bdaaf79ca6071c6d600cdee2c0d3583e473a8d7b026f"
+      },
       "routes": [
         {
           "provider": "google",
           "credential_kind": "api_key",
           "transport": "gemini_api_proxy",
-          "local_endpoint": null
+          "local_endpoint": null,
+          "allowed_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-low",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-low",
+            "gemini-4-argon-high",
+            "gemini-4-argon-medium",
+            "gemini-4-argon-low",
+            "gemini-3.8-flash-high",
+            "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-low",
+            "gemini-3.7-flash-high",
+            "gemini-3.7-flash-medium",
+            "gemini-3.7-flash-low",
+            "gemini-3.6-flash-high",
+            "gemini-3.6-flash-medium",
+            "gemini-3.6-flash-low",
+            "gemini-3.1-pro-high",
+            "gemini-3.1-pro-low"
+          ]
         },
         {
           "provider": "google",
           "credential_kind": "antigravity_oauth_token",
           "transport": "google_login_egress",
-          "local_endpoint": null
+          "local_endpoint": null,
+          "allowed_models": [
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-low",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-low",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-argon",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-low",
+            "claude-sonnet-5-5-medium",
+            "claude-sonnet-5-5-high"
+          ]
         }
       ],
       "model_constraints": {
@@ -280,8 +334,53 @@
           "gemini-3.6-flash-medium",
           "gemini-3.6-flash-low",
           "gemini-3.1-pro-high",
-          "gemini-3.1-pro-low"
-        ]
+          "gemini-3.1-pro-low",
+          "gemini-pro-orchestrator-neon",
+          "gemini-pro-orchestrator",
+          "gemini-pro-orchestrator-argon",
+          "claude-opus-5-5-low",
+          "claude-opus-5-5-medium",
+          "claude-opus-5-5-high",
+          "claude-sonnet-5-5-low",
+          "claude-sonnet-5-5-medium",
+          "claude-sonnet-5-5-high"
+        ],
+        "quota_pools": {
+          "gemini-4-neon-high": "Gemini Models",
+          "gemini-4-neon-xhigh": "Gemini Models",
+          "gemini-4-neon-medium": "Gemini Models",
+          "gemini-4-neon-low": "Gemini Models",
+          "gemini-4-carbon-high": "Gemini Models",
+          "gemini-4-carbon-medium": "Gemini Models",
+          "gemini-4-carbon-low": "Gemini Models",
+          "gemini-4-hydrogen-high": "Gemini Models",
+          "gemini-4-hydrogen-xhigh": "Gemini Models",
+          "gemini-4-hydrogen-medium": "Gemini Models",
+          "gemini-4-hydrogen-low": "Gemini Models",
+          "gemini-4-argon-high": "Gemini Models",
+          "gemini-4-argon-medium": "Gemini Models",
+          "gemini-4-argon-low": "Gemini Models",
+          "gemini-3.8-flash-high": "Gemini Models",
+          "gemini-3.8-flash-medium": "Gemini Models",
+          "gemini-3.8-flash-low": "Gemini Models",
+          "gemini-3.7-flash-high": "Gemini Models",
+          "gemini-3.7-flash-medium": "Gemini Models",
+          "gemini-3.7-flash-low": "Gemini Models",
+          "gemini-3.6-flash-high": "Gemini Models",
+          "gemini-3.6-flash-medium": "Gemini Models",
+          "gemini-3.6-flash-low": "Gemini Models",
+          "gemini-3.1-pro-high": "Gemini Models",
+          "gemini-3.1-pro-low": "Gemini Models",
+          "gemini-pro-orchestrator-neon": "Gemini Models",
+          "gemini-pro-orchestrator": "Gemini Models",
+          "gemini-pro-orchestrator-argon": "Gemini Models",
+          "claude-opus-5-5-low": "Claude and GPT models",
+          "claude-opus-5-5-medium": "Claude and GPT models",
+          "claude-opus-5-5-high": "Claude and GPT models",
+          "claude-sonnet-5-5-low": "Claude and GPT models",
+          "claude-sonnet-5-5-medium": "Claude and GPT models",
+          "claude-sonnet-5-5-high": "Claude and GPT models"
+        }
       },
       "reasoning_levels": [
         "default"

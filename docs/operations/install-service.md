@@ -55,6 +55,22 @@ parsed without that rewrite (a hand-written one) is refused with a message that 
 remove them. Object format: the offer's binding does not carry one, so the worker registers
 repositories as `sha1`.
 
+### Sandbox disk headroom
+
+When sandbox storage falls below the node's configured free space, the worker
+looks for rebuildable project caches on the affected filesystem before declining
+work. Within each configured project it removes idle task slots in order of last
+use, then sealed generations with no remaining overlays, oldest first. Even the
+last toolchain key can lose its cached outputs under disk pressure. A future build
+can repopulate them. Normal cleanup when opening a slot still uses the configured
+key, size and age limits.
+
+One sweep can run per cache root. It skips busy projects and locked slots, keeps
+unfinished generations and preserves a project when overlay markers are unclear.
+It checks free space before each removal and rechecks sandbox admission after
+reclaiming space. Other filesystems, workspaces and journal evidence are outside
+the sweep. If headroom remains insufficient the worker continues to defer work.
+
 ### After a failed attempt
 
 A slot whose attempt failed is settled at once and comes up again. It reports to the
@@ -370,6 +386,13 @@ recorded operation yields `invalid_scope`. If the hold clears before acknowledgm
 the server can request `receipt_recovery_cached_v1`. The receiver returns its
 saved report or `unavailable` if the report is missing. This request never runs recovery.
 
+Updated receivers advertise `receipt_recovery_ack_v1` alongside the existing
+features only when the pinned worker confirms support with
+`service receipt-recovery-contract --features`. The ordinary contract probe
+still returns only `receipt-inventory-v2`. A server can use the new feature
+to select a receiver capable of checking regenerated acknowledgments against
+[the archived requests and the server's retained Stopped receipt](recover-worker-receipts.md).
+
 ### Stopped output uploads
 
 A stopped journal can have a frozen output checkpoint and upload with a missing
@@ -659,6 +682,88 @@ implementation (an optional first argument selects another bin directory).
 Point supervisor commands and any existing deployment timer at that installed
 path, using the existing `~/.config/agent-q/ms1-worker-deploy.toml` configuration.
 Rerun setup when updating the checkout so supervisors inherit rollout fixes.
+
+#### Deploy the provider-records worker
+
+1. Pause the scheduled deployer. Record `ms1-worker-deploy.py status` and retain
+   the current image digest, installer digest and bundle digest for rollback.
+   Save the profile's Antigravity and OpenCode opt-in settings before editing them.
+2. Deploy the aq-server catalog and Definitions from the same worker revision
+   first. Confirm that schema 3 control replies request Codex 0.177.3,
+   Antigravity 1.5.25 and OpenCode 1.18.35 by their catalog archive digests.
+   Allow the node to reach the catalog's vendor URLs and confirm the desired
+   set's byte limit covers each archive and extracted executable.
+   Keep the previous workers eligible for their existing Codex jobs until the
+   updated node has verified capacity.
+3. Check the gateway's current bundle. A worker-only rollout reuses its template
+   digest, result adapter Definitions and Codex helpers. The catalog's exact
+   version 1 image recipes and version 2 bundle recipes for this release are
+   accepted by the new worker. The embedded Codex and the packaged helpers
+   must match 0.177.3 for an image launch before a bundle becomes available.
+   If the existing bundle still has the 0.166.0 Definitions, image CLI or helpers,
+   prepare the matching installation using [the CLI update runbook](harness-cli-update.md).
+   Select Antigravity and OpenCode where needed using [the profile opt-in steps](template-rollout.md#6-opt-in-a-hosted-profile).
+4. Set `NEW_WORKER_IMAGE` to the reviewed `ghcr.io/aq-platform/aq-worker@sha256:…`
+   reference. Install this checkout's deployer and apply it on the deployment
+   host. The deployer drains and updates one hosted machine at
+   a time. The receiver checks the candidate native configuration and tests
+   the candidate worker bind and checkpoint command in the pinned sandbox
+   image before installing the candidate.
+
+   ```sh
+   sh scripts/install-ms1-worker-deploy.sh
+   ~/.local/bin/ms1-worker-deploy.py apply --image "$NEW_WORKER_IMAGE"
+   ~/.local/bin/ms1-worker-deploy.py status
+   ```
+
+5. Verify each completed deployment has a `sandbox_checkpoint_worker` receipt
+   with status `passed` and the expected template image. In the server's
+   machine inventory, check fresh worker versions and schema 3 bundle reports
+   with `installed: true` and matching `bundle_digest` for the three CLIs.
+   Start Codex and Antigravity attempts and retain the node and attempt IDs,
+   CLI startup events and template digest before resuming the deploy timer.
+
+If a schema 3 server still requests Codex 0.166.0, the new node reports Codex
+0.166.0 with `installed: false`, no `bundle_digest`, and
+`harness_bundle_catalog_mismatch` naming 0.177.3 as its own version. It fetches
+no Codex bundle for that request. The 0.166.0 offer also fails the new worker's
+closed Codex recipe, so that node stops taking fresh 0.166.0 Codex work even if
+the image contains that executable. Keep the old workers serving those offers
+until the matching server catalog is live. A pre-schema-3 server sends no
+desired bundle set, so the worker uses the template executable subject to the
+same pinned recipe checks.
+
+To collect a credential-free startup record on a qualification node, copy
+`/usr/local/bin/aq-worker` out of the reviewed worker image. Set
+`AQ_QUALIFIED_WORKER` to that executable, `AQ_DOCKER_LOCAL_SOCKET` to the
+qualification node's dedicated sandbox daemon socket, `AQ_SANDBOX_PODMAN`
+to its Podman client, and `AQ_DOCKER_LOCAL_IMAGE` to the already pulled sandbox
+image pinned by digest. Run from the matching source checkout and retain the
+output. The probe uses the node's bundle installer and verifies both hashes
+before launching the CLIs in network-disabled containers. It observes Codex's
+`turn.started` and Antigravity's `init` with an unused loopback endpoint.
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+cargo test -p aq-worker --locked --all-features --test docker_local_backend \
+  live_catalog_agents_start_on_the_sandbox_image -- --ignored --nocapture
+```
+
+To go back, keep the timer paused and restore the previous profile opt-ins.
+Set `PREVIOUS_WORKER_IMAGE` to the saved image reference by digest. Reapply it
+if its installer is already recorded in `status`.
+
+```sh
+~/.local/bin/ms1-worker-deploy.py apply --image "$PREVIOUS_WORKER_IMAGE"
+~/.local/bin/ms1-worker-deploy.py status
+```
+
+For an individual machine, use **Update controls** with the retained prior
+installer digest after draining it and waiting for its attempts and manual
+sessions to finish. Verify the old worker revision, template and fresh Codex capacity
+before reopening admission. Coordinate any server catalog rollback with the
+workers that can serve it, and resume the deploy timer only when its configured
+image points to the intended build.
 
 Each newly published installer records `qualified_image` in `state.json`: the
 Docker image ID, repository digests, and verified worker version. If a later
