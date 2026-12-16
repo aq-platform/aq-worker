@@ -3,11 +3,8 @@
 #[derive(Clone)]
 struct ObservationServer {
     boot: Uuid,
-<<<<<<< HEAD
     events: std::sync::Arc<std::sync::Mutex<Vec<aq_lifecycle_protocol::ObservationRecord>>>,
-=======
     ledger: Option<ObservationLedger>,
->>>>>>> refs/remotes/central/main
     owner: std::sync::Arc<std::sync::Mutex<Option<aq_observation_admission::Owner>>>,
     receipts: std::sync::Arc<
         std::sync::Mutex<std::collections::BTreeMap<Uuid, aq_observation_admission::Receipt>>,
@@ -61,13 +58,10 @@ impl aq_observation_store::node::NodePeer for ObservationServer {
             anyhow::bail!("packet class")
         };
         packet.validate()?;
-<<<<<<< HEAD
         self.events.lock().unwrap().extend(batch.events.clone());
-=======
         if let Some(ledger) = &mut self.ledger {
             ledger.record(packet, batch)?;
         }
->>>>>>> refs/remotes/central/main
         let receipt = Receipt {
             schema_version: SCHEMA_VERSION,
             message_id: packet.body.message_id,
@@ -242,42 +236,45 @@ fn reference_entry() -> aq_session_protocol::ArtifactRef {
     .unwrap()
 }
 
-<<<<<<< HEAD
 fn transcript_node(
     root: &std::path::Path,
     events: &std::sync::Arc<std::sync::Mutex<Vec<aq_lifecycle_protocol::ObservationRecord>>>,
-=======
-fn transcript_node(root: &std::path::Path) -> aq_observation_store::node::Node {
-    observation_node(root, None)
+) -> aq_observation_store::node::Node {
+    start_observation_node(root, None, events.clone(), Default::default())
 }
 
 fn observation_node(
     root: &std::path::Path,
     ledger: Option<ObservationLedger>,
->>>>>>> refs/remotes/central/main
 ) -> aq_observation_store::node::Node {
-    use aq_observation_store::node::{Node, NodeLimits};
+    start_observation_node(
+        root,
+        ledger,
+        Default::default(),
+        aq_observation_store::node::NodeLimits {
+            poll: Duration::from_millis(5),
+            retry_start: Duration::from_millis(5),
+            ..Default::default()
+        },
+    )
+}
+
+fn start_observation_node(
+    root: &std::path::Path,
+    ledger: Option<ObservationLedger>,
+    events: std::sync::Arc<std::sync::Mutex<Vec<aq_lifecycle_protocol::ObservationRecord>>>,
+    limits: aq_observation_store::node::NodeLimits,
+) -> aq_observation_store::node::Node {
+    use aq_observation_store::node::Node;
     let boot = Uuid::from_u128(1);
     let log = ledger.as_ref().map(|ledger| ledger.output.clone());
     let server = ObservationServer {
         boot,
-<<<<<<< HEAD
-        events: events.clone(),
-        owner: Default::default(),
-        receipts: Default::default(),
-    };
-    let limits = NodeLimits::default();
-=======
+        events,
         ledger,
         owner: Default::default(),
         receipts: Default::default(),
     };
-    let limits = NodeLimits {
-        poll: Duration::from_millis(5),
-        retry_start: Duration::from_millis(5),
-        ..NodeLimits::default()
-    };
->>>>>>> refs/remotes/central/main
     Node::start(
         &root.join("store"),
         Uuid::from_u128(1),
@@ -322,7 +319,6 @@ fn write_transcript_fixture(directory: &std::path::Path, harness: &str) {
     }
 }
 
-<<<<<<< HEAD
 /// A rollout in the record shapes Codex 0.166.0 writes (compared with a `codex exec`
 /// rollout of codex-cli 0.166.0): a large `session_meta` first record carrying the base
 /// instructions, `ordinal` on every record, `turn_attribution`, and the auxiliary
@@ -343,7 +339,7 @@ fn codex_0166_rollout(id: &str) -> String {
         json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":id,
             "thread_settings":{"model":"gpt-6.1-sol"}}}),
         json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":id,"turn_id":turn,
-            "item":{"type":"UserMessage","content":[{"type":"text","text":"task"}]}}}),
+            "item":{"type":"UserMessage","id":"user-1","content":[{"type":"text","text":"task"}]}}}),
         json!({"type":"event_msg","payload":{"type":"agent_message","message":"Working on the task"}}),
     ];
     let mut rollout = String::new();
@@ -353,7 +349,8 @@ fn codex_0166_rollout(id: &str) -> String {
         rollout.push_str(&format!("{record}\n"));
     }
     rollout
-=======
+}
+
 #[derive(Clone)]
 struct ObservationLedger {
     source: Uuid,
@@ -400,5 +397,4 @@ impl ObservationLedger {
         }
         Ok(())
     }
->>>>>>> refs/remotes/central/main
 }
