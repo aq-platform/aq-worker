@@ -1,5 +1,7 @@
 # AQ sandbox artifacts (linux/amd64)
 
+For the separately tagged, opt-in slim runtime, see [staged slim validation](../../docs/operations/slim-sandbox.md). The default and its legacy compatibility path remain unchanged.
+
 `aq-sandbox-os` contains Debian bookworm, Git 2.56.0, tmux 3.4 (built from the
 pinned upstream source with the committed VS16 padding patch, at
 `/usr/local/bin/tmux`), bubblewrap,
@@ -10,7 +12,7 @@ security updates advance the snapshot/base pins and rebuild the OS explicitly.
 
 `aq-sandbox-runtime` is a scratch transport image containing only `/opt/aq`.
 It has no entrypoint and cannot execute by itself. It carries `aq-worker`, its
-`aq-session-host` dependency, published aq-git 0.2.0, the qualified Codex 0.166.0
+`aq-session-host` dependency, published aq-git 0.2.0, the qualified Codex 0.177.3
 native executable, the Claude Code 2.1.318 native executable, the OpenCode 1.18.35 native
 executable, a private
 Node 22.16.0 distribution and `/opt/aq/bin/aq`, the v2 CLI the sandboxed agent

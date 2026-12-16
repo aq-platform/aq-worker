@@ -238,6 +238,125 @@ async fn salvage_filters_credentials_from_a_pending_conclusion() {
     }
 }
 
+/// Owner cancellation does not authorize copying a shaped entry, even when a
+/// pending result already exists. Both trees are checked before either is applied.
+#[tokio::test]
+async fn owner_cancel_quarantine_preserves_both_trees_and_pending_result() {
+    use driver::projects::{ProjectTree, apply, refuse_credentials};
+
+    // These are synthetic shapes, assembled only in temporary test state.
+    for (prefix, tail) in [("aqa_", 32), ("sk|ant|", 20)] {
+        let shape = format!("{}{}", prefix.replace('|', "-"), "x".repeat(tail));
+        let shaped = [
+            TreeEntry::File {
+                path: "fixture.txt".into(),
+                mode: 0o644,
+                data: shape.as_bytes().to_vec(),
+            },
+            TreeEntry::File {
+                path: shape.clone(),
+                mode: 0o644,
+                data: b"harmless contents".to_vec(),
+            },
+            TreeEntry::Symlink {
+                path: "fixture-link".into(),
+                target: shape,
+            },
+        ];
+        for entry in shaped {
+            for in_sibling in [false, true] {
+                let (_dir, mut h) = salvage_workspace();
+                let (_channel, original) = crate::native::result::tests::pending_submission(&mut h);
+                let pending = h
+                    .scope
+                    .root
+                    .join(local::SUBMISSIONS_DIRECTORY)
+                    .join(local::SUBMISSION_FILE);
+                let pending_bytes = fs::read(&pending).unwrap();
+                let sibling = tempfile::tempdir().unwrap();
+                fs::write(sibling.path().join("kept.txt"), b"sibling base").unwrap();
+                let changed = TreeEntry::File {
+                    path: "kept.txt".into(),
+                    mode: 0o644,
+                    data: b"sandbox edit".to_vec(),
+                };
+                let mut primary = vec![changed.clone()];
+                let mut siblings = vec![ProjectTree {
+                    project: Uuid::new_v4(),
+                    path: sibling.path().to_owned(),
+                    target: "/aq/projects/fixture".into(),
+                    entries: vec![changed],
+                }];
+                if in_sibling {
+                    siblings[0].entries.push(entry.clone());
+                } else {
+                    primary.push(entry.clone());
+                }
+                let mut stopped = StoppedArchive::new(&h).await;
+                for _ in 0..2 {
+                    let archive = async |_: &SandboxIdentity| {
+                        refuse_credentials(&primary, &siblings)?;
+                        apply(&siblings)?;
+                        Ok(primary.clone())
+                    };
+                    let held = salvage_claim(
+                        &h,
+                        (aq_protocol::HandoffReason::OwnerStop, None),
+                        (&stopped.sandboxes, Some(CONTAINER_ID)),
+                        archive,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(held.err(), Some(("credential_in_workspace", None)));
+                    assert_eq!(
+                        fs::read(h.scope.workspace.path.join("kept.txt")).unwrap(),
+                        b"base"
+                    );
+                    assert_eq!(
+                        fs::read(sibling.path().join("kept.txt")).unwrap(),
+                        b"sibling base"
+                    );
+                    assert_eq!(fs::read_dir(&h.scope.workspace.path).unwrap().count(), 1);
+                    assert_eq!(fs::read_dir(sibling.path()).unwrap().count(), 1);
+                    assert!(fs::read(&pending).unwrap() == pending_bytes);
+                    assert!(!h.scope.root.join(local::ACK_FILE).exists());
+                    assert!(h.claim.is_none() && h.report.is_none());
+                    let retained = stopped.backend.inspect(&stopped.sandbox).await.unwrap();
+                    assert_eq!(retained.sandbox, stopped.sandbox);
+                    assert_eq!(retained.state, SandboxState::Stopped);
+                }
+                // A clean synthetic tree can recover the exact pending result;
+                // cancellation itself never grants an exception to the guard.
+                primary.truncate(1);
+                siblings[0].entries.truncate(1);
+                let recovered = salvage_claim(
+                    &h,
+                    (aq_protocol::HandoffReason::OwnerStop, None),
+                    (&stopped.sandboxes, Some(CONTAINER_ID)),
+                    async |_| {
+                        refuse_credentials(&primary, &siblings)?;
+                        apply(&siblings)?;
+                        Ok(primary.clone())
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(recovered == original);
+                assert_eq!(
+                    fs::read(h.scope.workspace.path.join("kept.txt")).unwrap(),
+                    b"sandbox edit"
+                );
+                assert_eq!(
+                    fs::read(sibling.path().join("kept.txt")).unwrap(),
+                    b"sandbox edit"
+                );
+                assert!(fs::read(&pending).unwrap() == pending_bytes);
+            }
+        }
+    }
+}
+
 async fn assert_outbox_hold(stopped: &mut StoppedArchive, h: &ResultHistory, why: &'static str) {
     let held = stopped.claim(h, refuse_archive).await.unwrap();
     assert_eq!(held.err(), Some((why, None)));

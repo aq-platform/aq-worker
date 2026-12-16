@@ -131,14 +131,13 @@ impl NodeSession {
     }
     pub fn update(&self, reply: &ControlResponse) -> Result<()> {
         crate::link::validate_control(reply)?;
+        // The harness schema (3) carries the slot count too; only schema 1 is slot-unaware.
+        let slot_aware = reply.schema_version >= NODE_SLOTS_SCHEMA_VERSION;
         ensure!(
-            !self.aware() || reply.schema_version == NODE_SLOTS_SCHEMA_VERSION,
+            !self.aware() || slot_aware,
             "node slot protocol downgraded during a boot"
         );
-        self.aware.store(
-            reply.schema_version == NODE_SLOTS_SCHEMA_VERSION,
-            Ordering::SeqCst,
-        );
+        self.aware.store(slot_aware, Ordering::SeqCst);
         self.slots.store(reply.node_slots(), Ordering::SeqCst);
         *self
             .limits
@@ -156,6 +155,21 @@ impl NodeSession {
     }
     pub fn aware(&self) -> bool {
         self.aware.load(Ordering::SeqCst)
+    }
+    pub fn registered(&self) -> bool {
+        self.aware() && !self.retired() && self.advertised.load(Ordering::SeqCst) > 0
+    }
+    /// A caller checking journals for a lost attempt holds the inventory gate
+    /// through its final check and release. No slot can poll under that fence,
+    /// and even an offer between poll and journal reservation must defer it.
+    pub fn can_check_loss(&self, slot: u32) -> bool {
+        self.registered()
+            && (1..=self.slots().min(self.registered_slots())).contains(&slot)
+            && self.inventory.in_flight.load(Ordering::SeqCst) == 0
+            && self
+                .recovery_slots
+                .lock()
+                .is_ok_and(|s| s.observed_available(slot))
     }
     pub fn slots(&self) -> u32 {
         self.slots.load(Ordering::SeqCst)
@@ -309,6 +323,56 @@ pub fn check_state_root(path: &std::path::Path, held: &std::fs::File) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn loss_requires_registered_observed_idle_slot_without_a_racing_offer() {
+        let node = NodeSession::default();
+        node.aware.store(true, Ordering::SeqCst);
+        assert!(!node.registered());
+        node.register_current(|_, _| async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!node.can_check_loss(1));
+        let observe = |reason| node.recovery_slots.lock().unwrap().observe(1, reason, 1);
+        observe(Some("held"));
+        assert!(!node.can_check_loss(1));
+        observe(None);
+        assert!(node.can_check_loss(1));
+        let flight = node.inventory.flight();
+        assert!(!node.can_check_loss(1));
+        drop(flight);
+        assert!(node.can_check_loss(1));
+        node.slots.store(0, Ordering::SeqCst);
+        assert!(!node.can_check_loss(1));
+        node.slots.store(1, Ordering::SeqCst);
+        node.retire();
+        assert!(!node.can_check_loss(1));
+    }
+    #[test]
+    fn every_schema_that_names_slots_makes_the_boot_slot_aware() {
+        for (schema, aware) in [
+            (1, false),
+            (NODE_SLOTS_SCHEMA_VERSION, true),
+            (aq_protocol::NODE_HARNESSES_SCHEMA_VERSION, true),
+        ] {
+            let node = NodeSession::default();
+            let reply = ControlResponse {
+                schema_version: schema,
+                machine_key: "desk".into(),
+                desired: aq_protocol::DesiredState::Running,
+                generation: 1,
+                handoff: vec![],
+                qualification: None,
+                slots: aware.then_some(8),
+                limits: None,
+                harnesses: None,
+            };
+            node.update(&reply).unwrap();
+            assert_eq!(
+                (node.aware(), node.slots()),
+                (aware, if aware { 8 } else { 1 })
+            );
+        }
+    }
     #[tokio::test]
     async fn one_boot_registers_once_per_count_and_again_only_when_the_count_grows() {
         let node = Arc::new(NodeSession::default());

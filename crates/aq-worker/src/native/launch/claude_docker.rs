@@ -26,7 +26,7 @@ pub struct PinnedFile {
     pub artifact: ArtifactRef,
 }
 impl PinnedFile {
-    pub(crate) fn checkpoint_worker(&self) -> crate::backend::docker_local::CheckpointWorker {
+    pub fn checkpoint_worker(&self) -> crate::backend::docker_local::CheckpointWorker {
         crate::backend::docker_local::CheckpointWorker {
             source: self.path.clone(),
             digest: self.artifact.digest.as_str().to_owned(),
@@ -121,10 +121,7 @@ impl ClaudeDockerHostProfile {
         for pin in [&config.helper, &config.tmux] {
             pin.artifact.id.validate()?;
             pin.artifact.version.validate()?;
-            ensure!(
-                pin.path.is_absolute() && std::fs::canonicalize(&pin.path)? == pin.path,
-                "pinned program path canonical"
-            );
+            crate::native::require_canonical_path(&pin.path, "pinned program", None)?;
         }
         ensure!(
             config
@@ -419,6 +416,7 @@ impl ObservedHarnessAdapter for Adapter {
 use aq_sandbox_archive::{TokenGuard, private_write};
 /// What one harness puts into the driver: its private login material and the
 /// in-sandbox command.
+#[derive(Default)]
 struct HarnessLaunch {
     token: zeroize::Zeroizing<Vec<u8>>,
     executable: String,
@@ -429,6 +427,7 @@ struct HarnessLaunch {
     codex_runtime_bundle: Option<PathBuf>,
     /// The public half of a leased Codex login, kept for its write-back.
     login_lease: Option<aq_agent_channel::login::LoginLease>,
+    ollama: Option<aq_opencode_mapper::ollama::Target>,
 }
 /// Exactly one material of `provider` that this manifest asks for.
 fn provider_material<'a>(
@@ -495,8 +494,7 @@ fn claude_launch(
         environment: recipe.environment,
         settings_json,
         harness: crate::sandbox_driver::DriverHarness::Claude,
-        codex_runtime_bundle: None,
-        login_lease: None,
+        ..Default::default()
     })
 }
 /// Codex in the same template: the ChatGPT login (`auth.json`) is this attempt's
@@ -557,6 +555,7 @@ fn codex_launch(
         harness: crate::sandbox_driver::DriverHarness::Codex,
         codex_runtime_bundle: codex.runtime_bundle.clone(),
         login_lease,
+        ollama: None,
     })
 }
 /// C5b: the public half of a leased login that the harness refreshes in place;
@@ -577,10 +576,11 @@ fn login_lease(
     };
     record.login_version.map(of).transpose()
 }
-/// Headless OpenCode in the same template: the ChatGPT login (`auth.json`) is this
+/// Headless OpenCode in the same template, on the route the offer's provider
+/// names and the node enabled. Subscription: the ChatGPT login (`auth.json`) is this
 /// attempt's private material, which `OPENCODE_RUNNER` installs 0600 at
-/// `data/opencode/auth.json` of the private home. OpenCode refreshes it in place
-/// (I3), so it is leased for the C5b write-back like Codex's.
+/// `data/opencode/auth.json` of the private home; OpenCode refreshes it in place
+/// (I3), so it is leased for the C5b write-back like Codex's. Ollama: no login.
 fn opencode_launch(
     scope: &LaunchExecutionScope,
     m: &aq_session_protocol::LaunchManifest,
@@ -591,75 +591,27 @@ fn opencode_launch(
     let materials = provider_material(scope, m, "openai");
     let logins =
         (materials.iter().map(|login| login.read_private())).collect::<Result<Vec<_>>>()?;
-    let mode = ConfinementMode::declared(m)?;
-    let recipe = opencode_recipe(&logins, &m.harness, &m.model, mode, &opencode.executable)?;
-    let login_lease = login_lease(materials[0], &logins[0])?
-        .context("OpenCode docker-local requires a versioned OpenAI ChatGPT login lease")?;
+    let container = ConfinementMode::declared(m)? == ConfinementMode::Container;
+    let (recipe, token, ollama) = opencode.launch(logins, &m.harness, &m.model, container)?;
+    let login_lease = match ollama {
+        Some(_) => None,
+        None => Some(
+            login_lease(materials[0], &token)?
+                .context("OpenCode docker-local requires a versioned OpenAI ChatGPT login lease")?,
+        ),
+    };
     Ok(HarnessLaunch {
-        token: logins.into_iter().next().context("OpenCode login")?,
+        token,
         executable: recipe.executable.to_str().context("OpenCode UTF-8")?.into(),
         arguments: recipe.arguments,
         environment: recipe.environment,
         settings_json: String::from_utf8(recipe.config_json)?,
         harness: crate::sandbox_driver::DriverHarness::OpenCode,
         codex_runtime_bundle: None,
-        login_lease: Some(login_lease),
+        login_lease,
+        ollama,
     })
 }
-/// The OpenCode recipe of an attempt from its OpenAI login materials: exactly one,
-/// a ChatGPT subscription login, in container confinement, the stock endpoint
-/// (`OpenCodeRoute::Subscription`) and a private home disjoint from the workspace.
-pub fn opencode_recipe(
-    logins: &[zeroize::Zeroizing<Vec<u8>>],
-    harness: &aq_session_protocol::HarnessSettings,
-    model: &aq_session_protocol::ModelSettings,
-    mode: crate::native::runner::sandbox::confinement::ConfinementMode,
-    executable: &Path,
-) -> Result<crate::native::adapter::opencode::OpenCodeRecipe> {
-    use crate::native::runner::sandbox::confinement::ConfinementMode;
-    aq_opencode_mapper::docker_local::subscription_recipe(
-        logins,
-        harness,
-        model,
-        mode == ConfinementMode::Container,
-        aq_opencode_mapper::OpenCodePaths {
-            executable,
-            workspace: Path::new(crate::backend::docker_local::config::WORK_TARGET),
-            private_home: Path::new(OPENCODE_HOME),
-        },
-    )
-}
-fn antigravity_launch(
-    scope: &LaunchExecutionScope,
-    m: &aq_session_protocol::LaunchManifest,
-    profile: &ClaudeDockerHostProfile,
-) -> Result<HarnessLaunch> {
-    use aq_antigravity_mapper::{docker_local, gemini_proxy};
-    let host = profile
-        .antigravity
-        .as_ref()
-        .context("Antigravity docker-local settings absent")?;
-    let materials = provider_material(scope, m, "google");
-    let key = docker_local::material(&materials)?.read_private()?;
-    let key = gemini_proxy::parse_key(&key)?;
-    let container = crate::native::runner::sandbox::confinement::ConfinementMode::declared(m)?
-        == crate::native::runner::sandbox::confinement::ConfinementMode::Container;
-    Ok(HarnessLaunch {
-        token: zeroize::Zeroizing::new(key.as_bytes().to_vec()),
-        executable: host
-            .executable
-            .to_str()
-            .context("Antigravity executable UTF-8")?
-            .into(),
-        arguments: docker_local::arguments(&m.harness, &m.model, container)?,
-        environment: [("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into())].into(),
-        settings_json: String::new(),
-        harness: crate::sandbox_driver::DriverHarness::Antigravity,
-        codex_runtime_bundle: None,
-        login_lease: None,
-    })
-}
-
 /// Registers the launched attempt's transcript with the node's observation store;
 /// `account` is the account reference of the launch's login lease of a provider.
 /// Nothing here can fail the launch: an attempt without a source runs unobserved.
@@ -684,15 +636,15 @@ pub fn observe(
     let registered = (|| {
         let account = account(provider).context("login lease absent")?;
         let binding = aq_admission::transport::lifecycle_binding(offer)?;
-        let (store, modules) = (observations, &m.modules);
-        let spec = SourceSpec::of_launch(binding, modules, harness, transcript, provider, &account);
-        let registered = spec?.and_then(|spec| Some(store?.register(spec)));
-        registered.transpose()
+        let store = observations.context("node observation store absent")?;
+        let spec =
+            SourceSpec::of_launch(binding, &m.modules, harness, transcript, provider, &account)?;
+        spec.map(|s| store.register(s)).transpose()
     })();
     match &registered {
-        Ok(None) => tracing::info!(%attempt_id, "no observation store or catalog entry"),
+        Ok(None) => tracing::info!(%attempt_id, harness, "no observation source in launch modules"),
         Err(error) => tracing::warn!(%attempt_id, "transcript not observed: {error:#}"),
-        Ok(Some(_)) => {}
+        Ok(Some(h)) => tracing::info!(%attempt_id, source = %h.source_id(), "registered source"),
     }
     registered.ok().flatten()
 }

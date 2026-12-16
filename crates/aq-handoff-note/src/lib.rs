@@ -5,8 +5,8 @@ use std::path::Path;
 mod preserve;
 mod secret_file;
 pub use preserve::{
-    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, platform_failed, preserved,
-    preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
+    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, mark_preserved, platform_failed,
+    preserved, preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
     write_platform_failure, write_transcript,
 };
 pub mod claim;
@@ -15,6 +15,17 @@ pub mod harness;
 mod stream;
 pub use secret_file::{parse_token, read_private};
 pub use stream::{conclusion, conclusion_of, final_text, proven_success};
+
+/// `println!` for a driver line on the pane, without its panic. The pane may be what
+/// failed (a broken pane write ends the attempt): a line that cannot be written is
+/// dropped, so the driver still reaches its exit marker and claim.
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
 
 /// Review R2-M3, R3-M2: a character the result text keeps. Dropped: control
 /// characters other than tab; every Unicode format (Cf) character (bidi embeddings,
@@ -387,28 +398,30 @@ mod tests {
         assert!(!note.contains("Last agent message") && !note.contains("sekrit"));
         assert!(note.contains("node restart"));
     }
-    /// The aq-worker repository's own tree holds a credential-shaped fixture
-    /// (`manual_stream/redact.rs`), and every attempt on it was refused.
+    /// Normal handoff can recognize a fixture from the base tree. Stopped
+    /// sandbox salvage cannot, so keep the complete value out of source.
     #[test]
     fn a_credential_shape_already_in_the_base_is_not_a_leak_and_a_new_one_is() {
         let token = b"fixture-login-0123456789abcdef";
-        let fixture = b"let sample = b\"x aqa_abcdefghijklmnopqrstuvwxyz0123456789.\";";
+        let tail = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let example = format!("aqa_{tail}");
+        let fixture = format!("let sample = b\"x {example}.\";");
         let other = format!("aqa_{}", "Q".repeat(43));
-        let base: [&[u8]; 2] = [b"src/redact.rs", fixture];
+        let base: [&[u8]; 2] = [b"src/redact.rs", fixture.as_bytes()];
         let secrets = Secrets::new(token, base);
         // Unchanged, moved into another file, or read into the transcript.
-        assert!(!secrets.holds(fixture));
-        assert!(!secrets.holds(b"notes: aqa_abcdefghijklmnopqrstuvwxyz0123456789 again"));
+        assert!(!secrets.holds(fixture.as_bytes()));
+        assert!(!secrets.holds(format!("notes: {example} again").as_bytes()));
         // Any other value of the shape, also a longer or shorter one.
         assert!(secrets.holds(other.as_bytes()));
-        assert!(secrets.holds(b"aqa_abcdefghijklmnopqrstuvwxyz0123456789A"));
-        assert!(secrets.holds(b"aqa_abcdefghijklmnopqrstuvwxyz012345678"));
+        assert!(secrets.holds(format!("{example}A").as_bytes()));
+        assert!(secrets.holds(&example.as_bytes()[..example.len() - 1]));
         // The login token is refused wherever it is, base or not.
         assert!(secrets.holds(b"export T=fixture-login-0123456789abcdef"));
         let with_token: [&[u8]; 1] = [b"T=fixture-login-0123456789abcdef"];
         assert!(Secrets::new(token, with_token).holds(with_token[0]));
         // Without a base, the same fixture is refused (it was newly written).
-        assert!(Secrets::new(token, None).holds(fixture));
+        assert!(Secrets::new(token, None).holds(fixture.as_bytes()));
         assert!(!Secrets::new(token, None).holds(b"if t.starts_with(\"aqa_\") {}"));
     }
     /// A Codex login is several secrets; each one is refused on its own.

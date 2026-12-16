@@ -59,7 +59,9 @@ mod tests {
     use super::*;
     #[test]
     fn split_credentials_are_masked_without_rewriting_cursor_controls() {
-        let sample=b"hello\x1b[3;6H sk-\x1b[32mant-abcdefghijklmnopqrstuvwxyz0123456789\x1b[0m! aqa_abcdefghijklmnopqrstuvwxyz0123456789.";
+        let tail = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let sample = format!("hello\x1b[3;6H sk-\x1b[32mant-{tail}\x1b[0m! aqa_{tail}.");
+        let sample = sample.as_bytes();
         for at in 0..sample.len() {
             let mut r = Redactor::default();
             let mut out = r.frame(&sample[..at]);

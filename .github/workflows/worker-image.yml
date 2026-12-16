@@ -16,10 +16,20 @@ on:
       - scripts/install-ms1-worker-deploy.sh
       - scripts/tests/test_ms1_worker_deploy.py
       - scripts/tests/test_package_sandbox.py
+      - scripts/check-worker-image-recipes.py
       - packaging/service/tests/test_install.py
+      - packaging/service/worker-install-config.py
+      - packaging/service/prepare-worker-install.py
+      - scripts/tests/test_template_tool.py
       - packaging/worker/Dockerfile
       - packaging/worker/install-harness.py
+      - scripts/slim-sandbox.py
+      - packaging/sandbox/**
       - packaging/sandbox/pins.json
+      - packaging/sandbox/catalog_pins.py
+      - crates/aq-harness-catalog/harness-catalog.json
+      - crates/aq-worker/src/bin/aq-worker/native_commands.rs
+      - crates/aq-worker/src/bin/aq-worker/service.rs
       - .github/workflows/worker-image.yml
   workflow_dispatch:
 
@@ -35,7 +45,7 @@ concurrency:
 env:
   IMAGE: ghcr.io/aq-platform/aq-worker
   # The compile-time epic flags the aq-ms1 workers run with.
-  CARGO_FEATURES: project_environments
+  CARGO_FEATURES: project_environments,provider_records
 
 jobs:
   deploy-script:
@@ -48,9 +58,10 @@ jobs:
           persist-credentials: false
       - name: Run the deploy script's tests
         run: |
-          python3 -B -m unittest scripts.tests.test_package_sandbox.NativeHarnessInstallation
+          python3 -B -m unittest scripts.tests.test_package_sandbox
+          PYTHONPATH=scripts/tests python3 -B -m unittest test_template_tool.BuildTests.test_slim_reviewed_entry_omits_template_harness_versions
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
-          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py packaging/service/tests/test_install.py -k 'ms1 or receiver_update_applies'
+          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py packaging/service/tests/test_install.py -k 'ms1 or receiver_update_applies or hosted_installer_and_receiver_apply or slim_template'
 
   image:
     name: build and publish
@@ -85,11 +96,11 @@ jobs:
           version=$(docker run --rm --network none -e HOME=/tmp \
             -e OPENCODE_DISABLE_AUTOUPDATE=1 -e npm_config_offline=true \
             --entrypoint /opt/aq/bin/opencode aq-worker:default-features --version)
-          expected=$(python3 -c 'import json; print(json.load(open("packaging/sandbox/pins.json"))["inputs"]["opencode"]["version"])')
+          expected=$(python3 packaging/sandbox/catalog_pins.py packaging/sandbox/pins.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["inputs"]["opencode"]["version"])')
           test "$version" = "$expected"
           agy=$(docker run --rm --network none -e HOME=/tmp -e AGY_CLI_DISABLE_AUTO_UPDATE=true \
             --entrypoint /opt/aq/harnesses/antigravity/agy aq-worker:default-features --version)
-          expected_agy=$(python3 -c 'import json; print(json.load(open("packaging/sandbox/pins.json"))["inputs"]["antigravity"]["version"])')
+          expected_agy=$(python3 packaging/sandbox/catalog_pins.py packaging/sandbox/pins.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["inputs"]["antigravity"]["version"])')
           test "$agy" = "$expected_agy"
           echo "Default-feature image agy --version (network disabled): $agy" >>"$GITHUB_STEP_SUMMARY"
           echo "Default-feature image /opt/aq/bin/opencode --version (network disabled): $version" >>"$GITHUB_STEP_SUMMARY"
@@ -115,9 +126,10 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            io.aq-platform.worker.provider-records=true
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
 
-      - name: Check the worker and move :main if this is still main's head
+      - name: Check the published worker and move :main if this is still main's head
         env:
           GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.worker.outputs.digest }}
@@ -131,7 +143,7 @@ jobs:
           opencode_version=$(docker run --rm --network none -e HOME=/tmp \
             -e OPENCODE_DISABLE_AUTOUPDATE=1 -e npm_config_offline=true \
             --entrypoint /opt/aq/bin/opencode "$image" --version)
-          expected_opencode=$(python3 -c 'import json; print(json.load(open("packaging/sandbox/pins.json"))["inputs"]["opencode"]["version"])')
+          expected_opencode=$(python3 packaging/sandbox/catalog_pins.py packaging/sandbox/pins.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["inputs"]["opencode"]["version"])')
           test "$opencode_version" = "$expected_opencode"
           id=$(docker create "$image")
           docker cp "$id:/usr/local/bin/aq-worker" aq-worker
@@ -141,6 +153,9 @@ jobs:
             echo "::error::the worker reports '$version', not revision $GITHUB_SHA"
             exit 1
           fi
+          ./aq-worker ms1-definitions >"$RUNNER_TEMP/worker-definitions.json"
+          python3 -B scripts/check-worker-image-recipes.py "$RUNNER_TEMP/worker-definitions.json"
+          ./aq-worker service check-sandbox-worker --help >/dev/null
           sha256sum aq-worker >aq-worker.sha256
           head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           if [ "$head" = "$GITHUB_SHA" ]; then
@@ -156,3 +171,58 @@ jobs:
             cat aq-worker.sha256
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
+
+  slim-runtime:
+    name: validate and publish opt-in slim runtime
+    needs: deploy-script
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SLIM_IMAGE: ghcr.io/aq-platform/aq-sandbox-runtime
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prepare pinned public inputs
+        run: |
+          python3 -B scripts/slim-sandbox.py prepare "$RUNNER_TEMP/slim-inputs"
+          git clone --filter=blob:none https://github.com/ElectricJack/aq-server "$RUNNER_TEMP/aq-server"
+          packaging/sandbox/build-aqv2.sh "$RUNNER_TEMP/aq-server" "$RUNNER_TEMP/aqv2-build"
+          cp "$RUNNER_TEMP/aqv2-build/aqv2" "$RUNNER_TEMP/slim-inputs/aqv2"
+          python3 -B scripts/package-sandbox.py --variant slim --revision "$GITHUB_SHA" --inputs "$RUNNER_TEMP/slim-inputs" --output "$RUNNER_TEMP/slim-contexts"
+      - name: Build and validate all four real bundle executables
+        run: |
+          docker build -t aq-sandbox-os:slim-check "$RUNNER_TEMP/slim-contexts/os"
+          docker buildx build --provenance=false --sbom=false --output "type=oci,dest=$RUNNER_TEMP/slim.oci.tar,compression=gzip,force-compression=true" --output type=docker -t aq-sandbox-runtime:slim-check "$RUNNER_TEMP/slim-contexts/runtime"
+          mkdir "$RUNNER_TEMP/slim-compose"
+          printf 'FROM aq-sandbox-os:slim-check\nCOPY --from=aq-sandbox-runtime:slim-check /opt/aq /opt/aq\n' > "$RUNNER_TEMP/slim-compose/Dockerfile"
+          docker build -t aq-sandbox:slim-check "$RUNNER_TEMP/slim-compose"
+          python3 -B scripts/slim-sandbox.py check "$RUNNER_TEMP/slim-bundles" --image aq-sandbox:slim-check | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B - <<'PY'
+          import json, os, pathlib, tarfile
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          with tarfile.open(root / 'slim.oci.tar') as archive:
+              index = json.load(archive.extractfile('index.json'))
+              digest = index['manifests'][0]['digest'].replace(':', '/')
+              (root / 'slim-manifest.json').write_bytes(archive.extractfile('blobs/' + digest).read())
+          PY
+          python3 -B scripts/slim-sandbox.py size "$RUNNER_TEMP/slim-manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish only the separately tagged slim runtime and measure registry bytes
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          tag="$SLIM_IMAGE:slim-sha-$GITHUB_SHA"
+          docker tag aq-sandbox-runtime:slim-check "$tag"
+          docker push "$tag"
+          docker buildx imagetools inspect --raw "$tag" > "$RUNNER_TEMP/slim-registry-manifest.json"
+          echo "$tag" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$tag" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/slim-sandbox.py size "$RUNNER_TEMP/slim-registry-manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"

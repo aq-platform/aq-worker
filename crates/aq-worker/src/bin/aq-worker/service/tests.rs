@@ -332,7 +332,7 @@ fn a_template_with_or_without_the_old_permissions_digest_loads() {
     let pinned = |id: &str, path: &str| serde_json::json!({"artifact": artifact(id), "path": path});
     let template = "sha256:057ae952da10fff6c0812a4b8e41b09f0f34c2ba310763976357a786536b3950";
     let old = serde_json::json!({
-        "kind": "claude-2.1.318-docker-local-result-local-v1",
+        "kind": "claude-docker-local-result-local-v1",
         "composite_definition": "/var/lib/aq/composite.json",
         "settings": {
             "environment": artifact("environment"),
@@ -388,7 +388,21 @@ fn only_a_granted_execution_that_never_launched_is_released() {
         "execution granted, no launch recorded",
     );
     assert!(never_launched(&never));
-    assert!(never_launched(&never.context("recover slot 1")));
+    let attempt = Uuid::new_v4();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("recovery.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    let disposition = tracing::subscriber::with_default(subscriber, || {
+        recovery::disposition(attempt, never.context("recover slot 1")).unwrap()
+    });
+    assert_eq!(disposition, RecoverOutcome::Clean);
+    let message = std::fs::read_to_string(log).unwrap();
+    assert!(message.contains(&attempt.to_string()), "{message}");
+    assert!(message.contains("launch deadline"), "{message}");
+    assert!(!message.contains("until an operator"), "{message}");
     for (reason, why) in [
         ("prepare_disposition_unknown", "Prepare journaled, no grant"),
         ("journal_inconsistent", "runner native host history absent"),

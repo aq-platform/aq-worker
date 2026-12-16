@@ -82,6 +82,7 @@ impl SyntheticHostProfile {
         let [executable, helper, tmux] =
             [&c.program, &c.helper, &c.tmux].map(|p| p.artifact.clone());
         let pins = HostPins {
+            backend: services::Backend::Synthetic,
             pid_context: "PID namespace text",
             root: (c.root.clone(), self.root.identity()),
             profile_digest: self.digest.clone(),
@@ -93,6 +94,7 @@ impl SyntheticHostProfile {
         entry.hook(Checkpoint::Outer, &mut owner.journal)?;
         owner.journal.begin_native_launch(entry.id, intent)?;
         entry.snapshot(&owner.journal)?;
+        entry.require_services()?;
         entry.current(&owner)?;
         Ok(())
     }

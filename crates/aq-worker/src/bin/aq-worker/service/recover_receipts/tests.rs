@@ -165,6 +165,7 @@ impl ReceiptClient for Fake {
             present.retain(|kind| *kind != Kind::Stopped);
         }
         Ok(ServerReceipts {
+            stopped: None,
             missing: plan
                 .outboxes
                 .iter()
@@ -189,7 +190,7 @@ impl ReceiptClient for Fake {
             },
         })
     }
-    async fn replay(&self, _: &Plan, outbox: &Outbox) -> Result<Vec<u8>> {
+    async fn replay(&self, _: &Plan, outbox: &Outbox, _: Option<&VerifiedStop>) -> Result<Vec<u8>> {
         self.calls.lock().unwrap().push((
             outbox.kind,
             outbox.bytes.clone(),
@@ -418,7 +419,7 @@ async fn archived_lookup_ignores_locked_reused_current_and_preserves_its_hold() 
     write_private(&layout.slot_held(3), hold.as_bytes()).unwrap();
     let _live = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
     let original = std::fs::read(archive.join("journal/journal.json")).unwrap();
-    let found = history::locate(&layout, &binding, limits).unwrap();
+    let found = history::locate(&layout, &binding, limits, &mut vec![]).unwrap();
     assert!(found.state.attempts.contains_key(&binding.attempt_id));
     found.check().unwrap();
     // The same core action works when a different attempt occupies current.
@@ -446,7 +447,7 @@ fn archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history()
     binding.attempt_id = Uuid::new_v4();
     assert_eq!(
         reason(
-            &history::locate(&layout, &binding, limits.clone())
+            &history::locate(&layout, &binding, limits.clone(), &mut vec![])
                 .err()
                 .unwrap()
         ),
@@ -469,14 +470,14 @@ fn archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history()
     .unwrap();
     assert_eq!(
         reason(
-            &history::locate(&layout, &binding, limits.clone())
+            &history::locate(&layout, &binding, limits.clone(), &mut vec![])
                 .err()
                 .unwrap()
         ),
         "ambiguous_attempt_history"
     );
     std::fs::remove_dir_all(&duplicate).unwrap();
-    let found = history::locate(&layout, &binding, limits.clone()).unwrap();
+    let found = history::locate(&layout, &binding, limits.clone(), &mut vec![]).unwrap();
     assert_eq!(
         reason(&history::plan(&found.state, binding.clone()).err().unwrap()),
         "launch_evidence_missing"
@@ -501,7 +502,11 @@ fn archive_scan_fails_closed_for_missing_ambiguous_corrupt_and_changed_history()
     assert_eq!(reason(&found.check().err().unwrap()), "history_changed");
     drop(found);
     assert_eq!(
-        reason(&history::locate(&layout, &binding, limits).err().unwrap()),
+        reason(
+            &history::locate(&layout, &binding, limits, &mut vec![])
+                .err()
+                .unwrap()
+        ),
         "history_unreadable"
     );
 }
@@ -516,6 +521,21 @@ mod result_fixture {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/support/result_history.rs"
         ));
+    }
+    pub(super) fn retired(h: &mut history::ResultHistory) {
+        let entries: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/native/result/acknowledged-installations.json"
+        )))
+        .unwrap();
+        let get = |name: &str| serde_json::from_value(entries[0][name].clone()).unwrap();
+        let pins = &mut h.scope.installation;
+        pins.adapter = get("adapter");
+        pins.recipe = get("recipe");
+        pins.environment = get("environment");
+        pins.client_manifest = get("client_manifest");
+        pins.client_executable = get("client_executable");
+        h.scope.runtime.runtime = get("runtime");
     }
     pub(super) fn acknowledged(plan: &super::Plan) -> history::ResultHistory {
         use aq_agent_result_local::{Conclusion, Submission, SubmissionInput};
@@ -572,12 +592,57 @@ mod result_fixture {
 }
 
 #[test]
+fn retired_result_requires_exact_installation_and_complete_acknowledged_history() {
+    let mut h = result_fixture::acknowledged(&plan_fixture(true));
+    result_fixture::retired(&mut h);
+    assert_eq!(
+        h.scope.installation.recipe.digest.as_str(),
+        "16f60ca10678169804096f15c0c98f0e935f6ba53784d3086fc7bcf55f633524"
+    );
+    assert_eq!(
+        h.scope.installation.adapter.digest.as_str(),
+        "b02bb1c8773256f234d5abc1e805f419b9aa78156e8a710b1f6b2790f59d4d2e"
+    );
+    // Launch validation stays strict. Reading history never upgrades its pins.
+    assert!(h.scope.installation.validate().is_err());
+    let bytes = serde_json::to_vec(&h).unwrap();
+    h.validate().unwrap();
+    assert_eq!(serde_json::to_vec(&h).unwrap(), bytes);
+    for index in 0..6 {
+        let mut changed = h.clone();
+        let p = &mut changed.scope.installation;
+        let pin = [
+            &mut p.adapter,
+            &mut p.recipe,
+            &mut p.environment,
+            &mut p.client_manifest,
+            &mut p.client_executable,
+            &mut changed.scope.runtime.runtime,
+        ]
+        .into_iter()
+        .nth(index)
+        .unwrap();
+        pin.digest = Digest::of(b"another revision");
+        assert!(changed.validate().is_err());
+    }
+    for field in ["claim", "stop", "report", "receipt"] {
+        let mut changed = serde_json::to_value(&h).unwrap();
+        changed[field] = serde_json::Value::Null;
+        let result: aq_worker::native::result::history::ResultHistory =
+            serde_json::from_value(changed).unwrap();
+        assert!(result.validate().is_err(), "{field}");
+    }
+    h.receipt.as_mut().unwrap().report_digest = Digest::of(b"unverified");
+    assert!(h.validate().is_err());
+}
+
+#[test]
 fn plan_joins_original_started_launch_stop_and_exact_acknowledged_result() {
     use aq_worker::native::journal::launch::NativeHostHistory;
     use serde_json::json;
     for refresh in [false, true] {
         let (_temp, layout, binding, limits, _) = reserved_archive();
-        let retained = history::locate(&layout, &binding, limits).unwrap();
+        let retained = history::locate(&layout, &binding, limits, &mut vec![]).unwrap();
         // Plain synthetic historical data for the planner, never written into
         // a live journal or used to construct execution authority.
         let mut state = retained.state.clone();
@@ -627,6 +692,26 @@ fn plan_joins_original_started_launch_stop_and_exact_acknowledged_result() {
             result.report.as_ref().unwrap().bytes
         );
         assert_eq!(plan.outboxes[1].headers, result.source.pushed_headers());
+        let mut archived = state.clone();
+        let old = archived
+            .attempts
+            .get_mut(&expected.binding.attempt_id)
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap();
+        result_fixture::retired(old);
+        let before = serde_json::to_vec(&archived).unwrap();
+        let recovered = history::plan(&archived, expected.binding.clone()).unwrap();
+        assert_eq!(recovered.started_request, plan.started_request);
+        assert_eq!(recovered.started_receipt, plan.started_receipt);
+        for (a, b) in recovered.outboxes.iter().zip(&plan.outboxes) {
+            assert_eq!(a.bytes, b.bytes);
+            assert_eq!(a.receipt, b.receipt);
+            assert_eq!(a.headers, b.headers);
+        }
+        assert_eq!(recovered.outboxes.len(), 2);
+        assert_eq!(serde_json::to_vec(&archived).unwrap(), before);
         for mutation in 0..3 {
             let mut changed = state.clone();
             let a = changed
@@ -684,5 +769,76 @@ async fn result_waits_for_stopped_even_if_central_inventory_changes_during_recov
             .map(|c| c.0)
             .collect::<Vec<_>>(),
         [Kind::Stopped]
+    );
+}
+
+#[tokio::test]
+async fn unreadable_older_archive_is_reported_and_readable_target_recovers() {
+    use std::os::unix::fs::DirBuilderExt;
+    let (_temp, layout, binding, limits, archive) = reserved_archive();
+    let older = layout
+        .archive_dir(binding.slot)
+        .join("20000101T000000Z-old");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&older)
+        .unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(older.join("journal"))
+        .unwrap();
+    write_private(
+        &older.join("journal/journal.json"),
+        br#"{"state":{"format":0}}"#,
+    )
+    .unwrap();
+    let mut skipped = vec![];
+    let retained = history::locate(&layout, &binding, limits.clone(), &mut skipped).unwrap();
+    assert!(retained.state.attempts.contains_key(&binding.attempt_id));
+    assert_eq!(
+        skipped,
+        [SkippedArchive {
+            path: older.clone(),
+            reason: "history_unreadable"
+        }]
+    );
+    // Use the exact terminal outbox fixture with the selected journal's seal
+    // checks, as in the reused-current recovery test above.
+    let mut plan = plan_fixture(false);
+    plan.binding = binding.clone();
+    let fake = Fake::new();
+    let mut report = recover(&fake, &plan, || retained.check()).await.unwrap();
+    report.skipped_archives = skipped;
+    assert!(report.receipts_verified);
+    assert_eq!(report.replayed, [Kind::Stopped, Kind::Result]);
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["skipped_archives"][0]["path"], older.to_str().unwrap());
+    assert_eq!(json["skipped_archives"][0]["reason"], "history_unreadable");
+    drop(retained);
+    write_private(&archive.join("journal/journal.json"), b"unreadable target").unwrap();
+    let error = history::locate(&layout, &binding, limits, &mut vec![])
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<Refusal>().unwrap().0,
+        "history_unreadable"
+    );
+}
+
+#[test]
+fn unreadable_exact_terminal_custody_refuses_even_with_readable_archive() {
+    use std::os::unix::fs::DirBuilderExt;
+    let (_temp, layout, binding, limits, _) = reserved_archive();
+    let custody = layout.terminal_custody(binding.slot, binding.attempt_id, binding.generation);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&custody)
+        .unwrap();
+    let error = history::locate(&layout, &binding, limits, &mut vec![])
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<Refusal>().unwrap().0,
+        "history_unreadable"
     );
 }

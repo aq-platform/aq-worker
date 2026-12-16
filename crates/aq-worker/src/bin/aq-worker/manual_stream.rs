@@ -95,6 +95,7 @@ struct Attempt {
     node: Uuid,
     host: PathBuf,
     driver: PathBuf,
+    antigravity_tui: bool,
 }
 impl Attempt {
     /// The session host is up and the driver has not finished.
@@ -233,6 +234,7 @@ fn attempts(runtime: &Path) -> Vec<Attempt> {
                     id,
                     node,
                     host: host.join(launch),
+                    antigravity_tui: discovery::antigravity_tui(&config),
                     driver,
                 };
                 if attempt.live() {
@@ -548,6 +550,7 @@ mod tests {
             node: Uuid::from_u128(1),
             host: root.path().to_path_buf(),
             driver: root.path().join("driver"),
+            antigravity_tui: false,
         }));
         start_pane_running(root.path(), "printf 'primary'; exec cat").await;
         await_content(root.path(), "primary").await;
@@ -670,6 +673,7 @@ mod tests {
             node: Uuid::from_u128(1),
             host: root.path().to_path_buf(),
             driver: root.path().join("driver"),
+            antigravity_tui: false,
         }));
         start_pane(root.path()).await;
         as_session_host(root.path()).await;

@@ -7,10 +7,13 @@ pub mod artifacts;
 pub mod config;
 pub mod enrollment_file;
 pub mod git;
+#[cfg(feature = "provider_records")]
+pub mod harness_bundles;
 pub mod invocation;
 pub mod layout;
 pub mod lifecycle_journal;
 pub mod link;
+pub mod ollama_inventory;
 pub mod os_service;
 pub mod supervisor;
 pub mod template_allowlist;

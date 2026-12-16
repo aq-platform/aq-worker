@@ -1,9 +1,13 @@
 /// The server as a node's observation store sees it: the real transport contract,
-/// every batch acknowledged.
+/// optionally losing the first receipt for a usage batch.
 #[derive(Clone)]
 struct ObservationServer {
     boot: Uuid,
+<<<<<<< HEAD
     events: std::sync::Arc<std::sync::Mutex<Vec<aq_lifecycle_protocol::ObservationRecord>>>,
+=======
+    ledger: Option<ObservationLedger>,
+>>>>>>> refs/remotes/central/main
     owner: std::sync::Arc<std::sync::Mutex<Option<aq_observation_admission::Owner>>>,
     receipts: std::sync::Arc<
         std::sync::Mutex<std::collections::BTreeMap<Uuid, aq_observation_admission::Receipt>>,
@@ -57,7 +61,13 @@ impl aq_observation_store::node::NodePeer for ObservationServer {
             anyhow::bail!("packet class")
         };
         packet.validate()?;
+<<<<<<< HEAD
         self.events.lock().unwrap().extend(batch.events.clone());
+=======
+        if let Some(ledger) = &mut self.ledger {
+            ledger.record(packet, batch)?;
+        }
+>>>>>>> refs/remotes/central/main
         let receipt = Receipt {
             schema_version: SCHEMA_VERSION,
             message_id: packet.body.message_id,
@@ -232,26 +242,53 @@ fn reference_entry() -> aq_session_protocol::ArtifactRef {
     .unwrap()
 }
 
+<<<<<<< HEAD
 fn transcript_node(
     root: &std::path::Path,
     events: &std::sync::Arc<std::sync::Mutex<Vec<aq_lifecycle_protocol::ObservationRecord>>>,
+=======
+fn transcript_node(root: &std::path::Path) -> aq_observation_store::node::Node {
+    observation_node(root, None)
+}
+
+fn observation_node(
+    root: &std::path::Path,
+    ledger: Option<ObservationLedger>,
+>>>>>>> refs/remotes/central/main
 ) -> aq_observation_store::node::Node {
     use aq_observation_store::node::{Node, NodeLimits};
     let boot = Uuid::from_u128(1);
+    let log = ledger.as_ref().map(|ledger| ledger.output.clone());
     let server = ObservationServer {
         boot,
+<<<<<<< HEAD
         events: events.clone(),
         owner: Default::default(),
         receipts: Default::default(),
     };
     let limits = NodeLimits::default();
+=======
+        ledger,
+        owner: Default::default(),
+        receipts: Default::default(),
+    };
+    let limits = NodeLimits {
+        poll: Duration::from_millis(5),
+        retry_start: Duration::from_millis(5),
+        ..NodeLimits::default()
+    };
+>>>>>>> refs/remotes/central/main
     Node::start(
         &root.join("store"),
         Uuid::from_u128(1),
         boot,
         limits,
         server,
-        |_| {},
+        move |message| {
+            if let Some(log) = &log {
+                log.send(message.into_bytes()).unwrap();
+            }
+        },
     )
     .unwrap()
 }
@@ -285,6 +322,7 @@ fn write_transcript_fixture(directory: &std::path::Path, harness: &str) {
     }
 }
 
+<<<<<<< HEAD
 /// A rollout in the record shapes Codex 0.166.0 writes (compared with a `codex exec`
 /// rollout of codex-cli 0.166.0): a large `session_meta` first record carrying the base
 /// instructions, `ordinal` on every record, `turn_attribution`, and the auxiliary
@@ -315,4 +353,52 @@ fn codex_0166_rollout(id: &str) -> String {
         rollout.push_str(&format!("{record}\n"));
     }
     rollout
+=======
+#[derive(Clone)]
+struct ObservationLedger {
+    source: Uuid,
+    binding: aq_lifecycle_protocol::Binding,
+    parser: aq_lifecycle_protocol::ArtifactRef,
+    through: u64,
+    lost: Option<aq_lifecycle_protocol::Packet>,
+    accepted: std::sync::mpsc::Sender<aq_lifecycle_protocol::ObservationRecord>,
+    replayed: std::sync::mpsc::Sender<()>,
+    output: std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+impl ObservationLedger {
+    fn record(
+        &mut self,
+        packet: &aq_lifecycle_protocol::Packet,
+        batch: &aq_lifecycle_protocol::ObservationBatch,
+    ) -> anyhow::Result<()> {
+        self.output.send(serde_json::to_vec(packet)?)?;
+        let key = aq_admission::observation_source::session_key(self.binding.attempt_id, 1)?;
+        let mut refusals = aq_observation_admission::Refusals::default();
+        if let Some(lost) = self.lost.take() {
+            assert!(&lost == packet, "retry must replay the same sealed batch");
+            self.replayed.send(()).unwrap();
+            return Ok(());
+        }
+        assert_eq!(batch.first_sequence, self.through + 1);
+        for event in &batch.events {
+            let p = &event.body.provenance;
+            assert_eq!((p.source_id, p.source_generation), (self.source, 1));
+            refusals.check(event, true, &self.binding, &key, p.parser == self.parser);
+        }
+        assert!(refusals.list().is_empty());
+        for event in refusals.admitted(batch) {
+            self.through += 1;
+            assert_eq!(event.body.sequence, self.through);
+            self.accepted.send(event.clone()).unwrap();
+            if event.body.kind.is_usage() {
+                self.lost = Some(packet.clone());
+            }
+        }
+        if self.lost.is_some() {
+            anyhow::bail!("lost usage receipt")
+        }
+        Ok(())
+    }
+>>>>>>> refs/remotes/central/main
 }

@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -64,7 +65,7 @@ class SandboxPackaging(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.inputs = self.root / 'inputs'
         self.inputs.mkdir()
-        self.pins = json.loads((ROOT / 'packaging/sandbox/pins.json').read_text())
+        self.pins = runpy.run_path(str(ROOT / 'packaging/sandbox/catalog_pins.py'))['resolve'](json.loads((ROOT / 'packaging/sandbox/pins.json').read_text()), json.loads((ROOT / 'crates/aq-harness-catalog/harness-catalog.json').read_text()))
         for name, pin in self.pins['inputs'].items():
             content = name.encode()
             (self.inputs / name).write_bytes(content)
@@ -77,8 +78,11 @@ class SandboxPackaging(unittest.TestCase):
             target = repo / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, target)
+        shutil.copytree(ROOT / 'crates/aq-harness-catalog', repo / 'crates/aq-harness-catalog')
         shutil.copytree(ROOT / 'packaging/sandbox', repo / 'packaging/sandbox')
         shutil.copytree(ROOT / 'packaging/tmux', repo / 'packaging/tmux')
+        (repo / 'packaging/native-runtime').mkdir()
+        shutil.copyfile(ROOT / 'packaging/native-runtime/pins.json', repo / 'packaging/native-runtime/pins.json')
         (repo / 'vendor').mkdir()
         (repo / 'vendor/public.txt').write_text('public dependency')
         (repo / 'protocol/aq-admission/src').mkdir(parents=True)
@@ -86,13 +90,47 @@ class SandboxPackaging(unittest.TestCase):
         (repo / 'protocol/unrelated-private.txt').write_text('private sentinel')
         subprocess.run(['git', 'init', '-q', str(repo)], check=True)
         subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
-        subprocess.run(['git', 'commit', '-qm', 'fixture'], cwd=repo, check=True)
+        subprocess.run(['git', '-c', 'user.name=Packaging Test', '-c', 'user.email=packaging@example.invalid', 'commit', '-qm', 'fixture'], cwd=repo, check=True)
         (repo / 'crates/private-untracked.txt').write_text('private sentinel')
         self.module.ROOT = repo
         self.revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
 
     def package(self, destination, pins=None):
         return self.module.package(self.revision, self.inputs, destination, pins=pins or self.pins)
+
+    def test_slim_context_needs_only_aq_tools_and_has_no_harness_pins(self):
+        for name in self.module.RUNTIME_INPUTS:
+            if name not in self.module.SLIM_INPUTS:
+                (self.inputs / name).unlink()
+        output = self.root / 'slim'
+        self.module.package(self.revision, self.inputs, output, pins=self.pins, variant='slim')
+        pins = json.loads((output / 'runtime/pins.json').read_text())
+        self.assertEqual(set(pins['inputs']), set(self.module.OS_INPUTS + self.module.SLIM_INPUTS))
+        definition = (output / 'runtime/Dockerfile').read_text()
+        self.assertIn('--features provider_records', definition)
+        self.assertNotIn('/opt/aq/harnesses', definition)
+        self.assertNotIn('node.tar.xz', definition)
+        self.assertEqual({line.split()[1] for line in (output / 'runtime/SHA256SUMS').read_text().splitlines()},
+                         set(self.module.SLIM_INPUTS))
+
+    def test_slim_manifest_validates_without_node_or_harness_files(self):
+        root = self.root / 'installed'
+        (root / 'bin').mkdir(parents=True)
+        for name in ('aq-worker', 'aq-session-host', 'aq', 'aq-agent', 'aq-git'):
+            (root / 'bin' / name).write_bytes(b'executable')
+        pins = {**self.pins, 'runtime_variant': 'slim'}
+        pins['inputs'] = {key: value for key, value in pins['inputs'].items()
+                          if key in self.module.SLIM_INPUTS + self.module.OS_INPUTS}
+        (root / 'pins.json').write_text(json.dumps(pins))
+        (root / 'source.json').write_text(json.dumps({'runner_version': '1', 'session_host_version': '1'}))
+        manifest = runpy.run_path(str(ROOT / 'packaging/sandbox/bundle_manifest.py'))['manifest'](root)
+        scan = runpy.run_path(str(ROOT / 'packaging/sandbox/credential_scan.py'))
+        self.assertEqual(scan['validate_bundle'](manifest), manifest)
+        self.assertEqual(manifest['harnesses'], [])
+        self.assertNotIn('node', manifest)
+        manifest.pop('runtime_variant')
+        with self.assertRaisesRegex(ValueError, 'invalid bundle harnesses'):
+            scan['validate_bundle'](manifest)
 
     def test_corrupt_input_refuses(self):
         (self.inputs / 'codex').write_bytes(b'corrupt')
@@ -182,12 +220,13 @@ class SandboxPackaging(unittest.TestCase):
         self.assertIn('Cargo.lock', names)
         embedded = {'packaging/sandbox/template_tool.py', 'packaging/sandbox/credential_scan.py',
                     'packaging/sandbox/boat_materialize.py', 'packaging/sandbox/template_contract.py',
-                    'packaging/sandbox/environment_recipe.py'}
+                    'packaging/sandbox/environment_recipe.py', 'packaging/native-runtime/pins.json'}
         self.assertTrue(embedded <= set(names), 'runtime source must include embedded template tools')
         self.assertIn('protocol/aq-admission/src/lib.rs', names)
         self.assertNotIn('protocol/unrelated-private.txt', names)
         self.assertTrue(all(n.startswith(('crates/', 'vendor/', 'protocol/aq-admission/')) or n in
                             {'crates', 'vendor', 'Cargo.lock', 'Cargo.toml', 'packaging', 'packaging/sandbox',
+                             'packaging/native-runtime',
                              'protocol', 'protocol/aq-admission'} | embedded for n in names))
         self.assertNotIn('crates/private-untracked.txt', names)
         self.assertFalse(any(n.startswith(('.aq/', '.git/', 'secrets/')) for n in names))
@@ -237,6 +276,18 @@ class SandboxPackaging(unittest.TestCase):
         output.mkdir()
         with self.assertRaisesRegex(ValueError, 'already exists'):
             self.package(output)
+
+
+class SlimSizeBudget(unittest.TestCase):
+    def test_compressed_layer_limit_is_enforced(self):
+        size = runpy.run_path(str(ROOT / 'scripts/slim-sandbox.py'))['size']
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / 'manifest.json'
+            manifest.write_text(json.dumps({'layers': [{'size': 100_000_000}, {'size': 50_000_000}]}))
+            size(manifest)
+            manifest.write_text(json.dumps({'layers': [{'size': 150_000_001}]}))
+            with self.assertRaises(AssertionError):
+                size(manifest)
 
 
 if __name__ == '__main__':

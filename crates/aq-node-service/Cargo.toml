@@ -6,13 +6,17 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.2" }
+aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.7" }
 aq-antigravity-mapper = { path = "../aq-antigravity-mapper" }
 aq-agent-channel = { path = "../aq-agent-channel" }
 aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol" }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 aq-handoff-note = { path = "../aq-handoff-note" }
+aq-harness-catalog = { path = "../aq-harness-catalog" }
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
 aq-protocol.workspace = true
+aq-session-protocol.workspace = true
 aq-machine-load = { path = "../aq-machine-load" }
 aq-opencode-mapper = { path = "../aq-opencode-mapper" }
 async-trait = "0.1"
@@ -37,8 +41,15 @@ zeroize = "1"
 [features]
 # spec 0017 (sandbox environments), off by default; aq-worker's feature turns it on.
 project_environments = []
+# spec 0022 (provider records), off by default: the desired harness set in the control reply,
+# bundle fetch, verification, install and removal, and the launch mount of an installed bundle
+# with its in-sandbox check. aq-worker's feature turns it on.
+provider_records = ["dep:flate2", "dep:tar"]
 
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[dev-dependencies.aq-codex-mapper]
+path = "../aq-codex-mapper"

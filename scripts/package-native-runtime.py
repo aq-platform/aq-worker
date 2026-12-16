@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create a new, credential-free Docker context from a committed worker tree."""
 import argparse
+import runpy
 import hashlib
 import json
 import os
@@ -61,18 +62,21 @@ def package(revision, inputs, destination):
         subprocess.run(['git', 'archive', '--format=tar', '--output', str(archive), revision,
                         'Cargo.toml', 'Cargo.lock', 'crates', 'vendor', 'protocol/aq-admission',
                         'packaging/sandbox/template_tool.py', 'packaging/sandbox/credential_scan.py',
-                        str(PACKAGE), *patch_paths(revision), *helpers],
+                        str(PACKAGE), 'packaging/sandbox/catalog_pins.py', *patch_paths(revision), *helpers],
                        cwd=ROOT, check=True)
         with tarfile.open(archive) as source:
             source.extractall(context / 'source', filter='data')
         source = context / 'source'
         packaging = source / PACKAGE
-        pins = json.loads((packaging / 'pins.json').read_text())
+        resolver = runpy.run_path(str(source / 'packaging/sandbox/catalog_pins.py'))['resolve']
+        catalog = json.loads((source / 'crates/aq-harness-catalog/harness-catalog.json').read_text())
+        pins = resolver(json.loads((packaging / 'pins.json').read_text()), catalog)
         for name, pin in pins['inputs'].items():
             (context / name).parent.mkdir(parents=True, exist_ok=True)
             checked_copy(inputs / name, context / name, pin)
-        for name in ('Dockerfile', 'smoke.py', 'pins.json'):
+        for name in ('Dockerfile', 'smoke.py'):
             shutil.copyfile(packaging / name, context / name)
+        (context / 'pins.json').write_text(json.dumps(pins, indent=2) + '\n')
         # Source patches are committed files, pinned by digest like the public inputs.
         for name, pin in pins.get('patches', {}).items():
             checked_copy(source / pin['path'], context / name, pin)

@@ -258,6 +258,7 @@ fn current_inventory(state: &ProducerState, inventory: &AcknowledgedInventory) -
     Ok(())
 }
 pub struct ScopedPresenceProducer {
+    pub(crate) ollama: Option<aq_opencode_mapper::ollama::Endpoints>,
     pipeline: Arc<InputPipeline>,
     profile: Arc<QualifiedPresenceProfile>,
     harnesses: Vec<ArtifactRef>,
@@ -327,6 +328,7 @@ impl InputPipeline {
             .storage(move |owner| qualified.inventory_attempts(&owner.journal))
             .await?;
         let producer = ScopedPresenceProducer {
+            ollama: None,
             pipeline: self.clone(),
             profile,
             harnesses,

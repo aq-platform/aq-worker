@@ -1,5 +1,11 @@
 # Sandbox template builds (schema 1)
 
+For the opt-in [slim runtime](../../docs/operations/slim-sandbox.md), the bundle
+manifest has an empty harness list and `runtime_variant: slim`. Finalized
+allowlist entries and provenance omit `harness_versions`; a provider-records
+node advertises installed bundle versions. Existing default templates retain
+the version fields and legacy opt-in requirements below.
+
 `aq-worker template build <recipe.json> --build-config <vault/builder.json>
 --output <new-directory>` assembles a template with Docker BuildKit, runs the
 fixed finalize check, scans its exported OCI archive, then atomically adds its
@@ -292,7 +298,7 @@ An allowlisted `antigravity` version is advertised when the block sets
 `"antigravity": true` and the version is 1.5.25. Configure the docker-local
 executor's `antigravity` settings with `executable` set to
 `/opt/aq/harnesses/antigravity/agy` and its `adapter`, `environment` and
-`composite_definition` pins for the `antigravity-1.5.25-docker-local-result-local-v1`
+`composite_definition` pins for the `antigravity-docker-local-result-local-v1`
 profile. Each attempt needs one leased Google API key. The node driver reads
 the key from its private 0600 file and serves the Gemini API proxy over the
 attempt's Unix socket. The container runs with loopback networking and the CLI

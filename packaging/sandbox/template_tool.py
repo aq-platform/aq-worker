@@ -516,6 +516,9 @@ class TemplateBuild(NamedTuple):
                  'image_digest': scanned['image_digest'],
                  'image_reference': self.config['target_repository'] + '@' + scanned['image_digest'],
                  'provenance': provenance, 'harness_versions': versions, 'materializations': {}}
+        if not versions:
+            del provenance['harness_versions']
+            del entry['harness_versions']
         validate_entry(entry)
         return entry
 

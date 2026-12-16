@@ -5,6 +5,8 @@ use aq_session_protocol::TerminalIdentity;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeLaunchIntent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioning: Option<crate::native::launch::services::Provisioning>,
     pub execution_digest: Digest,
     pub binding: aq_session_protocol::LaunchBinding,
     pub grant_id: Uuid,

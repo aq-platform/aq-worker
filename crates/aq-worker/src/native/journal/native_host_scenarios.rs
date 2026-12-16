@@ -68,8 +68,6 @@ async fn ready(window: u64) -> (Inputs, GitPeer, DurablePhaseExecution) {
     let export = synthetic();
     let manifest = export.manifest.clone();
     let h = {
-        // Only the synthetic one-second proposal uses the fixture clock. Drop it
-        // before preparing the execution grant or starting the physical host.
         let _clock = crate::native::http::test_clock::TestClock::new();
         Inputs::new_phase(export).await
     };

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a downloadable worker bundle and private worker-only nginx ingress."""
 import argparse
+import runpy
 import hashlib
 import ipaddress
 import json
@@ -438,8 +439,8 @@ REPLACEMENT_HARNESSES = ("opencode", "antigravity")
 def replacement_template(args, native):
     """The docker_local template entry for `--template NAME@VERSION`, an entry of the C3b allowlist
     `--template-allowlist` that `aq-worker template build` admitted, published to the loopback
-    source registry as `--template-image`. Refused unless its harness_versions include the
-    OpenCode and Antigravity versions of pins.json and it is not the template `native` names."""
+    source registry as `--template-image`. Legacy entries must pin OpenCode and Antigravity;
+    bundle-only entries omit harness_versions. Refuses the template `native` already names."""
     name, at, version = args.template.partition("@")
     if not (name and at and version):
         raise ValueError("Name the replacement template exactly, as name@version.")
@@ -453,9 +454,11 @@ def replacement_template(args, native):
     digest = entry.get("image_digest")
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
         raise ValueError(f"The allowlist entry {args.template} has no sha256 image digest.")
-    pins = json.loads(SANDBOX_PINS.read_text())["inputs"]
+    resolve = runpy.run_path(str(ROOT / "packaging/sandbox/catalog_pins.py"))["resolve"]
+    catalog = json.loads((ROOT / "crates/aq-harness-catalog/harness-catalog.json").read_text())
+    pins = resolve(json.loads(SANDBOX_PINS.read_text()), catalog)["inputs"]
     harnesses = entry.get("harness_versions") or {}
-    for harness in REPLACEMENT_HARNESSES:
+    for harness in (REPLACEMENT_HARNESSES if "harness_versions" in entry else ()):
         if harnesses.get(harness) != pins[harness]["version"]:
             raise ValueError(f"The template {args.template} does not carry {harness} {pins[harness]['version']} "
                              "(build it from a runtime bundle at a main revision that pins it).")
@@ -468,7 +471,7 @@ def replacement_template(args, native):
         raise ValueError(f"The base bundle already names {digest}: build and allowlist a new name@version.")
     return {"image": image, "digest": digest}, {
         "schema_version": 1,
-        "entries": [{key: entry[key] for key in ("name", "version", "image_digest", "harness_versions")}],
+        "entries": [{key: entry[key] for key in ("name", "version", "image_digest", "harness_versions") if key in entry}],
     }
 
 

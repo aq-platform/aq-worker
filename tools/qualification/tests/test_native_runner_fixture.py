@@ -36,7 +36,7 @@ class FixtureProtocol(unittest.TestCase):
             native = {'state_dir': directory, 'git_root': directory + '/git',
                       'git_socket': directory + '/git.sock', 'adapter_manifest': directory + '/config/adapter.json',
                       'inventory_definition': directory + '/config/inventory.json',
-                      'executor': {'kind': 'codex-0.166-trusted-node-named-readonly-v1',
+                      'executor': {'kind': 'codex-trusted-node-named-readonly-v1',
                                    'settings': {'host_root': directory + '/host'}},
                       'capacity': {'disk_bytes': 1}}
             packet = {'schema_version': 1, 'operation': 'configure',
@@ -68,7 +68,7 @@ class FixtureProtocol(unittest.TestCase):
             native = {'state_dir': directory, 'git_root': directory + '/git',
                       'git_socket': directory + '/git.sock', 'adapter_manifest': directory + '/config/adapter.json',
                       'inventory_definition': directory + '/config/inventory.json',
-                      'executor': {'kind': 'codex-0.166-trusted-node-named-readonly-result-local-v1',
+                      'executor': {'kind': 'codex-trusted-node-named-readonly-result-local-v1',
                                    'settings': {'host_root': directory + '/host'},
                                    'client_manifest': directory + '/config/client.json',
                                    'composite_definition': directory + '/config/composite.json'},
