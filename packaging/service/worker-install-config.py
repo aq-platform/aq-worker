@@ -1345,6 +1345,7 @@ HOLD_EVIDENCE_GAPS = {
     "hold_attempt_missing", "hold_journal_attempt_mismatch", "expected_attempt_mismatch",
     "expected_generation_mismatch", "physical_stop_missing", "stopped_receipt_missing",
     "result_scope_missing", "consistent_recovery_history_missing", "sandbox_executor_missing",
+    "exact_output_retention_receipt_missing",
     "unique_sandbox_identity_missing", "sandbox_staging_proof_missing", "journal_format",
     "journal_checksum", "journal_node_mismatch", "journal_inconsistent", "journal_missing",
     "journal_unreadable", "expected_boot_mismatch", "history_scan_limit",
