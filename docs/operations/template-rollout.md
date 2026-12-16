@@ -1,5 +1,7 @@
 # Rolling out a docker-local template with OpenCode and Antigravity
 
+For the separately tagged, opt-in slim runtime, see [staged slim validation](slim-sandbox.md). The default and its legacy compatibility path remain unchanged.
+
 This runbook ships a new docker-local template in the hosted worker bundle.
 The template is built from a runtime bundle that pins OpenCode 1.18.35 and
 Antigravity 1.5.25 (`packaging/sandbox/pins.json`). The owner or an operator

@@ -19,8 +19,12 @@ on:
       - scripts/check-worker-image-recipes.py
       - packaging/service/tests/test_install.py
       - packaging/service/worker-install-config.py
+      - packaging/service/prepare-worker-install.py
+      - scripts/tests/test_template_tool.py
       - packaging/worker/Dockerfile
       - packaging/worker/install-harness.py
+      - scripts/slim-sandbox.py
+      - packaging/sandbox/**
       - packaging/sandbox/pins.json
       - packaging/sandbox/catalog_pins.py
       - crates/aq-harness-catalog/harness-catalog.json
@@ -54,9 +58,10 @@ jobs:
           persist-credentials: false
       - name: Run the deploy script's tests
         run: |
-          python3 -B -m unittest scripts.tests.test_package_sandbox.NativeHarnessInstallation
+          python3 -B -m unittest scripts.tests.test_package_sandbox
+          PYTHONPATH=scripts/tests python3 -B -m unittest test_template_tool.BuildTests.test_slim_reviewed_entry_omits_template_harness_versions
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
-          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py packaging/service/tests/test_install.py -k 'ms1 or receiver_update_applies or hosted_installer_and_receiver_apply'
+          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/tests/test_ms1_worker_deploy.py packaging/service/tests/test_install.py -k 'ms1 or receiver_update_applies or hosted_installer_and_receiver_apply or slim_template'
 
   image:
     name: build and publish
@@ -166,3 +171,58 @@ jobs:
             cat aq-worker.sha256
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
+
+  slim-runtime:
+    name: validate and publish opt-in slim runtime
+    needs: deploy-script
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SLIM_IMAGE: ghcr.io/aq-platform/aq-sandbox-runtime
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prepare pinned public inputs
+        run: |
+          python3 -B scripts/slim-sandbox.py prepare "$RUNNER_TEMP/slim-inputs"
+          git clone --filter=blob:none https://github.com/ElectricJack/aq-server "$RUNNER_TEMP/aq-server"
+          packaging/sandbox/build-aqv2.sh "$RUNNER_TEMP/aq-server" "$RUNNER_TEMP/aqv2-build"
+          cp "$RUNNER_TEMP/aqv2-build/aqv2" "$RUNNER_TEMP/slim-inputs/aqv2"
+          python3 -B scripts/package-sandbox.py --variant slim --revision "$GITHUB_SHA" --inputs "$RUNNER_TEMP/slim-inputs" --output "$RUNNER_TEMP/slim-contexts"
+      - name: Build and validate all four real bundle executables
+        run: |
+          docker build -t aq-sandbox-os:slim-check "$RUNNER_TEMP/slim-contexts/os"
+          docker buildx build --provenance=false --sbom=false --output "type=oci,dest=$RUNNER_TEMP/slim.oci.tar,compression=gzip,force-compression=true" --output type=docker -t aq-sandbox-runtime:slim-check "$RUNNER_TEMP/slim-contexts/runtime"
+          mkdir "$RUNNER_TEMP/slim-compose"
+          printf 'FROM aq-sandbox-os:slim-check\nCOPY --from=aq-sandbox-runtime:slim-check /opt/aq /opt/aq\n' > "$RUNNER_TEMP/slim-compose/Dockerfile"
+          docker build -t aq-sandbox:slim-check "$RUNNER_TEMP/slim-compose"
+          python3 -B scripts/slim-sandbox.py check "$RUNNER_TEMP/slim-bundles" --image aq-sandbox:slim-check | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B - <<'PY'
+          import json, os, pathlib, tarfile
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          with tarfile.open(root / 'slim.oci.tar') as archive:
+              index = json.load(archive.extractfile('index.json'))
+              digest = index['manifests'][0]['digest'].replace(':', '/')
+              (root / 'slim-manifest.json').write_bytes(archive.extractfile('blobs/' + digest).read())
+          PY
+          python3 -B scripts/slim-sandbox.py size "$RUNNER_TEMP/slim-manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish only the separately tagged slim runtime and measure registry bytes
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          tag="$SLIM_IMAGE:slim-sha-$GITHUB_SHA"
+          docker tag aq-sandbox-runtime:slim-check "$tag"
+          docker push "$tag"
+          docker buildx imagetools inspect --raw "$tag" > "$RUNNER_TEMP/slim-registry-manifest.json"
+          echo "$tag" >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$tag" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/slim-sandbox.py size "$RUNNER_TEMP/slim-registry-manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"

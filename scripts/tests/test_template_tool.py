@@ -567,6 +567,15 @@ class BuildTests(unittest.TestCase):
             derived['parent'] = 'test-tools@1'
             self.assertEqual(tool.parent_image(derived, config(), [entry]), entry['image_reference'])
 
+    def test_slim_reviewed_entry_omits_template_harness_versions(self):
+        tool = load('template_tool')
+        build = tool.TemplateBuild(recipe(), config(), 'base@sha256:' + 'a' * 64)
+        entry = build.reviewed_entry({'image_digest': 'sha256:' + 'c' * 64,
+                                      'bundle_manifest': {'harnesses': []}})
+        self.assertNotIn('harness_versions', entry)
+        self.assertNotIn('harness_versions', entry['provenance'])
+        tool.validate_entry(entry)
+
     def test_failed_scan_and_build_never_publish_allowlist(self):
         tool = load('template_tool')
         with tempfile.TemporaryDirectory() as directory:
