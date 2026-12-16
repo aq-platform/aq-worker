@@ -24,7 +24,7 @@
 //! `aq-agent-channel`) holds the AQ credential, and the driver only mounts its
 //! socket directory at `/aq/channel` and sets `AQ_CHANNEL`. No channel socket,
 //! no launch (`agent_channel_unavailable`).
-use crate::backend::docker_local::tar::{TreeEntry, read_tree, tree_archive};
+use crate::backend::docker_local::tar::{TreeEntry, tree_archive};
 use crate::backend::docker_local::{
     DockerLocalBackend, DockerLocalConfig, DockerTransport, MISSING_TEMPLATE,
 };
