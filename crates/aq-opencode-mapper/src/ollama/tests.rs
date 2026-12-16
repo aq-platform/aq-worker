@@ -304,11 +304,10 @@ fn magnitude_uses_one_private_provider_and_never_falls_back() {
     model.model = Text::new("qwen3.8:27b-96k").unwrap();
     let (recipe, _, target) = desktop.launch(vec![], &harness, &model, true).unwrap();
     let ollama: serde_json::Value = serde_json::from_slice(&recipe.config_json).unwrap();
-    assert!(
-        ollama["provider"]["ollama"]["options"]
-            .get("headerTimeout")
-            .is_none()
-    );
+    let options = &ollama["provider"]["ollama"]["options"];
+    assert_eq!(options["headerTimeout"], 1_800_000);
+    assert_eq!(options["timeout"], false);
+    assert_eq!(options["chunkTimeout"], 1_800_000);
     assert_eq!(recipe.arguments.last().unwrap(), "ollama/qwen3.8:27b-96k");
     assert_eq!(serde_json::to_value(target).unwrap(), "127.0.0.1:11434");
 }

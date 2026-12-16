@@ -280,7 +280,12 @@ fn ollama_recipe_enables_only_the_local_server_and_no_credential() {
     assert!(c["provider"].get("openai").is_none());
     assert_eq!(
         c["provider"]["ollama"]["options"],
-        serde_json::json!({"baseURL": "http://169.254.1.2:18434/v1"})
+        serde_json::json!({
+            "baseURL": "http://169.254.1.2:18434/v1",
+            "timeout": false,
+            "headerTimeout": 1_800_000,
+            "chunkTimeout": 1_800_000,
+        })
     );
     assert_eq!(c["provider"]["ollama"]["npm"], "@ai-sdk/openai-compatible");
     // The provider must match the route, and the origin must stay local.
