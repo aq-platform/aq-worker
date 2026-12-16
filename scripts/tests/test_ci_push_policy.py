@@ -151,19 +151,16 @@ class PushPolicyTests(unittest.TestCase):
                 self.assertFalse(self.select())
                 self.assertTrue(self.select("pull_request", "refs/pull/162/merge"))
 
-    def test_installer_scope_requires_exact_merge_parents_and_only_known_edits(self):
-        event = {"pull_request": {"base": {"sha": "base"}, "head": {"sha": "topic"}}}
-        for diff, expected in [
-            (b"M\0scripts/ms1-worker-deploy.py\0", True),
-            (b"M\0scripts/ms1-worker-deploy.py\0M\0crates/worker.rs\0", False),
-            (b"D\0scripts/ms1-worker-deploy.py\0", False),
-            (b"", False),
-        ]:
-            with self.subTest(diff=diff), patch.object(POLICY.subprocess, "check_output",
-                    side_effect=[b"merge base topic", diff]):
-                self.assertEqual(POLICY.installer_only(event, "merge"), expected)
-        with patch.object(POLICY.subprocess, "check_output", return_value=b"merge old topic"):
-            self.assertFalse(POLICY.installer_only(event, "merge"))
+    def test_installer_pr_selects_every_required_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            output = Path(directory) / "output"
+            event.write_text(json.dumps({"pull_request": {"number": 297, "changed_files": 2}}))
+            env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/297/merge",
+                   "GITHUB_SHA": "merge", "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch("sys.stdout", new_callable=io.StringIO):
+                POLICY.main()
+            self.assertEqual(output.read_text(), "run-heavy=true\n")
 
     def test_api_errors_and_malformed_payloads_run_heavy(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -180,7 +177,7 @@ class PushPolicyTests(unittest.TestCase):
                         patch("sys.stdout", new_callable=io.StringIO):
                     output.write_text("")
                     POLICY.main()
-                    self.assertEqual(output.read_text(), "run-heavy=true\nrun-rust=true\n")
+                    self.assertEqual(output.read_text(), "run-heavy=true\n")
 
     def test_workflow_wires_all_existing_gates_to_fail_open_selector(self):
         workflow = (ROOT / ".github/workflows/check.yml").read_text()
@@ -197,8 +194,7 @@ class PushPolicyTests(unittest.TestCase):
                           "&& ' (branch push)' || '' }}")
                 self.assertIn(f"    name: {name}{suffix}\n", jobs[job])
                 self.assertIn("    needs: ci-policy\n", jobs[job])
-                output = "run-heavy" if job == "packaging" else "run-rust"
-                self.assertIn("if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}".replace('run-heavy', output), jobs[job])
+                self.assertIn("if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}", jobs[job])
                 # Checkout defaults must continue to select the PR merge ref.
                 self.assertNotRegex(jobs[job], re.compile(r"^\s+ref:", re.M))
         self.assertIn("run: python3 scripts/ci-push-policy.py", jobs["ci-policy"])
