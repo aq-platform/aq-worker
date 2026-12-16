@@ -63,6 +63,12 @@ fn pinned_native_argv_and_legacy_are_distinct() {
     let f = Fixture::new();
     let args = arguments(f.paths(), MODEL).unwrap().join("\n");
     assert_eq!(model(&args, f.paths()).unwrap(), Some(MODEL));
+    let skip = "--dangerously-skip-permissions";
+    assert_eq!(args.lines().filter(|arg| *arg == skip).count(), 1);
+    assert!(!args.lines().any(|arg| arg == "--mode"));
+    for replacement in ["", "--mode\naccept-edits", "--mode\nauto"] {
+        assert!(model(&args.replace(skip, replacement), f.paths()).is_err());
+    }
     assert!(model(&args.replace(INTERACTIVE_PROMPT, "/quit"), f.paths()).is_err());
     assert!(
         model(
