@@ -128,13 +128,20 @@ qual_socket="$qual_root/run/aq-sandbox/podman.sock"
 
 Once the socket is listening, pull the template on that daemon and launch
 the host check. Use a fresh root, one task and an empty sandbox daemon for each
-run. The worker and aq-git binary paths are inputs from the host.
+run. The worker and aq-git binary paths are inputs from the host. Pass
+`--worker-revision` (for example `$(git rev-parse HEAD)`) when qualifying a
+named main revision, and run with `--publication-path managed` (the default
+checkpoint/export/artifact-import path) as well as `--publication-path worktree`
+(against a fresh `native.json` with `node_git` configured and direct publication
+enabled on the disposable project).
 
 ```sh
 docker --host "unix://$qual_socket" pull "$qual_template"
 qual_evidence=$(mktemp /tmp/aq-mc-result.XXXXXX.json)
 python3 -B "$qual_harness" --root "$qual_root" run \
   --worker "$qual_worker" --aq-git "$qual_git" \
+  --worker-revision "$(git rev-parse HEAD)" \
+  --publication-path managed \
   --worker-config "$qual_root/worker.toml" --native-config "$qual_root/native.json" \
   --sandbox-socket "$qual_socket" >"$qual_evidence"
 qual_exit=$?
@@ -144,20 +151,29 @@ test "$qual_exit" -eq 0
 
 ## Evidence and cleanup
 
-Each command emits one schema-versioned JSON object. A passing `run` has
-`status: "passed"` and `stage: "complete"`. It includes the binary digests,
-node, attempt and report IDs, both channel HTTP statuses and returned commit
-IDs, the stopped checkpoint/export operation IDs, the central import receipt,
-and the fresh fetch's branch, tip and red/green exit codes. Each POST must
-return a 2xx status and a JSON `commit` with the SHA-1 ID, either as hex text
-or as an `{"algorithm":"sha1","hex":"…"}` object. The journal evidence
-ties the import receipt to the recorded result. The fetch uses only the
-published ref from the bare remote and a newly initialized Git repository.
-A missing channel response, incomplete retained result, unchanged branch,
-rebased or squashed history, failed copy-back witness or wrong test exit fails
-the command. A failure emits the stage reached and whatever verified evidence
-was available before the failure. Worker and worker-side aq-git logs stay
-private inside the qualification root.
+Each command emits one schema-versioned JSON object with an explicit
+`execution_scope` (`live_host` for `run`, `central_seed` for `seed-central`,
+`local_prepare` for `prepare`). A passing `run` has `status: "passed"` and
+`stage: "complete"`. It includes `worker` (path, SHA-256 digest, version, and
+revision), `aq_git` (path, SHA-256 digest, version), `host_prerequisites` (OS,
+Python, Git, Docker server version, empty daemon check, template image ID,
+socket and helper/tmux paths, `publication_path`), `node_id`, `attempt_id`,
+`report_id`, both channel HTTP statuses and returned commit IDs, `unchanged_retry`,
+`content_guard` (403 refusal), `reconcile_replay`, the path-specific source
+receipts (`stopped_capture`, `export`, and `central_import` for `managed`;
+`worktree_push` for `worktree`), `cleanup` (stopped worker/aq-git processes and
+remaining sandbox containers/volumes), and `publication` (the fresh fetch,
+ancestry checks, log, and red/green/tip command lines and stdout/stderr/exit
+codes). Each checkpoint POST must return a 2xx status and a JSON `commit` with
+the SHA-1 ID, either as hex text or as an `{"algorithm":"sha1","hex":"…"}`
+object. The journal evidence ties the import receipt or worktree push to the
+recorded result. The fetch uses only the published ref from the bare remote and
+a newly initialized Git repository. A missing channel response, duplicate
+unchanged-retry commit, missing content-guard refusal, incomplete retained
+result, unchanged branch, rebased or squashed history, failed copy-back witness
+or wrong test exit fails the command. A failure emits the stage reached,
+cleanup status, and whatever verified evidence was available before the failure.
+Worker and worker-side aq-git logs stay private inside the qualification root.
 
 Retain the JSON result outside the disposable root. The harness stops the
 worker and its aq-git process group, including on a failed qualification.
@@ -185,10 +201,15 @@ test -f "$qual_root/fixture.json" && find "$qual_root" -depth -delete
 
 ## Local fixture checks
 
-These checks exercise the agent with a local Unix HTTP test peer and exercise
-the verifier with real disposable Git repositories. The optional binary adds
-a public aq-git base setup check. Live Docker-local execution and aq-server's
-result publication are covered by the host invocation above.
+These hostless fixture checks are separate from `execution_scope: "live_host"`
+host qualification. They exercise the agent with a local Unix HTTP test peer,
+exercise both `managed` and `worktree` journal/publication verification with
+real disposable Git repositories, and exercise unchanged-retry, content-guard,
+and negative failure assertions. The optional binary adds a public `aq-git` base
+setup check, and the ignored Rust test exercises internal `ManagedGit` snapshot,
+interrupted-then-replayed `artifact.export`, central import, and publication.
+Live Docker-local execution and `aq-server` result publication are covered only
+by the host invocation above.
 
 ```sh
 AQ_CHECKPOINT_TEST_GIT=/absolute/path/to/aq-git \
