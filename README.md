@@ -57,8 +57,8 @@ not prevent that extra traversal when combined with `--all`.
 
 Check build budgets with `python3 scripts/build-budget.py --base origin/main`
 after `git fetch origin main` (the default command selects the same base). CI
-uses this full comparison: integration test binaries and ratcheted library lines
-may not grow relative to the base, even below the static ceilings. An explicitly
+uses this full comparison: the integration test binary count may not grow
+relative to the base, even below the static ceiling. An explicitly
 raised ceiling in `build-budget.toml` retains the reviewed-increase behavior
 described in [AGENTS.md](AGENTS.md).
 

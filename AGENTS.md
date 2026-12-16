@@ -57,17 +57,10 @@ sessions and in AQ task sessions.
   such as nextest, declare a nextest test group (`.config/nextest.toml`), as
   aq-server does.
 
-### Budgets
+### Integration test binaries
 
-`build-budget.toml` holds ceilings, and `scripts/build-budget.py` (CI)
-compares this tree with `origin/main`: the test binary count and each ratcheted
-crate's lib lines may not be higher than on main.
-
-| Budget | Recorded 2026-11-05 | Rule |
-| --- | --- | --- |
-| Integration test binaries in the workspace | 105 | May only go down. |
-| Lines in one crate's lib (`src/`, minus bin targets) | target 40,000 | No crate lib may grow past the target. |
-| aq-worker lib lines | 68,081 (ratchet) | Over the target until it is split into crates. May only go down. |
+`scripts/build-budget.py` checks the number of integration test executables
+against `origin/main` and the reviewed ceiling in `build-budget.toml`.
 
 - Check locally with `python3 scripts/build-budget.py` (after `git fetch`).
 - In an AQ sandbox without `origin/main`, run
@@ -75,12 +68,12 @@ crate's lib lines may not be higher than on main.
   read-only main checkout provided by the runner. Record the runner's main
   revision together with the output's baseline path and the exit code. See
   [README.md](README.md) for baseline selection and limited ceiling checks.
-- **When a number goes down**, nothing to do: main's lower value is the next
+- **When the test binary count goes down**, nothing to do: main's lower value is the next
   limit. Pull requests do not edit `build-budget.toml` to keep a gain, so two
   pull requests never conflict on it.
-- **Raising a number** needs an explicit edit of `build-budget.toml` in its own
+- **Raising the test binary count** needs an explicit edit of `build-budget.toml` in its own
   commit, a reason in the commit message, and the owner's review. Prefer
-  moving code into another crate or tests into an existing binary.
+  adding tests to an existing binary.
 
 ### CI wall time
 
