@@ -241,3 +241,69 @@ async fn missing_native_inspection_capabilities_refuse_without_adopting_source_p
     assert!(state.attempts[&h.id].source.is_none());
     assert_eq!(git.calls.lock().unwrap().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extended_workspace_journal_restart_keeps_typed_identities_without_renewing_access() {
+    use aq_node_git::workspaces::{Access, LfsSource, Project, Service, SubmoduleSource, Workspaces};
+    let export = synthetic();
+    let manifest = export.manifest.clone();
+    let mut h = Inputs::new_count_policy_impl(export, false, 0, false, false, false, (false, true)).await;
+    let git = GitPeer::new(h.root.clone(), manifest);
+    // Begin the durable source plan; unsupported supplemental resources require
+    // a node Git owner and cannot produce a launch proof from this socket peer.
+    assert!(hydrate(&h, &git.client).await.is_err());
+    let state = h.pipeline().snapshot().await.unwrap();
+    let source = state.attempts[&h.id].source.as_ref().unwrap();
+    let primary = source.admission();
+    let original = aq_node_git::Grant {
+        repository_id:primary.repository_id, endpoint:format!("/v1/git/{}", primary.repository_id),
+        base:primary.resolved_object.hex.clone(), task_ref:format!("refs/heads/aq/{}", source.spec.task.task_id),
+        lease:None, update_from_main:false,
+    };
+    let child_repository = Uuid::from_u128(22);
+    let child_project = Uuid::from_u128(2);
+    let descriptor = LfsSource {
+        repository_id:primary.repository_id, binding_generation:primary.repository_binding_generation,
+        checkout_head:primary.resolved_object.hex.clone(), manifest_sha256:"d".repeat(64),
+        // Only descriptors belong in the journal, even for inventories >32 KiB.
+        manifest_size:100_000,
+    };
+    let plan = Workspaces {
+        primary_lfs_v1:Some(descriptor.clone()), read_only_git:true, services:vec![Service::Postgres],
+        workspaces:vec![Project {
+            project_id:child_project, project_revision:3, binding_generation:7, access:Access::Read,
+            checkout_head:"b".repeat(40),
+            lfs_v1:Some(LfsSource { repository_id:child_repository, binding_generation:7,
+                checkout_head:"b".repeat(40), ..descriptor }),
+            submodule_v1:Some(SubmoduleSource { parent_repository_id:primary.repository_id,
+                parent_commit:primary.resolved_object.hex.clone(), modules_blob_oid:"c".repeat(40),
+                path:"deps/shared".into(), gitlink_oid:"b".repeat(40) }),
+            git:aq_node_git::Grant { repository_id:child_repository,
+                endpoint:format!("/v1/git/workspaces/{child_project}/{child_repository}"),
+                base:"b".repeat(40), task_ref:"refs/heads/aq/child".into(), lease:None, update_from_main:false },
+        }],
+    };
+    drop(h.pipeline.take());
+    super::rewrite(&h.root, |state| {
+        let attempt = state.attempts.get_mut(&h.id).unwrap();
+        let source = attempt.source.as_mut().unwrap();
+        source.git_grant = Some(original.clone());
+        source.workspace_grant = Some(plan.clone());
+    });
+    let mut cap = limits(); cap.disk_bytes = 64 * 1024 * 1024 * 1024;
+    let mut reopened = Journal::open(&h.root, identity().node_id, cap.clone()).unwrap();
+    let restored = reopened.state().attempts[&h.id].source.as_ref().unwrap();
+    assert_eq!(restored.git_grant.as_ref(), Some(&original));
+    assert_eq!(restored.workspace_grant.as_ref(), Some(&plan));
+    assert!(serde_json::to_vec(restored.workspace_grant.as_ref().unwrap()).unwrap().len() < 32768);
+    assert!(reopened.recovery_required());
+    assert!(reopened.source_workspace_grant(h.id, plan.clone()).is_err());
+    assert!(reopened.source_git_grant(h.id, original).is_err());
+    assert!(reopened.available().is_err());
+    drop(reopened);
+    super::rewrite(&h.root, |state| {
+        state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap().workspace_grant
+            .as_mut().unwrap().primary_lfs_v1.as_mut().unwrap().binding_generation += 1;
+    });
+    assert!(Journal::open(&h.root, identity().node_id, cap).is_err());
+}

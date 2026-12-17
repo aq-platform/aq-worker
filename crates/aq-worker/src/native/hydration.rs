@@ -49,6 +49,13 @@ impl HydratedWorkspace {
                 && s.manifest.as_ref() == Some(&self.manifest),
             "source join association"
         );
+        if let Some(plan) = &s.workspace_grant {
+            ensure!(
+                aq_node_git::workspaces::load(&self.workspace.path)? == *plan,
+                "source workspace grant differs from durable original"
+            );
+            plan.require_supported()?;
+        }
         let Some(stage) = &self._stage_owner else {
             ensure!(
                 s.worktree_path() == Some(&self.workspace.path) && self.workspace.path.is_dir(),
@@ -184,6 +191,35 @@ impl SourceHydration<'_> {
             "workspace_required: supplemental task resources need node Git configured",
         );
         let grant = self.grant(deadline).await?;
+        if let Some(current) = &grant {
+            ensure!(
+                plan.ranges == 0
+                    && current.repository_id == plan.admission().repository_id
+                    && current.base == plan.admission().resolved_object.hex
+                    && current.task_ref == format!("refs/heads/aq/{}", plan.spec.task.task_id),
+                "git grant differs from source plan"
+            );
+        }
+        ensure!(
+            plan.git_grant
+                .as_ref()
+                .is_none_or(|original| grant.as_ref() == Some(original)),
+            "recorded node worktree requires a git grant matching the original"
+        );
+        if let Some(original) = grant.clone() {
+            self.storage(move |journal| journal.source_git_grant(id, original))
+                .await?;
+        }
+        if let Some(node) = &self.git.node {
+            let remaining = deadline
+                .checked_sub(boot_ns()?)
+                .context("source preparation expired")?;
+            let supplemental = node
+                .workspace_grant(id, std::time::Duration::from_nanos(remaining))
+                .await?;
+            self.storage(move |journal| journal.source_workspace_grant(id, supplemental))
+                .await?;
+        }
         let client = self.pipeline.client.fetch_until(deadline);
         let (manifest, maximum_range) = client
             .source_status_with_range(
