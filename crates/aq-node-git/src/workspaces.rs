@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 mod sources;
 pub use sources::{
     LfsEntry, LfsManifest, LfsSource, ManifestRequest, ManifestTransport, SourceIdentity,
-    SubmoduleSource,
+    SourceRevisionChanged, SubmoduleSource,
 };
 #[cfg(test)]
 mod tests;

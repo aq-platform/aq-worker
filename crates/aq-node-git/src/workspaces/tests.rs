@@ -56,7 +56,7 @@ fn fixture(lfs_enabled: bool, child_enabled: bool) -> Value {
 }
 fn parse(value: Value) -> Result<Workspaces> {
     let plan: Workspaces = serde_json::from_value(value)?;
-    plan.validate_for_primary(&primary())?;
+    plan.validate_for_project(Uuid::from_u128(101), &primary())?;
     Ok(plan)
 }
 
@@ -137,6 +137,11 @@ fn extended_grants_reject_wrong_parent_mutability_pins_duplicates_and_unsafe_des
         value["workspaces"][0]["submodule_v1"]["path"] = json!(path);
         assert!(parse(value).is_err(), "unsafe path accepted");
     }
+    let mut value = fixture(false, false);
+    value["workspaces"][0]["project_id"] = json!(Uuid::from_u128(101));
+    value["workspaces"][0]["endpoint"] =
+        json!(project_endpoint(Uuid::from_u128(101), Uuid::from_u128(22)));
+    assert!(parse(value).is_err());
     let mut value = fixture(false, true);
     let mut duplicate = value["workspaces"][0].clone();
     duplicate["project_id"] = json!(Uuid::from_u128(4));
@@ -547,4 +552,355 @@ fn supplemental_http_preserves_primary_only_requirements_and_sanitizes_decode_er
             assert_eq!(error, "invalid workspace grant");
             assert!(!error.contains(&private));
         });
+}
+
+fn sibling_checkout(
+    node: &NodeGit,
+    primary: &Path,
+    original: &Path,
+    project_id: Uuid,
+    repository_id: Uuid,
+    revision: &str,
+) -> Project {
+    let repo = node.repository(repository_id);
+    git(
+        original,
+        &[
+            "clone",
+            "--bare",
+            original.to_str().unwrap(),
+            repo.to_str().unwrap(),
+        ],
+    );
+    let path = checkout_path(primary, project_id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            path.to_str().unwrap(),
+            revision,
+        ],
+    );
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let grant = Grant {
+        repository_id,
+        endpoint: project_endpoint(project_id, repository_id),
+        base: head.clone(),
+        task_ref: "refs/heads/aq/fixture".into(),
+        lease: None,
+        update_from_main: false,
+    };
+    write_record(
+        &record(&path),
+        &Worktree {
+            attempt: Uuid::from_u128(11),
+            repository: repo,
+            path,
+            grant: grant.clone(),
+            start: head.clone(),
+            synced: Synced::Cloned,
+            conflicts: vec![],
+            main: None,
+        },
+    )
+    .unwrap();
+    Project {
+        project_id,
+        project_revision: 1,
+        binding_generation: 1,
+        access: Access::Read,
+        checkout_head: head,
+        lfs_v1: None,
+        submodule_v1: None,
+        git: grant,
+    }
+}
+
+#[test]
+fn primary_only_large_inventory_is_reverified_on_replay_and_restart_against_real_pointers() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    init(&original);
+    std::fs::create_dir(original.join("design")).unwrap();
+    std::fs::write(
+        original.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let digest = format!("{:x}", Sha256::digest(b"asset"));
+    for i in 0..200 {
+        std::fs::write(
+            original.join(format!("design/{i}.bin")),
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize 5\n"),
+        )
+        .unwrap();
+    }
+    commit(&original);
+    let (node, path, source) = trusted_checkout(dir.path(), &original, primary().repository_id);
+    let blob = git(&path, &["rev-parse", "HEAD:design/0.bin"]);
+    let manifest = LfsManifest {
+        entries: (0..200)
+            .map(|i| LfsEntry {
+                path: format!("design/{i}.bin"),
+                mode: "100644".into(),
+                blob_oid: blob.clone(),
+                sha256: digest.clone(),
+                size: 5,
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    assert!(bytes.len() > 32768);
+    let descriptor = lfs(&source, &bytes);
+    let attempt = Uuid::from_u128(11);
+    let mut peer = RecordedPeer {
+        expected: ManifestRequest {
+            attempt,
+            source: descriptor.clone(),
+        },
+        bytes,
+    };
+    let plan = Workspaces {
+        primary_lfs_v1: Some(descriptor),
+        ..Workspaces::default()
+    };
+    write_record(&plan_path(&path), &plan).unwrap();
+    assert!(std::fs::metadata(plan_path(&path)).unwrap().len() < 32768);
+    let record_before = std::fs::read(record(&path)).unwrap();
+    assert_eq!(
+        node.verify_workspace_sources(attempt, &path, &source, &plan, &peer)
+            .unwrap()[&source.repository_id],
+        manifest
+    );
+    drop(node);
+    let node = crate::test_support::node(dir.path());
+    let restored = load(&path).unwrap();
+    assert_eq!(
+        node.verify_workspace_sources(attempt, &path, &source, &restored, &peer)
+            .unwrap()[&source.repository_id],
+        manifest
+    );
+    assert!(
+        node.verify_workspace_sources(Uuid::from_u128(12), &path, &source, &restored, &peer)
+            .is_err()
+    );
+    peer.bytes.pop();
+    assert!(
+        node.verify_workspace_sources(attempt, &path, &source, &restored, &peer)
+            .is_err()
+    );
+    let mut stale = restored.clone();
+    stale.primary_lfs_v1.as_mut().unwrap().binding_generation += 1;
+    assert!(
+        node.verify_workspace_sources(attempt, &path, &source, &stale, &peer)
+            .is_err()
+    );
+    assert!(
+        node.verify_workspace_sources(attempt, &path, &source, &Workspaces::default(), &peer)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(record(&path)).unwrap(), record_before);
+    assert!(restored.require_supported().is_err());
+}
+
+struct RecordedSources(Vec<RecordedPeer>);
+impl ManifestTransport for RecordedSources {
+    fn fetch(&self, request: &ManifestRequest) -> Result<Vec<u8>> {
+        self.0
+            .iter()
+            .find(|peer| peer.expected == *request)
+            .context("authenticated source identity differs")?
+            .fetch(request)
+    }
+}
+
+#[test]
+fn returned_candidate_requires_fresh_exact_plan_and_keeps_original_grant_and_work() {
+    for (assets, child_enabled) in [(true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        init(&child);
+        std::fs::write(child.join("asset"), "child A").unwrap();
+        if assets {
+            std::fs::write(child.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+            std::fs::write(
+                child.join("own.bin"),
+                format!(
+                    "version https://git-lfs.github.com/spec/v1\noid sha256:{:x}\nsize 7\n",
+                    Sha256::digest(b"child A")
+                ),
+            )
+            .unwrap();
+        }
+        let a = commit(&child);
+        let original = dir.path().join("original");
+        init(&original);
+        std::fs::write(original.join("base"), "base").unwrap();
+        let base = commit(&original);
+        git(&original, &["checkout", "-b", "returned"]);
+        std::fs::write(original.join("returned-work"), "keep these edits").unwrap();
+        let returned = commit(&original);
+        git(&original, &["checkout", "main"]);
+        if assets {
+            std::fs::write(original.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        }
+        if child_enabled {
+            std::fs::write(
+                original.join(".gitmodules"),
+                "[submodule \"shared\"]\n path = deps/shared\n url = ./child\n",
+            )
+            .unwrap();
+            git(&original, &["add", ".gitmodules"]);
+            git(
+                &original,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{a},deps/shared"),
+                ],
+            );
+        }
+        if assets {
+            git(&original, &["add", ".gitattributes"]);
+        }
+        git(
+            &original,
+            &["commit", "-m", "main adds source requirements"],
+        );
+        git(
+            &original,
+            &["merge", "--no-ff", "returned", "-m", "merge returned work"],
+        );
+        // Parent preparation happens after child main moves to B.
+        std::fs::write(child.join("asset"), "child B").unwrap();
+        assert_ne!(commit(&child), a);
+        let (node, path, source) = trusted_checkout(dir.path(), &original, primary().repository_id);
+        let mut record_value = NodeGit::open(&path).unwrap();
+        record_value.grant.base = base;
+        record_value.grant.lease = Some(returned.clone());
+        record_value.grant.update_from_main = true;
+        record_value.start = returned.clone();
+        write_record(&record(&path), &record_value).unwrap();
+        let record_before = std::fs::read(record(&path)).unwrap();
+        let attempt = record_value.attempt;
+        let bytes = b"{\"entries\":[]}";
+        let mut peer = RecordedSources(vec![RecordedPeer {
+            expected: ManifestRequest {
+                attempt,
+                source: lfs(&source, bytes),
+            },
+            bytes: bytes.to_vec(),
+        }]);
+        let mut plan = Workspaces {
+            primary_lfs_v1: assets.then(|| lfs(&source, bytes)),
+            ..Workspaces::default()
+        };
+        if child_enabled {
+            let mut project = sibling_checkout(
+                &node,
+                &path,
+                &child,
+                Uuid::from_u128(2),
+                Uuid::from_u128(22),
+                &a,
+            );
+            project.submodule_v1 = Some(SubmoduleSource {
+                parent_repository_id: source.repository_id,
+                parent_commit: source.checkout_head.clone(),
+                modules_blob_oid: git(&path, &["rev-parse", "HEAD:.gitmodules"]),
+                path: "deps/shared".into(),
+                gitlink_oid: a.clone(),
+            });
+            if assets {
+                let child_path = checkout_path(&path, project.project_id);
+                let inventory = LfsManifest {
+                    entries: vec![LfsEntry {
+                        path: "own.bin".into(),
+                        mode: "100644".into(),
+                        blob_oid: git(&child_path, &["rev-parse", "HEAD:own.bin"]),
+                        sha256: format!("{:x}", Sha256::digest(b"child A")),
+                        size: 7,
+                    }],
+                };
+                let bytes = serde_json::to_vec(&inventory).unwrap();
+                let descriptor = lfs(&project.source_identity(), &bytes);
+                peer.0.push(RecordedPeer {
+                    expected: ManifestRequest {
+                        attempt,
+                        source: descriptor.clone(),
+                    },
+                    bytes,
+                });
+                project.lfs_v1 = Some(descriptor);
+            }
+            plan.workspaces.push(project);
+        }
+        let ordinary = dir.path().join("ordinary");
+        init(&ordinary);
+        std::fs::write(ordinary.join("README"), "ordinary sibling").unwrap();
+        commit(&ordinary);
+        plan.workspaces.push(sibling_checkout(
+            &node,
+            &path,
+            &ordinary,
+            Uuid::from_u128(3),
+            Uuid::from_u128(33),
+            "main",
+        ));
+        plan.services.push(Service::Postgres);
+        plan.read_only_git = true;
+        let stale_source = SourceIdentity {
+            checkout_head: returned,
+            ..source.clone()
+        };
+        let stale = node.verify_workspace_sources(attempt, &path, &stale_source, &plan, &peer);
+        // With a stale matching supplemental plan, the preparation owner gets
+        // typed evidence of the actual merge; that evidence is not a grant.
+        let stale_plan = Workspaces::default();
+        let changed = node
+            .verify_workspace_sources(attempt, &path, &stale_source, &stale_plan, &peer)
+            .unwrap_err();
+        assert_eq!(
+            changed.downcast_ref::<SourceRevisionChanged>().unwrap(),
+            &SourceRevisionChanged {
+                approved: stale_source.clone(),
+                checkout_head: source.checkout_head.clone(),
+            }
+        );
+        assert!(stale.is_err());
+        assert!(
+            node.verify_workspace_sources(attempt, &path, &source, &Workspaces::default(), &peer)
+                .is_err()
+        );
+        std::fs::write(path.join("unapproved"), "preserve this candidate too").unwrap();
+        assert!(
+            node.verify_workspace_sources(attempt, &path, &source, &plan, &peer)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(path.join("unapproved")).unwrap(),
+            b"preserve this candidate too"
+        );
+        std::fs::remove_file(path.join("unapproved")).unwrap();
+        // Source preparation can accept the fresh exact revision without
+        // replacing the candidate, replaying its merge or renewing its lease.
+        let prepared = node
+            .verify_workspace_sources(attempt, &path, &source, &plan, &peer)
+            .unwrap();
+        assert_eq!(
+            prepared.len(),
+            usize::from(assets) * (1 + usize::from(child_enabled))
+        );
+        assert_eq!(
+            std::fs::read(path.join("returned-work")).unwrap(),
+            b"keep these edits"
+        );
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), source.checkout_head);
+        assert_eq!(std::fs::read(record(&path)).unwrap(), record_before);
+        assert!(plan.require_supported().is_err());
+    }
 }

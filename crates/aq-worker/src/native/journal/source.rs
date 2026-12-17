@@ -264,7 +264,7 @@ fn validate_plan(
                 .unwrap_or(&s.admission().resolved_object.hex)
                 .clone(),
         };
-        plan.validate_for_primary(&primary)?;
+        plan.validate_for_project(s.admission().project_id, &primary)?;
         ensure!(
             plan.has_resources() == a.reservation.workspace_required,
             "journal workspace requirements differ from sealed offer"

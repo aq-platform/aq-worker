@@ -61,6 +61,20 @@ pub trait ManifestTransport {
     fn fetch(&self, request: &ManifestRequest) -> Result<Vec<u8>>;
 }
 
+/// Trusted checkout evidence for the source-preparation owner. It carries no
+/// authority: a current authenticated assignment must approve the new revision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceRevisionChanged {
+    pub approved: SourceIdentity,
+    pub checkout_head: String,
+}
+impl std::fmt::Display for SourceRevisionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source revision changed; refresh through trusted source preparation")
+    }
+}
+impl std::error::Error for SourceRevisionChanged {}
+
 fn sha256(value: &str) -> bool {
     value.len() == 64
         && value
@@ -268,6 +282,16 @@ impl Workspaces {
         }
         Ok(())
     }
+    /// Native admission also knows the primary project. It cannot be repeated
+    /// as a sibling under another repository or binding.
+    pub fn validate_for_project(&self, project: Uuid, primary: &SourceIdentity) -> Result<()> {
+        self.validate_for_primary(primary)?;
+        ensure!(
+            !project.is_nil() && self.workspaces.iter().all(|p| p.project_id != project),
+            "primary project repeated as sibling"
+        );
+        Ok(())
+    }
     /// Keep independent identifiers available to the negotiation owner, without
     /// advertising either until hydration and placement are implemented.
     pub fn required_features(&self) -> BTreeSet<&'static str> {
@@ -290,6 +314,124 @@ impl Workspaces {
 }
 
 impl NodeGit {
+    /// Join a freshly authorized plan to the actual trusted checkouts. This is
+    /// preparation evidence only: it neither renews a lease nor permits launch.
+    /// The caller supplies the primary identity from trusted source admission,
+    /// including a refreshed exact revision after update_from_main.
+    pub fn verify_workspace_sources(
+        &self,
+        attempt: Uuid,
+        primary: &Path,
+        source: &SourceIdentity,
+        plan: &Workspaces,
+        transport: &impl ManifestTransport,
+    ) -> Result<std::collections::BTreeMap<Uuid, LfsManifest>> {
+        ensure!(!attempt.is_nil(), "invalid source attempt");
+        plan.validate_for_primary(source)?;
+        // Check every identity before any transfer. A retained checkout alone
+        // cannot supply a new binding generation or a new authorized revision.
+        self.source_attempt(primary, source, attempt)?;
+        for project in &plan.workspaces {
+            let path = checkout_path(primary, project.project_id);
+            self.source_attempt(&path, &project.source_identity(), attempt)?;
+            let tree = NodeGit::open(&path)
+                .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
+            ensure!(tree.grant == project.git, "sibling checkout grant differs");
+        }
+        let mut inventories = std::collections::BTreeMap::new();
+        for (identity, path, lfs) in std::iter::once((
+            source.clone(),
+            primary.to_owned(),
+            plan.primary_lfs_v1.as_ref(),
+        ))
+        .chain(plan.workspaces.iter().map(|p| {
+            (
+                p.source_identity(),
+                checkout_path(primary, p.project_id),
+                p.lfs_v1.as_ref(),
+            )
+        })) {
+            ensure!(
+                lfs.is_some() || !self.checkout_features(&path)?.contains(LFS_FEATURE),
+                "checkout has unauthorized LFS requirements"
+            );
+            let manifest = if let Some(lfs) = lfs {
+                lfs.fetch_manifest(attempt, &identity, transport)?
+            } else {
+                LfsManifest {
+                    entries: Vec::new(),
+                }
+            };
+            // An omitted descriptor must not hide committed LFS pointers.
+            self.verify_lfs_checkout(&path, &identity, &manifest)?;
+            let children: Vec<_> = plan
+                .workspaces
+                .iter()
+                .filter_map(|p| {
+                    p.submodule_v1
+                        .as_ref()
+                        .filter(|c| c.parent_repository_id == identity.repository_id)
+                })
+                .collect();
+            let tree = self.inspect_source_git(&path, &["ls-tree", "-r", "-z", "HEAD"], None)?;
+            let gitlinks = tree
+                .split('\0')
+                .filter(|r| r.starts_with("160000 "))
+                .count();
+            ensure!(
+                gitlinks == children.len(),
+                "checkout has unauthorized submodule requirements"
+            );
+            ensure!(
+                disjoint(
+                    manifest
+                        .entries
+                        .iter()
+                        .map(|e| e.path.as_str())
+                        .chain(children.iter().map(|c| c.path.as_str()))
+                ),
+                "overlapping source destinations"
+            );
+            for child in children {
+                self.verify_submodule_checkout(&path, &identity, child)?;
+            }
+            if lfs.is_some() {
+                inventories.insert(identity.repository_id, manifest);
+            }
+        }
+        Ok(inventories)
+    }
+    fn source_attempt(&self, path: &Path, source: &SourceIdentity, attempt: Uuid) -> Result<()> {
+        self.source_head(path, source)?;
+        let tree = NodeGit::open(path)
+            .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
+        ensure!(tree.attempt == attempt, "trusted checkout attempt differs");
+        ensure!(
+            self.inspect_source_git(
+                path,
+                &[
+                    // Preparation compares raw committed pointers before any
+                    // hydration; it must not run an LFS clean process here.
+                    "-c",
+                    "filter.lfs.required=false",
+                    "-c",
+                    "filter.lfs.clean=",
+                    "-c",
+                    "filter.lfs.smudge=",
+                    "-c",
+                    "filter.lfs.process=",
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none"
+                ],
+                None
+            )?
+            .is_empty(),
+            "trusted source checkout has unapproved changes"
+        );
+        Ok(())
+    }
     fn inspect_source_git(
         &self,
         path: &Path,
@@ -312,13 +454,20 @@ impl NodeGit {
             .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
         ensure!(
             tree.grant.repository_id == source.repository_id
-                && tree.repository == self.repository(source.repository_id)
-                && self.inspect_source_git(path, &["rev-parse", "HEAD"], None)?
-                    == source.checkout_head,
+                && tree.repository == self.repository(source.repository_id),
             "trusted checkout differs from approved source"
         );
         self.verified_link(&tree.repository, path)
             .map_err(|_| anyhow::anyhow!("trusted source checkout link differs"))?;
+        let checkout_head = self.inspect_source_git(path, &["rev-parse", "HEAD"], None)?;
+        ensure!(oid(&checkout_head), "invalid trusted checkout revision");
+        if checkout_head != source.checkout_head {
+            return Err(SourceRevisionChanged {
+                approved: source.clone(),
+                checkout_head,
+            }
+            .into());
+        }
         Ok(())
     }
     /// Verify inventory against committed pointer blobs, never worktree claims.
@@ -425,27 +574,54 @@ impl NodeGit {
     /// Detect unsupported requirements in the actual post-merge tree too. This
     /// gate runs even for a plain supplemental response and preserves the tree.
     pub fn require_supported_checkout(&self, path: &Path) -> Result<()> {
+        ensure!(
+            self.checkout_features(path)?.is_empty(),
+            "unsupported workspace source hydration (lfs_v1/submodule_v1)"
+        );
+        Ok(())
+    }
+    fn checkout_features(&self, path: &Path) -> Result<BTreeSet<&'static str>> {
+        let mut features = BTreeSet::new();
         let tree = self.inspect_source_git(path, &["ls-tree", "-r", "-z", "HEAD"], None)?;
         for record in tree.split('\0').filter(|r| !r.is_empty()) {
             let (metadata, file) = record.split_once('\t').context("invalid Git tree record")?;
             let fields: Vec<_> = metadata.split(' ').collect();
             ensure!(fields.len() == 3, "invalid Git tree metadata");
-            ensure!(
-                fields[0] != "160000",
-                "unsupported workspace source hydration (submodule_v1)"
-            );
+            if fields[0] == "160000" {
+                features.insert(SUBMODULE_FEATURE);
+            }
             if file.rsplit('/').next() == Some(".gitattributes") && fields[1] == "blob" {
                 let attributes =
                     self.inspect_source_git(path, &["cat-file", "blob", fields[2]], None)?;
-                ensure!(
-                    !attributes
-                        .lines()
-                        .filter(|l| !l.trim_start().starts_with('#'))
-                        .any(|l| l.split_whitespace().skip(1).any(|a| a == "filter=lfs")),
-                    "unsupported workspace source hydration (lfs_v1)"
-                );
+                if attributes
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with('#'))
+                    .any(|l| l.split_whitespace().skip(1).any(|a| a == "filter=lfs"))
+                {
+                    features.insert(LFS_FEATURE);
+                }
             }
         }
-        Ok(())
+        Ok(features)
+    }
+}
+
+impl Node {
+    /// Preparation hook for an authenticated source-transfer owner. Inventories
+    /// stay in memory, outside the durable grant and sandbox-visible files.
+    /// A successful verification does not enable unsupported hydration.
+    pub async fn verify_workspace_sources(
+        &self,
+        attempt: Uuid,
+        primary: PathBuf,
+        source: SourceIdentity,
+        plan: Workspaces,
+        transport: impl ManifestTransport + Send + 'static,
+    ) -> Result<std::collections::BTreeMap<Uuid, LfsManifest>> {
+        let git = self.git.clone();
+        blocking(move || {
+            git.verify_workspace_sources(attempt, &primary, &source, &plan, &transport)
+        })
+        .await
     }
 }

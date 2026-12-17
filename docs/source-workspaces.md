@@ -41,3 +41,38 @@ Worker implementation version is 0.3.1 and journal format is 3. Format 1/2 migra
 Initial 0.3.0 candidate checks on 2026-10-30: 73 ordinary workspace tests passed (66 retained baseline plus seven new protocol/source/migration cases), the explicit pinned real aq-git/workspace/actual worker binary fixture passed in 2.90 seconds excluding compilation, formatting passed, and strict Clippy passed across all workspace targets/features. The ordinary suite includes the retained Linux guardian crash cases; the real fixture uses the small configured source profile. These developer results do not establish production harness, WAN transfer, filesystem hard quota or many-agent performance acceptance.
 
 The 0.3.1 recovery fix retries the same durable stopped observation before delivering the final report. A retryable network/endpoint failure during this exchange previously exited the driver before entering its result-report retry loop. The bounded retry keeps the original observation/report identities and stopped proof, never renews execution authority, and preserves data on exhaustion or permanent credential refusal. A deterministic actual-worker HTTP fixture injects a post-stop 503, proves the old failure, then verifies identical observation replay, one report and no renewed grant/relaunch. The full 74-test suite, formatting and strict Clippy validate the corrected candidate; the prior real source-workspace fixture remains source-profile evidence, without claiming it was rerun for this narrow retry fix.
+
+## Extended workspace source validation
+
+The supplemental `GET /v1/git/grants/{attempt}/workspaces` response keeps
+`workspaces[]` for siblings. Optional `primary_lfs_v1` describes the primary;
+optional sibling `lfs_v1` and `submodule_v1` describe that sibling. An LFS-only
+primary is a workspace resource even when the sibling list is empty. Absent
+extensions preserve the existing JSON representation.
+
+`Node::verify_workspace_sources` joins a current trusted primary admission and
+supplemental plan to the retained checkouts. It verifies attempt association,
+exact revisions, clean trees, sibling grants, committed pointers, child pins and
+committed `.gitmodules` declarations, and rejects omitted source requirements.
+Its returned typed inventories remain in memory. Inventory bytes never belong
+in the 32 KiB grant or journal plan.
+
+The source-transfer owner supplies `ManifestTransport`. Its request binds the
+attempt, repository, binding generation, checkout revision, SHA-256 and byte
+length. Verification rejects changed or truncated bytes before parsing. This
+interface deliberately defines no additional HTTP endpoint: the existing native
+source API1 client transfers a primary Git bundle and does not implement this
+extended manifest exchange.
+
+A `SourceRevisionChanged` error carries the approved identity and actual
+trusted checkout revision for source preparation. The preparation owner must
+obtain fresh authorization for that revision and its requirements. Verification
+with a fresh plan preserves the original worktree grant and merged candidate;
+it does not renew access, replay the merge, or authorize a sandbox launch.
+Restart likewise preserves identities without restoring launch authority.
+
+Production extended hydration and refreshed assignment orchestration remain
+unsupported. `require_supported` continues to refuse both features before
+sandbox launch, and neither capability is advertised. Local recorded transports
+exercise preparation, integrity, restart and post-merge validation; they do not
+establish live peer interoperability or a successful extended sandbox launch.

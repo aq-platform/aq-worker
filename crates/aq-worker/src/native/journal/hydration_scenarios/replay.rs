@@ -302,8 +302,19 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
     assert!(reopened.available().is_err());
     drop(reopened);
     super::rewrite(&h.root, |state| {
-        state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap().workspace_grant
-            .as_mut().unwrap().primary_lfs_v1.as_mut().unwrap().binding_generation += 1;
+        let source = state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap();
+        let primary_project = source.admission().project_id;
+        let sibling = &mut source.workspace_grant.as_mut().unwrap().workspaces[0];
+        sibling.project_id = primary_project;
+        sibling.git.endpoint = format!(
+            "/v1/git/workspaces/{primary_project}/{}", sibling.git.repository_id
+        );
+    });
+    assert!(Journal::open(&h.root, identity().node_id, cap.clone()).is_err());
+    super::rewrite(&h.root, |state| {
+        let source = state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap();
+        source.workspace_grant = Some(plan.clone());
+        source.workspace_grant.as_mut().unwrap().primary_lfs_v1.as_mut().unwrap().binding_generation += 1;
     });
     assert!(Journal::open(&h.root, identity().node_id, cap).is_err());
 }
