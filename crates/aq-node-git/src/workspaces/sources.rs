@@ -61,6 +61,34 @@ pub trait ManifestTransport {
     fn fetch(&self, request: &ManifestRequest) -> Result<Vec<u8>>;
 }
 
+/// Inputs supplied by trusted source preparation, never by the sandbox. The
+/// supplemental plan is joined to the primary's own admission, not its siblings.
+pub struct WorkspaceSourceRequest<'a> {
+    pub attempt: Uuid,
+    pub project_id: Uuid,
+    pub primary: &'a Path,
+    pub source: &'a SourceIdentity,
+    pub plan: &'a Workspaces,
+}
+
+/// The execution owner checks its current grant/operation receipts and deadline.
+/// A journal snapshot or a matching checkout is not renewed authority. This
+/// interface adds no wire protocol and must not infer authority from manifests.
+pub trait SourceAuthorization {
+    fn check_current(&self, request: &WorkspaceSourceRequest<'_>) -> Result<()>;
+}
+
+/// Typed inputs for the hydration/placement owner. Deliberately neither durable
+/// nor cloneable: restoring identities must go through current authorization and
+/// byte/tree verification again. This alone is not permission to launch; the
+/// execution owner still applies its existing operation receipts and launch gate.
+pub struct VerifiedWorkspaceSources {
+    pub attempt: Uuid,
+    pub primary: SourceIdentity,
+    pub plan: Workspaces,
+    pub inventories: std::collections::BTreeMap<Uuid, LfsManifest>,
+}
+
 /// Trusted checkout evidence for the source-preparation owner. It carries no
 /// authority: a current authenticated assignment must approve the new revision.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -314,6 +342,50 @@ impl Workspaces {
 }
 
 impl NodeGit {
+    /// Validate a current assignment around potentially slow source transfer.
+    /// Callers must keep the ordinary execution gate: capabilities remain off
+    /// until production hydration and placement have been integrated.
+    pub fn verify_authorized_workspace_sources(
+        &self,
+        request: WorkspaceSourceRequest<'_>,
+        transport: &impl ManifestTransport,
+        authority: &impl SourceAuthorization,
+    ) -> Result<VerifiedWorkspaceSources> {
+        let current = || {
+            authority
+                .check_current(&request)
+                .map_err(|_| anyhow::anyhow!("workspace source authorization is not current"))
+        };
+        current()?;
+        request
+            .plan
+            .validate_for_project(request.project_id, request.source)?;
+        let inventories = self.verify_workspace_sources(
+            request.attempt,
+            request.primary,
+            request.source,
+            request.plan,
+            transport,
+        )?;
+        // Neither renewal nor return-from-review can change the authorized
+        // identity while inventories are in flight. Recheck trees as well: a
+        // transfer cannot turn an earlier checkout observation into a new pin.
+        self.source_attempt(request.primary, request.source, request.attempt)?;
+        for project in &request.plan.workspaces {
+            self.source_attempt(
+                &checkout_path(request.primary, project.project_id),
+                &project.source_identity(),
+                request.attempt,
+            )?;
+        }
+        current()?;
+        Ok(VerifiedWorkspaceSources {
+            attempt: request.attempt,
+            primary: request.source.clone(),
+            plan: request.plan.clone(),
+            inventories,
+        })
+    }
     /// Join a freshly authorized plan to the actual trusted checkouts. This is
     /// preparation evidence only: it neither renews a lease nor permits launch.
     /// The caller supplies the primary identity from trusted source admission,

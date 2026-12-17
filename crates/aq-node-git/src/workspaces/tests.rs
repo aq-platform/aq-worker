@@ -670,6 +670,46 @@ fn primary_only_large_inventory_is_reverified_on_replay_and_restart_against_real
     write_record(&plan_path(&path), &plan).unwrap();
     assert!(std::fs::metadata(plan_path(&path)).unwrap().len() < 32768);
     let record_before = std::fs::read(record(&path)).unwrap();
+    let operation = Uuid::from_u128(88);
+    let mut owner = RecordedAuthority {
+        current: Some(RecordedAuthority::assignment(&source, &plan)),
+        supported: BTreeSet::from(["lfs_v1"]),
+        ..RecordedAuthority::default()
+    };
+    assert!(
+        owner
+            .prepare_once(
+                operation,
+                &node,
+                RecordedAuthority::request(&path, &source, &plan),
+                &peer
+            )
+            .unwrap()
+    );
+    // Deadline expiry cannot be repaired by replaying the descriptor or local
+    // inventory. The current execution owner must explicitly renew authority.
+    owner.now.set(20);
+    assert!(
+        owner
+            .prepare_once(
+                operation,
+                &node,
+                RecordedAuthority::request(&path, &source, &plan),
+                &peer
+            )
+            .is_err()
+    );
+    owner.current.as_mut().unwrap().deadline = 30;
+    assert!(
+        !owner
+            .prepare_once(
+                operation,
+                &node,
+                RecordedAuthority::request(&path, &source, &plan),
+                &peer
+            )
+            .unwrap()
+    );
     assert_eq!(
         node.verify_workspace_sources(attempt, &path, &source, &plan, &peer)
             .unwrap()[&source.repository_id],
@@ -678,6 +718,31 @@ fn primary_only_large_inventory_is_reverified_on_replay_and_restart_against_real
     drop(node);
     let node = crate::test_support::node(dir.path());
     let restored = load(&path).unwrap();
+    // Worker recovery restores identities only. Obtain a current assignment
+    // from the recorded authority before using the retained manifest again.
+    let renewal = owner.current.take().unwrap();
+    assert!(
+        owner
+            .prepare_once(
+                operation,
+                &node,
+                RecordedAuthority::request(&path, &source, &restored),
+                &peer
+            )
+            .is_err()
+    );
+    owner.current = Some(renewal);
+    assert!(
+        !owner
+            .prepare_once(
+                operation,
+                &node,
+                RecordedAuthority::request(&path, &source, &restored),
+                &peer
+            )
+            .unwrap()
+    );
+    assert_eq!(owner.starts, 1);
     assert_eq!(
         node.verify_workspace_sources(attempt, &path, &source, &restored, &peer)
             .unwrap()[&source.repository_id],
@@ -687,13 +752,45 @@ fn primary_only_large_inventory_is_reverified_on_replay_and_restart_against_real
         node.verify_workspace_sources(Uuid::from_u128(12), &path, &source, &restored, &peer)
             .is_err()
     );
+    peer.bytes[10] ^= 1;
+    assert!(
+        owner
+            .prepare_once(
+                Uuid::from_u128(89),
+                &node,
+                RecordedAuthority::request(&path, &source, &restored),
+                &peer
+            )
+            .is_err()
+    );
+    peer.bytes[10] ^= 1;
     peer.bytes.pop();
+    assert!(
+        owner
+            .prepare_once(
+                Uuid::from_u128(89),
+                &node,
+                RecordedAuthority::request(&path, &source, &restored),
+                &peer
+            )
+            .is_err()
+    );
     assert!(
         node.verify_workspace_sources(attempt, &path, &source, &restored, &peer)
             .is_err()
     );
     let mut stale = restored.clone();
     stale.primary_lfs_v1.as_mut().unwrap().binding_generation += 1;
+    assert!(
+        owner
+            .prepare_once(
+                Uuid::from_u128(89),
+                &node,
+                RecordedAuthority::request(&path, &source, &stale),
+                &peer
+            )
+            .is_err()
+    );
     assert!(
         node.verify_workspace_sources(attempt, &path, &source, &stale, &peer)
             .is_err()
@@ -704,6 +801,7 @@ fn primary_only_large_inventory_is_reverified_on_replay_and_restart_against_real
     );
     assert_eq!(std::fs::read(record(&path)).unwrap(), record_before);
     assert!(restored.require_supported().is_err());
+    assert_eq!(owner.starts, 1);
 }
 
 struct RecordedSources(Vec<RecordedPeer>);
@@ -714,6 +812,97 @@ impl ManifestTransport for RecordedSources {
             .find(|peer| peer.expected == *request)
             .context("authenticated source identity differs")?
             .fetch(request)
+    }
+}
+
+// Local recorded execution owner. Its operation receipts outlive a worker
+// restart; its current assignment does not come from the worker's journal.
+// The callback records a launch boundary, never a real container or hydration.
+#[derive(Clone)]
+struct RecordedAssignment {
+    attempt: Uuid,
+    project_id: Uuid,
+    source: SourceIdentity,
+    plan: Workspaces,
+    deadline: u64,
+}
+#[derive(Default)]
+struct RecordedAuthority {
+    current: Option<RecordedAssignment>,
+    now: std::cell::Cell<u64>,
+    supported: BTreeSet<&'static str>,
+    receipts: std::collections::BTreeMap<Uuid, (SourceIdentity, Workspaces)>,
+    starts: usize,
+}
+impl SourceAuthorization for RecordedAuthority {
+    fn check_current(&self, request: &WorkspaceSourceRequest<'_>) -> Result<()> {
+        let current = self.current.as_ref().context("no current assignment")?;
+        ensure!(
+            current.attempt == request.attempt
+                && current.project_id == request.project_id
+                && current.source == *request.source
+                && current.plan == *request.plan
+                && self.now.get() < current.deadline
+                && request.plan.required_features().is_subset(&self.supported),
+            "assignment unavailable or changed"
+        );
+        Ok(())
+    }
+}
+impl RecordedAuthority {
+    fn assignment(source: &SourceIdentity, plan: &Workspaces) -> RecordedAssignment {
+        RecordedAssignment {
+            attempt: Uuid::from_u128(11),
+            project_id: Uuid::from_u128(101),
+            source: source.clone(),
+            plan: plan.clone(),
+            deadline: 20,
+        }
+    }
+    fn request<'a>(
+        path: &'a Path,
+        source: &'a SourceIdentity,
+        plan: &'a Workspaces,
+    ) -> WorkspaceSourceRequest<'a> {
+        WorkspaceSourceRequest {
+            attempt: Uuid::from_u128(11),
+            project_id: Uuid::from_u128(101),
+            primary: path,
+            source,
+            plan,
+        }
+    }
+    fn prepare_once(
+        &mut self,
+        operation: Uuid,
+        node: &NodeGit,
+        request: WorkspaceSourceRequest<'_>,
+        peer: &impl ManifestTransport,
+    ) -> Result<bool> {
+        let verified = node.verify_authorized_workspace_sources(request, peer, self)?;
+        ensure!(verified.attempt == Uuid::from_u128(11), "attempt differs");
+        // The fixture consumes the same typed source/placement inputs as the
+        // integration owner. A receipt replays the existing operation identity.
+        for descriptor in verified.plan.primary_lfs_v1.iter().chain(
+            verified
+                .plan
+                .workspaces
+                .iter()
+                .filter_map(|p| p.lfs_v1.as_ref()),
+        ) {
+            ensure!(
+                verified.inventories.contains_key(&descriptor.repository_id),
+                "hydration inventory absent"
+            );
+        }
+        let inputs = (verified.primary, verified.plan);
+        if let Some(receipt) = self.receipts.get(&operation) {
+            ensure!(*receipt == inputs, "operation inputs changed");
+            return Ok(false);
+        }
+        self.receipts.insert(operation, inputs);
+        self.starts += 1;
+        Ok(true)
     }
 }
 
@@ -857,10 +1046,38 @@ fn returned_candidate_requires_fresh_exact_plan_and_keeps_original_grant_and_wor
             checkout_head: returned,
             ..source.clone()
         };
+        let operation = Uuid::from_u128(88);
+        let stale_plan = Workspaces::default();
+        let mut owner = RecordedAuthority {
+            current: Some(RecordedAuthority::assignment(&stale_source, &stale_plan)),
+            supported: BTreeSet::from(["lfs_v1", "submodule_v1"]),
+            ..RecordedAuthority::default()
+        };
+        // A returned worktree is not authority for its newly merged revision.
+        assert!(
+            owner
+                .prepare_once(
+                    operation,
+                    &node,
+                    RecordedAuthority::request(&path, &stale_source, &stale_plan),
+                    &peer
+                )
+                .is_err()
+        );
+        assert!(
+            owner
+                .prepare_once(
+                    operation,
+                    &node,
+                    RecordedAuthority::request(&path, &source, &plan),
+                    &peer
+                )
+                .is_err()
+        );
+        assert_eq!(owner.starts, 0);
         let stale = node.verify_workspace_sources(attempt, &path, &stale_source, &plan, &peer);
         // With a stale matching supplemental plan, the preparation owner gets
         // typed evidence of the actual merge; that evidence is not a grant.
-        let stale_plan = Workspaces::default();
         let changed = node
             .verify_workspace_sources(attempt, &path, &stale_source, &stale_plan, &peer)
             .unwrap_err();
@@ -886,6 +1103,70 @@ fn returned_candidate_requires_fresh_exact_plan_and_keeps_original_grant_and_wor
             b"preserve this candidate too"
         );
         std::fs::remove_file(path.join("unapproved")).unwrap();
+        // Explicit refreshed fixture grant binds the exact merged revision,
+        // metadata, child pins, placement and permissions as one assignment.
+        owner.current = Some(RecordedAuthority::assignment(&source, &plan));
+        for feature in plan.required_features() {
+            owner.supported.remove(feature);
+            assert!(
+                owner
+                    .prepare_once(
+                        operation,
+                        &node,
+                        RecordedAuthority::request(&path, &source, &plan),
+                        &peer
+                    )
+                    .is_err()
+            );
+            owner.supported.insert(feature);
+        }
+        assert!(
+            owner
+                .prepare_once(
+                    operation,
+                    &node,
+                    RecordedAuthority::request(&path, &source, &plan),
+                    &peer
+                )
+                .unwrap()
+        );
+        assert!(
+            !owner
+                .prepare_once(
+                    operation,
+                    &node,
+                    RecordedAuthority::request(&path, &source, &plan),
+                    &peer
+                )
+                .unwrap()
+        );
+        drop(node);
+        let node = crate::test_support::node(dir.path());
+        assert!(
+            !owner
+                .prepare_once(
+                    operation,
+                    &node,
+                    RecordedAuthority::request(&path, &source, &plan),
+                    &peer
+                )
+                .unwrap()
+        );
+        assert_eq!(owner.starts, 1);
+        // A formerly valid assignment must not become current again because a
+        // receipt exists; changed placement/access still requires revalidation.
+        let mut changed_plan = plan.clone();
+        changed_plan.workspaces.last_mut().unwrap().access = Access::Write;
+        assert!(
+            owner
+                .prepare_once(
+                    operation,
+                    &node,
+                    RecordedAuthority::request(&path, &source, &changed_plan),
+                    &peer
+                )
+                .is_err()
+        );
         // Source preparation can accept the fresh exact revision without
         // replacing the candidate, replaying its merge or renewing its lease.
         let prepared = node
@@ -903,4 +1184,170 @@ fn returned_candidate_requires_fresh_exact_plan_and_keeps_original_grant_and_wor
         assert_eq!(std::fs::read(record(&path)).unwrap(), record_before);
         assert!(plan.require_supported().is_err());
     }
+}
+
+#[test]
+fn current_assignment_is_checked_before_and_after_manifest_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    init(&original);
+    std::fs::write(original.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+    commit(&original);
+    let (node, path, source) = trusted_checkout(dir.path(), &original, primary().repository_id);
+    let bytes = b"{\"entries\":[]}";
+    let descriptor = lfs(&source, bytes);
+    let plan = Workspaces {
+        primary_lfs_v1: Some(descriptor.clone()),
+        ..Workspaces::default()
+    };
+    let owner = RecordedAuthority {
+        current: Some(RecordedAuthority::assignment(&source, &plan)),
+        supported: BTreeSet::from(["lfs_v1"]),
+        ..RecordedAuthority::default()
+    };
+    let peer = RecordedPeer {
+        expected: ManifestRequest {
+            attempt: Uuid::from_u128(11),
+            source: descriptor,
+        },
+        bytes: bytes.to_vec(),
+    };
+    struct DuringTransfer<'a> {
+        peer: &'a RecordedPeer,
+        action: &'a dyn Fn(),
+        calls: std::cell::Cell<usize>,
+    }
+    impl ManifestTransport for DuringTransfer<'_> {
+        fn fetch(&self, request: &ManifestRequest) -> Result<Vec<u8>> {
+            self.calls.set(self.calls.get() + 1);
+            let bytes = self.peer.fetch(request)?;
+            (self.action)();
+            Ok(bytes)
+        }
+    }
+    let expire = || owner.now.set(20);
+    let transfer = DuringTransfer {
+        peer: &peer,
+        action: &expire,
+        calls: std::cell::Cell::new(0),
+    };
+    // Expiry during download cannot yield typed hydration inputs.
+    let error = node
+        .verify_authorized_workspace_sources(
+            RecordedAuthority::request(&path, &source, &plan),
+            &transfer,
+            &owner,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "workspace source authorization is not current"
+    );
+    assert_eq!(transfer.calls.get(), 1);
+    // An expired or restored assignment is rejected before transfer as well.
+    assert!(
+        node.verify_authorized_workspace_sources(
+            RecordedAuthority::request(&path, &source, &plan),
+            &transfer,
+            &owner
+        )
+        .is_err()
+    );
+    assert_eq!(transfer.calls.get(), 1);
+    // Current authority does not excuse a checkout changed during transfer.
+    owner.now.set(0);
+    let change = || {
+        std::fs::write(path.join("unapproved"), "retain candidate").unwrap();
+    };
+    let transfer = DuringTransfer {
+        peer: &peer,
+        action: &change,
+        calls: std::cell::Cell::new(0),
+    };
+    assert!(
+        node.verify_authorized_workspace_sources(
+            RecordedAuthority::request(&path, &source, &plan),
+            &transfer,
+            &owner
+        )
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read(path.join("unapproved")).unwrap(),
+        b"retain candidate"
+    );
+    std::fs::remove_file(path.join("unapproved")).unwrap();
+    // A clean new commit in flight also invalidates the old revision, even
+    // though the assignment and manifest still agree with each other.
+    let advance = || {
+        std::fs::write(path.join("returned-work"), "new candidate").unwrap();
+        commit(&path);
+    };
+    let transfer = DuringTransfer {
+        peer: &peer,
+        action: &advance,
+        calls: std::cell::Cell::new(0),
+    };
+    let error = node
+        .verify_authorized_workspace_sources(
+            RecordedAuthority::request(&path, &source, &plan),
+            &transfer,
+            &owner,
+        )
+        .err()
+        .unwrap();
+    assert!(error.downcast_ref::<SourceRevisionChanged>().is_some());
+    assert_eq!(
+        std::fs::read(path.join("returned-work")).unwrap(),
+        b"new candidate"
+    );
+}
+
+#[test]
+fn authority_diagnostics_are_sanitized_and_plain_assignments_need_no_extended_support() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    init(&original);
+    std::fs::write(original.join("plain"), "ordinary Git").unwrap();
+    commit(&original);
+    let (node, path, source) = trusted_checkout(dir.path(), &original, primary().repository_id);
+    let plan = Workspaces::default();
+    let peer = RecordedSources(vec![]); // Plain tasks never request a manifest.
+    let mut owner = RecordedAuthority {
+        current: Some(RecordedAuthority::assignment(&source, &plan)),
+        ..RecordedAuthority::default()
+    };
+    assert!(
+        owner
+            .prepare_once(
+                Uuid::from_u128(88),
+                &node,
+                RecordedAuthority::request(&path, &source, &plan),
+                &peer
+            )
+            .unwrap()
+    );
+    struct Denial;
+    impl SourceAuthorization for Denial {
+        fn check_current(&self, request: &WorkspaceSourceRequest<'_>) -> Result<()> {
+            bail!(
+                "private {} {}",
+                request.primary.display(),
+                ["grant", "secret"].concat()
+            )
+        }
+    }
+    let error = node
+        .verify_authorized_workspace_sources(
+            RecordedAuthority::request(&path, &source, &plan),
+            &peer,
+            &Denial,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        format!("{error:#}"),
+        "workspace source authorization is not current"
+    );
 }

@@ -50,7 +50,7 @@ optional sibling `lfs_v1` and `submodule_v1` describe that sibling. An LFS-only
 primary is a workspace resource even when the sibling list is empty. Absent
 extensions preserve the existing JSON representation.
 
-`Node::verify_workspace_sources` joins a current trusted primary admission and
+`NodeGit::verify_workspace_sources` joins a trusted primary admission and
 supplemental plan to the retained checkouts. It verifies attempt association,
 exact revisions, clean trees, sibling grants, committed pointers, child pins and
 committed `.gitmodules` declarations, and rejects omitted source requirements.
@@ -71,8 +71,31 @@ with a fresh plan preserves the original worktree grant and merged candidate;
 it does not renew access, replay the merge, or authorize a sandbox launch.
 Restart likewise preserves identities without restoring launch authority.
 
+`NodeGit::verify_authorized_workspace_sources` also joins the primary project
+and checks an injected `SourceAuthorization` before transfer and after final
+checkout inspection. The existing execution owner must supply current grant,
+deadline and operation-receipt checks; the journal is never that authority.
+Errors from this owner are sanitized. The returned `VerifiedWorkspaceSources`
+exposes typed identities, placement descriptors and verified inventories to
+hydration/mount consumers, without persisting inventory bytes or granting launch
+permission. An assignment expiring during transfer cannot produce these inputs.
+
+Per owner clarification (decision `1472fcd9-bcee-4661-9ea1-4e1a57972f8a`,
+revision 2), X3 exercises this boundary using injected local recorded transport
+and fixture grants. The primary-only >32 KiB inventory case now includes explicit
+expiry, renewal, restart and operation receipt replay. The return fixture covers
+main adding an LFS rule, a gitlink, and both; stale assignments fail, a refreshed
+compatible assignment reaches the recorded launch boundary once, and retries
+retain its receipt and merged candidate. Missing support for either required
+feature remains ineligible independently. These launch receipts belong to the
+recorded execution peer, not a new production receipt or checkout format.
+
 Production extended hydration and refreshed assignment orchestration remain
 unsupported. `require_supported` continues to refuse both features before
 sandbox launch, and neither capability is advertised. Local recorded transports
 exercise preparation, integrity, restart and post-merge validation; they do not
 establish live peer interoperability or a successful extended sandbox launch.
+Live authenticated transfer, real extended checkout and post-update preparation
+remain integration requirements (including L6 and M4) before either capability
+can be enabled. The existing automated Docker prelaunch test continues to
+require explicit refusal of unfinished extended hydration.

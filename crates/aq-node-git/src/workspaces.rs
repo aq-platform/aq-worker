@@ -3,8 +3,9 @@ use super::*;
 use std::collections::BTreeSet;
 mod sources;
 pub use sources::{
-    LfsEntry, LfsManifest, LfsSource, ManifestRequest, ManifestTransport, SourceIdentity,
-    SourceRevisionChanged, SubmoduleSource,
+    LfsEntry, LfsManifest, LfsSource, ManifestRequest, ManifestTransport, SourceAuthorization,
+    SourceIdentity, SourceRevisionChanged, SubmoduleSource, VerifiedWorkspaceSources,
+    WorkspaceSourceRequest,
 };
 #[cfg(test)]
 mod tests;
