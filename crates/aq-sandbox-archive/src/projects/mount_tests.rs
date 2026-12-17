@@ -57,6 +57,11 @@ impl Fixture {
     /// `children` direct children of the primary at `deps/c<i>`, an ordinary
     /// read-only sibling, and a writable sibling with one child of its own.
     fn new(children: u128) -> Self {
+        let paths: Vec<_> = (0..children).map(|i| format!("deps/c{i}")).collect();
+        Self::with_paths(&paths)
+    }
+    /// The same with the primary's children at `paths`.
+    fn with_paths(paths: &[String]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("work");
         std::fs::create_dir_all(primary.join("src")).unwrap();
@@ -75,13 +80,12 @@ impl Fixture {
         )
         .unwrap();
         let mut workspaces = Vec::new();
-        for i in 0..children {
-            let path = format!("deps/c{i}");
-            std::fs::create_dir_all(primary.join(&path)).unwrap();
+        for (i, path) in (0u128..).zip(paths) {
+            std::fs::create_dir_all(primary.join(path)).unwrap();
             workspaces.push(project(
                 10 + i,
                 Access::Read,
-                Some((PRIMARY_REPOSITORY, &path)),
+                Some((PRIMARY_REPOSITORY, path)),
             ));
         }
         workspaces.push(project(40, Access::Read, None));
@@ -220,14 +224,17 @@ fn copy_back_drops_mounted_child_files_and_restores_the_trusted_placeholder() {
         data: data.to_vec(),
     };
     // What the daemon returns for /aq/work: parent edits, output elsewhere,
-    // and the child's files seen through the read-only mount.
+    // and the child's files seen through the read-only mount (exactly its
+    // staged snapshot; anything else is refused, see the M5 tests).
+    fixture.stage(1 << 20).unwrap();
+    let child_bytes = |id: u128| format!("child {} bytes", Uuid::from_u128(id)).into_bytes();
     let mut returned = launch.home.clone();
-    returned.retain(|e| e.path() != "deps/c0");
+    returned.retain(|e| !matches!(e.path(), "deps/c0" | "src/parent.txt"));
     returned.push(TreeEntry::Dir {
         path: "deps/c0".into(),
         mode: 0o555,
     });
-    returned.push(file("deps/c0/shared.txt", b"child bytes"));
+    returned.push(file("deps/c0/shared.txt", &child_bytes(10)));
     returned.push(file("src/parent.txt", b"edited parent"));
     returned.push(TreeEntry::Dir {
         path: "out".into(),
@@ -244,6 +251,7 @@ fn copy_back_drops_mounted_child_files_and_restores_the_trusted_placeholder() {
     assert!(placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none());
     // A writable parent sibling's copy-back is filtered the same way.
     let parent = Uuid::from_u128(50);
+    let sibling_child = child_bytes(60);
     let trees = futures_block(returned_trees(&fixture.primary, 1 << 20, |_, _| async {
         Ok(vec![
             file("README", b"writable parent"),
@@ -255,7 +263,7 @@ fn copy_back_drops_mounted_child_files_and_restores_the_trusted_placeholder() {
                 path: "vendor/lib".into(),
                 mode: 0o755,
             },
-            file("vendor/lib/shared.txt", b"child bytes"),
+            file("vendor/lib/shared.txt", &sibling_child),
         ])
     }))
     .unwrap();
@@ -374,4 +382,355 @@ fn only_the_docker_local_mount_backend_accepts_children() {
         );
     }
     assert!(Provisioning::from_plan(true, &fixture.primary, Backend::DockerLocal).is_ok());
+}
+
+// ---- M5: every copy-back keeps child paths out of the parent ----
+
+use crate::workspace::{CopyBackRefused, refusal_code, refused_path};
+
+/// Six direct children: glob characters, a space, and two parent directories.
+fn m5_paths() -> Vec<String> {
+    [
+        "deps/c0",
+        "deps/c*1",
+        "deps/c?2",
+        "deps/[c]3",
+        "deps/c 4",
+        "vendor/c5",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn m5_file(path: &str, data: &[u8]) -> TreeEntry {
+    TreeEntry::File {
+        path: path.into(),
+        mode: 0o644,
+        data: data.to_vec(),
+    }
+}
+
+fn m5_dir(path: &str) -> TreeEntry {
+    TreeEntry::Dir {
+        path: path.into(),
+        mode: 0o755,
+    }
+}
+
+/// A primary with six children, adjacent ordinary names and an empty
+/// directory; snapshots staged, launch trees collected.
+fn m5_fixture() -> (Fixture, LaunchTrees) {
+    let fixture = Fixture::with_paths(&m5_paths());
+    let first = checkout_path(&fixture.primary, Uuid::from_u128(10));
+    std::fs::create_dir_all(first.join("sub")).unwrap();
+    std::fs::write(first.join("sub/inner.txt"), "nested child file").unwrap();
+    std::os::unix::fs::symlink("shared.txt", first.join("link")).unwrap();
+    let primary = &fixture.primary;
+    std::fs::create_dir_all(primary.join("empty")).unwrap();
+    std::fs::create_dir_all(primary.join("deps/c0x")).unwrap();
+    std::fs::write(primary.join("deps/c0x/file"), "adjacent dir").unwrap();
+    std::fs::write(primary.join("deps/c0.txt"), "adjacent file").unwrap();
+    std::fs::write(primary.join("deps/c*1-old"), "to delete").unwrap();
+    std::fs::write(primary.join("vendor/c5.rs"), "adjacent in vendor").unwrap();
+    fixture.stage(1 << 20).unwrap();
+    let launch = LaunchTrees::collect(primary, 1 << 20).unwrap();
+    (fixture, launch)
+}
+
+/// The parent's own edits in a returned tree.
+fn m5_edits(home: &[TreeEntry]) -> Vec<TreeEntry> {
+    let mut returned: Vec<_> = (home.iter())
+        .filter(|e| !matches!(e.path(), "deps/c*1-old" | "src/parent.txt" | "deps/c0.txt"))
+        .cloned()
+        .collect();
+    returned.extend([
+        m5_file("src/parent.txt", b"edited parent"),
+        m5_file("deps/c0.txt", b"edited adjacent"),
+        m5_file("deps/c0x/new", b"new beside a child"),
+        m5_dir("out"),
+        m5_dir("out/empty"),
+        m5_file("out/build.txt", b"generated"),
+    ]);
+    returned
+}
+
+/// What a runtime that returns mounted content gives back: each child's
+/// exact snapshot below its destination (mount roots read-only).
+fn m5_included(fixture: &Fixture, home: &[TreeEntry]) -> Vec<TreeEntry> {
+    let mut returned: Vec<_> = m5_edits(home)
+        .into_iter()
+        .filter(|e| !m5_paths().iter().any(|p| p == e.path()))
+        .collect();
+    for (i, path) in (10u128..).zip(m5_paths()) {
+        returned.push(TreeEntry::Dir {
+            path: path.clone(),
+            mode: 0o555,
+        });
+        let snapshot = readonly_path(&fixture.primary, Uuid::from_u128(i));
+        for entry in collect_tree(&snapshot, 1 << 20).unwrap() {
+            returned.push(match entry {
+                TreeEntry::Dir { path: p, mode } => TreeEntry::Dir {
+                    path: format!("{path}/{p}"),
+                    mode,
+                },
+                TreeEntry::File {
+                    path: p,
+                    mode,
+                    data,
+                } => TreeEntry::File {
+                    path: format!("{path}/{p}"),
+                    mode,
+                    data,
+                },
+                TreeEntry::Symlink { path: p, target } => TreeEntry::Symlink {
+                    path: format!("{path}/{p}"),
+                    target,
+                },
+            });
+        }
+    }
+    returned
+}
+
+fn m5_parent_view(primary: &Path) -> Vec<TreeEntry> {
+    collect_tree(primary, 1 << 20).unwrap()
+}
+
+#[test]
+fn included_and_omitted_mount_contents_yield_the_same_parent_only_diff() {
+    type Returned = fn(&Fixture, &[TreeEntry]) -> Vec<TreeEntry>;
+    let variants: [(&str, Returned); 3] = [
+        ("included", m5_included),
+        ("omitted contents", |_, home| m5_edits(home)),
+        ("omitted mount points", |_, home| {
+            let paths = m5_paths();
+            (m5_edits(home).into_iter())
+                .filter(|e| !paths.iter().any(|p| p == e.path()))
+                .collect()
+        }),
+    ];
+    let mut results = Vec::new();
+    for (name, returned) in variants {
+        let (fixture, launch) = m5_fixture();
+        let returned = returned(&fixture, &launch.home);
+        let mounted = (returned.iter())
+            .filter(|e| {
+                m5_paths()
+                    .iter()
+                    .any(|p| e.path().starts_with(&format!("{p}/")))
+            })
+            .count();
+        let kept = without_children(&fixture.primary, None, returned).unwrap();
+        let changed = launch.copy_back(&fixture.primary, &kept, &[]).unwrap();
+        assert_eq!(
+            changed,
+            [
+                "deps/c*1-old",
+                "deps/c0.txt",
+                "deps/c0x/new",
+                "out",
+                "out/build.txt",
+                "out/empty",
+                "src/parent.txt",
+            ],
+            "{name}"
+        );
+        for path in m5_paths() {
+            let placeholder = fixture.primary.join(&path);
+            assert!(
+                placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none(),
+                "{name}: {path} is the trusted empty placeholder"
+            );
+        }
+        assert!(fixture.primary.join("empty").is_dir(), "{name}");
+        assert!(fixture.primary.join("vendor/c5.rs").is_file(), "{name}");
+        println!(
+            "evidence: m5-archive variant={name:?} children=6 mounted_entries={mounted} parent_changes={}",
+            changed.len()
+        );
+        results.push(m5_parent_view(&fixture.primary));
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[1], results[2]);
+}
+
+/// A tar member: name, type flag, data and link target.
+fn m5_tar(members: &[(&str, u8, &[u8], &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, kind, data, link) in members {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        let mode: u64 = if *kind == b'5' { 0o755 } else { 0o644 };
+        for (start, len, value) in [
+            (100, 8, mode),
+            (108, 8, 0),
+            (116, 8, 0),
+            (124, 12, data.len() as u64),
+            (136, 12, 0),
+        ] {
+            let text = format!("{value:0width$o}\0", width = len - 1);
+            header[start..start + len].copy_from_slice(text.as_bytes());
+        }
+        header[156] = *kind;
+        header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].copy_from_slice(b"        ");
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+fn m5_refused(fixture: &Fixture, parent: Option<Uuid>, returned: Vec<TreeEntry>, case: &str) {
+    let before = m5_parent_view(&fixture.primary);
+    let error = without_children(&fixture.primary, parent, returned).unwrap_err();
+    assert!(
+        error.downcast_ref::<CopyBackRefused>().is_some(),
+        "{case}: {error:#}"
+    );
+    // Recovery holds the stopped sandbox (evidence and parent edits) for
+    // the owner instead of retrying or discarding it.
+    assert_eq!(refusal_code(&error), Some("copy_back_refused"), "{case}");
+    assert!(refused_path(&error).is_some(), "{case}: {error:#}");
+    println!("evidence: m5-refused case={case:?} reason={error:#}");
+    assert_eq!(
+        m5_parent_view(&fixture.primary),
+        before,
+        "{case}: the trusted parent is unchanged"
+    );
+}
+
+#[test]
+fn malicious_entries_below_or_around_a_child_are_refused_before_any_write() {
+    let (fixture, launch) = m5_fixture();
+    let included = || m5_included(&fixture, &launch.home);
+    let replace = |path: &str, with: Option<TreeEntry>| {
+        let mut returned: Vec<_> = (included().into_iter())
+            .filter(|e| e.path() != path)
+            .collect();
+        returned.extend(with);
+        returned
+    };
+    let push = |extra: TreeEntry| {
+        let mut returned = included();
+        returned.push(extra);
+        returned
+    };
+    let cases: Vec<(&str, Vec<TreeEntry>)> = vec![
+        (
+            "file at the destination",
+            replace("deps/c0", Some(m5_file("deps/c0", b"x"))),
+        ),
+        (
+            "symlink at the destination",
+            replace(
+                "deps/c0",
+                Some(TreeEntry::Symlink {
+                    path: "deps/c0".into(),
+                    target: "../src".into(),
+                }),
+            ),
+        ),
+        (
+            "symlink shadowing an ancestor",
+            replace(
+                "deps",
+                Some(TreeEntry::Symlink {
+                    path: "deps".into(),
+                    target: "src".into(),
+                }),
+            ),
+        ),
+        (
+            "changed child file",
+            replace(
+                "deps/c0/shared.txt",
+                Some(m5_file("deps/c0/shared.txt", b"tampered")),
+            ),
+        ),
+        (
+            "metacharacter child changed",
+            replace(
+                "deps/c*1/shared.txt",
+                Some(m5_file("deps/c*1/shared.txt", b"tampered")),
+            ),
+        ),
+        ("planted child file", push(m5_file("deps/c0/planted", b"x"))),
+        (
+            "changed child symlink",
+            replace(
+                "deps/c0/link",
+                Some(TreeEntry::Symlink {
+                    path: "deps/c0/link".into(),
+                    target: "sub/inner.txt".into(),
+                }),
+            ),
+        ),
+        (
+            "child directory replaced by a file",
+            replace("deps/c0/sub", Some(m5_file("deps/c0/sub", b"x"))),
+        ),
+        ("double-slash alias", push(m5_file("deps//c0/x", b"x"))),
+        ("dot alias", push(m5_file("deps/./c0/x", b"x"))),
+        ("traversal", push(m5_file("deps/c0/../../escape", b"x"))),
+        ("trailing-slash alias", push(m5_dir("deps/c0/"))),
+        ("duplicate path", push(m5_file("src/parent.txt", b"other"))),
+        ("directory and file conflict", push(m5_file("out", b"x"))),
+    ];
+    for (case, returned) in cases {
+        m5_refused(&fixture, None, returned, case);
+    }
+
+    // A hard link in the archive below a child aliases a parent file: read
+    // by the real tar reader, it differs from the snapshot and is refused.
+    let archive = m5_tar(&[
+        ("work/", b'5', b"", ""),
+        ("work/src/", b'5', b"", ""),
+        ("work/src/parent.txt", b'0', b"parent", ""),
+        ("work/deps/", b'5', b"", ""),
+        ("work/deps/c0/", b'5', b"", ""),
+        ("work/deps/c0/shared.txt", b'1', b"", "work/src/parent.txt"),
+    ]);
+    let read = crate::tar::read_tree(&archive, 1 << 20).unwrap();
+    assert!(read.contains(&m5_file("deps/c0/shared.txt", b"parent")));
+    m5_refused(&fixture, None, read, "hard link below a child");
+
+    // Without its snapshot a returned descendant cannot be verified; an
+    // archive with no descendants still copies back.
+    let returned = included();
+    std::fs::remove_dir_all(readonly_path(&fixture.primary, Uuid::from_u128(10))).unwrap();
+    m5_refused(&fixture, None, returned, "missing snapshot");
+    assert!(without_children(&fixture.primary, None, m5_edits(&launch.home)).is_ok());
+}
+
+#[test]
+fn a_writable_sibling_parent_refuses_a_changed_child_and_keeps_its_tree() {
+    let fixture = Fixture::new(1);
+    fixture.stage(1 << 20).unwrap();
+    let parent = Uuid::from_u128(50);
+    let sibling = checkout_path(&fixture.primary, parent);
+    let before = collect_tree(&sibling, 1 << 20).unwrap();
+    let returned = vec![
+        m5_file("README", b"edited writable parent"),
+        m5_dir("vendor"),
+        m5_dir("vendor/lib"),
+        m5_file("vendor/lib/shared.txt", b"tampered"),
+    ];
+    m5_refused(&fixture, Some(parent), returned.clone(), "sibling child");
+    let Err(error) = futures_block(returned_trees(&fixture.primary, 1 << 20, |_, _| {
+        let returned = returned.clone();
+        async move { Ok(returned) }
+    })) else {
+        panic!("a changed sibling child was copied back")
+    };
+    assert!(
+        error.downcast_ref::<CopyBackRefused>().is_some(),
+        "{error:#}"
+    );
+    assert_eq!(collect_tree(&sibling, 1 << 20).unwrap(), before);
 }

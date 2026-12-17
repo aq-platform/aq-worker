@@ -349,6 +349,18 @@ fn try_checkpoint(
             if aq_sandbox_archive::workspace::credential_shaped(&entries) {
                 return Err(Refused);
             }
+            // A running sandbox's archive returns a read-only child's mounted
+            // files with /aq/work: they never enter the parent's snapshot, and
+            // the trusted placeholder comes back so its gitlink stays.
+            let entries =
+                crate::sandbox_driver::projects::without_children(&workspace, None, entries)
+                    .map_err(|error| {
+                        if aq_sandbox_archive::workspace::refusal_code(&error).is_some() {
+                            Refused
+                        } else {
+                            failed(error)
+                        }
+                    })?;
             match source {
                 SnapshotSource::Worktree(node) => {
                     let fill = move |tree: &Path| {
