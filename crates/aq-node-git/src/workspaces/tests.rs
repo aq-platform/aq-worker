@@ -3,6 +3,9 @@ use crate::test_support::{git, node};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+#[path = "hydration_tests.rs"]
+mod hydration;
+
 fn primary() -> SourceIdentity {
     SourceIdentity {
         repository_id: Uuid::from_u128(1),

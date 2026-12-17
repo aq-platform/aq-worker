@@ -202,12 +202,19 @@ impl LfsManifest {
             disjoint(self.entries.iter().map(|e| e.path.as_str())),
             "unsafe or overlapping LFS destinations"
         );
+        let mut sizes = std::collections::BTreeMap::new();
         for entry in &self.entries {
             ensure!(
                 matches!(entry.mode.as_str(), "100644" | "100755")
                     && oid(&entry.blob_oid)
                     && sha256(&entry.sha256),
                 "invalid LFS inventory entry"
+            );
+            ensure!(
+                sizes
+                    .insert(&entry.sha256, entry.size)
+                    .is_none_or(|size| size == entry.size),
+                "ambiguous LFS object length"
             );
         }
         Ok(())
@@ -371,11 +378,19 @@ impl NodeGit {
         // identity while inventories are in flight. Recheck trees as well: a
         // transfer cannot turn an earlier checkout observation into a new pin.
         self.source_attempt(request.primary, request.source, request.attempt)?;
+        self.source_working_tree(
+            request.primary,
+            inventories.get(&request.source.repository_id),
+        )?;
         for project in &request.plan.workspaces {
             self.source_attempt(
                 &checkout_path(request.primary, project.project_id),
                 &project.source_identity(),
                 request.attempt,
+            )?;
+            self.source_working_tree(
+                &checkout_path(request.primary, project.project_id),
+                inventories.get(&project.git.repository_id),
             )?;
         }
         current()?;
@@ -436,6 +451,7 @@ impl NodeGit {
             };
             // An omitted descriptor must not hide committed LFS pointers.
             self.verify_lfs_checkout(&path, &identity, &manifest)?;
+            self.source_working_tree(&path, Some(&manifest))?;
             let children: Vec<_> = plan
                 .workspaces
                 .iter()
@@ -473,17 +489,28 @@ impl NodeGit {
         }
         Ok(inventories)
     }
-    fn source_attempt(&self, path: &Path, source: &SourceIdentity, attempt: Uuid) -> Result<()> {
+    pub(crate) fn source_attempt(
+        &self,
+        path: &Path,
+        source: &SourceIdentity,
+        attempt: Uuid,
+    ) -> Result<()> {
         self.source_head(path, source)?;
         let tree = NodeGit::open(path)
             .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
         ensure!(tree.attempt == attempt, "trusted checkout attempt differs");
-        ensure!(
-            self.inspect_source_git(
+        Ok(())
+    }
+    pub(crate) fn source_working_tree(
+        &self,
+        path: &Path,
+        manifest: Option<&LfsManifest>,
+    ) -> Result<()> {
+        let output = self
+            .run(
                 path,
                 &[
-                    // Preparation compares raw committed pointers before any
-                    // hydration; it must not run an LFS clean process here.
+                    // Never execute clean filters just to inspect a checkout.
                     "-c",
                     "filter.lfs.required=false",
                     "-c",
@@ -494,14 +521,25 @@ impl NodeGit {
                     "filter.lfs.process=",
                     "status",
                     "--porcelain=v1",
+                    "-z",
                     "--untracked-files=all",
-                    "--ignore-submodules=none"
+                    "--ignore-submodules=none",
                 ],
-                None
-            )?
-            .is_empty(),
-            "trusted source checkout has unapproved changes"
-        );
+                None,
+            )
+            .map_err(|_| anyhow::anyhow!("trusted source Git inspection failed"))?;
+        ensure!(output.ok, "trusted source Git inspection failed");
+        for record in output.stdout.split('\0').filter(|r| !r.is_empty()) {
+            let entry = record
+                .strip_prefix(" M ")
+                .and_then(|path| manifest.and_then(|m| m.entries.iter().find(|e| e.path == path)));
+            let entry = entry.context("trusted source checkout has unapproved changes")?;
+            // On restart, an already hydrated file is acceptable only if its
+            // bytes still match the newly authenticated inventory. Retained
+            // edits, staged changes, aliases and untracked files still fail.
+            crate::lfs::verify_hydrated_entry(path, entry)
+                .context("trusted source checkout has unapproved changes")?;
+        }
         Ok(())
     }
     fn inspect_source_git(

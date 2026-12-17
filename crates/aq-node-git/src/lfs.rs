@@ -1,5 +1,10 @@
-//! Offline clean filters only. This does not advertise end-to-end LFS support.
+//! Offline filters and verified hydration helpers. End-to-end support is not advertised.
 use super::*;
+
+mod hydration;
+pub mod objects;
+pub(crate) use hydration::verify_hydrated_entry;
+pub use hydration::{HydratedLfsSources, LfsUsage};
 
 pub const MISSING_CLIENT: &str = "offline LFS clean unavailable: install the pinned Git LFS alongside the trusted Git executable and restart the worker";
 
