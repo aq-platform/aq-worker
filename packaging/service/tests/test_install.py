@@ -450,6 +450,29 @@ def test_receipt_recovery_redelivers_an_interrupted_invocation(held_slot_receive
     assert len(calls()) == 2
 
 
+@pytest.mark.parametrize("gap", [None, "exact_output_retention_receipt_missing", "unknown_gap"])
+def test_held_slot_diagnosis_preserves_allowlisted_evidence(held_slot_receiver, gap):
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(missing_evidence=gap,
+                     recovery_owner="aq_owner" if gap else "enrolled_worker_owner")
+    # Private and unrecognized fields must stay out of the report even when
+    # the worker provides a recognized evidence gap.
+    answer = {**diagnosis, "local_path": str(worker)}
+    answer["journal_attempt"] = {
+        **diagnosis["journal_attempt"], "checkout": str(worker),
+        "output_transfer": {"private_detail": str(worker)},
+    }
+    details = ({"status": "unavailable", "missing_evidence": "diagnosis_evidence_invalid"}
+               if gap == "unknown_gap" else {"status": "observed", "diagnosis": diagnosis})
+    assert poll(answer) == {
+        "operation_id": job["operation_id"],
+        "report": {"ok": gap != "unknown_gap", "phase": "held_slot_diagnosis",
+                   "details": details},
+    }
+    assert len(calls()) == 1
+    assert len(server["reports"]) == 1
+
+
 def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path):
     server, job, diagnosis, worker, poll, calls = held_slot_receiver
     config = server["config"]
