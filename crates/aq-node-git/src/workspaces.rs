@@ -132,7 +132,7 @@ pub(crate) fn scoped_endpoint(value: &str, repository: Uuid) -> bool {
         .is_ok_and(|id| !id.is_nil() && value == project_endpoint(id, repository))
 }
 
-fn write_record(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_record(path: &Path, value: &impl Serialize) -> Result<()> {
     use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
     let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
@@ -198,15 +198,28 @@ impl Node {
             required == plan.has_resources(),
             "workspace_required_mismatch: supplemental workspace response differs from sealed offer",
         );
-        if record(primary).is_file() {
+        self.start_sibling_plan(attempt, primary, plan, false).await
+    }
+    pub(crate) async fn start_sibling_plan(
+        &self,
+        attempt: Uuid,
+        primary: &Path,
+        plan: Workspaces,
+        lfs: bool,
+    ) -> Result<()> {
+        if !lfs && record(primary).is_file() {
             let (git, primary) = (self.git.clone(), primary.to_owned());
             blocking(move || git.require_supported_checkout(&primary)).await?;
         }
-        if !required {
+        if !plan.has_resources() {
             ensure!(load(primary)? == plan, "sealed workspace plan disappeared");
             return Ok(());
         }
-        plan.require_supported()?;
+        if lfs {
+            plan.require_hydration_supported()?;
+        } else {
+            plan.require_supported()?;
+        }
         let (git, remote, primary) = (self.git.clone(), self.remote.clone(), primary.to_owned());
         blocking(move || {
             let path = plan_path(&primary);
@@ -221,7 +234,9 @@ impl Node {
             for entry in plan.workspaces {
                 let path = checkout_path(&primary, entry.project_id);
                 let tree = git.start(&remote, &entry.git, attempt, &path)?;
-                git.require_supported_checkout(&path)?;
+                if !lfs {
+                    git.require_supported_checkout(&path)?;
+                }
                 ensure!(
                     tree.start == entry.checkout_head,
                     "sibling worktree revision differs"
@@ -237,6 +252,16 @@ impl Node {
         attempt: Uuid,
         primary: &Path,
         author: Option<GitAuthor>,
+    ) -> Result<()> {
+        self.finish_siblings_with_checkpoint(attempt, primary, author, None)
+            .await
+    }
+    pub async fn finish_siblings_with_checkpoint(
+        &self,
+        attempt: Uuid,
+        primary: &Path,
+        author: Option<GitAuthor>,
+        checkpoint_operation: Option<Uuid>,
     ) -> Result<()> {
         let plan = load(primary)?;
         let outputs: Vec<_> = plan
@@ -278,6 +303,15 @@ impl Node {
                     &message,
                     author.as_ref().map(GitAuthor::identity),
                 )?;
+                {
+                    git.retain_lfs_range(
+                        &remote,
+                        &tree,
+                        commit.trim(),
+                        checkpoint_operation,
+                        Some(entry.source_identity()),
+                    )?;
+                }
                 let result = if commit.trim() == tree.start {
                     Checkpoint::Unchanged { head: tree.start }
                 } else {

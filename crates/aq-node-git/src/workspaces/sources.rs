@@ -339,6 +339,14 @@ impl Workspaces {
         }
         features
     }
+    /// LFS has a trusted hydration path; registered submodules remain separate work.
+    pub fn require_hydration_supported(&self) -> Result<()> {
+        ensure!(
+            !self.required_features().contains(SUBMODULE_FEATURE),
+            "unsupported workspace source hydration (submodule_v1)"
+        );
+        Ok(())
+    }
     pub fn require_supported(&self) -> Result<()> {
         ensure!(
             self.required_features().is_empty(),

@@ -147,6 +147,7 @@ pub struct Limits {
 
 /// The node's git state: one repository per project under `repositories`.
 /// Worktrees live wherever the caller puts them.
+#[derive(Clone)]
 pub struct NodeGit {
     git: PathBuf,
     repositories: PathBuf,
@@ -497,6 +498,18 @@ impl Node {
         frozen: Option<aq_worker_protocol::ObjectId>,
         freeze: impl AsyncFnOnce(aq_worker_protocol::ObjectId) -> Result<()>,
     ) -> Result<Pushed> {
+        self.finish_result_with_checkpoint(path, attempt, author, frozen, None, freeze)
+            .await
+    }
+    pub async fn finish_result_with_checkpoint(
+        &self,
+        path: PathBuf,
+        attempt: Uuid,
+        author: Option<GitAuthor>,
+        frozen: Option<aq_worker_protocol::ObjectId>,
+        checkpoint: Option<lfs::LfsCheckpoint>,
+        freeze: impl AsyncFnOnce(aq_worker_protocol::ObjectId) -> Result<()>,
+    ) -> Result<Pushed> {
         let git = self.git.clone();
         let (tree, head, new) = blocking(move || {
             let tree = NodeGit::open(&path)?;
@@ -531,6 +544,21 @@ impl Node {
         }
         let (git, remote) = (self.git.clone(), self.remote.clone());
         blocking(move || {
+            let plan = workspaces::load(&tree.path)?;
+            let source = checkpoint
+                .map(|c| workspaces::SourceIdentity {
+                    repository_id: tree.grant.repository_id,
+                    binding_generation: c.binding_generation,
+                    checkout_head: tree.start.clone(),
+                })
+                .or_else(|| plan.primary_lfs_v1.as_ref().map(|lfs| lfs.identity()));
+            git.retain_lfs_range(
+                &remote,
+                &tree,
+                &head.hex,
+                checkpoint.map(|c| c.operation),
+                source,
+            )?;
             if !new && git.task_ref_at(&remote, &tree, &head.hex)? {
                 return Ok(Pushed::Pushed {
                     task_ref: tree.grant.task_ref,

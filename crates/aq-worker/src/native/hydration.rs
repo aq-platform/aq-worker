@@ -22,6 +22,7 @@ pub struct HydratedWorkspace {
     /// None for a worktree of the node's repository.
     _stage_owner: Option<Arc<files::Staging>>,
     git: GitClient,
+    _lfs: Option<aq_node_git::lfs::HydratedLfsSources>,
 }
 impl HydratedWorkspace {
     pub(super) fn revalidate(&self, journal: &Journal) -> Result<()> {
@@ -54,7 +55,13 @@ impl HydratedWorkspace {
                 aq_node_git::workspaces::load(&self.workspace.path)? == *plan,
                 "source workspace grant differs from durable original"
             );
-            plan.require_supported()?;
+            plan.require_hydration_supported()?;
+            if plan.required_features().contains("lfs_v1") {
+                self._lfs
+                    .as_ref()
+                    .context("LFS hydration proof absent")?
+                    .revalidate(&self.workspace.path)?;
+            }
         }
         let Some(stage) = &self._stage_owner else {
             ensure!(
@@ -124,6 +131,11 @@ impl HydratedWorkspace {
     }
 }
 impl InputPipeline {
+    #[cfg(test)]
+    pub(crate) async fn test_reserve_lfs_bytes(&self, id: Uuid, bytes: u64) -> Result<()> {
+        self.storage(move |owner| owner.journal.reserve_lfs_bytes(id, bytes))
+            .await
+    }
     input_entries! { hydrate_source_context(spec: VerifiedArtifact, git: GitClient) -> HydratedWorkspace {
         hydrate_source: Legacy(Preparation),
         hydrate_source_phase: Phase(super::Phase),
@@ -233,7 +245,16 @@ impl SourceHydration<'_> {
             .await?;
         if let (Some(node), Some(grant)) = (&self.git.node, grant) {
             let workspace = self.checkout((node, grant), &plan, &manifest).await?;
-            start_siblings(node, id, &workspace.path, deadline, workspace_required).await?;
+            let lfs = self
+                .prepare_lfs(
+                    node,
+                    &workspace,
+                    &plan,
+                    &manifest,
+                    deadline,
+                    workspace_required,
+                )
+                .await?;
             let observed_ns = boot_ns()?;
             ensure!(observed_ns < deadline, "native source proof expired");
             return Ok(HydratedWorkspace {
@@ -244,6 +265,7 @@ impl SourceHydration<'_> {
                 observed_ns,
                 deadline_ns: deadline,
                 _stage_owner: None,
+                _lfs: lfs,
                 git: self.git,
             });
         }
@@ -266,6 +288,58 @@ impl SourceHydration<'_> {
             .await?;
         }
         Ok(hydrated)
+    }
+    async fn prepare_lfs(
+        &self,
+        node: &aq_node_git::Node,
+        workspace: &Workspace,
+        plan: &SourceDownload,
+        manifest: &TransferManifest,
+        deadline: u64,
+        required: bool,
+    ) -> Result<Option<aq_node_git::lfs::HydratedLfsSources>> {
+        let id = self.id;
+        let owned = self.pipeline.owned.clone();
+        let storage_slots = self.pipeline.storage_slots.clone();
+        let observed = self.preparation.clone();
+        node.prepare_workspace_sources(
+            aq_node_git::lfs::LfsPreparation {
+                attempt: id,
+                project_id: plan.admission().project_id,
+                primary: workspace.path.clone(),
+                source: aq_node_git::workspaces::SourceIdentity {
+                    repository_id: manifest.source.repository_id,
+                    binding_generation: manifest.source.binding_generation,
+                    checkout_head: plan
+                        .git_grant
+                        .as_ref()
+                        .map(|g| g.lease.as_ref().unwrap_or(&g.base))
+                        .unwrap_or(&manifest.source.base.hex)
+                        .clone(),
+                },
+                remaining: std::time::Duration::from_nanos(
+                    deadline
+                        .checked_sub(boot_ns()?)
+                        .context("LFS preparation expired")?,
+                ),
+                required,
+            },
+            move |usage| {
+                let extra = usage.required_disk_bytes(0)?;
+                tracing::info!(attempt_id=%id, unique_cache_bytes=usage.unique_cache_bytes,
+                    working_bytes=usage.working_bytes, sandbox_expansion_bytes=usage.sandbox_expansion_bytes,
+                    "native LFS disk reservation");
+                let _permit = storage_slots
+                    .try_acquire_owned()
+                    .context("native input storage lane overloaded")?;
+                let mut owner = owned
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("native input storage poisoned"))?;
+                observed.check(&owner.journal, id)?;
+                owner.journal.reserve_lfs_bytes(id, extra)
+            },
+        )
+        .await
     }
     async fn grant(&self, deadline: u64) -> Result<Option<aq_node_git::Grant>> {
         let Some(node) = &self.git.node else {

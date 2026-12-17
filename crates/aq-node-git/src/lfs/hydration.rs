@@ -13,6 +13,62 @@ pub struct HydratedLfsSources {
     pub usage: LfsUsage,
     pub sources: crate::workspaces::VerifiedWorkspaceSources,
     _objects: Vec<VerifiedObjects>,
+    git: NodeGit,
+}
+
+impl HydratedLfsSources {
+    /// Recheck bytes immediately before a prepared workspace can enter a sandbox.
+    pub fn revalidate(&self, primary: &Path) -> Result<()> {
+        ensure!(
+            crate::workspaces::load(primary)? == self.sources.plan,
+            "LFS prepared plan changed"
+        );
+        for (identity, path) in std::iter::once((self.sources.primary.clone(), primary.to_owned()))
+            .chain(
+                self.sources
+                    .plan
+                    .workspaces
+                    .iter()
+                    .map(|p| (p.source_identity(), checkout_path(primary, p.project_id))),
+            )
+        {
+            self.git
+                .source_attempt(&path, &identity, self.sources.attempt)?;
+            self.git.source_working_tree(
+                &path,
+                self.sources.inventories.get(&identity.repository_id),
+            )?;
+        }
+        for lease in &self._objects {
+            let manifest = self
+                .sources
+                .inventories
+                .get(&lease.source.repository_id)
+                .context("LFS inventory missing")?;
+            lease.verify(manifest)?;
+            let path = if lease.source == self.sources.primary {
+                primary.to_owned()
+            } else {
+                let project = self
+                    .sources
+                    .plan
+                    .workspaces
+                    .iter()
+                    .find(|p| p.source_identity() == lease.source)
+                    .context("LFS source identity missing")?;
+                checkout_path(primary, project.project_id)
+            };
+            let tree = NodeGit::open(&path)?;
+            ensure!(
+                tree.attempt == self.sources.attempt && tree.start == lease.source.checkout_head,
+                "LFS prepared checkout changed"
+            );
+            for entry in &manifest.entries {
+                verify_hydrated_entry(&path, entry)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,6 +141,19 @@ impl NodeGit {
         transport: &impl objects::ObjectTransport,
         authority: &impl SourceAuthorization,
     ) -> Result<HydratedLfsSources> {
+        self.hydrate_workspace_sources_with_budget(request, manifests, transport, authority, |_| {
+            Ok(())
+        })
+    }
+
+    pub fn hydrate_workspace_sources_with_budget(
+        &self,
+        request: WorkspaceSourceRequest<'_>,
+        manifests: &impl ManifestTransport,
+        transport: &impl objects::ObjectTransport,
+        authority: &impl SourceAuthorization,
+        reserve: impl FnOnce(&LfsUsage) -> Result<()>,
+    ) -> Result<HydratedLfsSources> {
         let sources = self.verify_authorized_workspace_sources(
             WorkspaceSourceRequest {
                 attempt: request.attempt,
@@ -96,6 +165,25 @@ impl NodeGit {
             manifests,
             authority,
         )?;
+        let mut forecast = LfsUsage::default();
+        for manifest in sources.inventories.values() {
+            let mut unique = std::collections::BTreeMap::new();
+            for entry in &manifest.entries {
+                unique.insert(&entry.sha256, entry.size);
+                forecast.working_bytes = forecast
+                    .working_bytes
+                    .checked_add(entry.size)
+                    .context("LFS working byte overflow")?;
+            }
+            for size in unique.values() {
+                forecast.unique_cache_bytes = forecast
+                    .unique_cache_bytes
+                    .checked_add(*size)
+                    .context("LFS cache byte overflow")?;
+            }
+        }
+        forecast.sandbox_expansion_bytes = forecast.working_bytes;
+        reserve(&forecast)?;
         let mut leases = Vec::new();
         let mut usage = LfsUsage::default();
         for (identity, path) in
@@ -164,6 +252,7 @@ impl NodeGit {
             usage,
             sources,
             _objects: leases,
+            git: self.clone(),
         })
     }
 

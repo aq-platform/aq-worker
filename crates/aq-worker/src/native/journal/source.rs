@@ -29,6 +29,8 @@ pub struct SourceDownload {
     pub created_ns: u64,
     pub root: PathBuf,
     pub reserved_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lfs_disk_bytes: u64,
     pub discovery_id: Uuid,
     pub manifest: Option<TransferManifest>,
     pub manifest_offset: u64,
@@ -50,6 +52,9 @@ pub struct SourceDownload {
     pub git_grant: Option<aq_node_git::Grant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_grant: Option<aq_node_git::workspaces::Workspaces>,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 fn default_range_bytes() -> u32 {
     262144
@@ -368,6 +373,7 @@ impl Journal {
             created_ns: now,
             root: git.root().to_owned(),
             reserved_bytes: bytes,
+            lfs_disk_bytes: 0,
             discovery_id: Uuid::new_v4(),
             manifest: None,
             manifest_offset: 0,
@@ -385,6 +391,22 @@ impl Journal {
         next.attempt_mut(id)?.source = Some(plan.clone());
         self.persist(next)?;
         Ok(plan)
+    }
+    /// Reserve the verified inventory's cache, working copies and sandbox expansion
+    /// before any object transfer. Replaying preparation never charges twice.
+    pub(crate) fn reserve_lfs_bytes(&mut self, id: Uuid, bytes: u64) -> Result<()> {
+        self.live()?;
+        let mut next = self.next()?;
+        let attempt = next.attempt_mut(id)?;
+        let source = attempt.source.as_mut().context("LFS source owner absent")?;
+        // Accepted reservations are immutable. Supplemental source storage has
+        // its own durable charge, included by the journal's ordinary capacity gate.
+        ensure!(
+            bytes >= source.lfs_disk_bytes,
+            "LFS reservation cannot release retained data"
+        );
+        source.lfs_disk_bytes = bytes;
+        self.persist(next)
     }
     pub(crate) fn source_manifest(
         &mut self,
