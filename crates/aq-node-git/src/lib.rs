@@ -15,6 +15,7 @@
 //! that survive a stopped fetch, and stopped only when nothing arrives.
 //! [`NodeGit`] blocks (it runs git); [`Node`] is its async face.
 pub mod client;
+pub mod gitlinks;
 pub mod lfs;
 pub mod managed;
 mod retention;
@@ -513,8 +514,10 @@ impl Node {
                 }
                 head
             } else {
+                let children = gitlinks::protected(&path, tree.grant.repository_id)?;
                 let hex = git.commit(
                     &path,
+                    &children,
                     &format!("AQ attempt {attempt}"),
                     author.as_ref().map(GitAuthor::identity),
                 )?;
@@ -891,7 +894,8 @@ impl NodeGit {
         message: &str,
         author: Option<(&str, &str)>,
     ) -> Result<Pushed> {
-        let commit = self.commit(&worktree.path, message, author)?;
+        let children = gitlinks::protected(&worktree.path, worktree.grant.repository_id)?;
+        let commit = self.commit(&worktree.path, &children, message, author)?;
         self.push_task_ref(remote, worktree, commit)
     }
 
@@ -936,8 +940,16 @@ impl NodeGit {
 
     /// Commits the whole tree at `dir` on its HEAD, as `workspace.checkpoint
     /// mode:all` did; an unchanged tree is its HEAD.
-    fn commit(&self, dir: &Path, message: &str, author: Option<(&str, &str)>) -> Result<String> {
-        self.ok(dir, &["add", "--all"], None)?;
+    /// A parent's authorized `children` keep their gitlinks and `.gitmodules`
+    /// ([`NodeGit::stage`]); an ordinary repository stages as before.
+    fn commit(
+        &self,
+        dir: &Path,
+        children: &[workspaces::SubmoduleSource],
+        message: &str,
+        author: Option<(&str, &str)>,
+    ) -> Result<String> {
+        self.stage(dir, children)?;
         if !self.run(dir, &["diff", "--cached", "--quiet"], None)?.ok {
             self.ok_as(
                 dir,
@@ -1085,6 +1097,9 @@ impl NodeGit {
         // One checkpoint per attempt at a time, even one its caller gave up on.
         let one = std::fs::File::open(record(&worktree.path))?;
         one.lock_exclusive()?;
+        // The second worktree is checked out at HEAD, so each child's
+        // placeholder is there; its gitlink is excluded from staging anyway.
+        let children = gitlinks::protected(&worktree.path, worktree.grant.repository_id)?;
         let head = self.ok(&worktree.path, &["rev-parse", "HEAD"], None)?;
         {
             let _lock = self.lock(worktree.grant.repository_id)?;
@@ -1093,7 +1108,8 @@ impl NodeGit {
             let add = ["worktree", "add", "--quiet", "--detach", target, &head];
             self.ok(repo, &add, None)?;
         }
-        let kept = fill(&tree).and_then(|()| keep(&head, self.commit(&tree, message, author)?));
+        let kept =
+            fill(&tree).and_then(|()| keep(&head, self.commit(&tree, &children, message, author)?));
         let _lock = self.lock(worktree.grant.repository_id)?;
         self.remove_worktree(repo, &tree)?;
         kept

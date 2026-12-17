@@ -290,6 +290,7 @@ impl Node {
             }
             let mut results = Vec::with_capacity(outputs.len());
             let message = format!("AQ attempt {attempt}");
+            let plan = load(&primary)?;
             for entry in outputs {
                 let tree = NodeGit::open(&checkout_path(&primary, entry.project_id))?;
                 ensure!(
@@ -299,8 +300,14 @@ impl Node {
                         && tree.repository == git.repository(entry.git.repository_id),
                     "sibling checkout authority differs"
                 );
+                // A writable sibling may be a submodule parent: its
+                // authorized children keep their exact gitlinks.
+                let children: Vec<_> = (plan.children_of(entry.git.repository_id).into_iter())
+                    .cloned()
+                    .collect();
                 let commit = git.commit(
                     &tree.path,
+                    &children,
                     &message,
                     author.as_ref().map(GitAuthor::identity),
                 )?;
