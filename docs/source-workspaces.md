@@ -41,3 +41,61 @@ Worker implementation version is 0.3.1 and journal format is 3. Format 1/2 migra
 Initial 0.3.0 candidate checks on 2026-10-30: 73 ordinary workspace tests passed (66 retained baseline plus seven new protocol/source/migration cases), the explicit pinned real aq-git/workspace/actual worker binary fixture passed in 2.90 seconds excluding compilation, formatting passed, and strict Clippy passed across all workspace targets/features. The ordinary suite includes the retained Linux guardian crash cases; the real fixture uses the small configured source profile. These developer results do not establish production harness, WAN transfer, filesystem hard quota or many-agent performance acceptance.
 
 The 0.3.1 recovery fix retries the same durable stopped observation before delivering the final report. A retryable network/endpoint failure during this exchange previously exited the driver before entering its result-report retry loop. The bounded retry keeps the original observation/report identities and stopped proof, never renews execution authority, and preserves data on exhaustion or permanent credential refusal. A deterministic actual-worker HTTP fixture injects a post-stop 503, proves the old failure, then verifies identical observation replay, one report and no renewed grant/relaunch. The full 74-test suite, formatting and strict Clippy validate the corrected candidate; the prior real source-workspace fixture remains source-profile evidence, without claiming it was rerun for this narrow retry fix.
+
+## Extended workspace source validation
+
+The supplemental `GET /v1/git/grants/{attempt}/workspaces` response keeps
+`workspaces[]` for siblings. Optional `primary_lfs_v1` describes the primary;
+optional sibling `lfs_v1` and `submodule_v1` describe that sibling. An LFS-only
+primary is a workspace resource even when the sibling list is empty. Absent
+extensions preserve the existing JSON representation.
+
+`NodeGit::verify_workspace_sources` joins a trusted primary admission and
+supplemental plan to the retained checkouts. It verifies attempt association,
+exact revisions, clean trees, sibling grants, committed pointers, child pins and
+committed `.gitmodules` declarations, and rejects omitted source requirements.
+Its returned typed inventories remain in memory. Inventory bytes never belong
+in the 32 KiB grant or journal plan.
+
+The source-transfer owner supplies `ManifestTransport`. Its request binds the
+attempt, repository, binding generation, checkout revision, SHA-256 and byte
+length. Verification rejects changed or truncated bytes before parsing. This
+interface deliberately defines no additional HTTP endpoint: the existing native
+source API1 client transfers a primary Git bundle and does not implement this
+extended manifest exchange.
+
+A `SourceRevisionChanged` error carries the approved identity and actual
+trusted checkout revision for source preparation. The preparation owner must
+obtain fresh authorization for that revision and its requirements. Verification
+with a fresh plan preserves the original worktree grant and merged candidate;
+it does not renew access, replay the merge, or authorize a sandbox launch.
+Restart likewise preserves identities without restoring launch authority.
+
+`NodeGit::verify_authorized_workspace_sources` also joins the primary project
+and checks an injected `SourceAuthorization` before transfer and after final
+checkout inspection. The existing execution owner must supply current grant,
+deadline and operation-receipt checks; the journal is never that authority.
+Errors from this owner are sanitized. The returned `VerifiedWorkspaceSources`
+exposes typed identities, placement descriptors and verified inventories to
+hydration/mount consumers, without persisting inventory bytes or granting launch
+permission. An assignment expiring during transfer cannot produce these inputs.
+
+Per owner clarification (decision `1472fcd9-bcee-4661-9ea1-4e1a57972f8a`,
+revision 2), X3 exercises this boundary using injected local recorded transport
+and fixture grants. The primary-only >32 KiB inventory case now includes explicit
+expiry, renewal, restart and operation receipt replay. The return fixture covers
+main adding an LFS rule, a gitlink, and both; stale assignments fail, a refreshed
+compatible assignment reaches the recorded launch boundary once, and retries
+retain its receipt and merged candidate. Missing support for either required
+feature remains ineligible independently. These launch receipts belong to the
+recorded execution peer, not a new production receipt or checkout format.
+
+Production extended hydration and refreshed assignment orchestration remain
+unsupported. `require_supported` continues to refuse both features before
+sandbox launch, and neither capability is advertised. Local recorded transports
+exercise preparation, integrity, restart and post-merge validation; they do not
+establish live peer interoperability or a successful extended sandbox launch.
+Live authenticated transfer, real extended checkout and post-update preparation
+remain integration requirements (including L6 and M4) before either capability
+can be enabled. The existing automated Docker prelaunch test continues to
+require explicit refusal of unfinished extended hydration.

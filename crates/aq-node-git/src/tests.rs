@@ -933,6 +933,8 @@ fn sibling_grants_checkout_exact_revisions_and_replay_only_writable_outputs() {
         grant.repository_id = id;
         grant.endpoint = project_endpoint(id, id);
         Project {
+            lfs_v1: None,
+            submodule_v1: None,
             project_id: id,
             project_revision: 5,
             binding_generation: 2,
@@ -1094,6 +1096,8 @@ fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
             let checkout_head = git.base.clone();
             *plan.lock().unwrap() = Workspaces {
                 workspaces: vec![Project {
+                    lfs_v1: None,
+                    submodule_v1: None,
                     project_id: project,
                     project_revision: 1,
                     binding_generation: 1,
@@ -1482,4 +1486,68 @@ fn slots_that_need_a_repository_while_it_seeds_share_the_one_seed() {
     assert_eq!(fetches, ["depth"]);
     assert_eq!(hold.held.load(Ordering::SeqCst), 1);
     assert!(seeding(&repositories).is_empty());
+}
+
+#[test]
+fn returned_main_lfs_rule_or_gitlink_refuses_plain_grant_and_preserves_merged_candidate() {
+    for submodule in [false, true] {
+        let central = Central::start();
+        let state = tempfile::tempdir().unwrap();
+        let grant = returned_task(&central, "new-requirements", false, true);
+        let main = central.head("refs/heads/main").unwrap();
+        if submodule {
+            let seed = central.dir.path().join("seed");
+            git(&seed, &["checkout", "--detach", &main]);
+            std::fs::write(
+                seed.join(".gitmodules"),
+                "[submodule \"shared\"]\n path = deps/shared\n url = ./child\n",
+            )
+            .unwrap();
+            git(&seed, &["add", ".gitmodules"]);
+            git(
+                &seed,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{main},deps/shared"),
+                ],
+            );
+            git(&seed, &["commit", "-m", "gitlink"]);
+            git(&seed, &["push", "origin", "HEAD:refs/heads/main"]);
+        } else {
+            central.commit(
+                "refs/heads/main",
+                &main,
+                ".gitattributes",
+                "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+            );
+        }
+        let node = config(state.path()).node(remote(&central));
+        let attempt = Uuid::from_u128(900);
+        let path = at(state.path(), 900);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                node.start(attempt, path.clone(), grant.clone())
+                    .await
+                    .unwrap();
+                let candidate = git(&path, &["rev-parse", "HEAD"]);
+                assert_ne!(candidate, grant.lease.clone().unwrap());
+                let error = node
+                    .start_siblings(attempt, &path, Duration::from_secs(10), false)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("unsupported workspace source hydration")
+                );
+                assert_eq!(git(&path, &["rev-parse", "HEAD"]), candidate);
+                assert_eq!(std::fs::read(path.join("b.txt")).unwrap(), b"branch\n");
+                assert!(NodeGit::open(&path).is_ok());
+            });
+    }
 }

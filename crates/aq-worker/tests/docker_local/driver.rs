@@ -53,6 +53,7 @@ async fn sibling_upload_failure_after_home_staging_cannot_start_or_copy_back() {
         let base = "b".repeat(40);
         let plan = Workspaces {
             workspaces: vec![Project {
+                lfs_v1: None, submodule_v1: None,
                 project_id, project_revision: 1, binding_generation: 1, access: Access::Write,
                 checkout_head: base.clone(),
                 git: aq_node_git::Grant {
@@ -101,6 +102,16 @@ async fn run_driver_with_docker(
     streams: (&[u8], &[u8]),
     prepare: impl FnOnce(&mut aq_worker::sandbox_driver::DriverConfig, &ScriptedDocker),
 ) -> CodexDriverRun {
+    run_driver_with_expected_refusal(final_message, extra, streams, prepare, None).await
+}
+
+async fn run_driver_with_expected_refusal(
+    final_message: &str,
+    extra: &[(&str, Vec<u8>)],
+    streams: (&[u8], &[u8]),
+    prepare: impl FnOnce(&mut aq_worker::sandbox_driver::DriverConfig, &ScriptedDocker),
+    expected_refusal: Option<&str>,
+) -> CodexDriverRun {
     use aq_worker::sandbox_driver::DriverHarness;
     use std::os::unix::fs::PermissionsExt;
     let socket = owned_socket();
@@ -139,7 +150,7 @@ async fn run_driver_with_docker(
     write_private_fixture(&config_file, &serde_json::to_vec(&config).unwrap());
     let session = dir.path().join("session");
     let (screen, typed, attach, code) =
-        fixture_terminal(&docker, &config_file, &session, streams).await;
+        fixture_terminal(&docker, &config_file, &session, streams, expected_refusal).await;
     assert!(!token_file.exists(), "the leased login never stays on disk");
     CodexDriverRun {
         screen,
@@ -297,6 +308,7 @@ async fn fixture_terminal(
     config_file: &std::path::Path,
     session: &std::path::Path,
     (tui, keys): (&[u8], &[u8]),
+    expected_refusal: Option<&str>,
 ) -> (Vec<u8>, Vec<u8>, String, i32) {
     use aq_worker::sandbox_driver::run_with;
     let connect = |c| DockerLocalBackend::connect(c, docker.clone());
@@ -320,17 +332,53 @@ async fn fixture_terminal(
         };
         Ok((ours, pane))
     };
-    let code = tokio::time::timeout(
+    let result = tokio::time::timeout(
         Duration::from_secs(60),
         run_with(config_file, Some(session), connect, terminal),
     )
     .await
-    .expect("driver hung")
-    .unwrap();
+    .expect("driver hung");
+    let code = if let Some(expected) = expected_refusal {
+        assert!(result.unwrap_err().to_string().contains(expected));
+        3
+    } else { result.unwrap() };
     let mut typed = vec![0u8; keys.len()];
     sandbox.read_exact(&mut typed).await.unwrap();
     let mut screen = Vec::new();
     shown.read_to_end(&mut screen).unwrap();
     let attach = attached.lock().unwrap().clone();
     (screen, typed, attach, code)
+}
+
+#[tokio::test]
+async fn extended_sources_refuse_before_sandbox_start_including_primary_only_lfs() {
+    use aq_node_git::workspaces::{Access, LfsSource, Project, SubmoduleSource, Workspaces};
+    use uuid::Uuid;
+    for (lfs, child) in [(true, false), (false, true), (true, true)] {
+        let result = run_driver_with_expected_refusal("must never run", &[], (b"", b""), |config, _| {
+            let repository = Uuid::from_u128(1);
+            let descriptor = LfsSource { repository_id:repository, binding_generation:1,
+                checkout_head:"a".repeat(40), manifest_sha256:"b".repeat(64), manifest_size:100_000 };
+            let mut plan = Workspaces { primary_lfs_v1:lfs.then_some(descriptor), ..Workspaces::default() };
+            if child {
+                let project = Uuid::from_u128(2);
+                let repository_id = Uuid::from_u128(22);
+                plan.workspaces.push(Project {
+                    project_id:project, project_revision:1, binding_generation:1,
+                    access:Access::Read, checkout_head:"c".repeat(40), lfs_v1:None,
+                    submodule_v1:Some(SubmoduleSource { parent_repository_id:repository,
+                        parent_commit:"a".repeat(40), modules_blob_oid:"d".repeat(40),
+                        path:"deps/shared".into(), gitlink_oid:"c".repeat(40) }),
+                    git:aq_node_git::Grant { repository_id,
+                        endpoint:format!("/v1/git/workspaces/{project}/{repository_id}"),
+                        base:"c".repeat(40), task_ref:"refs/heads/aq/extended".into(), lease:None, update_from_main:false },
+                });
+            }
+            std::fs::write(config.workspace.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        }, Some("unsupported workspace source hydration")).await;
+        assert_eq!(result.code, 3);
+        assert!(result.attach.is_empty());
+        assert!(result.docker.requests().iter().all(|(_, path)| !path.ends_with("/start")));
+        assert_eq!(std::fs::read(result.dir.path().join("work/README.md")).unwrap(), b"# scratch\n");
+    }
 }

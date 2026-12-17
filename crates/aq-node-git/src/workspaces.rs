@@ -1,6 +1,14 @@
 //! Frozen project grants and result receipts, held only on the trusted node.
 use super::*;
 use std::collections::BTreeSet;
+mod sources;
+pub use sources::{
+    LfsEntry, LfsManifest, LfsSource, ManifestRequest, ManifestTransport, SourceAuthorization,
+    SourceIdentity, SourceRevisionChanged, SubmoduleSource, VerifiedWorkspaceSources,
+    WorkspaceSourceRequest,
+};
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,6 +19,8 @@ pub struct Workspaces {
     /// Expose the primary attempt's frozen Git history in docker-local.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only_git: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_lfs_v1: Option<LfsSource>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -20,6 +30,10 @@ pub struct Project {
     pub binding_generation: u64,
     pub access: Access,
     pub checkout_head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs_v1: Option<LfsSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodule_v1: Option<SubmoduleSource>,
     #[serde(flatten)]
     pub git: Grant,
 }
@@ -54,7 +68,10 @@ enum Checkpoint {
 
 impl Workspaces {
     pub fn has_resources(&self) -> bool {
-        self.read_only_git || !self.workspaces.is_empty() || !self.services.is_empty()
+        self.primary_lfs_v1.is_some()
+            || self.read_only_git
+            || !self.workspaces.is_empty()
+            || !self.services.is_empty()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -64,6 +81,10 @@ impl Workspaces {
         );
         let mut projects = BTreeSet::new();
         let mut repositories = BTreeSet::new();
+        if let Some(lfs) = &self.primary_lfs_v1 {
+            lfs.validate()?;
+            repositories.insert(lfs.repository_id);
+        }
         for project in &self.workspaces {
             let grant = &project.git;
             grant.validate()?;
@@ -80,7 +101,18 @@ impl Workspaces {
                     && grant.lease.as_deref().unwrap_or(&grant.base) == project.checkout_head,
                 "sibling workspace scope differs from exact grant",
             );
+            if let Some(lfs) = &project.lfs_v1 {
+                lfs.validate_for(&project.source_identity())?;
+            }
+            if let Some(child) = &project.submodule_v1 {
+                child.validate()?;
+                ensure!(
+                    project.access == Access::Read && child.gitlink_oid == project.checkout_head,
+                    "submodule child differs from read-only pinned grant"
+                );
+            }
         }
+        self.validate_destinations()?;
         Ok(())
     }
 }
@@ -142,12 +174,18 @@ pub fn load(primary: &Path) -> Result<Workspaces> {
         Err(error) => return Err(error.into()),
     };
     ensure!(bytes.len() <= 32_768, "sibling workspace plan too large");
-    let plan: Workspaces = serde_json::from_slice(&bytes)?;
+    let plan: Workspaces =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid workspace plan"))?;
     plan.validate()?;
     Ok(plan)
 }
 
 impl Node {
+    pub async fn workspace_grant(&self, attempt: Uuid, remaining: Duration) -> Result<Workspaces> {
+        self.remote
+            .workspaces(attempt, remaining.min(self.git.limits.command_timeout))
+            .await
+    }
     pub async fn start_siblings(
         &self,
         attempt: Uuid,
@@ -155,18 +193,20 @@ impl Node {
         remaining: Duration,
         required: bool,
     ) -> Result<()> {
-        let plan = self
-            .remote
-            .workspaces(attempt, remaining.min(self.git.limits.command_timeout))
-            .await?;
+        let plan = self.workspace_grant(attempt, remaining).await?;
         ensure!(
             required == plan.has_resources(),
             "workspace_required_mismatch: supplemental workspace response differs from sealed offer",
         );
+        if record(primary).is_file() {
+            let (git, primary) = (self.git.clone(), primary.to_owned());
+            blocking(move || git.require_supported_checkout(&primary)).await?;
+        }
         if !required {
             ensure!(load(primary)? == plan, "sealed workspace plan disappeared");
             return Ok(());
         }
+        plan.require_supported()?;
         let (git, remote, primary) = (self.git.clone(), self.remote.clone(), primary.to_owned());
         blocking(move || {
             let path = plan_path(&primary);
@@ -181,6 +221,7 @@ impl Node {
             for entry in plan.workspaces {
                 let path = checkout_path(&primary, entry.project_id);
                 let tree = git.start(&remote, &entry.git, attempt, &path)?;
+                git.require_supported_checkout(&path)?;
                 ensure!(
                     tree.start == entry.checkout_head,
                     "sibling worktree revision differs"

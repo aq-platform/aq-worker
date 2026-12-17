@@ -31,6 +31,7 @@ impl ReadOnlySources {
         git: Option<(uuid::Uuid, &Path)>,
     ) -> Result<u64> {
         let plan = workspaces::load(primary)?;
+        plan.require_supported()?;
         let mut mounts = BTreeMap::new();
         let daemon =
             || mapping.context("read-only sources require a worker-to-daemon path mapping");

@@ -45,6 +45,11 @@ pub struct SourceDownload {
     /// The attempt's worktree of the node's repository; no bundle (spec 0016 §5.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
+    /// Original trusted source grants; durable history never renews their access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_grant: Option<aq_node_git::Grant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_grant: Option<aq_node_git::workspaces::Workspaces>,
 }
 fn default_range_bytes() -> u32 {
     262144
@@ -239,6 +244,32 @@ fn validate_plan(
     revision: u64,
     ids: &mut BTreeSet<Uuid>,
 ) -> Result<()> {
+    if let Some(grant) = &s.git_grant {
+        grant.validate()?;
+        ensure!(
+            grant.repository_id == s.admission().repository_id
+                && grant.base == s.admission().resolved_object.hex
+                && grant.task_ref == format!("refs/heads/aq/{}", s.spec.task.task_id),
+            "journal Git grant differs from source admission"
+        );
+    }
+    if let Some(plan) = &s.workspace_grant {
+        let primary = aq_node_git::workspaces::SourceIdentity {
+            repository_id: s.admission().repository_id,
+            binding_generation: s.admission().repository_binding_generation,
+            checkout_head: s
+                .git_grant
+                .as_ref()
+                .map(|g| g.lease.as_ref().unwrap_or(&g.base))
+                .unwrap_or(&s.admission().resolved_object.hex)
+                .clone(),
+        };
+        plan.validate_for_project(s.admission().project_id, &primary)?;
+        ensure!(
+            plan.has_resources() == a.reservation.workspace_required,
+            "journal workspace requirements differ from sealed offer"
+        );
+    }
     s.preparation.validate(
         a,
         super::inputs::Creation::new(s.created_revision, s.created_ns),
@@ -347,6 +378,8 @@ impl Journal {
             verified: None,
             operations: BTreeMap::new(),
             worktree: None,
+            git_grant: None,
+            workspace_grant: None,
         };
         let mut next = self.next()?;
         next.attempt_mut(id)?.source = Some(plan.clone());
@@ -382,6 +415,33 @@ impl Journal {
                 "source worktree differs from its recorded plan"
             );
             s.worktree = Some(path);
+            Ok(())
+        })
+    }
+    pub(crate) fn source_git_grant(&mut self, id: Uuid, grant: aq_node_git::Grant) -> Result<()> {
+        self.source_update(id, |s| {
+            ensure!(
+                s.git_grant.as_ref().is_none_or(|old| old == &grant),
+                "original Git grant changed"
+            );
+            s.git_grant = Some(grant);
+            Ok(())
+        })
+    }
+    pub(crate) fn source_workspace_grant(
+        &mut self,
+        id: Uuid,
+        plan: aq_node_git::workspaces::Workspaces,
+    ) -> Result<()> {
+        self.source_update(id, |s| {
+            ensure!(
+                s.workspace_grant.as_ref().is_none_or(|old| old == &plan),
+                "original workspace grant changed"
+            );
+            // Preserve the legacy journal representation for a plain task.
+            if plan.has_resources() || s.workspace_grant.is_some() {
+                s.workspace_grant = Some(plan);
+            }
             Ok(())
         })
     }

@@ -208,7 +208,8 @@ impl Remote {
             ensure!(old_route, "workspace grant refused ({status})");
             return Ok(Workspaces::default());
         }
-        let plan: Workspaces = serde_json::from_slice(&bytes)?;
+        let plan: Workspaces = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid workspace grant"))?;
         plan.validate()?;
         Ok(plan)
     }
