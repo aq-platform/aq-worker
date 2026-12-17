@@ -354,7 +354,8 @@ async fn fixture_terminal(
 async fn extended_sources_refuse_before_sandbox_start_including_primary_only_lfs() {
     use aq_node_git::workspaces::{Access, LfsSource, Project, SubmoduleSource, Workspaces};
     use uuid::Uuid;
-    for (lfs, child) in [(true, false), (false, true), (true, true)] {
+    // Read-only submodule children alone are placed since M4 (see below).
+    for (lfs, child) in [(true, false), (true, true)] {
         let result = run_driver_with_expected_refusal("must never run", &[], (b"", b""), |config, _| {
             let repository = Uuid::from_u128(1);
             let descriptor = LfsSource { repository_id:repository, binding_generation:1,
@@ -381,4 +382,72 @@ async fn extended_sources_refuse_before_sandbox_start_including_primary_only_lfs
         assert!(result.docker.requests().iter().all(|(_, path)| !path.ends_with("/start")));
         assert_eq!(std::fs::read(result.dir.path().join("work/README.md")).unwrap(), b"# scratch\n");
     }
+}
+
+/// M4 through the node driver and the Docker API double: the child snapshot
+/// is bind-mounted read-only at the parent's gitlink path, its placeholder is
+/// not uploaded, and copy-back never takes child files into the parent.
+#[tokio::test]
+async fn submodule_child_mounts_read_only_at_the_parent_gitlink_and_never_copies_back() {
+    use aq_node_git::workspaces::{Access, Project, SubmoduleSource, Workspaces, checkout_path, readonly_path};
+    use uuid::Uuid;
+    let (project, repository) = (Uuid::from_u128(2), Uuid::from_u128(22));
+    let output = ("/aq/work/result.txt", b"generated output".to_vec());
+    // Docker's archive of /aq/work includes what the bind shows below it.
+    let mounted = ("/aq/work/deps/shared/shared.txt", b"child A bytes".to_vec());
+    let edit = ("/aq/work/README.md", b"# parent edited\n".to_vec());
+    let result = run_driver(DONE, &[output, mounted, edit], (b"", b""), |config| {
+        let work = config.workspace.clone();
+        std::fs::create_dir_all(work.join("deps/shared")).unwrap();
+        let head = "a".repeat(40);
+        let record = json!({
+            "attempt": config.owner.attempt_id, "repository": work.with_extension("cache"),
+            "path": work, "grant": {
+                "endpoint": format!("/v1/git/{}", Uuid::from_u128(7)),
+                "repository_id": Uuid::from_u128(7), "base": head,
+                "task_ref": "refs/heads/aq/fixture", "lease": null, "update_from_main": false
+            }, "start": head, "synced": "Fetched"
+        });
+        std::fs::write(work.with_extension("grant.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        let child = checkout_path(&work, project);
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("shared.txt"), b"child A bytes").unwrap();
+        std::fs::write(child.join(".git"), b"gitdir: /node/repositories/child").unwrap();
+        let gitlink = "c".repeat(40);
+        let plan = Workspaces { workspaces: vec![Project {
+            project_id: project, project_revision: 1, binding_generation: 1,
+            access: Access::Read, checkout_head: gitlink.clone(), lfs_v1: None,
+            submodule_v1: Some(SubmoduleSource { parent_repository_id: Uuid::from_u128(7),
+                parent_commit: head, modules_blob_oid: "d".repeat(40),
+                path: "deps/shared".into(), gitlink_oid: gitlink.clone() }),
+            git: aq_node_git::Grant { repository_id: repository,
+                endpoint: format!("/v1/git/workspaces/{project}/{repository}"),
+                base: gitlink, task_ref: "refs/heads/aq/child".into(), lease: None, update_from_main: false },
+        }], ..Workspaces::default() };
+        std::fs::write(work.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        let root = work.parent().unwrap().to_path_buf();
+        config.docker_local.workspace_bind_paths = Some(
+            aq_sandbox_archive::docker_engine::WorkspaceBindPaths { worker_root: root.clone(), daemon_root: root },
+        );
+    }).await;
+    assert_eq!(result.code, 0);
+    let work = result.dir.path().join("work");
+    let name = result.docker.container_names().remove(0);
+    let container = result.docker.container(&name).unwrap();
+    let mounts = container.body["HostConfig"]["Mounts"].as_array().unwrap();
+    let snapshot = readonly_path(&work, project);
+    let child = mounts.iter().find(|m| m["Target"] == "/aq/work/deps/shared").unwrap();
+    assert_eq!(*child, json!({"Type": "bind", "Source": snapshot.to_str().unwrap(),
+        "Target": "/aq/work/deps/shared", "ReadOnly": true}));
+    println!("evidence: m4-driver-mounts {}", serde_json::to_string(mounts).unwrap());
+    assert_eq!(std::fs::read(snapshot.join("shared.txt")).unwrap(), b"child A bytes");
+    assert!(!snapshot.join(".git").exists());
+    assert!(mounts.iter().all(|m| m["Target"] != format!("/aq/projects/{project}")));
+    // Copy-back: parent edit and output elsewhere, the placeholder stays empty.
+    assert_eq!(std::fs::read(work.join("README.md")).unwrap(), b"# parent edited\n");
+    assert_eq!(std::fs::read(work.join("result.txt")).unwrap(), b"generated output");
+    let placeholder = work.join("deps/shared");
+    assert!(placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none());
+    let prompt = std::str::from_utf8(&container.layer["/aq/in/prompt"].data).unwrap();
+    assert!(prompt.contains("/aq/work/deps/shared (read-only submodule"), "{prompt}");
 }

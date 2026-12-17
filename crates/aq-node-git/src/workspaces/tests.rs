@@ -68,7 +68,8 @@ fn extended_grants_round_trip_each_feature_and_child_assets_with_legacy_resource
         assert_eq!(serde_json::to_value(&plan).unwrap(), value);
         assert_eq!(plan.required_features().contains("lfs_v1"), lfs);
         assert_eq!(plan.required_features().contains("submodule_v1"), child);
-        assert_eq!(plan.require_supported().is_err(), lfs || child);
+        assert_eq!(plan.require_supported().is_err(), lfs);
+        assert_eq!(plan.has_children(), child);
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("primary");
         write_record(&plan_path(&primary), &plan).unwrap();
@@ -1182,7 +1183,8 @@ fn returned_candidate_requires_fresh_exact_plan_and_keeps_original_grant_and_wor
         );
         assert_eq!(git(&path, &["rev-parse", "HEAD"]), source.checkout_head);
         assert_eq!(std::fs::read(record(&path)).unwrap(), record_before);
-        assert!(plan.require_supported().is_err());
+        // M4 places read-only children; LFS hydration stays unsupported.
+        assert_eq!(plan.require_supported().is_err(), assets);
     }
 }
 

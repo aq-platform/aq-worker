@@ -417,6 +417,117 @@ fn cgi_response(output: &[u8]) -> (axum::http::response::Builder, Vec<u8>) {
     (response, body)
 }
 
+/// Disposable parent/child histories in one central double (M4). Child A is
+/// the only valid original checkout: child main has advanced to B with other
+/// bytes. Parent `main` records `deps/shared` as a mode 160000 gitlink to A and
+/// declares it in a committed `.gitmodules`; `refs/heads/parent-b` pins B.
+pub struct SubmoduleFixture {
+    pub child_a: String,
+    pub child_b: String,
+    pub parent_a: String,
+    pub parent_b: String,
+    pub modules_blob: String,
+}
+
+pub const CHILD_A_BYTES: &[u8] = b"child revision A\n";
+pub const CHILD_B_BYTES: &[u8] = b"child revision B, advanced main\n";
+
+impl Central {
+    pub fn submodule_fixture(&self) -> SubmoduleFixture {
+        let seed = self.dir.path().join("seed");
+        let quiet = |args: &[&str]| git(&seed, args);
+        quiet(&[
+            "fetch",
+            "--quiet",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        quiet(&["checkout", "--quiet", "--orphan", "fixture-child"]);
+        quiet(&["rm", "-rfq", "--ignore-unmatch", "."]);
+        let commit = |bytes: &[u8], message: &str| {
+            std::fs::write(seed.join("shared.txt"), bytes).unwrap();
+            quiet(&["add", "shared.txt"]);
+            quiet(&["commit", "--quiet", "-m", message]);
+            quiet(&["rev-parse", "HEAD"])
+        };
+        let child_a = commit(CHILD_A_BYTES, "child A");
+        let child_b = commit(CHILD_B_BYTES, "child B");
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/child-main",
+        ]);
+        let parent = |gitlink: &str, branch: &str| {
+            quiet(&["checkout", "--quiet", "--force", "--detach", "origin/main"]);
+            std::fs::write(
+                seed.join(".gitmodules"),
+                "[submodule \"shared\"]\n\tpath = deps/shared\n\turl = https://example.invalid/never-followed.git\n",
+            )
+            .unwrap();
+            quiet(&["add", ".gitmodules"]);
+            let info = format!("160000,{gitlink},deps/shared");
+            quiet(&["update-index", "--add", "--cacheinfo", &info]);
+            quiet(&["commit", "--quiet", "-m", "parent pins child"]);
+            quiet(&[
+                "push",
+                "--quiet",
+                "--force",
+                "origin",
+                &format!("HEAD:{branch}"),
+            ]);
+            quiet(&["rev-parse", "HEAD"])
+        };
+        let parent_b = parent(&child_b, "refs/heads/parent-b");
+        let parent_a = parent(&child_a, "refs/heads/main");
+        let modules_blob = quiet(&["rev-parse", "HEAD:.gitmodules"]);
+        SubmoduleFixture {
+            child_a,
+            child_b,
+            parent_a,
+            parent_b,
+            modules_blob,
+        }
+    }
+}
+
+impl SubmoduleFixture {
+    /// The read-only child of a parent on `parent_repository` at `parent_commit`.
+    pub fn child(
+        &self,
+        project: Uuid,
+        repository: Uuid,
+        parent_repository: Uuid,
+        parent_commit: &str,
+        gitlink: &str,
+    ) -> crate::workspaces::Project {
+        crate::workspaces::Project {
+            project_id: project,
+            project_revision: 1,
+            binding_generation: 1,
+            access: crate::workspaces::Access::Read,
+            checkout_head: gitlink.into(),
+            lfs_v1: None,
+            submodule_v1: Some(crate::workspaces::SubmoduleSource {
+                parent_repository_id: parent_repository,
+                parent_commit: parent_commit.into(),
+                modules_blob_oid: self.modules_blob.clone(),
+                path: "deps/shared".into(),
+                gitlink_oid: gitlink.into(),
+            }),
+            git: Grant {
+                endpoint: crate::workspaces::project_endpoint(project, repository),
+                repository_id: repository,
+                base: gitlink.into(),
+                task_ref: "refs/heads/aq/child-read".into(),
+                lease: None,
+                update_from_main: false,
+            },
+        }
+    }
+}
+
 pub fn config(root: &Path) -> Config {
     Config {
         repositories: root.join("repositories"),

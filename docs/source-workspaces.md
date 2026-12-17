@@ -90,12 +90,50 @@ retain its receipt and merged candidate. Missing support for either required
 feature remains ineligible independently. These launch receipts belong to the
 recorded execution peer, not a new production receipt or checkout format.
 
-Production extended hydration and refreshed assignment orchestration remain
-unsupported. `require_supported` continues to refuse both features before
-sandbox launch, and neither capability is advertised. Local recorded transports
+Production LFS hydration and refreshed assignment orchestration remain
+unsupported. `require_supported` refuses `lfs_v1` before sandbox launch.
+Read-only `submodule_v1` children are placed since M4 (below). Neither
+capability is advertised yet. Local recorded transports
 exercise preparation, integrity, restart and post-merge validation; they do not
 establish live peer interoperability or a successful extended sandbox launch.
 Live authenticated transfer, real extended checkout and post-update preparation
 remain integration requirements (including L6 and M4) before either capability
 can be enabled. The existing automated Docker prelaunch test continues to
-require explicit refusal of unfinished extended hydration.
+require explicit refusal of unfinished LFS hydration.
+
+## Read-only submodule children (M4)
+
+A sibling with `submodule_v1` is a read-only child of the primary, or of a
+writable sibling, whose repository matches `parent_repository_id`. The child is
+its own exact checkout at `checkout_head == gitlink_oid` from its own
+repository cache (never child main, never `git submodule init`, never the
+declared URL). `Node::start_siblings` requires every gitlink in a parent's
+committed tree to be exactly an authorized direct child (literal path and OID),
+the parent HEAD to equal `parent_commit`, and the committed `.gitmodules` blob
+to declare that path once. A child with its own LFS rule or gitlinks
+(nesting), a stale parent commit, a wrong OID or an unknown parent is refused
+before the plan is sealed, and the trusted checkouts are left unchanged.
+
+The trusted parent keeps the gitlink's empty placeholder directory. Staging
+(`projects::ReadOnlySources::stage`) checks that the placeholder and its
+ancestors are real directories and that the placeholder is empty. It copies the
+child checkout without `.git` into the per-attempt snapshot and charges its
+expanded bytes to the workspace budget. It then bind-mounts the snapshot
+read-only at `/aq/work/<path>` (or `/aq/projects/<parent>/<path>`). Target
+collisions and overlaps are refused. Uploads leave the placeholder out, so the
+daemon creates the mount point. Copy-back (driver and recovery) drops anything
+returned at or below a child path and restores the trusted placeholder, so the
+parent's gitlink is never changed. Only the docker-local backend accepts
+children: `Provisioning::from_plan` refuses them for native-host and synthetic
+backends, and staging without a worker-to-daemon mapping fails.
+
+Tests: `aq-node-git` `submodule_child_checks_out_exact_gitlink_and_refuses_mismatches`
+(real Git, A versus advanced main B, two attempts torn down independently);
+`aq-sandbox-archive` `projects::mount_tests` (one and six children, ordinary
+siblings, unsafe placeholders, missing snapshot, space, backends, malicious
+paths); the docker-local driver test with the Docker API double; and
+`submodule_docker::real_docker_*` in `docker_local_backend`, which uses the
+CI `tests` job's Docker daemon and pinned image. It prints the `docker inspect`
+mounts, expanded bytes and child hashes as JSON, and writes them to
+`$AQ_EVIDENCE_DIR` when that is set. Without a daemon it skips, except under
+`CI`, where it fails.
