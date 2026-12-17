@@ -2248,3 +2248,78 @@ def test_slim_template_replacement_needs_no_baked_harness_versions(tmp_path):
     selected, bundled = prepare.replacement_template(args, native)
     assert selected == {"image": image, "digest": digest}
     assert bundled == {"schema_version": 1, "entries": [entry]}
+
+
+def test_lfs_runtime_is_installed_and_selected_without_checkout_lookup(host):
+    runtime = host['bundle'] / 'git-runtime/bin'
+    runtime.mkdir(parents=True)
+    for name in ('git', 'git-lfs'):
+        (runtime / name).write_text('#!/bin/sh\nexit 0\n')
+        (runtime / name).chmod(0o755)
+    with with_socket(host):
+        result = run(host)
+    assert result.returncode == 0, result.stderr
+    installed = Path(host['env']['HOME']) / '.local/share/agent-q/runtime/git-runtime/bin'
+    enroll = worker_calls(host)[0]['args']
+    assert enroll[enroll.index('--git-executable') + 1] == str(installed / 'git')
+    assert (installed / 'git-lfs').read_bytes() == (runtime / 'git-lfs').read_bytes()
+
+
+def test_lfs_bundle_builder_verifies_before_copying(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location('prepare_lfs', SCRIPT.with_name('prepare-worker-install.py'))
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    runtime = tmp_path / 'git-runtime'
+    runtime.mkdir()
+    (runtime / 'git-runtime.json').write_text(json.dumps({'programs': [
+        {'name': name, 'path': '/opt/aq-git-runtime/bin/' + name} for name in ('git', 'git-lfs')]}))
+    podman = tmp_path / 'podman'
+    podman.mkdir()
+    args = SimpleNamespace(git_runtime=runtime, runtime=tmp_path, podman=podman, codex_helpers=None)
+    stage = tmp_path / 'stage'
+    stage.mkdir()
+    monkeypatch.setattr(builder, 'stage_scripts', lambda _: None)
+    seen = []
+    def verify(record, root):
+        assert root == runtime
+        assert record['programs'][0]['path'] == str(runtime / 'bin/git')
+        seen.append('verified')
+    def probe(pins, git, lfs):
+        assert seen == ['verified']
+        assert git == runtime / 'bin/git' and lfs == runtime / 'bin/git-lfs'
+        seen.append('probed')
+    monkeypatch.setattr(builder.runpy, 'run_path', lambda _: {'verify_git_runtime': verify, 'probe_node_git_binaries': probe})
+    builder.stage_runtime(args, stage)
+    assert seen == ['verified', 'probed']
+    assert (stage / 'git-runtime/git-runtime.json').is_file()
+    def reject(*_):
+        raise ValueError('git runtime binary mismatch or tampered')
+    monkeypatch.setattr(builder.runpy, 'run_path', lambda _: {'verify_git_runtime': reject})
+    refused = tmp_path / 'refused'
+    refused.mkdir()
+    with pytest.raises(ValueError, match='tampered'):
+        builder.stage_runtime(args, refused)
+    assert not (refused / 'git-runtime').exists()
+
+
+def test_lfs_hosted_update_selects_bundled_git_and_keeps_enrollment(tmp_path):
+    helper = login_helper()
+    package, config, _ = hosted_profile(tmp_path, 'a' * 64)
+    (package / 'git-runtime/bin').mkdir(parents=True)
+    (package / 'git-runtime/bin/git').write_text('fixture')
+    (package / 'bootstrap.json').write_text(json.dumps({'manual_sessions': False}))
+    source = json.loads((package / 'native.json').read_text())
+    source['node_git'] = {'repositories': '/bundle/node_git', 'git': '/usr/bin/git'}
+    (package / 'native.json').write_text(json.dumps(source))
+    template, _ = helper.prepared_template(package, config, 'https://worker.example', tmp_path / 'podman.sock')
+    assert template['node_git']['git'] == str(package / 'git-runtime/bin/git')
+    original = 'nodes = 1\nmachine_key = "kept"\n\n[aq_git]\nbinary = "/trusted/aq-git"\ngit_executable = "/usr/bin/git"\n'
+    service = config / 'service.toml'
+    service.write_text(original)
+    helper.configure(package, config, 'https://worker.example', '/usr/bin/podman', 1, 'a' * 64)
+    updated = tomllib.loads(service.read_text())
+    assert updated['machine_key'] == 'kept' and updated['aq_git']['binary'] == '/trusted/aq-git'
+    assert updated['aq_git']['git_executable'] == str(package / 'git-runtime/bin/git')
+    once = service.read_bytes()
+    helper.configure(package, config, 'https://worker.example', '/usr/bin/podman', 1, 'a' * 64)
+    assert service.read_bytes() == once

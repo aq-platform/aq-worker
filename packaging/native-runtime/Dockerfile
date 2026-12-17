@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev libcurl4-openssl-dev libexpat1-dev gettext zlib1g-dev \
     libevent-dev libncurses-dev pkg-config bison patch && rm -rf /var/lib/apt/lists/*
 RUN mkdir /git /git-lfs /tmux && tar -xf /inputs/git-2.56.0.tar.xz -C /git --strip-components=1 \
-    && tar -xzf /inputs/git-lfs-linux-amd64-v3.8.1.tar.gz -C /git-lfs --strip-components=1 \
+    && tar --no-same-owner -xzf /inputs/git-lfs-linux-amd64-v3.8.1.tar.gz -C /git-lfs --strip-components=1 \
     && tar -xzf /inputs/tmux-3.4.tar.gz -C /tmux --strip-components=1 \
     && patch -d /tmux -p1 --forward --fuzz=0 < /inputs/tmux-3.4-vs16-padding.patch
 WORKDIR /git

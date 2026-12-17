@@ -226,6 +226,8 @@ def prepared_template(package, config, origin, socket):
     # One repository per project for the whole profile, shared by every slot.
     if "node_git" in template:
         template["node_git"]["repositories"] = str(config / "state/node-git")
+        if (package / "git-runtime/bin/git").is_file():
+            template["node_git"]["git"] = str(package / "git-runtime/bin/git")
     configure_template_harnesses(package, config, template, entry)
     return template, entry["image"]
 
@@ -333,6 +335,9 @@ def configure(package, config, origin, podman, slots, digest, claude_token=None)
     if node_count(current) != slots:
         raise ValueError("The profile already has a different node count. Keep the existing count or choose another profile.")
     metadata = json.loads((package / "bootstrap.json").read_text())
+    if (package / "git-runtime/bin/git").is_file() and "aq_git" in current:
+        contents = set_toml_value(contents, "aq_git", "git_executable", str(package / "git-runtime/bin/git"))
+        atomic_text(service, contents)
     manual = "manual" in current
     if metadata["manual_sessions"] and not manual and claude_token is not None:
         atomic_text(service, contents.rstrip() + manual_settings(package, podman, slots, claude_token))

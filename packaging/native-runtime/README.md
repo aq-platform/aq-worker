@@ -80,9 +80,9 @@ All six program files are separate, executable, single-link files under
 `tmux`. Convenience symlinks are in `/usr/local/bin`; the full Git and Git LFS
 installation is under `/opt/aq-git-runtime`, `/usr/bin/git` selects its pinned
 Git, `/usr/bin/git-lfs` selects its pinned Git LFS, and `smoke.py --record`
-records `/usr/share/agent-q/git-runtime.json` after probing both executables in
-the stripped `aq-node-git` environment and running offline LFS clean-filter
-checks (`smoke.py --check-git-lfs`).
+records `/usr/share/agent-q/git-runtime.json`. `smoke.py --check-git-lfs` probes
+both executables in the stripped `aq-node-git` environment and runs the offline
+LFS clean-filter checks.
 The three Codex companions retain the paths above under `/opt/aq-runtime`.
 They are checked against `pins.json` separately, preserving the six-program
 `images.json` contract used by the interactive launcher.
@@ -150,3 +150,38 @@ relaxes seccomp nor certifies sandbox execution, provider/model behavior, termin
 ownership, authenticated real runs or end-to-end server settlement. Run those
 qualifications separately against the final image digest. Never substitute the
 installation manifest for qualification evidence.
+
+## Offline LFS node checks
+
+The worker image also installs this pinned Git/LFS closure. CI builds its
+`git-lfs-check` stage and runs `smoke.py --check-git-lfs` with networking disabled
+as an unprivileged user. The executable driver checks versions, Git's LFS lookup,
+checkout shadow binaries, tamper rejection, hooks, simultaneous linked-worktree
+clean filters, unchanged pointers for code edits, and append/commit/revert history.
+Its JSON output records payload lengths and independently computed SHA-256 values.
+Local driver tests run with:
+
+```sh
+python3 -B -m pytest tools/packaging/tests/test_native_runtime.py -q \
+  -k 'git_runtime or image_tamper or stripped_env or probe_rejects or pinned_download'
+AQ_TEST_GIT_RUNTIME=/path/to/trusted-git-prefix cargo test -p aq-node-git --locked --lib
+```
+
+For a native service bundle, `prepare-worker-install.py --git-runtime PREFIX`
+takes this installation and its `git-runtime.json` integrity record. Copy that
+record from `/usr/share/agent-q/git-runtime.json` into the prefix when exporting
+it from an image. The builder verifies the record and exact pinned versions
+before copying the installation. It also discovers `/opt/aq-git-runtime` next to
+`--runtime /opt/aq-runtime` in the packaged image. The installer selects the
+bundled absolute Git path; hosted updates retain enrollment and switch the
+node Git template and aq-git executable path together. Older bundles without
+this closure keep ordinary Git available.
+
+`NodeGit::offline_lfs_version()` is a local capability probe for future routing.
+Shared repository setup installs LFS once under the existing repository lock,
+without hooks or smudging, and preserves unrelated configuration. Missing LFS
+has a feature-specific remedy when probed or needed for staging. No routing
+capability advertises full LFS support: hydration, remote LFS authentication,
+object transfer, central retention and publication remain separate integration.
+The sandbox continues to receive ordinary files, without Git metadata or node
+credentials. This change does not enable agent Git hooks or repository filters.

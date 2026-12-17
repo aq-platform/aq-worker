@@ -166,6 +166,9 @@ changed=0
 for f in aq-worker aq-session-host aq-agent aq-git; do
   if [[ -f "$RUNTIME_DIR/$f" ]] && ! cmp -s "$BUNDLE/$f" "$RUNTIME_DIR/$f"; then changed=1; fi
 done
+if [[ -d "$BUNDLE/git-runtime" ]] && ! diff -qr "$BUNDLE/git-runtime" "$RUNTIME_DIR/git-runtime" >/dev/null 2>&1; then
+  changed=1
+fi
 # A worker still running from files an earlier update replaced is the same case.
 workers_from_runtime() {
   local pid exe
@@ -207,6 +210,12 @@ mkdir -p "$HOME/.local/bin"
 ln -sfn "$RUNTIME_DIR/aq-worker" "$LINK"
 WORKER="$RUNTIME_DIR/aq-worker"
 
+# The bundle digest authenticates this closure; it never comes from a checkout.
+if [[ -d "$BUNDLE/git-runtime" ]]; then
+  mkdir -p "$RUNTIME_DIR/git-runtime"
+  cp -a "$BUNDLE/git-runtime/." "$RUNTIME_DIR/git-runtime/"
+fi
+
 # 4. Enroll. stdin and the terminal go straight to aq-worker, which prompts for the code.
 # An enrolled profile keeps its enrollment (an upgrade); an unfinished one resumes its claim.
 if [[ -f "$PROFILE_DIR/service.toml" && ! -f "$PROFILE_DIR/enroll-pending.toml" && "$RECONFIGURE" == 0 ]]; then
@@ -218,6 +227,9 @@ else
   [[ "$CF" == 1 ]] && ENROLL+=(--cf-service-token)
   [[ "$RECONFIGURE" == 1 ]] && ENROLL+=(--reconfigure)
   ENROLL+=(--native-template "$TEMPLATE" --aq-git "$RUNTIME_DIR/aq-git")
+  if [[ -x "$RUNTIME_DIR/git-runtime/bin/git" ]]; then
+    ENROLL+=(--git-executable "$RUNTIME_DIR/git-runtime/bin/git")
+  fi
   "${ENROLL[@]}"
 fi
 

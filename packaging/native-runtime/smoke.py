@@ -47,10 +47,10 @@ def elf_interpreter(path):
     return False
 
 
-def checked_executable_entry(path, name):
+def checked_executable_entry(path, name, single_link=True):
     metadata = path.lstat()
     require(stat.S_ISREG(metadata.st_mode) and metadata.st_mode & 0o111
-            and not metadata.st_mode & 0o022 and metadata.st_nlink == 1,
+            and not metadata.st_mode & 0o022 and (not single_link or metadata.st_nlink == 1),
             f'{name}: unsafe installed executable')
     elf_interpreter(path)
     return {'name': name, 'path': str(path), 'sha256': digest(path), 'bytes': metadata.st_size}
@@ -61,15 +61,39 @@ def installation():
     return {'schema_version': 1, 'programs': rows}
 
 
-def git_runtime_installation():
-    rows = [checked_executable_entry(GIT_RUNTIME / 'bin' / name, name) for name in GIT_RUNTIME_PROGRAMS]
+def git_runtime_installation(root=None):
+    root = root or GIT_RUNTIME
+    rows = [checked_executable_entry(root / 'bin' / name, name, single_link=False) for name in GIT_RUNTIME_PROGRAMS]
     return {'schema_version': 1, 'programs': rows}
 
 
-def verify_git_runtime(expected_record):
-    observed = git_runtime_installation()
+def verify_git_runtime(expected_record, root=None):
+    observed = git_runtime_installation(root)
     require(observed == expected_record, 'git runtime binary mismatch or tampered')
     return observed
+
+
+def verify_tamper_rejection():
+    import shutil
+    with tempfile.TemporaryDirectory(prefix='aq-git-tamper-') as work:
+        root = Path(work)
+        (root / 'bin').mkdir()
+        for name in GIT_RUNTIME_PROGRAMS:
+            shutil.copyfile(GIT_RUNTIME / 'bin' / name, root / 'bin' / name)
+            (root / 'bin' / name).chmod(0o755)
+        expected = git_runtime_installation(root)
+        for name in GIT_RUNTIME_PROGRAMS:
+            path = root / 'bin' / name
+            original = path.read_bytes()
+            path.write_bytes(original + b'tampered')
+            try:
+                verify_git_runtime(expected, root)
+            except ValueError as error:
+                require('tampered' in str(error), 'unexpected integrity failure')
+            else:
+                raise ValueError(f'{name}: accepted tampered binary')
+            path.write_bytes(original)
+    return {'tampered_binaries_rejected': len(GIT_RUNTIME_PROGRAMS)}
 
 
 def command(argv, env, expected=None, code=0, cwd=None):
@@ -144,7 +168,7 @@ def installed_executables():
 def node_git_stripped_env(git_exe, lfs_exe):
     """Exact stripped environment used by aq-node-git, including trusted PATH."""
     parents = []
-    for candidate in (Path(git_exe), Path(lfs_exe)):
+    for candidate in (Path(git_exe),):
         for parent in (candidate.parent, candidate.resolve().parent):
             if parent.is_absolute() and str(parent) not in parents:
                 parents.append(str(parent))
@@ -161,10 +185,10 @@ def node_git_stripped_env(git_exe, lfs_exe):
         'GIT_TERMINAL_PROMPT': '0',
         'GIT_LFS_SKIP_SMUDGE': '1',
         'GIT_LFS_SKIP_PUSH': '1',
-        'GIT_AUTHOR_NAME': 'AQ Smoke',
-        'GIT_AUTHOR_EMAIL': 'smoke@aq.invalid',
-        'GIT_COMMITTER_NAME': 'AQ Smoke',
-        'GIT_COMMITTER_EMAIL': 'smoke@aq.invalid',
+        'GIT_AUTHOR_NAME': 'AQ Worker',
+        'GIT_AUTHOR_EMAIL': 'worker@invalid',
+        'GIT_COMMITTER_NAME': 'AQ Worker',
+        'GIT_COMMITTER_EMAIL': 'worker@invalid',
     }
 
 
@@ -192,6 +216,9 @@ def probe_node_git_binaries(pins, git_exe=None, lfs_exe=None):
     git_out = command([str(git_path), '--version'], env, expected_git, cwd='/')
     lfs_out = command([str(lfs_path), 'version'], env, expected_lfs, cwd='/')
     via_git = command([str(git_path), 'lfs', 'version'], env, expected_lfs, cwd='/')
+    require(git_out == expected_git, 'Git version differs from pin')
+    require(lfs_out.split()[0] == expected_lfs and via_git.split()[0] == expected_lfs,
+            'Git LFS version differs from pin')
     with tempfile.TemporaryDirectory(prefix='aq-shadow-') as work:
         checkout = Path(work) / 'checkout'
         checkout.mkdir()
@@ -216,6 +243,8 @@ def verify_offline_lfs_clean_filters(git_exe=None, lfs_exe=None):
         '-c', 'core.hooksPath=/dev/null',
         '-c', 'http.followRedirects=false',
         '-c', 'protocol.allow=never',
+        '-c', 'protocol.http.allow=always',
+        '-c', 'protocol.https.allow=always',
         '-c', 'commit.gpgSign=false',
         '-c', 'gc.autoDetach=false',
         '-c', 'lfs.locksverify=false',
@@ -223,6 +252,10 @@ def verify_offline_lfs_clean_filters(git_exe=None, lfs_exe=None):
         '-c', 'lfs.fetchexclude=*',
         '-c', 'lfs.standalonetransferagent=',
         '-c', 'lfs.concurrenttransfers=0',
+        '-c', 'filter.lfs.required=true',
+        '-c', 'filter.lfs.clean=git-lfs clean -- %f',
+        '-c', 'filter.lfs.smudge=git-lfs smudge --skip -- %f',
+        '-c', 'filter.lfs.process=git-lfs filter-process --skip',
     ]
     def run_git(repo, *args):
         return command([git_path, '-C', str(repo), *git_flags, *args], env)
@@ -237,6 +270,14 @@ def verify_offline_lfs_clean_filters(git_exe=None, lfs_exe=None):
         if hooks.exists():
             non_samples = [p.name for p in hooks.iterdir() if not p.name.endswith('.sample')]
             require(not non_samples, f'LFS hooks installed in shared repo: {non_samples}')
+        require(run_git(shared, 'config', '--local', '--get', 'filter.lfs.clean') ==
+                'git-lfs clean -- %f', 'shared clean filter not installed')
+        # A real hook must never run, even for ordinary commits without --no-verify.
+        hook_sentinel = root / 'hook-executed'
+        hooks.mkdir(exist_ok=True)
+        hook = hooks / 'pre-commit'
+        hook.write_text(f'#!/bin/sh\ntouch "{hook_sentinel}"\nexit 99\n')
+        hook.chmod(0o755)
         wt1 = root / 'wt1'
         wt2 = root / 'wt2'
         run_git(shared, 'worktree', 'add', '--quiet', '--orphan', '-b', 'wt1', str(wt1))
@@ -247,8 +288,9 @@ def verify_offline_lfs_clean_filters(git_exe=None, lfs_exe=None):
         (wt1 / 'design/.gitattributes').write_text('*.bin filter=lfs diff=lfs merge=lfs -text\n')
         (wt1 / 'design/brand logo.bin').write_bytes(payload)
         (wt1 / 'code.txt').write_text('v1\n')
+        (wt1 / '.lfsconfig').write_text('[lfs]\nurl = http://127.0.0.1:1/never-download\n')
         run_git(wt1, 'add', '--all')
-        run_git(wt1, 'commit', '--quiet', '--no-verify', '-m', 'track asset')
+        run_git(wt1, 'commit', '--quiet', '-m', 'track asset')
         commit1 = run_git(wt1, 'rev-parse', 'HEAD')
         blob1 = raw_command([git_path, '-C', str(wt1), *git_flags, 'cat-file', 'blob', f'{commit1}:design/brand logo.bin'], env)
         require(blob1 == expected_ptr1, f'unexpected LFS pointer v1: {blob1!r}')
@@ -259,7 +301,7 @@ def verify_offline_lfs_clean_filters(git_exe=None, lfs_exe=None):
         # Code-only edit in wt2 leaves the pointer byte-identical.
         (wt2 / 'code.txt').write_text('v2 code\n')
         run_git(wt2, 'add', '--all')
-        run_git(wt2, 'commit', '--quiet', '--no-verify', '-m', 'code only')
+        run_git(wt2, 'commit', '--quiet', '-m', 'code only')
         blob_code = raw_command([git_path, '-C', str(wt2), *git_flags, 'cat-file', 'blob', 'HEAD:design/brand logo.bin'], env)
         require(blob_code == expected_ptr1, 'code-only edit changed LFS pointer')
 
@@ -269,12 +311,27 @@ def verify_offline_lfs_clean_filters(git_exe=None, lfs_exe=None):
         expected_ptr2 = f'version https://git-lfs.github.com/spec/v1\noid sha256:{expected_sha2}\nsize {len(payload2)}\n'.encode()
         (wt1 / 'design/brand logo.bin').write_bytes(payload2)
         run_git(wt1, 'add', '--all')
-        run_git(wt1, 'commit', '--quiet', '--no-verify', '-m', 'revision 2')
+        run_git(wt1, 'commit', '--quiet', '-m', 'revision 2')
         blob2 = raw_command([git_path, '-C', str(wt1), *git_flags, 'cat-file', 'blob', 'HEAD:design/brand logo.bin'], env)
         require(blob2 == expected_ptr2, f'unexpected LFS pointer v2: {blob2!r}')
         run_git(wt1, 'revert', '--no-edit', 'HEAD')
         blob3 = raw_command([git_path, '-C', str(wt1), *git_flags, 'cat-file', 'blob', 'HEAD:design/brand logo.bin'], env)
         require(blob3 == expected_ptr1, f'revert did not restore original pointer: {blob3!r}')
+        # Both linked worktrees can clean at the same time using the shared LFS store.
+        from concurrent.futures import ThreadPoolExecutor
+        for worktree in (wt1, wt2):
+            (worktree / 'design/brand logo.bin').write_bytes(payload2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda wt: run_git(wt, 'add', '--all'), (wt1, wt2)))
+        for worktree in (wt1, wt2):
+            staged = raw_command([git_path, '-C', str(worktree), *git_flags,
+                                  'show', ':design/brand logo.bin'], env)
+            require(staged == expected_ptr2, 'concurrent clean pointer mismatch')
+        require(not hook_sentinel.exists(), 'repository hook executed')
+        return {'linked_worktrees': 2, 'history_commits': 3,
+                'original': {'bytes': len(payload), 'sha256': expected_sha1},
+                'revision_2': {'bytes': len(payload2), 'sha256': expected_sha2}}
+
 
 
 def installed_versions(env, build, pins):
@@ -349,17 +406,21 @@ def check_git_lfs_only():
     for path in git_elves:
         check_dependencies(path, env)
     versions = probe_node_git_binaries(pins)
-    verify_offline_lfs_clean_filters()
+    fixture = verify_offline_lfs_clean_filters()
+    negative = verify_tamper_rejection()
     print(json.dumps({'schema_version': 1, 'kind': 'native_runtime_git_lfs_check',
-                      'versions': versions, 'elf_checks': len(git_elves)}))
+                      'versions': versions, 'elf_checks': len(git_elves), 'fixture': fixture, 'negative': negative}))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--git-runtime', type=Path, default=GIT_RUNTIME)
+    parser.add_argument('--metadata', type=Path, default=METADATA)
     parser.add_argument('--record', action='store_true')
     parser.add_argument('--record-git-runtime', action='store_true')
     parser.add_argument('--check-git-lfs', action='store_true')
     args = parser.parse_args()
+    GIT_RUNTIME, METADATA = args.git_runtime, args.metadata
     if args.record:
         check_codex_layout(json.loads((METADATA / 'pins.json').read_text()))
         (METADATA / 'images.json').write_text(json.dumps(installation(), indent=2) + '\n')
