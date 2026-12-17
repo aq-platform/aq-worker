@@ -127,7 +127,12 @@ def template_executor_pins(config, native, definitions, harness, selection):
     raw = path.read_bytes()
     definition = json.loads(raw)
     recipe = definitions.get(harness + "_recipe")
-    recipes = [{key: recipe[key] for key in ("id", "version", "digest")}] if recipe else []
+    candidates = [recipe]
+    if harness == "antigravity" and "antigravity_native_recipe" in definitions:
+        native_recipe = definitions["antigravity_native_recipe"]
+        if json.loads(native_recipe["body"])["cli_version"] == json.loads(recipe["body"])["cli_version"]:
+            candidates.append(native_recipe)
+    recipes = [{key: item[key] for key in ("id", "version", "digest")} for item in candidates if item]
     if bundle_recipe(recipe):
         # Catalog recipe v2 adds one field to the canonical v1 image recipe.
         body = json.loads(recipe["body"])
