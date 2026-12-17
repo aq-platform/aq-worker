@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS build
 WORKDIR /inputs
-COPY SHA256SUMS worker-source.tar build.json pins.json smoke.py aq-git-source.tar.gz git-2.56.0.tar.xz tmux-3.4.tar.gz tmux-3.4-vs16-padding.patch codex codex-code-mode-host ./
+COPY SHA256SUMS worker-source.tar build.json pins.json smoke.py aq-git-source.tar.gz git-2.56.0.tar.xz git-lfs-linux-amd64-v3.8.1.tar.gz tmux-3.4.tar.gz tmux-3.4-vs16-padding.patch codex codex-code-mode-host ./
 COPY codex-path/rg ./codex-path/rg
 COPY codex-resources/bwrap ./codex-resources/bwrap
 RUN sha256sum --check SHA256SUMS && test "$(uname -m)" = x86_64
@@ -20,12 +20,14 @@ FROM build AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev libcurl4-openssl-dev libexpat1-dev gettext zlib1g-dev \
     libevent-dev libncurses-dev pkg-config bison patch && rm -rf /var/lib/apt/lists/*
-RUN mkdir /git /tmux && tar -xf /inputs/git-2.56.0.tar.xz -C /git --strip-components=1 \
+RUN mkdir /git /git-lfs /tmux && tar -xf /inputs/git-2.56.0.tar.xz -C /git --strip-components=1 \
+    && tar -xzf /inputs/git-lfs-linux-amd64-v3.8.1.tar.gz -C /git-lfs --strip-components=1 \
     && tar -xzf /inputs/tmux-3.4.tar.gz -C /tmux --strip-components=1 \
     && patch -d /tmux -p1 --forward --fuzz=0 < /inputs/tmux-3.4-vs16-padding.patch
 WORKDIR /git
 RUN make -j2 prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease all \
-    && make prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease install
+    && make prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease install \
+    && install -m 0755 /git-lfs/git-lfs /opt/aq-git-runtime/bin/git-lfs
 WORKDIR /tmux
 RUN ./configure --prefix=/opt/tmux && make -j2 && make install
 
@@ -50,6 +52,7 @@ COPY --from=build /inputs/smoke.py /usr/local/lib/aq-native-runtime-smoke.py
 RUN chmod 755 /opt/aq-runtime/* /opt/aq-runtime/codex-path/rg /opt/aq-runtime/codex-resources/bwrap \
     && for name in aq-worker aq-session-host aq-agent aq-git codex tmux; do ln -s /opt/aq-runtime/$name /usr/local/bin/$name; done \
     && ln -s /opt/aq-git-runtime/bin/git /usr/bin/git \
+    && ln -s /opt/aq-git-runtime/bin/git-lfs /usr/bin/git-lfs \
     && dpkg-query -W -f='${Package}=${Version}\n' > /usr/share/agent-q/debian-packages.txt \
     && python3 /usr/local/lib/aq-native-runtime-smoke.py --record
 ENV PATH="/opt/aq-runtime/codex-path:/opt/aq-runtime:/opt/aq-git-runtime/bin:/usr/local/bin:/usr/bin:/bin" \

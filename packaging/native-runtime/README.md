@@ -3,7 +3,7 @@
 This is the supported packaging entrypoint for the current worker's native
 interactive runner. It builds worker, session host and the result-capable agent
 client from one committed aq-worker tree and the locked Cargo dependency closure.
-It installs aq-git 0.1.0 at `f3660a89`, Git 2.56.0, the actual Codex 0.177.3 musl
+It installs aq-git 0.1.0 at `f3660a89`, Git 2.56.0, Git LFS 3.8.1, the actual Codex 0.177.3 musl
 ELF and its tool-execution companions, tmux 3.4 with the pinned VS16 padding patch, Git HTTPS helpers, CA certificates, ncurses terminfo, bash,
 bubblewrap, Python, procps, ripgrep and tini. Only `linux/amd64` is supported.
 
@@ -20,8 +20,8 @@ the names pinned in `pins.json`, including the nested Codex paths):
 - `aq-git-source.tar.gz`: `git archive --format=tar.gz f3660a89cbeac0e068105af2926dfdcb06a1daad`
   from the aq-git repository. This is the pinned source archive also shipped by
   aq-server's Git candidate. Its archive hash must match pins.json.
-- `git-2.56.0.tar.xz` and `tmux-3.4.tar.gz`: upstream source releases; URLs and
-  SHA256 hashes are in pins.json.
+- `git-2.56.0.tar.xz`, `git-lfs-linux-amd64-v3.8.1.tar.gz`, and `tmux-3.4.tar.gz`:
+  upstream source/binary releases; URLs and SHA256 hashes are in pins.json.
 
 tmux is built with one committed source patch,
 [`packaging/tmux/tmux-3.4-vs16-padding.patch`](../tmux/tmux-3.4-vs16-padding.patch)
@@ -77,8 +77,12 @@ ID/digest alongside any installation qualification.
 
 All six program files are separate, executable, single-link files under
 `/opt/aq-runtime`: `aq-worker`, `aq-session-host`, `aq-agent`, `aq-git`, `codex`,
-`tmux`. Convenience symlinks are in `/usr/local/bin`; the full Git installation
-is under `/opt/aq-git-runtime` and `/usr/bin/git` selects its pinned Git.
+`tmux`. Convenience symlinks are in `/usr/local/bin`; the full Git and Git LFS
+installation is under `/opt/aq-git-runtime`, `/usr/bin/git` selects its pinned
+Git, `/usr/bin/git-lfs` selects its pinned Git LFS, and `smoke.py --record`
+records `/usr/share/agent-q/git-runtime.json` after probing both executables in
+the stripped `aq-node-git` environment and running offline LFS clean-filter
+checks (`smoke.py --check-git-lfs`).
 The three Codex companions retain the paths above under `/opt/aq-runtime`.
 They are checked against `pins.json` separately, preserving the six-program
 `images.json` contract used by the interactive launcher.
