@@ -66,6 +66,21 @@ jobs:
           echo "$RUNNER_TEMP/aq-installer-tests/bin" >> "$GITHUB_PATH"
           echo "PYTHONPATH=$RUNNER_TEMP/aq-installer-tests" >> "$GITHUB_ENV"
       - run: python -m pytest packaging/service/tests/test_install.py packaging/worker/tests/test_worker_ctl.py -q
+      - run: python -m pytest tools/packaging/tests/test_native_runtime.py -q -k "git_runtime or image_tamper or stripped_env or probe_rejects or pinned_download"
+
+  git-lfs-image:
+    name: offline Git LFS image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build pinned trusted Git and LFS; run offline image scenarios
+        run: |
+          docker build --target git-lfs-check -f packaging/worker/Dockerfile -t aq-git-lfs:check .
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user 10001:10001 --entrypoint python3 aq-git-lfs:check \
+            /usr/local/lib/aq-native-runtime-smoke.py --check-git-lfs
 
   lint:
     name: fmt, clippy and contracts${{ github.event_name == 'push' && github.ref_type == 'branch' && !github.ref_protected && github.ref_name != github.event.repository.default_branch && ' (branch push)' || '' }}
@@ -114,4 +129,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y tmux
       # The numeric-UID security probe deliberately uses --pull=never.
       - run: docker pull ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
+      - name: Prepare verified LFS for the node Git fixture
+        run: |
+          python3 scripts/prepare-git-runtime.py packaging/native-runtime/pins.json "$RUNNER_TEMP/git-inputs"
+          mkdir -p "$RUNNER_TEMP/git-runtime/bin"
+          tar --no-same-owner -xzf "$RUNNER_TEMP/git-inputs/git-lfs-linux-amd64-v3.8.1.tar.gz" -C "$RUNNER_TEMP/git-inputs"
+          cp "$RUNNER_TEMP/git-inputs/git-lfs-3.8.1/git-lfs" "$RUNNER_TEMP/git-runtime/bin/git-lfs"
+          ln -s /usr/bin/git "$RUNNER_TEMP/git-runtime/bin/git"
+          echo "AQ_TEST_GIT_RUNTIME=$RUNNER_TEMP/git-runtime" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked --all-features

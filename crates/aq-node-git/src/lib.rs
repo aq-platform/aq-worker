@@ -15,6 +15,7 @@
 //! that survive a stopped fetch, and stopped only when nothing arrives.
 //! [`NodeGit`] blocks (it runs git); [`Node`] is its async face.
 pub mod client;
+pub mod lfs;
 pub mod managed;
 mod retention;
 pub mod seed;
@@ -655,6 +656,7 @@ impl NodeGit {
             self.seed_steps(repo, via, endpoint, id, &|| false)?;
             Synced::Cloned
         };
+        self.prepare_offline_lfs(repo)?;
         seed::touch(self, id)?;
         for (index, commit) in commits.iter().enumerate() {
             let object = format!("{commit}^{{commit}}");
@@ -1256,8 +1258,30 @@ impl NodeGit {
             "protocol.https.allow=always",
             "commit.gpgSign=false",
             "gc.autoDetach=false",
+            "lfs.locksverify=false",
+            "lfs.url=",
+            "lfs.fetchexclude=*",
+            "lfs.standalonetransferagent=",
+            "lfs.concurrenttransfers=0",
+            "filter.lfs.required=true",
+            "filter.lfs.clean=git-lfs clean -- %f",
+            "filter.lfs.smudge=git-lfs smudge --skip -- %f",
+            "filter.lfs.process=git-lfs filter-process --skip",
         ] {
             command.args(["-c", setting]);
+        }
+        if self
+            .trusted_path()
+            .split(':')
+            .all(|dir| !Path::new(dir).join("git-lfs").is_file())
+        {
+            command.args([
+                "-c",
+                &format!(
+                    "filter.lfs.process=echo '{}' >&2; exit 1",
+                    lfs::MISSING_CLIENT
+                ),
+            ]);
         }
         if let Some(endpoint) = via.and_then(|v| v.promisor.map(|e| (v.remote, e))) {
             let (remote, endpoint) = endpoint;
@@ -1275,6 +1299,10 @@ impl NodeGit {
         command
             .args(args)
             .env_clear()
+            .env("PATH", self.trusted_path())
+            .env("NETRC", "/dev/null")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .env("GIT_LFS_SKIP_PUSH", "1")
             .env("LC_ALL", "C")
             .env("HOME", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")

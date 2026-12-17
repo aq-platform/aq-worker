@@ -210,3 +210,82 @@ def test_smoke_refuses_missing_library_even_if_ldd_exits_zero(tmp_path, monkeypa
     monkeypatch.setattr(smoke.subprocess, 'run', lambda *args, **kwargs: result)
     with pytest.raises(ValueError, match='missing shared library'):
         smoke.check_dependencies(tmp_path / 'tmux', {})
+
+
+@pytest.fixture
+def git_layout(tmp_path, monkeypatch):
+    root = tmp_path / 'runtime'
+    (root / 'bin').mkdir(parents=True)
+    monkeypatch.setattr(smoke, 'GIT_RUNTIME', root)
+    header = bytearray(64)
+    header[:6] = b'\x7fELF\x02\x01'
+    struct.pack_into('<H', header, 18, 62)
+    struct.pack_into('<HH', header, 54, 56, 0)
+    for name in smoke.GIT_RUNTIME_PROGRAMS:
+        path = root / 'bin' / name
+        path.write_bytes(header)
+        path.chmod(0o755)
+    return root
+
+
+@pytest.mark.parametrize('name', smoke.GIT_RUNTIME_PROGRAMS)
+@pytest.mark.parametrize('damage', ['modified', 'missing', 'not_executable'])
+def test_git_runtime_refuses_damaged_binary(git_layout, name, damage):
+    record = smoke.git_runtime_installation()
+    smoke.verify_git_runtime(record)
+    path = git_layout / 'bin' / name
+    if damage == 'modified':
+        path.write_bytes(path.read_bytes() + b'changed')
+    elif damage == 'missing':
+        path.unlink()
+    else:
+        path.chmod(0o644)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        smoke.verify_git_runtime(record)
+
+
+def test_image_tamper_driver_exercises_both_binaries(git_layout):
+    assert smoke.verify_tamper_rejection() == {'tampered_binaries_rejected': 2}
+
+
+def test_stripped_env_has_only_trusted_paths_and_no_inherited_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv('GITHUB_TOKEN', 'must-not-inherit')
+    monkeypatch.setenv('PATH', '.')
+    git = tmp_path / 'bin/git'
+    env = smoke.node_git_stripped_env(git, tmp_path / 'checkout/git-lfs')
+    assert env['PATH'] == f'{git.parent}:/usr/bin:/bin'
+    assert len(env) == 13
+    assert env['GIT_LFS_SKIP_SMUDGE'] == env['GIT_LFS_SKIP_PUSH'] == '1'
+    assert env['HOME'] == env['NETRC'] == '/dev/null'
+    assert 'GITHUB_TOKEN' not in env
+
+
+def test_probe_rejects_missing_lfs(tmp_path):
+    import shutil
+    git = shutil.which('git')
+    version = subprocess.check_output([git, '--version'], text=True).strip().split()[-1]
+    pins = {'inputs': {'git.tar.xz': {'version': version}, 'git-lfs': {'version': '3'}}}
+    with pytest.raises(FileNotFoundError):
+        smoke.probe_node_git_binaries(pins, git, tmp_path / 'missing-lfs')
+
+
+def test_pinned_download_rejects_tampering(tmp_path, monkeypatch):
+    import io
+    downloader = module('git_inputs', ROOT / 'scripts/prepare-git-runtime.py')
+    monkeypatch.setattr(downloader, 'urlopen', lambda _: io.BytesIO(b'tampered archive'))
+    pins = {'inputs': {'git-lfs-test': {'url': 'https://example.invalid/public', 'sha256': '0' * 64}}}
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        downloader.prepare(pins, tmp_path)
+    assert not (tmp_path / 'git-lfs-test').exists()
+
+
+@pytest.mark.parametrize('which', ['git', 'lfs', 'via_git'])
+def test_probe_rejects_version_prefix_match(tmp_path, monkeypatch, which):
+    pins = {'inputs': {'git.tar.xz': {'version': '2.56.0'}, 'git-lfs': {'version': '3.8.1'}}}
+    outputs = ['git version 2.56.0', 'git-lfs/3.8.1 (fixture)', 'git-lfs/3.8.1 (fixture)']
+    index = ['git', 'lfs', 'via_git'].index(which)
+    outputs[index] = outputs[index].replace('2.56.0', '2.56.00').replace('3.8.1 ', '3.8.10 ')
+    sequence = iter(outputs)
+    monkeypatch.setattr(smoke, 'command', lambda *args, **kwargs: next(sequence))
+    with pytest.raises(ValueError, match='version differs from pin'):
+        smoke.probe_node_git_binaries(pins, tmp_path / 'git', tmp_path / 'git-lfs')
