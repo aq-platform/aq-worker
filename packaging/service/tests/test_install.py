@@ -1117,8 +1117,8 @@ def with_template_image(package, image):
 
 
 @pytest.mark.parametrize("enabled", [(), ("opencode",), ("antigravity",), ("opencode", "antigravity")])
-@pytest.mark.parametrize("provider_records", [False, True])
-def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled, provider_records):
+@pytest.mark.parametrize("recipe_version", ["1", "2", "3"])
+def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled, recipe_version):
     helper = login_helper()
     package, config, _ = hosted_profile(tmp_path, "a" * 64)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -1156,11 +1156,14 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
         recipe = ref(f"aq.{harness}-docker-local-result-local-recipe")
         compiled = recipe
         recipe_body = {"cli_version": version}
-        if provider_records:
+        if recipe_version != "1":
             recipe["digest"] = hashlib.sha256(json.dumps(recipe_body, separators=(",", ":")).encode()).hexdigest()
             compiled = {**recipe, "version": "2", "digest": hashlib.sha256(harness.encode()).hexdigest()}
             recipe_body["harness_bundle"] = "node_bundle_read_only_mount_sha256_checked_else_image_v1"
         definition_refs[harness + "_recipe"] = {**compiled, "body": json.dumps(recipe_body)}
+        if recipe_version == "3" and harness == "antigravity":
+            recipe = {**ref("native"), "id": recipe["id"], "version": "3"}
+            definition_refs["antigravity_native_recipe"] = {**recipe, "body": json.dumps(recipe_body)}
         definition = {
             "schema_version": 1, "profile": f"{harness}-docker-local-result-local-v1",
             "recipe": recipe, "contract": definition_refs["contract"],
@@ -1209,6 +1212,14 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
                 "composite_definition": str(path), "executable": executable}
         else:
             assert harness not in generated["executor"]["settings"]
+
+    if "antigravity_native_recipe" in definition_refs:
+        native_recipe = definition_refs["antigravity_native_recipe"]
+        for mismatch in ({"digest": "a" * 64}, {"body": '{"cli_version":"9.9.9"}'}):
+            definition_refs["antigravity_native_recipe"] = {**native_recipe, **mismatch}
+            with pytest.raises(ValueError, match="does not match the shipping worker"):
+                helper.bundle_template(config, package, origin)
+        definition_refs["antigravity_native_recipe"] = native_recipe
 
     # A stale allowlist digest or any other enabled CLI version is refused in both paths.
     for harness in enabled:
