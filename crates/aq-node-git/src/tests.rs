@@ -1551,3 +1551,165 @@ fn returned_main_lfs_rule_or_gitlink_refuses_plain_grant_and_preserves_merged_ca
             });
     }
 }
+
+/// M4: a read-only submodule child is its own exact checkout at the gitlink
+/// OID (never child main), refused for any mismatch before the plan is sealed,
+/// and two attempts on different revisions of one child tear down independently.
+#[test]
+fn submodule_child_checks_out_exact_gitlink_and_refuses_mismatches() {
+    use axum::{Json, Router, extract::Path as UrlPath, routing::get};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use workspaces::{Workspaces, checkout_path};
+
+    let plans: Arc<Mutex<HashMap<Uuid, Workspaces>>> = Arc::default();
+    let served = plans.clone();
+    let central = Central::start_with(Router::new().route(
+        "/v1/git/grants/{attempt}/workspaces",
+        get(move |UrlPath(attempt): UrlPath<Uuid>| async move {
+            Json(
+                served
+                    .lock()
+                    .unwrap()
+                    .get(&attempt)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        }),
+    ));
+    let fixture = central.submodule_fixture();
+    assert_eq!(
+        central.head("refs/heads/child-main").as_ref(),
+        Some(&fixture.child_b),
+        "child main advanced past the pinned revision"
+    );
+    let state = tempfile::tempdir().unwrap();
+    let node = config(state.path()).node(remote(&central));
+    let (parent_repository, child_project, child_repository) =
+        (Uuid::from_u128(7), Uuid::from_u128(31), Uuid::from_u128(32));
+    let child = |commit: &str, gitlink: &str| {
+        fixture.child(
+            child_project,
+            child_repository,
+            parent_repository,
+            commit,
+            gitlink,
+        )
+    };
+    let timeout = Duration::from_secs(20);
+    let (first, second) = (Uuid::from_u128(301), Uuid::from_u128(302));
+    let (primary_a, primary_b) = (at(state.path(), 301), at(state.path(), 302));
+    let mut parent_b = central.grant("parent-b", None);
+    parent_b.base = fixture.parent_b.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        node.start(first, primary_a.clone(), central.grant("parent-a", None))
+            .await
+            .unwrap();
+        node.start(second, primary_b.clone(), parent_b)
+            .await
+            .unwrap();
+        assert_eq!(git(&primary_a, &["rev-parse", "HEAD"]), fixture.parent_a);
+        // The trusted parent keeps an empty placeholder; nothing is initialized.
+        let placeholder = primary_a.join("deps/shared");
+        assert!(placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none());
+
+        let plan = |project| Workspaces {
+            workspaces: vec![project],
+            ..Workspaces::default()
+        };
+        let mut stranger = child(&fixture.parent_a, &fixture.child_a);
+        stranger.submodule_v1.as_mut().unwrap().parent_repository_id = Uuid::from_u128(99);
+        let mut moved = child(&fixture.parent_a, &fixture.child_a);
+        moved.submodule_v1.as_mut().unwrap().path = "deps/other".into();
+        let mut plain = child(&fixture.parent_a, &fixture.child_a);
+        plain.submodule_v1 = None;
+        let cases = [
+            // Wrong OID: child main (B) is not the recorded gitlink.
+            (
+                child(&fixture.parent_a, &fixture.child_b),
+                "submodule gitlinks differ",
+            ),
+            (
+                child(&fixture.parent_b, &fixture.child_a),
+                "parent commit differs",
+            ),
+            (stranger, "unauthorized gitlink"),
+            (moved, "submodule gitlinks differ"),
+            // An ordinary read-only sibling cannot stand in for the gitlink.
+            (
+                plain,
+                "unsupported workspace source hydration (submodule_v1)",
+            ),
+        ];
+        for (project, expected) in cases {
+            plans.lock().unwrap().insert(first, plan(project));
+            let error = node
+                .start_siblings(first, &primary_a, timeout, true)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(!primary_a.with_extension("workspaces.json").exists());
+            assert!(!checkout_path(&primary_a, child_project).exists());
+        }
+
+        plans
+            .lock()
+            .unwrap()
+            .insert(first, plan(child(&fixture.parent_a, &fixture.child_a)));
+        plans
+            .lock()
+            .unwrap()
+            .insert(second, plan(child(&fixture.parent_b, &fixture.child_b)));
+        node.start_siblings(first, &primary_a, timeout, true)
+            .await
+            .unwrap();
+        node.start_siblings(second, &primary_b, timeout, true)
+            .await
+            .unwrap();
+        let (child_a, child_b) = (
+            checkout_path(&primary_a, child_project),
+            checkout_path(&primary_b, child_project),
+        );
+        assert_eq!(git(&child_a, &["rev-parse", "HEAD"]), fixture.child_a);
+        assert_eq!(git(&child_b, &["rev-parse", "HEAD"]), fixture.child_b);
+        assert_eq!(
+            std::fs::read(child_a.join("shared.txt")).unwrap(),
+            CHILD_A_BYTES
+        );
+        assert_eq!(
+            std::fs::read(child_b.join("shared.txt")).unwrap(),
+            CHILD_B_BYTES
+        );
+        // A separate repository cache per child repository, never the parent's.
+        assert_ne!(
+            NodeGit::open(&child_a).unwrap().repository,
+            NodeGit::open(&primary_a).unwrap().repository
+        );
+        // A restart replays the sealed plan without changing either checkout.
+        node.start_siblings(first, &primary_a, timeout, true)
+            .await
+            .unwrap();
+        assert!(
+            git(
+                &primary_a,
+                &["status", "--porcelain", "--ignore-submodules=none"]
+            )
+            .is_empty()
+        );
+
+        node.end_siblings(&primary_a).await.unwrap();
+        assert!(!child_a.exists());
+        assert_eq!(git(&child_b, &["rev-parse", "HEAD"]), fixture.child_b);
+        assert!(git(&child_b, &["status", "--porcelain"]).is_empty());
+        assert_eq!(
+            std::fs::read(child_b.join("shared.txt")).unwrap(),
+            CHILD_B_BYTES
+        );
+        node.end_siblings(&primary_b).await.unwrap();
+        assert!(!child_b.exists());
+    });
+}

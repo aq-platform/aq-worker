@@ -252,6 +252,8 @@ pub async fn salvage_interrupted(
         let backend = &backend;
         let archive = async |s: &SandboxIdentity| {
             let entries = backend.stopped_work_tree(s, max).await?;
+            let entries =
+                driver::projects::without_children(&h.scope.workspace.path, None, entries)?;
             let siblings = driver::projects::returned_trees(
                 &h.scope.workspace.path,
                 driver::projects::after_tree(max, &entries)?,
