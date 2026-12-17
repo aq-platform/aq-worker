@@ -16,8 +16,9 @@ RUN python3 /inputs/prepare-git-runtime.py /inputs/pins.json /inputs \
     && tar -xf /inputs/git-2.56.0.tar.xz -C /git --strip-components=1 \
     && tar --no-same-owner -xzf /inputs/git-lfs-linux-amd64-v3.8.1.tar.gz -C /git-lfs --strip-components=1
 WORKDIR /git
-RUN make -j2 prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease all \
-    && make prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease install \
+# Git 2.56 enables optional Rust code by default; this stage uses the C toolchain.
+RUN make -j2 prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_RUST=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease all \
+    && make prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_RUST=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease install \
     && install -m 0755 /git-lfs/git-lfs /opt/aq-git-runtime/bin/git-lfs
 
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS git-lfs-check
