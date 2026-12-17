@@ -339,20 +339,28 @@ impl Workspaces {
         }
         features
     }
-    /// LFS has a trusted hydration path; registered submodules remain separate work.
+    /// Trusted native preparation hydrates LFS; Docker places authorized children.
+    /// Source authentication and exact checkout validation are separate gates.
     pub fn require_hydration_supported(&self) -> Result<()> {
-        ensure!(
-            !self.required_features().contains(SUBMODULE_FEATURE),
-            "unsupported workspace source hydration (submodule_v1)"
-        );
-        Ok(())
+        self.validate()
     }
     pub fn require_supported(&self) -> Result<()> {
         ensure!(
-            self.required_features().is_empty(),
-            "unsupported workspace source hydration (lfs_v1/submodule_v1)"
+            !self.required_features().contains(LFS_FEATURE),
+            "unsupported workspace source hydration (lfs_v1)"
         );
         Ok(())
+    }
+    /// The authorized direct children whose gitlinks live in `parent`.
+    pub fn children_of(&self, parent: Uuid) -> Vec<&SubmoduleSource> {
+        self.workspaces
+            .iter()
+            .filter_map(|p| p.submodule_v1.as_ref())
+            .filter(|c| c.parent_repository_id == parent)
+            .collect()
+    }
+    pub fn has_children(&self) -> bool {
+        self.workspaces.iter().any(|p| p.submodule_v1.is_some())
     }
 }
 
@@ -650,6 +658,9 @@ impl NodeGit {
                 && child.parent_commit == source.checkout_head,
             "submodule parent source differs"
         );
+        self.submodule_tree(parent, child)
+    }
+    fn submodule_tree(&self, parent: &Path, child: &SubmoduleSource) -> Result<()> {
         let tree = self.inspect_source_git(parent, &["ls-tree", "-r", "-z", "HEAD"], None)?;
         let modules = format!("100644 blob {}\t.gitmodules", child.modules_blob_oid);
         let gitlink = format!("160000 commit {}\t{}", child.gitlink_oid, child.path);
@@ -692,10 +703,49 @@ impl NodeGit {
     /// Detect unsupported requirements in the actual post-merge tree too. This
     /// gate runs even for a plain supplemental response and preserves the tree.
     pub fn require_supported_checkout(&self, path: &Path) -> Result<()> {
+        self.require_authorized_checkout(path, &[])
+    }
+    /// Refuse what this node cannot place: any LFS rule, and any gitlink other
+    /// than exactly the authorized direct `children` (literal path and OID) of
+    /// a parent whose HEAD is their `parent_commit`. Never changes the tree.
+    pub fn require_authorized_checkout(
+        &self,
+        path: &Path,
+        children: &[&SubmoduleSource],
+    ) -> Result<()> {
         ensure!(
-            self.checkout_features(path)?.is_empty(),
-            "unsupported workspace source hydration (lfs_v1/submodule_v1)"
+            !self.checkout_features(path)?.contains(LFS_FEATURE),
+            "unsupported workspace source hydration (lfs_v1)"
         );
+        let tree = self.inspect_source_git(path, &["ls-tree", "-r", "-z", "HEAD"], None)?;
+        let gitlinks: BTreeSet<&str> = tree
+            .split('\0')
+            .filter(|r| r.starts_with("160000 "))
+            .collect();
+        ensure!(
+            gitlinks.is_empty() || !children.is_empty(),
+            "unsupported workspace source hydration (submodule_v1): unauthorized gitlink"
+        );
+        let wanted: BTreeSet<String> = children
+            .iter()
+            .map(|c| format!("160000 commit {}\t{}", c.gitlink_oid, c.path))
+            .collect();
+        ensure!(
+            gitlinks.len() == wanted.len() && gitlinks.iter().all(|g| wanted.contains(*g)),
+            "submodule gitlinks differ from the authorized children"
+        );
+        if children.is_empty() {
+            return Ok(());
+        }
+        let head = self.inspect_source_git(path, &["rev-parse", "HEAD"], None)?;
+        for child in children {
+            child.validate()?;
+            ensure!(
+                child.parent_commit == head,
+                "submodule parent commit differs from the trusted checkout"
+            );
+            self.submodule_tree(path, child)?;
+        }
         Ok(())
     }
     fn checkout_features(&self, path: &Path) -> Result<BTreeSet<&'static str>> {

@@ -207,10 +207,21 @@ impl Node {
         plan: Workspaces,
         lfs: bool,
     ) -> Result<()> {
-        if !lfs && record(primary).is_file() {
-            let (git, primary) = (self.git.clone(), primary.to_owned());
-            blocking(move || git.require_supported_checkout(&primary)).await?;
-        }
+        // The primary may be a parent: only its authorized direct children
+        // (exact path and gitlink OID) may appear as gitlinks in its tree.
+        let primary_repository = if !lfs && record(primary).is_file() {
+            let (git, primary, plan) = (self.git.clone(), primary.to_owned(), plan.clone());
+            Some(
+                blocking(move || {
+                    let repository = NodeGit::open(&primary)?.grant.repository_id;
+                    git.require_authorized_checkout(&primary, &plan.children_of(repository))?;
+                    Ok(repository)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         if !plan.has_resources() {
             ensure!(load(primary)? == plan, "sealed workspace plan disappeared");
             return Ok(());
@@ -231,16 +242,34 @@ impl Node {
             } else {
                 write_record(&path, &plan)?;
             }
-            for entry in plan.workspaces {
+            for entry in &plan.workspaces {
                 let path = checkout_path(&primary, entry.project_id);
                 let tree = git.start(&remote, &entry.git, attempt, &path)?;
-                if !lfs {
-                    git.require_supported_checkout(&path)?;
-                }
                 ensure!(
                     tree.start == entry.checkout_head,
                     "sibling worktree revision differs"
                 );
+            }
+            if !lfs {
+                // Each child is its own exact checkout at the gitlink OID, joined
+                // only to a writable sibling or the primary that records it. Its own
+                // LFS rules or gitlinks (nesting) are unsupported.
+                for entry in &plan.workspaces {
+                    let path = checkout_path(&primary, entry.project_id);
+                    git.require_authorized_checkout(
+                        &path,
+                        &plan.children_of(entry.git.repository_id),
+                    )?;
+                    if let Some(child) = &entry.submodule_v1 {
+                        ensure!(
+                            plan.workspaces
+                                .iter()
+                                .any(|p| p.git.repository_id == child.parent_repository_id)
+                                || primary_repository == Some(child.parent_repository_id),
+                            "submodule parent not authorized"
+                        );
+                    }
+                }
             }
             Ok(())
         })

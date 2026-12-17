@@ -1,4 +1,107 @@
-# L6 local verification
+# L6 recovery verification (2026-12-17)
+
+Repaired the retained tree from `e960b290420840bfef296116e0d460266acf4bd0`
+against the runner-supplied main tree `484e07b60cea928d9bfe7b6f3844486b6474170f`
+at `/aq/main`. This workspace has no Git metadata; no commit, push or AQ result
+submission was performed.
+
+Preserved main's registered-child checkout authorization, read-only Docker
+mounts, placeholder upload views, copy-back and recovery filtering, and its
+submodule unit/API-double/real-Docker automation. Combined those changes with
+the retained authenticated LFS cache, hydration, checkpoint retention and native
+capacity accounting. Legacy source preparation still refuses LFS; native
+preparation requires authenticated manifests and a live hydration proof before
+launch. Capability advertisement remains unchanged.
+
+The previous Docker refusal test asserted unfinished behavior: the trusted
+native preparation path now verifies LFS and the Docker driver consumes ordinary
+prepared bytes. Replaced it with a primary-only LFS upload/copy-back regression
+that verifies the 1 MiB payload and excludes Git administration and workspace
+plans from sandbox files. The API double models files but omits directory entries,
+so this driver fixture uses a root asset; real-client fixtures retain the required
+`design/.gitattributes` and `design/brand logo.bin` paths. During fixture development,
+the first run exceeded the fixture's small copy bound, the next exposed that
+directory omission, and two assertions inspected the wrong layer/key instead of
+the workspace volume. The final regression and complete available Docker binary
+pass. No copy-back or Docker-double implementation was changed for these issues.
+
+All Cargo commands below used:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo
+export AQ_TEST_GIT_RUNTIME=/tmp/aq-lfs-runtime
+```
+
+Git 2.56.0, Rust/Cargo 1.96.1, and official Git LFS 3.8.1 (`a662a6db`)
+were available. Downloaded the official LFS archive under `/tmp`, verified its
+SHA-256 against `packaging/native-runtime/pins.json`, then extracted only its
+binary into a disposable prefix with trusted Git/HTTP helper symlinks. Archive
+SHA-256: `e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75`.
+
+| Exact command | Actual outcome |
+| --- | --- |
+| `cargo test -p aq-node-git --locked --lib lfs -- --nocapture` | Exit 0; 17 passed, none failed/ignored. Sharing, authorization, partial/corrupt/revoked reads, interruption, retained eviction pins, real offline filters and authenticated source exchange. |
+| `cargo test -p aq-node-git --locked --lib workspaces::tests::hydration -- --nocapture` | Exit 0; 3 passed, none failed/ignored. Real cold/warm hydration, manifest verification, isolated read-only assets, pointer-after-success refusal and disk/memory measurements. |
+| `cargo test -p aq-worker --locked --all-features --lib lfs_capacity -- --nocapture` | Exit 0; 1 passed; capacity persists across restart without becoming authority. |
+| `cargo test -p aq-worker --locked --all-features --test docker_local_backend prepared_primary_only_lfs_uploads_bytes_before_sandbox_start -- --nocapture` | Final exit 0; 1 passed. |
+| `cargo test -p aq-worker --locked --all-features --test docker_local_backend -- --skip refuses_socket_not_owned_by_current_user` | Exit 0; 106 passed, 7 ignored, 1 filtered. Includes the repaired primary-only test and restored submodule mount/copy-back regression. Real-Docker scenario returns early without a daemon (not an executed container pass). |
+| `cargo fmt --all -- --check` | Exit 0, including final check. |
+| `cargo clippy -p aq-node-git -p aq-worker -p aq-sandbox-archive --all-targets --all-features --locked -- -D warnings` | Exit 0, including final incremental check after the fixture edits. |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0; full comparison with supplied main; 105 integration binaries, limit 105. |
+
+Fresh hydration measurement: unique cache, working files, sandbox expansion and
+allocated working disk each 1,048,576 bytes. Process VmRSS and VmHWM were both
+18,428 KiB. The independent payload digest remains
+`fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83`.
+The two-repository fixture verifies independent stores and copies for the primary
+and read-only sibling, cold/warm manifest verification and single transfers.
+
+## Full workspace attempts and limitations
+
+`cargo test --workspace --locked --all-features` exited 101 at the binary
+host-shell test `real_host_shell_survives_detach_resizes_and_ends_only_its_own_socket`:
+`host home absent` (`HOME` unset). Before that, node Git passed 77 tests,
+sandbox archive passed 87 (1 ignored), and the worker library passed 377
+(33 ignored). The main binary reported 127 passed, 1 failed, 2 ignored.
+
+Completed remaining targets using exactly:
+
+```sh
+cargo test --workspace --locked --all-features --no-fail-fast -- --skip host_terminal::tests::real_host_shell_survives_detach_resizes_and_ends_only_its_own_socket
+```
+
+Exit 101. Sum of the final summaries for 172 Cargo test/doc-test targets:
+2,047 passed, 5 failed, 125 ignored, 1 filtered. The repaired primary-only LFS
+Docker test passed in this run. All five failures, with unchanged sources:
+
+- Worker library retained-owner test: `WouldBlock` releasing the fixture lock.
+  It passed in the first full run. Focused recheck below passed both matching cases.
+- Worker binary `terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations`:
+  elapsed fixture deadline. Passed in the first full run and focused recheck.
+- `controller_cli::service_enroll_refuses_an_invalid_machine_key_before_any_request`:
+  `HOME is not set`.
+- `docker_local_backend::refuses_socket_not_owned_by_current_user`:
+  none of its required root-owned system sockets exists in this sandbox.
+- `sandbox_security::agent_user_cannot_read_permit_or_proxy_key`:
+  `scripts/test-b6b-root.sh` cannot execute the absent Docker CLI.
+
+Focused rechecks (no unrelated source fixes):
+
+| Exact command | Actual outcome |
+| --- | --- |
+| `cargo test -p aq-worker --locked --all-features --lib native_result_actual_retained_owner_refuses_json_launch_and_dies_with_pipeline -- --nocapture` | Exit 0; 2 passed. |
+| `cargo test -p aq-worker --locked --all-features --bin aq-worker terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations -- --nocapture` | Exit 0; 1 passed. |
+
+Full workspace checks are therefore **not green** in this sandbox. Cargo also
+reports an unchanged `export` example-output collision between two workspace
+crates. Real Docker/image launches, ignored host/live scenarios and a live central
+multi-service peer remain unrun here; existing automated checks retain those
+scenarios. No host installation, live credentials or production writes were used.
+Builds/downloads/logs stayed under `/tmp`; removed the Python bytecode cache
+created in the checkout by workspace tests. Reviewed the final diff against the
+supplied main and the initial retained tree. `build-budget.toml` is unchanged.
+
+# Earlier retained verification
 
 Retained patch SHA-256 `55e8755a6db01530ed89293f5be67e7433e7dff87dda029b680e3b483ea40a11`
 was verified after base64 decoding. `git apply --reverse --check /tmp/retained.patch`

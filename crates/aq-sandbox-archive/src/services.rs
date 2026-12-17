@@ -69,6 +69,12 @@ impl Provisioning {
     pub fn from_plan(required: bool, workspace: &Path, backend: Backend) -> Result<Self> {
         let plan = aq_node_git::workspaces::load(workspace)?;
         plan.require_hydration_supported()?;
+        // Only docker-local joins read-only children at their parent's path.
+        anyhow::ensure!(
+            backend == Backend::DockerLocal || !plan.has_children(),
+            "unsupported mount backend for submodule_v1 children: {}",
+            backend.as_str()
+        );
         let environments = cfg!(feature = "project_environments");
         Ok(Self::decide(required, plan, backend, environments))
     }
