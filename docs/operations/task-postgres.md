@@ -27,7 +27,9 @@ built with the `project_environments` feature. The lifecycle:
    environment by name. Do not add `postgres17-canary@2` to `node.json`
    `templates` or `template_allowlist` to make it appear.
 3. The server places the task on a node that holds that digest. The worker
-   creates the sandbox with a private tmpfs at `/run/aq-postgres`. It runs the
+   creates the sandbox with a private tmpfs at `/run/aq-postgres`. Its 2 GiB
+   limit accommodates concurrent test database clones and write-ahead logs.
+   Pages consume sandbox memory as written. The worker runs the
    fixed setup (`crates/aq-sandbox-archive/src/task-postgres.sh`) as the
    template's unprivileged `agent` account, and the runner gate waits for its
    `SELECT 1` before the harness starts with `DATABASE_URL`.
@@ -121,7 +123,7 @@ project or node fence, no file permission and no template pin.
    trap 'exit 130' INT
    trap 'exit 143' TERM
    C=$("${P[@]}" run -d --cap-drop ALL --security-opt no-new-privileges --network none \
-         --tmpfs /run/aq-postgres:rw,nosuid,nodev,noexec,mode=1777,size=256m \
+         --tmpfs /run/aq-postgres:rw,nosuid,nodev,noexec,mode=1777,size=2g \
          --entrypoint sleep "$IMG" infinity)
    "${P[@]}" inspect --format '{{.Image}} {{json .Mounts}}' "$C"
    "${P[@]}" exec "$C" cat /proc/self/uid_map              # 10001 and 10002 covered

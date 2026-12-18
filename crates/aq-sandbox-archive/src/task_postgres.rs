@@ -1,6 +1,7 @@
 //! Fixed, disposable DockerLocal PostgreSQL service.
 pub const ROOT: &str = "/run/aq-postgres";
-pub const TMPFS: &str = "rw,nosuid,nodev,noexec,mode=1777,size=256m";
+// Concurrent test databases and WAL share this on-demand space within the sandbox memory limit.
+pub const TMPFS: &str = "rw,nosuid,nodev,noexec,mode=1777,size=2g";
 /// The URL has CI's service-container shape (user postgres, password test,
 /// port 5432). The server listens on the sandbox's own loopback only.
 pub const ENV: [(&str, &str); 5] = [
