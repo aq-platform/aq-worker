@@ -21,6 +21,10 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(feature = "project_environments")]
+#[path = "workspace_sources.rs"]
+mod workspace_sources;
+
 const IMAGE: &str =
     "ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3";
 
@@ -118,7 +122,16 @@ impl Sandbox {
         root: &Path,
         script: &str,
     ) -> (Self, Value, u64, LaunchTrees) {
-        let budget = 1 << 20;
+        Self::create_with_image(name, primary, root, script, IMAGE)
+    }
+    fn create_with_image(
+        name: &str,
+        primary: &Path,
+        root: &Path,
+        script: &str,
+        image: &str,
+    ) -> (Self, Value, u64, LaunchTrees) {
+        let budget = 1 << 23;
         let mut sources = ReadOnlySources::default();
         let mapping = WorkspaceBindPaths {
             worker_root: root.to_owned(),
@@ -130,7 +143,11 @@ impl Sandbox {
         let mounts: Vec<Value> = sources.mounts().collect();
         let launch = LaunchTrees::collect(primary, left).unwrap();
         let volume = format!("{name}-work");
-        docker(&["volume", "create", &volume]);
+        let sandbox = Self {
+            name: name.into(),
+            volume,
+        };
+        docker(&["volume", "create", &sandbox.volume]);
         let mut args = vec![
             "create".to_owned(),
             "--pull=never".into(),
@@ -140,7 +157,7 @@ impl Sandbox {
             "--security-opt=no-new-privileges".into(),
             "--workdir=/aq/work".into(),
             "--mount".into(),
-            format!("type=volume,src={volume},dst=/aq/work"),
+            format!("type=volume,src={},dst=/aq/work", sandbox.volume),
         ];
         for mount in &mounts {
             assert_eq!(mount["Type"], "bind");
@@ -152,15 +169,17 @@ impl Sandbox {
                 mount["Target"].as_str().unwrap()
             ));
         }
-        args.extend([IMAGE.into(), "/bin/sh".into(), "-c".into(), script.into()]);
+        args.extend([
+            "--user=0:0".into(),
+            "--entrypoint=/bin/sh".into(),
+            image.into(),
+            "-c".into(),
+            script.into(),
+        ]);
         docker(&args.iter().map(String::as_str).collect::<Vec<_>>());
         let archive =
             aq_sandbox_archive::tar::tree_archive("aq/work", &launch.upload_home()).unwrap();
         docker_stdin(&["cp", "-", &format!("{name}:/")], &archive);
-        let sandbox = Self {
-            name: name.into(),
-            volume,
-        };
         (sandbox, json!(mounts), budget - left, launch)
     }
     fn run(&self) -> String {

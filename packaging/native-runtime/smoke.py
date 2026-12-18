@@ -428,6 +428,8 @@ def installed_versions(env, build, pins):
     for name in ('aq-worker', 'aq-agent'):
         versions[name] = command([str(IMAGE / name), '--version'], env,
                                  f'{name} {build["versions"][name]}')
+    require(versions['aq-worker'] == f'aq-worker {build["versions"]["aq-worker"]}+{build["source_revision"]}',
+            'worker binary revision differs from build manifest')
     versions['aq-git'] = command([str(IMAGE / 'aq-git'), '--version'], env,
                                  'aq-git ' + pins['inputs']['aq-git-source.tar.gz']['version'])
     versions['codex'] = command([str(IMAGE / 'codex'), '--version'], env,

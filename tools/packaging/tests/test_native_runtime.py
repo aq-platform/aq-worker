@@ -441,3 +441,11 @@ def test_aq_git_source_pin_is_the_verified_protected_release():
     }
     readme = (ROOT / 'packaging/native-runtime/README.md').read_text()
     assert pin['source_revision'] in readme and pin['sha256'] in readme
+
+
+def test_aq_git_image_manifest_refuses_a_worker_built_from_a_different_commit(monkeypatch):
+    build = {'versions': {'aq-worker': '0.5.1', 'aq-agent': '0.1.0'},
+             'source_revision': '1' * 40}
+    monkeypatch.setattr(smoke, 'command', lambda *_a, **_kw: 'aq-worker 0.5.1+' + '2' * 40)
+    with pytest.raises(ValueError, match='worker binary revision differs'):
+        smoke.installed_versions({}, build, PINS)

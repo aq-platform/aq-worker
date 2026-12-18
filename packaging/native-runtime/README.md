@@ -51,9 +51,13 @@ The packager checks each extracted file; it does not trust a reported version al
 Changing a component requires an explicit reviewed pins.json change and fresh
 qualifications for the resulting installation.
 
-From a **committed** aq-worker checkout containing this packaging:
+From a **committed** aq-worker checkout containing this packaging, use the
+pinned Git 2.56.0 to download and verify the public inputs into a fresh
+directory. The preparer fetches the exact aq-git commit into a disposable bare
+repository and checks the byte digest and embedded archive commit before use.
 
 ```sh
+python3 scripts/prepare-native-runtime-inputs.py --git /path/to/git-2.56.0 /path/to/public-inputs
 python3 scripts/package-native-runtime.py --revision HEAD \
   --inputs /path/to/public-inputs --output /path/to/new-context
 docker build --platform linux/amd64 --progress=plain \
@@ -237,11 +241,45 @@ out of offer documents. A worker without them still registers for ordinary work.
 
 ### Rollback
 
-To roll back, rebuild from the previous pins (`git revert` the pins.json change)
-and replace the image. Keep the `/state` volume. The journal format and the
-source receipts are unchanged, so pending journals stay readable in both
-directions. The older worker registers without `lfs_v1`/`submodule_v1` unless
-they are configured, and the server stops offering source-feature work to that
-boot. To roll forward again, install the new image: the next registration
-reprobes. Record the image digest and its `git-capabilities.json` with any
-installation qualification.
+For a rollback, select the previous worker image by its recorded immutable
+identity, including its matching executables and pins. Preserve the state
+volume, Git caches, candidate worktrees and journals. Stop admission, stop the
+current worker and reconcile any retained attempt with its original identity.
+Replace the image while the volume is unmounted from the stopped worker. Start
+the previous image with the same state volume and config. Before offering fresh
+work, check the previous boot's registration and reconcile pending attempts.
+When rolling forward, restart with the saved candidate image and record its
+new registration and `git-capabilities.json`.
+
+### CI qualification
+
+The **packaged native Git workspaces** check builds this Dockerfile with the
+`ci-image` profile, then runs the unprivileged installation smoke without
+networking. The `native-workspaces-<commit>` artifact carries the Docker image
+archive, its checksum and image ID, the build and runtime manifests, and the
+fixture logs. The release-profile build uses the same Dockerfile and must have
+its own evidence for the release image ID.
+
+- The packaged worker runs `run-native` against a disposable authenticated
+  admission peer and registers both features using the installed Git runtime.
+  The peer offers no live work.
+- The native source fixture exercises real aq-git import and retention over
+  the authenticated source channel. The combined fixture fetches an LFS
+  manifest and raw object from its child grant using the packaged Git and Git
+  LFS. Two slots at different child revisions share the verified object while
+  holding separate hydrated checkouts. A third revision tests disk-budget
+  refusal and retry. Each run records allocated disk, process peak RSS,
+  transfer counts and restore time.
+- The Docker fixture runs a deterministic parent build in the qualified image
+  with a hydrated read-only child and an ordinary sibling. It measures the
+  sandbox cgroup peak and archive bytes, then exercises live checkpoint and
+  stopped copy-back and restores both retained parents under fresh grants.
+- The rollback drill reopens the same pending native journal with the
+  baseline worker, packaged candidate and baseline worker again. The LFS
+  restart tests separately exercise an interrupted upload, retained object
+  bytes and replay of the existing operation.
+
+Verify the archive checksum before loading the CI image and compare the loaded
+image ID with `image.id`. The artifact covers the disposable fixtures. A
+server-backed `run-native` execution with task delivery still requires the
+product qualification.
