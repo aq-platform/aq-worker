@@ -126,6 +126,7 @@ impl SourceFailure {
             "native endpoint returned ",
             "The requested URL returned error: ",
             "RPC failed; HTTP ",
+            "LFS candidate transfer refused (",
         ]
         .into_iter()
         .find_map(|prefix| {
@@ -134,6 +135,7 @@ impl SourceFailure {
                 .1
                 .split_whitespace()
                 .next()?
+                .trim_end_matches(')')
                 .parse::<reqwest::StatusCode>()
                 .ok()
         });
@@ -156,6 +158,8 @@ impl SourceFailure {
             "source transport exchange unconfirmed",
             "source response body unconfirmed",
             "transport failed; disposition unknown",
+            "lfs candidate transfer failed",
+            "lfs candidate reply interrupted",
         ]
         .iter()
         .any(|text| cause.contains(text))

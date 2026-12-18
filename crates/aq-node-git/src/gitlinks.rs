@@ -61,7 +61,11 @@ impl NodeGit {
     /// staging puts the index back byte for byte.
     pub(crate) fn stage(&self, dir: &Path, children: &[SubmoduleSource]) -> Result<()> {
         if children.is_empty() {
-            return self.ok(dir, &["add", "--all"], None).map(drop);
+            self.ok(dir, &["add", "--all"], None)?;
+            if self.staged_attributes_changed(dir)? {
+                self.ok(dir, &["add", "--renormalize", "--", "."], None)?;
+            }
+            return Ok(());
         }
         let index = self.ok(
             dir,
@@ -79,6 +83,14 @@ impl NodeGit {
         args.extend(excluded.iter().map(String::as_str));
         let staged = self
             .ok(dir, &args, None)
+            .and_then(|_| {
+                if self.staged_attributes_changed(dir)? {
+                    let mut renormalize = vec!["add", "--renormalize", "--", "."];
+                    renormalize.extend(excluded.iter().map(String::as_str));
+                    self.ok(dir, &renormalize, None)?;
+                }
+                Ok(())
+            })
             .and_then(|_| self.verify_pins(dir, children));
         if staged.is_err() {
             if had_index {
@@ -90,6 +102,22 @@ impl NodeGit {
             std::fs::remove_file(&kept)?;
         }
         staged
+    }
+
+    fn staged_attributes_changed(&self, dir: &Path) -> Result<bool> {
+        let out = self.run(
+            dir,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--",
+                ":(glob)**/.gitattributes",
+            ],
+            None,
+        )?;
+        Ok(out.ok && !out.stdout.is_empty())
     }
 
     /// The staged gitlinks are exactly the authorized children (path and OID,

@@ -4,6 +4,7 @@ use super::*;
 mod candidate;
 mod hydration;
 mod preparation;
+pub use candidate::LfsRangeInventory;
 pub use preparation::LfsPreparation;
 pub mod objects;
 pub(crate) use hydration::verify_hydrated_entry;
@@ -237,5 +238,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod checkpoint_tests;
 #[cfg(test)]
 mod preparation_tests;

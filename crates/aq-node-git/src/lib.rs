@@ -596,6 +596,10 @@ impl Node {
                 tree.attempt == attempt,
                 "result worktree belongs to another attempt"
             );
+            ensure!(
+                tree.grant.endpoint == endpoint(tree.grant.repository_id),
+                "read-only or sibling source cannot be uploaded as primary"
+            );
             let new = frozen.is_none();
             let head = if let Some(head) = frozen {
                 if git.ok(&path, &["rev-parse", "HEAD"], None)? != head.hex {
@@ -612,6 +616,12 @@ impl Node {
                     &format!("AQ attempt {attempt}"),
                     author.as_ref().map(GitAuthor::identity),
                 )?;
+                let range = git.collect_lfs_range(&path, &tree.repository, &tree.start, &hex)?;
+                if !range.objects.is_empty() {
+                    let digests: std::collections::BTreeSet<String> =
+                        range.objects.iter().map(|o| o.sha256.clone()).collect();
+                    lfs::objects::pin_pending(&tree.repository, tree.attempt, &digests)?;
+                }
                 aq_worker_protocol::ObjectId {
                     algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
                     hex,
@@ -639,6 +649,7 @@ impl Node {
                 &head.hex,
                 checkpoint.map(|c| c.operation),
                 source,
+                workspaces::Access::Write,
             )?;
             if !new && git.task_ref_at(&remote, &tree, &head.hex)? {
                 return Ok(Pushed::Pushed {
@@ -1226,6 +1237,12 @@ impl NodeGit {
                 None => commit,
             };
             if commit != head {
+                let manifest = self.inspect_commit_lfs(&worktree.path, &commit)?;
+                if !manifest.entries.is_empty() {
+                    let digests: std::collections::BTreeSet<String> =
+                        manifest.entries.iter().map(|e| e.sha256.clone()).collect();
+                    lfs::objects::pin_pending(&worktree.repository, worktree.attempt, &digests)?;
+                }
                 let set = ["update-ref", "--no-deref", "HEAD", &commit, head];
                 self.ok(&worktree.path, &set, None)?;
             }
@@ -1285,6 +1302,22 @@ impl NodeGit {
         self.discard(worktree.grant.repository_id, &main_view(&worktree.path))?;
         self.discard(worktree.grant.repository_id, &worktree.path)?;
         std::fs::remove_file(record(&worktree.path))?;
+        let unpushed = unpushed_ref(worktree.attempt);
+        let has_unpushed = self
+            .run(
+                &worktree.repository,
+                &["show-ref", "--verify", "--quiet", &unpushed],
+                None,
+            )?
+            .ok;
+        let journal = worktree.path.with_extension("lfs-journal.json");
+        if !has_unpushed && !journal.exists() {
+            lfs::objects::unpin_pending(&worktree.repository, worktree.attempt)?;
+            let receipt = worktree.path.with_extension("lfs-result.json");
+            if receipt.is_file() {
+                std::fs::remove_file(receipt)?;
+            }
+        }
         Ok(())
     }
 
@@ -1413,6 +1446,16 @@ impl NodeGit {
         author: Option<(&str, &str)>,
     ) -> Result<Output> {
         self.exec(self.command(dir, args, via, author), None)
+    }
+
+    pub(crate) fn run_with_stdin(&self, dir: &Path, args: &[&str], stdin: &[u8]) -> Result<Output> {
+        use std::io::{Seek as _, Write as _};
+        let mut input = tempfile::tempfile()?;
+        input.write_all(stdin)?;
+        input.rewind()?;
+        let mut command = self.command(dir, args, None, None);
+        command.stdin(input);
+        self.exec(command, None)
     }
 
     fn command(
