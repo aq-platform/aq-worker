@@ -55,7 +55,7 @@ fn fake(outcome: Result<&'static str, CheckpointError>) -> (crate::Checkpoint, A
     let counted = calls.clone();
     let checkpoint: crate::Checkpoint = Arc::new(move |_guard, _| {
         counted.fetch_add(1, Ordering::SeqCst);
-        let outcome = outcome.map(str::to_owned);
+        let outcome = outcome.clone().map(str::to_owned);
         Box::pin(async move { outcome })
     });
     (checkpoint, calls)
@@ -152,6 +152,17 @@ async fn a_managed_recording_cannot_attest_an_environment_try() {
     let socket = channel.socket_path();
     let (checkpoint, calls) = fake(Ok(PUSHED));
     channel.set_recorder(checkpoint);
+    assert_eq!(
+        send(
+            &socket,
+            "POST",
+            crate::COMMIT_PATH,
+            r#"{"message":"no authority","merge":"main"}"#
+        )
+        .await
+        .0,
+        403
+    );
     let (status, answer) = send(&socket, "POST", crate::COMMIT_PATH, r#"{"message":"red"}"#).await;
     assert_eq!(status, 200);
     assert_eq!(json(answer.as_bytes())["commit"], PUSHED);
@@ -382,7 +393,13 @@ fn a_recorded_failing_test_is_published_as_the_parent_of_the_passing_result() {
                     }
                     Ok(())
                 };
-                let recorded = node.checkpoint(path, record, None, fill, guard);
+                let recorded = node.checkpoint(
+                    path,
+                    record.map(|r| (r.message, r.merge)),
+                    None,
+                    fill,
+                    guard,
+                );
                 recorded.await.map_err(|_| CheckpointError::PushFailed)
             })
         }));
@@ -532,4 +549,31 @@ async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
         note.contains(crate::COMMIT_PATH)
             && note.contains(crate::AQ_CHANNEL.trim_start_matches("unix:"))
     );
+}
+
+#[tokio::test]
+async fn merge_requests_use_the_local_recorder_and_report_refused_paths() {
+    let (origin, seen) = recorder().await;
+    let root = tempfile::tempdir().unwrap();
+    let channel = open(&origin, root.path()).await;
+    let socket = channel.socket_path();
+    channel.set_checkpoint(Arc::new(|_, request| {
+        let request = request.unwrap();
+        assert_eq!(request.merge.as_deref(), Some("main"));
+        assert_eq!(request.message, "Merge main");
+        Box::pin(async { Err(CheckpointError::MergeRefused("resolve a.txt".into())) })
+    }));
+    let (status, body) = send(
+        &socket,
+        "POST",
+        crate::COMMIT_PATH,
+        r#"{"message":"Merge main","merge":"main"}"#,
+    )
+    .await;
+    assert_eq!(status, 422);
+    let response = json(body.as_bytes());
+    assert_eq!(response["code"], "merge_refused");
+    assert_eq!(response["message"], "resolve a.txt");
+    assert_eq!(response["effect"], "not_applied");
+    assert!(seen.lock().unwrap().is_empty());
 }

@@ -333,6 +333,7 @@ fn trusted_checkout(
         task_ref: "refs/heads/aq/fixture".into(),
         lease: None,
         update_from_main: false,
+        allow_merge: false,
     };
     let tree = Worktree {
         attempt: Uuid::from_u128(11),
@@ -594,6 +595,7 @@ fn sibling_checkout(
         task_ref: "refs/heads/aq/fixture".into(),
         lease: None,
         update_from_main: false,
+        allow_merge: false,
     };
     write_record(
         &record(&path),

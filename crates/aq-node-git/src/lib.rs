@@ -18,6 +18,10 @@ pub mod client;
 pub mod gitlinks;
 pub mod lfs;
 pub mod managed;
+#[cfg(feature = "environment-try")]
+mod record_merge;
+#[cfg(feature = "environment-try")]
+pub use record_merge::MergeRefused;
 pub mod pin_update;
 mod retention;
 pub mod seed;
@@ -60,6 +64,9 @@ pub struct Grant {
     pub lease: Option<String>,
     /// From the task's latest `returned` delivery decision.
     pub update_from_main: bool,
+    /// A Home writer may ask the trusted checkpoint owner to integrate pinned branches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_merge: bool,
 }
 
 impl Grant {
@@ -263,6 +270,19 @@ fn record(path: &Path) -> PathBuf {
     path.with_extension("grant.json")
 }
 
+impl Worktree {
+    /// Resolve a channel alias against the attempt record. Never resolve a name in the shared cache.
+    pub fn merge_target(&self, alias: &str) -> Option<&str> {
+        if !self.grant.allow_merge || self.grant.endpoint != endpoint(self.grant.repository_id) {
+            return None;
+        }
+        match alias {
+            "main" => self.main.as_deref().filter(|id| oid(id)),
+            _ => None,
+        }
+    }
+}
+
 /// The attempt's checkout of current main, beside its worktree (outside its tree).
 pub fn main_view(path: &Path) -> PathBuf {
     path.with_extension("main")
@@ -284,10 +304,19 @@ pub fn main_note(path: &Path) -> Option<String> {
 pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test committed before its fix), have AQ record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit. When your turn ends AQ commits the final /aq/work on top of the commits you recorded. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\n";
 
 /// [`COMMIT_NOTE`] when the node records commits for the attempt's worktree at `path`.
-pub fn commit_note(path: &Path) -> Option<&'static str> {
-    (cfg!(feature = "environment-try")
-        && (NodeGit::open(path).is_ok() || managed::available(path).is_some()))
-    .then_some(COMMIT_NOTE)
+pub fn commit_note(path: &Path) -> Option<String> {
+    if !cfg!(feature = "environment-try") {
+        return None;
+    }
+    let mut note = COMMIT_NOTE.to_owned();
+    if let Ok(tree) = NodeGit::open(path) {
+        if tree.merge_target("main").is_some() {
+            note.push_str("To record a merge, first record any edits separately. Prepare the merge in a temporary checkout of the supplied Git history, resolve conflicts, and copy the complete resolved tree to /aq/work without .git. Use the same commits endpoint with {\"message\":\"Merge main\",\"merge\":\"main\"} before making further edits. AQ verifies the merged tree and records both parents.\n");
+        }
+        Some(note)
+    } else {
+        managed::available(path).map(|_| note)
+    }
 }
 
 /// `refs/aq/unpushed/<attempt>`: in the node's shared repository, the commit of
@@ -557,7 +586,7 @@ impl Node {
     pub async fn checkpoint(
         &self,
         path: PathBuf,
-        record: Option<String>,
+        record: Option<(String, Option<String>)>,
         author: Option<GitAuthor>,
         fill: impl FnOnce(&Path) -> Result<()> + Send + 'static,
         held: impl Send + 'static,
@@ -568,7 +597,9 @@ impl Node {
             let worktree = NodeGit::open(&path)?;
             let author = author.as_ref().map(GitAuthor::identity);
             match record {
-                Some(message) => git.record(&worktree, &message, author, fill),
+                Some((message, merge)) => {
+                    git.record_snapshot(&worktree, &message, merge.as_deref(), author, fill)
+                }
                 None => {
                     let message = format!("AQ attempt {}", worktree.attempt);
                     git.checkpoint(&remote, &worktree, &message, author, fill)
@@ -1091,7 +1122,32 @@ impl NodeGit {
         author: Option<(&str, &str)>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
+        self.record_snapshot(worktree, message, None, author, fill)
+    }
+
+    #[cfg(feature = "environment-try")]
+    fn record_snapshot(
+        &self,
+        worktree: &Worktree,
+        message: &str,
+        merge: Option<&str>,
+        author: Option<(&str, &str)>,
+        fill: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<String> {
+        let target = merge
+            .map(|alias| {
+                worktree
+                    .merge_target(alias)
+                    .ok_or_else(|| MergeRefused("No write grant for this merge target".into()))
+            })
+            .transpose()?;
         self.snapshot(worktree, message, author, fill, |head, commit| {
+            let commit = match target {
+                Some(target) => {
+                    self.merged_snapshot(&worktree.path, head, target, &commit, message, author)?
+                }
+                None => commit,
+            };
             if commit != head {
                 let set = ["update-ref", "--no-deref", "HEAD", &commit, head];
                 self.ok(&worktree.path, &set, None)?;

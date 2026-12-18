@@ -43,6 +43,7 @@ fn project(id: u128, access: Access, child: Option<(Uuid, &str)>) -> Project {
             task_ref: format!("refs/heads/aq/p{id}"),
             lease: None,
             update_from_main: false,
+            allow_merge: false,
         },
     }
 }
