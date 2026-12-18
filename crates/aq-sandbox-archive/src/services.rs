@@ -68,7 +68,7 @@ pub struct Provisioning {
 impl Provisioning {
     pub fn from_plan(required: bool, workspace: &Path, backend: Backend) -> Result<Self> {
         let plan = aq_node_git::workspaces::load(workspace)?;
-        plan.require_supported()?;
+        plan.require_hydration_supported()?;
         // Only docker-local joins read-only children at their parent's path.
         anyhow::ensure!(
             backend == Backend::DockerLocal || !plan.has_children(),

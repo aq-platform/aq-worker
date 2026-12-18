@@ -479,3 +479,58 @@ fn checkpoint_record_and_result_after_restart_keep_the_exact_index_and_metadata(
         frozen.hex, parent.fixture.child_a
     );
 }
+
+/// LFS clean and protected-child staging share the commit path. Removing the
+/// child's placeholder must preserve its pin while the asset becomes a pointer.
+#[test]
+fn offline_lfs_edit_and_code_only_edit_preserve_child_pins() {
+    use sha2::{Digest as _, Sha256};
+    let Ok(runtime) = std::env::var("AQ_TEST_GIT_RUNTIME") else {
+        eprintln!("real LFS staging fixture runs in CI with AQ_TEST_GIT_RUNTIME");
+        return;
+    };
+    let mut parent = Parent::new();
+    parent.node.git = Path::new(&runtime).join("bin/git");
+    let wt = parent.attempt(551);
+    parent.node.prepare_offline_lfs(&wt.repository).unwrap();
+    let path = &wt.path;
+    std::fs::create_dir(path.join("design")).unwrap();
+    std::fs::write(
+        path.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let payload: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
+    std::fs::write(path.join("design/brand logo.bin"), &payload).unwrap();
+    std::fs::remove_dir(path.join("deps/shared")).unwrap();
+    let children = protected(path, wt.grant.repository_id).unwrap();
+    let head = parent
+        .node
+        .commit(path, &children, "asset edit", None)
+        .unwrap();
+    let pointer = git(path, &["show", &format!("{head}:design/brand logo.bin")]);
+    assert_eq!(
+        pointer,
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{:x}\nsize {}",
+            Sha256::digest(&payload),
+            payload.len()
+        )
+    );
+    parent.assert_parent_only(path, &head);
+    assert_eq!(
+        std::fs::read(path.join("design/brand logo.bin")).unwrap(),
+        payload
+    );
+    std::fs::write(path.join("a.txt"), "code only\n").unwrap();
+    let next = parent
+        .node
+        .commit(path, &children, "code edit", None)
+        .unwrap();
+    assert_ne!(next, head);
+    assert_eq!(
+        git(path, &["show", &format!("{next}:design/brand logo.bin")]),
+        pointer
+    );
+    parent.assert_parent_only(path, &next);
+}

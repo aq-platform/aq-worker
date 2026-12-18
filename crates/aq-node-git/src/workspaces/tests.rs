@@ -3,6 +3,9 @@ use crate::test_support::{git, node};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+#[path = "hydration_tests.rs"]
+mod hydration;
+
 fn primary() -> SourceIdentity {
     SourceIdentity {
         repository_id: Uuid::from_u128(1),
@@ -1191,7 +1194,6 @@ fn returned_candidate_requires_fresh_exact_plan_and_keeps_original_grant_and_wor
         );
         assert_eq!(git(&path, &["rev-parse", "HEAD"]), source.checkout_head);
         assert_eq!(std::fs::read(record(&path)).unwrap(), record_before);
-        // M4 places read-only children; LFS hydration stays unsupported.
         assert_eq!(plan.require_supported().is_err(), assets);
     }
 }

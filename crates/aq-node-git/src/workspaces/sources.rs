@@ -275,12 +275,19 @@ impl LfsManifest {
             disjoint(self.entries.iter().map(|e| e.path.as_str())),
             "unsafe or overlapping LFS destinations"
         );
+        let mut sizes = std::collections::BTreeMap::new();
         for entry in &self.entries {
             ensure!(
                 matches!(entry.mode.as_str(), "100644" | "100755")
                     && oid(&entry.blob_oid)
                     && sha256(&entry.sha256),
                 "invalid LFS inventory entry"
+            );
+            ensure!(
+                sizes
+                    .insert(&entry.sha256, entry.size)
+                    .is_none_or(|size| size == entry.size),
+                "ambiguous LFS object length"
             );
         }
         Ok(())
@@ -557,8 +564,12 @@ impl Workspaces {
             .as_ref()
             .filter(|u| u.payload.parent_repository_id == parent)
     }
-    /// LFS hydration is not implemented yet. Read-only submodule children are
-    /// placed by the docker-local mount backend (M4); other backends refuse them.
+    /// Trusted native preparation hydrates LFS; Docker places authorized children.
+    /// Source authentication and exact checkout validation are separate gates.
+    pub fn require_hydration_supported(&self) -> Result<()> {
+        self.validate()
+    }
+    /// Legacy preparation refuses sources requiring LFS hydration.
     pub fn require_supported(&self) -> Result<()> {
         ensure!(
             !self.required_features().contains(LFS_FEATURE),
@@ -608,17 +619,21 @@ impl NodeGit {
         // Neither renewal nor return-from-review can change the authorized
         // identity while inventories are in flight. Recheck trees as well: a
         // transfer cannot turn an earlier checkout observation into a new pin.
-        self.source_attempt_for(
+        self.source_attempt(request.primary, request.source, request.attempt)?;
+        self.source_working_tree(
             request.primary,
-            request.source,
-            request.attempt,
+            inventories.get(&request.source.repository_id),
             request.plan.pin_update_for(request.source.repository_id),
         )?;
         for project in &request.plan.workspaces {
-            self.source_attempt_for(
+            self.source_attempt(
                 &checkout_path(request.primary, project.project_id),
                 &project.source_identity(),
                 request.attempt,
+            )?;
+            self.source_working_tree(
+                &checkout_path(request.primary, project.project_id),
+                inventories.get(&project.git.repository_id),
                 request.plan.pin_update_for(project.git.repository_id),
             )?;
         }
@@ -646,20 +661,10 @@ impl NodeGit {
         plan.validate_for_primary(source)?;
         // Check every identity before any transfer. A retained checkout alone
         // cannot supply a new binding generation or a new authorized revision.
-        self.source_attempt_for(
-            primary,
-            source,
-            attempt,
-            plan.pin_update_for(source.repository_id),
-        )?;
+        self.source_attempt(primary, source, attempt)?;
         for project in &plan.workspaces {
             let path = checkout_path(primary, project.project_id);
-            self.source_attempt_for(
-                &path,
-                &project.source_identity(),
-                attempt,
-                plan.pin_update_for(project.git.repository_id),
-            )?;
+            self.source_attempt(&path, &project.source_identity(), attempt)?;
             let tree = NodeGit::open(&path)
                 .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
             ensure!(tree.grant == project.git, "sibling checkout grant differs");
@@ -690,6 +695,11 @@ impl NodeGit {
             };
             // An omitted descriptor must not hide committed LFS pointers.
             self.verify_lfs_checkout(&path, &identity, &manifest)?;
+            self.source_working_tree(
+                &path,
+                Some(&manifest),
+                plan.pin_update_for(identity.repository_id),
+            )?;
             let children: Vec<_> = plan
                 .workspaces
                 .iter()
@@ -727,46 +737,89 @@ impl NodeGit {
         }
         Ok(inventories)
     }
-    fn source_attempt_for(
+    pub(crate) fn source_attempt(
         &self,
         path: &Path,
         source: &SourceIdentity,
         attempt: Uuid,
-        pin_update: Option<&PinUpdateEnvelope>,
     ) -> Result<()> {
         self.source_head(path, source)?;
         let tree = NodeGit::open(path)
             .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
         ensure!(tree.attempt == attempt, "trusted checkout attempt differs");
-        let status = self.inspect_source_git(
-            path,
-            &[
-                // Preparation compares raw committed pointers before any
-                // hydration; it must not run an LFS clean process here.
-                "-c",
-                "filter.lfs.required=false",
-                "-c",
-                "filter.lfs.clean=",
-                "-c",
-                "filter.lfs.smudge=",
-                "-c",
-                "filter.lfs.process=",
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-            None,
-        )?;
-        if status.is_empty() {
-            return Ok(());
-        }
+        Ok(())
+    }
+    pub(crate) fn source_working_tree(
+        &self,
+        path: &Path,
+        manifest: Option<&LfsManifest>,
+        pin_update: Option<&PinUpdateEnvelope>,
+    ) -> Result<()> {
+        let output = self
+            .run(
+                path,
+                &[
+                    // Never execute clean filters just to inspect a checkout.
+                    "-c",
+                    "filter.lfs.required=false",
+                    "-c",
+                    "filter.lfs.clean=",
+                    "-c",
+                    "filter.lfs.smudge=",
+                    "-c",
+                    "filter.lfs.process=",
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ],
+                None,
+            )
+            .map_err(|_| anyhow::anyhow!("trusted source Git inspection failed"))?;
+        ensure!(output.ok, "trusted source Git inspection failed");
         if let Some(update) = pin_update
             && self.only_authorized_pin_diff(path, update)?
         {
             return Ok(());
         }
-        bail!("trusted source checkout has unapproved changes");
+        for record in output.stdout.split('\0').filter(|r| !r.is_empty()) {
+            if let Some(update) = pin_update
+                && record.strip_prefix("M  ") == Some(update.payload.path.as_str())
+            {
+                let cached = self.inspect_source_git(
+                    path,
+                    &[
+                        "diff",
+                        "--cached",
+                        "--raw",
+                        "--no-abbrev",
+                        "-z",
+                        "--ignore-submodules=none",
+                    ],
+                    None,
+                )?;
+                let expected = format!(
+                    ":160000 160000 {} {} M\0{}\0",
+                    update.payload.old_oid, update.payload.delivered_oid, update.payload.path
+                );
+                ensure!(
+                    cached == expected,
+                    "trusted source checkout has unapproved changes"
+                );
+                continue;
+            }
+            let entry = record
+                .strip_prefix(" M ")
+                .and_then(|path| manifest.and_then(|m| m.entries.iter().find(|e| e.path == path)));
+            let entry = entry.context("trusted source checkout has unapproved changes")?;
+            // On restart, an already hydrated file is acceptable only if its
+            // bytes still match the newly authenticated inventory. Retained
+            // edits, staged changes, aliases and untracked files still fail.
+            crate::lfs::verify_hydrated_entry(path, entry)
+                .context("trusted source checkout has unapproved changes")?;
+        }
+        Ok(())
     }
     /// True only when the working tree has no untracked/unstaged edits and the
     /// index differs from HEAD solely by the authorized `old_oid -> delivered_oid`

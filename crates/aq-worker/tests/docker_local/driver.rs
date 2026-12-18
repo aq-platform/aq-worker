@@ -350,38 +350,34 @@ async fn fixture_terminal(
     (screen, typed, attach, code)
 }
 
+// The driver consumes ordinary files already verified by native preparation.
+// LFS descriptors are requirements, not a reason to reject prepared sources.
 #[tokio::test]
-async fn extended_sources_refuse_before_sandbox_start_including_primary_only_lfs() {
-    use aq_node_git::workspaces::{Access, LfsSource, Project, SubmoduleSource, Workspaces};
+async fn prepared_primary_only_lfs_uploads_bytes_before_sandbox_start() {
+    use aq_node_git::workspaces::{LfsSource, Workspaces};
     use uuid::Uuid;
-    // Read-only submodule children alone are placed since M4 (see below).
-    for (lfs, child) in [(true, false), (true, true)] {
-        let result = run_driver_with_expected_refusal("must never run", &[], (b"", b""), |config, _| {
-            let repository = Uuid::from_u128(1);
-            let descriptor = LfsSource { repository_id:repository, binding_generation:1,
-                checkout_head:"a".repeat(40), manifest_sha256:"b".repeat(64), manifest_size:100_000 };
-            let mut plan = Workspaces { primary_lfs_v1:lfs.then_some(descriptor), ..Workspaces::default() };
-            if child {
-                let project = Uuid::from_u128(2);
-                let repository_id = Uuid::from_u128(22);
-                plan.workspaces.push(Project {
-                    project_id:project, project_revision:1, binding_generation:1,
-                    access:Access::Read, checkout_head:"c".repeat(40), lfs_v1:None,
-                    submodule_v1:Some(SubmoduleSource { parent_repository_id:repository,
-                        parent_commit:"a".repeat(40), modules_blob_oid:"d".repeat(40),
-                        path:"deps/shared".into(), gitlink_oid:"c".repeat(40) }),
-                    git:aq_node_git::Grant { repository_id,
-                        endpoint:format!("/v1/git/workspaces/{project}/{repository_id}"),
-                        base:"c".repeat(40), task_ref:"refs/heads/aq/extended".into(), lease:None, update_from_main:false, allow_merge: false, optional_history: false, branches: Default::default(), },
-                });
-            }
-            std::fs::write(config.workspace.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
-        }, Some("unsupported workspace source hydration")).await;
-        assert_eq!(result.code, 3);
-        assert!(result.attach.is_empty());
-        assert!(result.docker.requests().iter().all(|(_, path)| !path.ends_with("/start")));
-        assert_eq!(std::fs::read(result.dir.path().join("work/README.md")).unwrap(), b"# scratch\n");
-    }
+    let payload: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
+    let result = run_driver(DONE, &[], (b"", b""), |config| {
+        config.max_workspace_bytes = 4 << 20;
+        let plan = Workspaces {
+            primary_lfs_v1: Some(LfsSource {
+                repository_id: Uuid::from_u128(1), binding_generation: 1,
+                checkout_head: "a".repeat(40), manifest_sha256: "b".repeat(64),
+                manifest_size: 100_000,
+            }),
+            ..Workspaces::default()
+        };
+        std::fs::write(config.workspace.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        std::fs::write(config.workspace.join("brand logo.bin"), &payload).unwrap();
+    }).await;
+    assert_eq!(result.code, 0);
+    assert!(!result.attach.is_empty());
+    let name = result.docker.container_names().remove(0);
+    let container = result.docker.container(&name).unwrap();
+    let work = result.docker.volume(&format!("{name}-work")).unwrap();
+    assert_eq!(work.files["/brand logo.bin"].data, payload);
+    assert!(!container.layer.keys().chain(work.files.keys()).any(|path| path.contains(".git") || path.contains("workspaces.json")));
+    assert_eq!(std::fs::read(result.dir.path().join("work/brand logo.bin")).unwrap(), payload);
 }
 
 /// M4 through the node driver and the Docker API double: the child snapshot

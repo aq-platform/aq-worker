@@ -225,6 +225,17 @@ impl Node {
             required == plan.has_resources(),
             "workspace_required_mismatch: supplemental workspace response differs from sealed offer",
         );
+        self.start_sibling_plan(attempt, primary, plan, false, deadline)
+            .await
+    }
+    pub(crate) async fn start_sibling_plan(
+        &self,
+        attempt: Uuid,
+        primary: &Path,
+        plan: Workspaces,
+        lfs: bool,
+        deadline: Instant,
+    ) -> Result<()> {
         if let Some(update) = &plan.submodule_pin_update_v1 {
             ensure!(
                 update.attempt_id == attempt,
@@ -233,7 +244,7 @@ impl Node {
         }
         // The primary may be a parent: only its authorized direct children
         // (exact path and gitlink OID) may appear as gitlinks in its tree.
-        let primary_repository = if record(primary).is_file() {
+        let primary_repository = if !lfs && record(primary).is_file() {
             let (git, primary, plan) = (self.git.clone(), primary.to_owned(), plan.clone());
             Some(
                 blocking(move || {
@@ -246,11 +257,15 @@ impl Node {
         } else {
             None
         };
-        if !required {
+        if !plan.has_resources() {
             ensure!(load(primary)? == plan, "sealed workspace plan disappeared");
             return Ok(());
         }
-        plan.require_supported()?;
+        if lfs {
+            plan.require_hydration_supported()?;
+        } else {
+            plan.require_supported()?;
+        }
         let (git, remote, primary) = (self.git.clone(), self.remote.clone(), primary.to_owned());
         blocking(move || {
             let path = plan_path(&primary);
@@ -279,25 +294,28 @@ impl Node {
                     "sibling worktree revision differs"
                 );
             }
-            // Each child is its own exact checkout at the gitlink OID, joined
-            // only to a writable sibling or the primary that records it. Its own
-            // LFS rules or gitlinks (nesting) are unsupported.
-            for entry in &plan.workspaces {
-                if Some(entry.project_id) != updated_child {
+            if !lfs {
+                // Each child is its own exact checkout at the gitlink OID, joined
+                // only to a writable sibling or the primary that records it. Its own
+                // LFS rules or gitlinks (nesting) are unsupported.
+                for entry in &plan.workspaces {
+                    if Some(entry.project_id) == updated_child {
+                        continue;
+                    }
                     let path = checkout_path(&primary, entry.project_id);
                     git.require_authorized_checkout(
                         &path,
                         &plan.children_of(entry.git.repository_id),
                     )?;
-                }
-                if let Some(child) = &entry.submodule_v1 {
-                    ensure!(
-                        plan.workspaces
-                            .iter()
-                            .any(|p| p.git.repository_id == child.parent_repository_id)
-                            || primary_repository == Some(child.parent_repository_id),
-                        "submodule parent not authorized"
-                    );
+                    if let Some(child) = &entry.submodule_v1 {
+                        ensure!(
+                            plan.workspaces
+                                .iter()
+                                .any(|p| p.git.repository_id == child.parent_repository_id)
+                                || primary_repository == Some(child.parent_repository_id),
+                            "submodule parent not authorized"
+                        );
+                    }
                 }
             }
             if let Some(update) = &plan.submodule_pin_update_v1 {
@@ -318,11 +336,22 @@ impl Node {
         primary: &Path,
         author: Option<GitAuthor>,
     ) -> Result<()> {
+        self.finish_siblings_with_checkpoint(attempt, primary, author, None)
+            .await
+    }
+    pub async fn finish_siblings_with_checkpoint(
+        &self,
+        attempt: Uuid,
+        primary: &Path,
+        author: Option<GitAuthor>,
+        checkpoint_operation: Option<Uuid>,
+    ) -> Result<()> {
         let plan = load(primary)?;
         let outputs: Vec<_> = plan
             .workspaces
-            .into_iter()
+            .iter()
             .filter(|entry| entry.access == Access::Write)
+            .cloned()
             .collect();
         if outputs.is_empty() {
             return Ok(());
@@ -353,9 +382,6 @@ impl Node {
                         && tree.repository == git.repository(entry.git.repository_id),
                     "sibling checkout authority differs"
                 );
-                // A writable sibling may be a submodule parent: its
-                // authorized children keep their exact gitlinks (or the single
-                // verified delivered pin when M6 updated it).
                 let children = gitlinks::protected(&primary, entry.git.repository_id)?;
                 let commit = git.commit(
                     &tree.path,
@@ -363,6 +389,15 @@ impl Node {
                     &message,
                     author.as_ref().map(GitAuthor::identity),
                 )?;
+                {
+                    git.retain_lfs_range(
+                        &remote,
+                        &tree,
+                        commit.trim(),
+                        checkpoint_operation,
+                        Some(entry.source_identity()),
+                    )?;
+                }
                 let result = if commit.trim() == tree.start {
                     Checkpoint::Unchanged { head: tree.start }
                 } else {

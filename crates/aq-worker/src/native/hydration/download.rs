@@ -106,6 +106,7 @@ impl SourceHydration<'_> {
                 let deadline_ns = preparation.deadline_ns().min(s.preparation.deadline_ns());
                 ensure!(observed_ns < deadline_ns, "native source proof expired");
                 Ok(HydratedWorkspace {
+                    _lfs: None,
                     workspace,
                     manifest,
                     attempt: id,

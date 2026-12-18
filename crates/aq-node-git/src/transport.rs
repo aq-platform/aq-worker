@@ -379,3 +379,5 @@ impl Remote {
             .fold(text.to_owned(), |t, s| t.replace(s.as_str(), "<redacted>"))
     }
 }
+
+pub(crate) mod lfs;

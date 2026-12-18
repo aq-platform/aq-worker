@@ -75,7 +75,23 @@ fn wait_for_service_with(
             "aq-git service failed startup; inspect fence/configuration"
         );
         match validate_git_paths(socket, root) {
-            Ok(_) => return GitClient::new(socket, root),
+            Ok(_) => match GitClient::new(socket, root) {
+                Ok(client) => return Ok(client),
+                // A private socket may already be bound while listen is still
+                // pending. Retry only endpoint availability, never a rejected
+                // capability response or another protocol/transport failure.
+                Err(error)
+                    if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        )
+                    }) =>
+                {
+                    wait().with_context(|| format!("aq-git endpoint not ready: {error}"))?
+                }
+                Err(error) => return Err(error),
+            },
             // aq-git binds before chmod(0600). Existence alone is not readiness;
             // never connect until all of the usual trust checks succeed.
             Err(error) => wait().with_context(|| format!("aq-git endpoint not ready: {error}"))?,
