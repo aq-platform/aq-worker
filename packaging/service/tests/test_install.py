@@ -1396,7 +1396,11 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     monkeypatch.setattr(helper, "__file__", str(target))
     commands.clear()
     installed_worker = (newer / "aq-worker").read_text()
+    # A sibling profile can be running from this inode during the second install.
+    installed = (runtime / "aq-worker").stat()
     again = helper.run_diagnostic(config, job)["details"]["worker"]
+    assert os.path.samestat(installed, (runtime / "aq-worker").stat())
+    assert any(c[:3] == ["systemctl", "--user", "restart"] and c[-1] == "aq-node@config.service" for c in commands)
     assert again["image_pulled"] is False
     assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
     assert not any("pull" in c for c in commands)
