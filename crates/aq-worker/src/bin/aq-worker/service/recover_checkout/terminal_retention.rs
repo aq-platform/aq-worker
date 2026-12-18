@@ -353,7 +353,7 @@ pub(in crate::service) fn journaled_attempt(root: &Path) -> Result<Option<Uuid>>
     Ok(None)
 }
 
-pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(in crate::service) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

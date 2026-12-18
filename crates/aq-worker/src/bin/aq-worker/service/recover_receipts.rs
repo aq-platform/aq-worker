@@ -81,7 +81,7 @@ impl RecoverReceipts {
         let mut skipped_archives = vec![];
         let outcome = async {
             let retained = history::locate(&layout, &binding, limits, &mut skipped_archives)?;
-            let plan = history::plan(&retained.state, binding.clone())?;
+            let plan = history::plan_for_slot(&layout, &retained, binding.clone())?;
             recover(&client, &plan, || retained.check()).await
         }
         .await;

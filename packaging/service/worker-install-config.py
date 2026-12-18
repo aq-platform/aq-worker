@@ -1619,6 +1619,19 @@ RECOVERY_STATUSES = {
     "server_evidence_ambiguous": "conflict",
     "outbox_changed": "conflict",
     "result_outbox_changed": "conflict",
+    "source_retention_fenced": "source_retention_fenced",
+    "source_retention_pending": "source_retention_pending",
+    "result_source_workspace_missing": "result_source_workspace_missing",
+    "result_source_workspace_changed": "result_source_workspace_changed",
+    "local_recovery_held": "local_recovery_held",
+    "recovery_in_progress": "recovery_in_progress",
+    "physical_stop_missing": "physical_stop_missing",
+    "launch_evidence_missing": "launch_unverified",
+    "stopped_outbox_missing": "stopped_unverified",
+    "stopped_ack_missing": "stopped_unverified",
+    "result_outbox_missing": "result_outbox_missing",
+    "result_ack_missing": "result_ack_missing",
+    "result_evidence_missing": "result_evidence_missing",
 }
 
 
