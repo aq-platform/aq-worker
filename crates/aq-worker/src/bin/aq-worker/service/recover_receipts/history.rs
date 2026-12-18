@@ -424,6 +424,7 @@ pub(super) fn plan_for_slot(
     plan_core(&retained.state, binding, Some((layout, &retained.root)))
 }
 
+#[cfg(test)]
 pub(super) fn plan(state: &State, binding: Binding) -> Result<Plan> {
     plan_core(state, binding, None)
 }
