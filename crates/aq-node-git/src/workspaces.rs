@@ -3,11 +3,11 @@ use super::*;
 use std::collections::BTreeSet;
 mod sources;
 pub use sources::{
-    LfsEntry, LfsManifest, LfsSource, ManifestRequest, ManifestTransport, PinSourceReceipt,
-    PinUpdateAuthorization, PinUpdateEnvelope, PinUpdateJournal, PinUpdatePhase,
-    SUBMODULE_PIN_UPDATE_FEATURE, SUBMODULE_PIN_UPDATE_OPERATION, SourceAuthorization,
-    SourceIdentity, SourceRevisionChanged, SubmodulePinUpdatePayload, SubmoduleSource,
-    VerifiedWorkspaceSources, WorkspaceSourceRequest,
+    LFS_FEATURE, LfsEntry, LfsManifest, LfsSource, ManifestRequest, ManifestTransport,
+    PinSourceReceipt, PinUpdateAuthorization, PinUpdateEnvelope, PinUpdateJournal, PinUpdatePhase,
+    SUBMODULE_FEATURE, SUBMODULE_PIN_UPDATE_FEATURE, SUBMODULE_PIN_UPDATE_OPERATION,
+    SourceAuthorization, SourceIdentity, SourceRevisionChanged, SubmodulePinUpdatePayload,
+    SubmoduleSource, VerifiedWorkspaceSources, WorkspaceSourceRequest,
 };
 #[cfg(test)]
 mod tests;

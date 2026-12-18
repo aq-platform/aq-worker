@@ -17,6 +17,27 @@ GIT_RUNTIME_PROGRAMS = ('git', 'git-lfs')
 METADATA = Path('/usr/share/agent-q')
 PROGRAMS = ('aq-worker', 'aq-session-host', 'aq-agent', 'aq-git', 'codex', 'tmux')
 CODEX_COMPANIONS = ('codex-code-mode-host', 'codex-path/rg', 'codex-resources/bwrap')
+AQ_GIT_PIN = 'aq-git-source.tar.gz'
+# The workspace source contract the worker needs from its embedded aq-git, as
+# reported by the binary itself (`aq-git --json capabilities`). aq-git v0.2.0
+# reports the same version string without it, so a version match alone is
+# never accepted: a stale or substituted aq-git fails qualification here.
+AQ_GIT_SOURCE_CONTRACT = {
+    'protocol_version': 1,
+    'artifact_format_version': 1,
+    'operations': ('repo.show', 'artifact.import', 'artifact.export', 'workspace.create',
+                   'workspace.inspect', 'workspace.checkpoint', 'workspace.retire',
+                   'workspace.snapshot', 'retention.inspect', 'retention.release',
+                   'repo.cache-evict', 'submodules', 'lfs.inventory', 'lfs.read',
+                   'repo.retain_commit'),
+    'git': {'checkout_profile': 'no_attributes_v1', 'checkpoint_author': True,
+            'direct_submodules': 'committed_declarations_v1',
+            'gitlink_protection': 'authorized_pin_update_v1',
+            'historical_child_retention': 'authorized_commit_v1'},
+    'feature_profiles': ('lfs_v1',),
+    'lfs': {'pointer_discovery': True, 'smudge': False, 'read': 'verified_raw_v1',
+            'source_exchange': 'verified_range_v1'},
+}
 
 
 def require(condition, message):
@@ -334,7 +355,75 @@ def verify_offline_lfs_clean_filters(git_exe=None, lfs_exe=None):
 
 
 
+def verify_aq_git_contract(capabilities, pins):
+    """Return the contract evidence, or refuse a stale aq-git or unsupported source contract."""
+    pin = pins['inputs'][AQ_GIT_PIN]
+    require(isinstance(capabilities, dict), 'aq-git capabilities: not an object')
+    require(capabilities.get('version') == pin['version'],
+            f"aq-git version {capabilities.get('version')!r} differs from pin {pin['version']!r}")
+    contract = AQ_GIT_SOURCE_CONTRACT
+    for key in ('protocol_version', 'artifact_format_version'):
+        require(capabilities.get(key) == contract[key], f'aq-git {key} unsupported')
+    operations = capabilities.get('operations')
+    require(isinstance(operations, list), 'aq-git operations absent')
+    missing = [op for op in contract['operations'] if op not in operations]
+    require(not missing, f'stale aq-git: missing source operations {missing}')
+    git = capabilities.get('git')
+    require(isinstance(git, dict), 'aq-git git capabilities absent')
+    for key, value in contract['git'].items():
+        require(git.get(key) == value, f'unsupported aq-git source contract: git.{key}={git.get(key)!r}')
+    profiles = git.get('feature_profiles')
+    require(isinstance(profiles, list) and all(p in profiles for p in contract['feature_profiles']),
+            f'unsupported aq-git source contract: feature_profiles={profiles!r}')
+    lfs = git.get('lfs')
+    require(isinstance(lfs, dict), 'unsupported aq-git source contract: git.lfs absent')
+    for key, value in contract['lfs'].items():
+        require(lfs.get(key) == value, f'unsupported aq-git source contract: git.lfs.{key}={lfs.get(key)!r}')
+    return {'version': capabilities['version'],
+            'protocol_version': capabilities['protocol_version'],
+            'operations': sorted(contract['operations']),
+            'git': {key: git[key] for key in contract['git']},
+            'feature_profiles': sorted(profiles),
+            'lfs': {key: lfs[key] for key in contract['lfs']}}
+
+
+def probe_aq_git_contract(pins, aq_git=None, git=None):
+    """Run the installed aq-git offline against a new private state root."""
+    aq_git = Path(aq_git or (IMAGE / 'aq-git'))
+    git = Path(git or (GIT_RUNTIME / 'bin/git'))
+    with tempfile.TemporaryDirectory(prefix='aq-git-contract-') as state:
+        env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'HOME': state}
+        output = command([str(aq_git), '--state-dir', str(Path(state) / 'root'), '--json',
+                          '--git-executable', str(git), 'capabilities'], env)
+    try:
+        reply = json.loads(output)
+    except json.JSONDecodeError as error:
+        raise ValueError(f'aq-git capabilities: invalid JSON: {error}') from None
+    require(isinstance(reply, dict) and reply.get('ok') is True, 'aq-git capabilities refused')
+    return verify_aq_git_contract(reply.get('result'), pins)
+
+
+def git_capability_evidence(pins, contract, probes, aq_git=None):
+    """Immutable worker-manifest record: verified Git source and runtime probes.
+
+    Feature support is still reprobed by each worker registration
+    (`aq-worker git-features`); submodule_v1 also needs the installation's
+    worker-to-daemon mount mapping, which an image cannot prove.
+    """
+    pin = pins['inputs'][AQ_GIT_PIN]
+    return {'schema_version': 1,
+            'aq_git': {'source_revision': pin['source_revision'],
+                       'source_archive_sha256': pin['sha256'],
+                       'version': pin['version'],
+                       'binary': checked_executable_entry(Path(aq_git or (IMAGE / 'aq-git')), 'aq-git'),
+                       'contract': contract},
+            'runtime_probes': probes,
+            'features': {'lfs_v1': 'image_proven_reprobed_at_registration',
+                         'submodule_v1': 'requires_installation_mount_mapping'}}
+
+
 def installed_versions(env, build, pins):
+
     versions = {}
     for name in ('aq-worker', 'aq-agent'):
         versions[name] = command([str(IMAGE / name), '--version'], env,
@@ -365,9 +454,16 @@ def smoke():
         for path in executables:
             check_dependencies(path, env)
         versions = installed_versions(env, build, pins)
-        probe_node_git_binaries(pins)
+        probes = probe_node_git_binaries(pins)
         verify_offline_lfs_clean_filters()
-        for subcommand in ('run-native', 'check-native'):
+        contract = probe_aq_git_contract(pins)
+        evidence = git_capability_evidence(pins, contract, probes)
+        require(evidence == json.loads((METADATA / 'git-capabilities.json').read_text()),
+                'aq-git source evidence changed since the installation was recorded')
+        require(build.get('aq_git') == {key: evidence['aq_git'][key] for key in
+                                        ('source_revision', 'source_archive_sha256', 'version')},
+                'build manifest names a different aq-git source')
+        for subcommand in ('run-native', 'check-native', 'git-features'):
             command([str(IMAGE / 'aq-worker'), subcommand, '--help'], env, '--native-config')
         for subcommand in ('submit', 'status'):
             command([str(IMAGE / 'aq-agent'), 'result', subcommand, '--help'], env, subcommand)
@@ -392,6 +488,7 @@ def smoke():
                            capture_output=True, timeout=5)
     print(json.dumps({'schema_version': 1, 'kind': 'native_runtime_installation_smoke',
                       'source_revision': build['source_revision'], 'versions': versions,
+                      'aq_git': evidence['aq_git'],
                       'elf_dependency_checks': len(executables),
                       'authority': 'installation only; runtime, model, sandbox and end-to-end qualifications separate'}))
 
@@ -425,6 +522,10 @@ if __name__ == '__main__':
         check_codex_layout(json.loads((METADATA / 'pins.json').read_text()))
         (METADATA / 'images.json').write_text(json.dumps(installation(), indent=2) + '\n')
         (METADATA / 'git-runtime.json').write_text(json.dumps(git_runtime_installation(), indent=2) + '\n')
+        pins = json.loads((METADATA / 'pins.json').read_text())
+        evidence = git_capability_evidence(pins, probe_aq_git_contract(pins),
+                                           probe_node_git_binaries(pins))
+        (METADATA / 'git-capabilities.json').write_text(json.dumps(evidence, indent=2) + '\n')
     elif args.record_git_runtime:
         (METADATA / 'git-runtime.json').write_text(json.dumps(git_runtime_installation(), indent=2) + '\n')
     elif args.check_git_lfs:

@@ -66,7 +66,7 @@ jobs:
           echo "$RUNNER_TEMP/aq-installer-tests/bin" >> "$GITHUB_PATH"
           echo "PYTHONPATH=$RUNNER_TEMP/aq-installer-tests" >> "$GITHUB_ENV"
       - run: python -m pytest packaging/service/tests/test_install.py packaging/worker/tests/test_worker_ctl.py -q
-      - run: python -m pytest tools/packaging/tests/test_native_runtime.py -q -k "git_runtime or image_tamper or stripped_env or probe_rejects or pinned_download"
+      - run: python -m pytest tools/packaging/tests/test_native_runtime.py -q -k "git_runtime or image_tamper or stripped_env or probe_rejects or pinned_download or aq_git"
 
   git-lfs-image:
     name: offline Git LFS image

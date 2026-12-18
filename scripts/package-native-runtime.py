@@ -39,6 +39,19 @@ def checked_copy(source, destination, pin):
         raise ValueError(f'input size mismatch: {source.name}')
 
 
+AQ_GIT_PIN = 'aq-git-source.tar.gz'
+
+
+def aq_git_source(archive, pin):
+    """Bind the pinned aq-git archive to its source commit (git archive's pax comment)."""
+    with tarfile.open(archive) as source:
+        commit = source.pax_headers.get('comment')
+    if commit != pin['source_revision']:
+        raise ValueError(f'aq-git source archive is commit {commit!r}, not pinned {pin["source_revision"]!r}')
+    return {'source_revision': pin['source_revision'], 'source_archive_sha256': pin['sha256'],
+            'version': pin['version']}
+
+
 def patch_paths(revision):
     """Committed patch files the revision's pins.json names (none before patches were pinned)."""
     pins = json.loads(subprocess.check_output(['git', 'show', f'{revision}:{PACKAGE}/pins.json'], cwd=ROOT))
@@ -86,6 +99,9 @@ def package(revision, inputs, destination):
             versions[binary] = tomllib.loads((source / 'crates' / crate / 'Cargo.toml').read_text())['package']['version']
         metadata = {'schema_version': 1, 'source_revision': revision,
                     'worker_archive_sha256': digest(archive), 'versions': versions}
+        if AQ_GIT_PIN in pins['inputs']:
+            # The worker manifest names the verified aq-git source the image compiles.
+            metadata['aq_git'] = aq_git_source(context / AQ_GIT_PIN, pins['inputs'][AQ_GIT_PIN])
         (context / 'build.json').write_text(json.dumps(metadata, indent=2) + '\n')
         checks = [f'{digest(context / name)}  {name}\n' for name in
                   ['worker-source.tar', 'build.json', 'pins.json', 'smoke.py', *pins['inputs'],

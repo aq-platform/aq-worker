@@ -3,7 +3,7 @@
 This is the supported packaging entrypoint for the current worker's native
 interactive runner. It builds worker, session host and the result-capable agent
 client from one committed aq-worker tree and the locked Cargo dependency closure.
-It installs aq-git 0.1.0 at `f3660a89`, Git 2.56.0, Git LFS 3.8.1, the actual Codex 0.177.3 musl
+It installs aq-git 0.2.0 at `90af085f` (see below), Git 2.56.0, Git LFS 3.8.1, the actual Codex 0.177.3 musl
 ELF and its tool-execution companions, tmux 3.4 with the pinned VS16 padding patch, Git HTTPS helpers, CA certificates, ncurses terminfo, bash,
 bubblewrap, Python, procps, ripgrep and tini. Only `linux/amd64` is supported.
 
@@ -17,9 +17,13 @@ Use Python 3.12+ and Git to create the context, and Docker with BuildKit to buil
 Prepare a directory containing **only public artifacts** (the packager reads only
 the names pinned in `pins.json`, including the nested Codex paths):
 
-- `aq-git-source.tar.gz`: `git archive --format=tar.gz f3660a89cbeac0e068105af2926dfdcb06a1daad`
-  from the aq-git repository. This is the pinned source archive also shipped by
-  aq-server's Git candidate. Its archive hash must match pins.json.
+- `aq-git-source.tar.gz`: `git archive --format=tar.gz 90af085f77e0d96a46d4750c97cfe1b7d48d758e`
+  from <https://github.com/aq-platform/aq-git> (made with Git 2.56.0; SHA256
+  `d757b86bf27c35c1be53d670f0a50c5b1f5359c0cc149f8816f3fc9a73c92835`). This is the
+  head of aq-git's protected `main` on 2026-12-17 (PR #51), whose `correctness`
+  check passed. It is the first aq-git with both workspace source capabilities.
+  The packager refuses an archive whose hash differs or whose embedded
+  `git archive` commit comment is not the pinned `source_revision`.
 - `git-2.56.0.tar.xz`, `git-lfs-linux-amd64-v3.8.1.tar.gz`, and `tmux-3.4.tar.gz`:
   upstream source/binary releases; URLs and SHA256 hashes are in pins.json.
 
@@ -163,7 +167,7 @@ Local driver tests run with:
 
 ```sh
 python3 -B -m pytest tools/packaging/tests/test_native_runtime.py -q \
-  -k 'git_runtime or image_tamper or stripped_env or probe_rejects or pinned_download'
+  -k 'git_runtime or image_tamper or stripped_env or probe_rejects or pinned_download or aq_git'
 AQ_TEST_GIT_RUNTIME=/path/to/trusted-git-prefix cargo test -p aq-node-git --locked --lib
 ```
 
@@ -177,11 +181,67 @@ bundled absolute Git path; hosted updates retain enrollment and switch the
 node Git template and aq-git executable path together. Older bundles without
 this closure keep ordinary Git available.
 
-`NodeGit::offline_lfs_version()` is a local capability probe for future routing.
-Shared repository setup installs LFS once under the existing repository lock,
+`NodeGit::offline_lfs_version()` is the local client probe used by
+`aq_node_git::features` (below). Shared repository setup installs LFS once under the existing repository lock,
 without hooks or smudging, and preserves unrelated configuration. Missing LFS
-has a feature-specific remedy when probed or needed for staging. No routing
-capability advertises full LFS support: hydration, remote LFS authentication,
-object transfer, central retention and publication remain separate integration.
+has a feature-specific remedy when probed or needed for staging.
 The sandbox continues to receive ordinary files, without Git metadata or node
 credentials. This change does not enable agent Git hooks or repository filters.
+
+## Workspace source capabilities (`lfs_v1`, `submodule_v1`)
+
+The image pins aq-git `90af085f`, version 0.2.0. aq-git v0.2.0 (tag, November
+2026) reports the same version string but lacks the workspace source contract,
+so a version match is never accepted alone. `smoke.py` runs the installed
+`aq-git --state-dir <new dir> --json capabilities` offline and refuses
+qualification unless it reports the pinned version, protocol and artifact
+format 1, the source operations (`workspace.snapshot`, `submodules`,
+`lfs.inventory`, `lfs.read`, `repo.retain_commit` and the workspace set),
+`feature_profiles` with `lfs_v1`, `lfs.read=verified_raw_v1`,
+`lfs.source_exchange=verified_range_v1`, no smudging,
+`direct_submodules=committed_declarations_v1`,
+`gitlink_protection=authorized_pin_update_v1` and
+`historical_child_retention=authorized_commit_v1`.
+
+`smoke.py --record` writes `/usr/share/agent-q/git-capabilities.json`: the
+verified aq-git source commit and archive SHA256, the installed aq-git binary
+SHA256 and size, the observed contract, and the Git and Git LFS runtime probes.
+`build.json` names the same aq-git commit, archive digest and version. The final
+unprivileged smoke recomputes this evidence and refuses any difference.
+
+The image does not advertise anything by itself. Each worker registration
+(`run-native` and the node service) reprobes the installed runtime through
+`aq_node_git::features` and registers each feature independently, at version 1,
+only when proven:
+
+- `lfs_v1`: node Git is configured, `git --version` runs, Git selects a
+  `git-lfs` from the trusted path, and that client writes the exact pointer for
+  known bytes (compared with an independent SHA-256). A missing or broken client
+  removes only `lfs_v1`.
+- `submodule_v1`: node Git is configured and the docker-local executor has a
+  worker-to-daemon path mapping covering the slot's Git root, so read-only child
+  snapshots can be bound. An unsupported mapping removes only `submodule_v1`.
+
+A configured `lfs_v1`/`submodule_v1` in `native.json` is always replaced by the
+probe result, so no capability survives a changed runtime. Each report carries
+the SHA-256 of every probed executable and a runtime fingerprint. Inspect it
+without registering:
+
+```sh
+aq-worker git-features --native-config /config/native.json
+```
+
+The legacy required-capability allowlist is unchanged. As in aq-server's
+registration, the worker validates these two records separately and keeps them
+out of offer documents. A worker without them still registers for ordinary work.
+
+### Rollback
+
+To roll back, rebuild from the previous pins (`git revert` the pins.json change)
+and replace the image. Keep the `/state` volume. The journal format and the
+source receipts are unchanged, so pending journals stay readable in both
+directions. The older worker registers without `lfs_v1`/`submodule_v1` unless
+they are configured, and the server stops offering source-feature work to that
+boot. To roll forward again, install the new image: the next registration
+reprobes. Record the image digest and its `git-capabilities.json` with any
+installation qualification.
