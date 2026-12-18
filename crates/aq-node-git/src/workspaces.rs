@@ -374,6 +374,10 @@ impl Node {
             let mut results = Vec::with_capacity(outputs.len());
             let message = format!("AQ attempt {attempt}");
             for entry in outputs {
+                ensure!(
+                    entry.access == Access::Write && entry.submodule_v1.is_none(),
+                    "read-only source cannot be uploaded as a writable one"
+                );
                 let tree = NodeGit::open(&checkout_path(&primary, entry.project_id))?;
                 ensure!(
                     tree.attempt == attempt
@@ -389,17 +393,20 @@ impl Node {
                     &message,
                     author.as_ref().map(GitAuthor::identity),
                 )?;
-                {
-                    git.retain_lfs_range(
-                        &remote,
-                        &tree,
-                        commit.trim(),
-                        checkpoint_operation,
-                        Some(entry.source_identity()),
-                    )?;
-                }
+                git.retain_lfs_range(
+                    &remote,
+                    &tree,
+                    commit.trim(),
+                    checkpoint_operation,
+                    Some(entry.source_identity()),
+                    entry.access,
+                )?;
                 let result = if commit.trim() == tree.start {
                     Checkpoint::Unchanged { head: tree.start }
+                } else if git.task_ref_at(&remote, &tree, commit.trim())? {
+                    Checkpoint::Pushed {
+                        head: commit.trim().to_owned(),
+                    }
                 } else {
                     let lease = format!(
                         "--force-with-lease={}:{}",
@@ -437,11 +444,19 @@ impl Node {
         if !plan.has_resources() {
             return Ok(());
         }
+        let mut retained = false;
         for entry in plan.workspaces {
             let path = checkout_path(primary, entry.project_id);
+            if path.with_extension("lfs-journal.json").exists() {
+                retained = true;
+                continue;
+            }
             if record(&path).is_file() {
                 self.end(path).await?;
             }
+        }
+        if retained {
+            return Ok(());
         }
         for path in [
             primary.with_extension("projects"),

@@ -29,7 +29,7 @@ pub trait ObjectTransport {
     fn open(&self, request: &ObjectRequest) -> Result<Box<dyn Read + '_>>;
 }
 
-fn digest_shape(digest: &str) -> bool {
+pub(crate) fn digest_shape(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
@@ -309,9 +309,116 @@ pub fn acquire(
     Ok(result)
 }
 
+fn read_pin_file(path: &Path) -> Result<BTreeSet<String>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context("open LFS pending pin")?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "LFS pending pin alias"
+    );
+    let mut bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 1_048_576, "LFS pending pin too large");
+    let digests: BTreeSet<String> =
+        serde_json::from_slice(&bytes).context("invalid LFS pending pin")?;
+    for digest in &digests {
+        ensure!(digest_shape(digest), "invalid LFS pending pin digest");
+    }
+    Ok(digests)
+}
+
+/// Durably pin pending/unacknowledged LFS objects for `owner` so disk cleanup
+/// cannot remove the last pending copy across crashes or restarts.
+pub fn pin_pending(repository: &Path, owner: Uuid, digests: &BTreeSet<String>) -> Result<()> {
+    ensure!(!owner.is_nil(), "invalid LFS pending pin owner");
+    for digest in digests {
+        ensure!(digest_shape(digest), "invalid LFS pending pin digest");
+    }
+    if digests.is_empty() {
+        return Ok(());
+    }
+    let lease = lock(repository)?;
+    FileExt::lock_shared(&lease)?;
+    directory(&repository.join("lfs"))?;
+    let pending = repository.join("lfs/pending");
+    directory(&pending)?;
+    let path = pending.join(format!("{owner}.json"));
+    let mut merged = match fs::symlink_metadata(&path) {
+        Ok(_) => read_pin_file(&path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(error) => return Err(error.into()),
+    };
+    merged.extend(digests.iter().cloned());
+    let mut temporary = tempfile::NamedTempFile::new_in(&pending)?;
+    temporary.write_all(&serde_json::to_vec(&merged)?)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(&path)
+        .map_err(|e| e.error)
+        .context("LFS pending pin atomic install failed")?;
+    File::open(&pending)?.sync_all()?;
+    Ok(())
+}
+
+/// Release an owner's durable pending LFS pin once its objects are confirmed
+/// covered by a verified central receipt and no unpushed local ref needs them.
+pub fn unpin_pending(repository: &Path, owner: Uuid) -> Result<()> {
+    ensure!(!owner.is_nil(), "invalid LFS pending pin owner");
+    if !repository.exists() {
+        return Ok(());
+    }
+    let lease = lock(repository)?;
+    FileExt::lock_shared(&lease)?;
+    let pending = repository.join("lfs/pending");
+    let path = pending.join(format!("{owner}.json"));
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            File::open(&pending)?.sync_all()?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// All digests durably pinned by pending checkpoints, interrupted uploads or
+/// unpushed candidates in `repository`. Fails closed on any corrupt pin file.
+pub fn pending_pins(repository: &Path) -> Result<BTreeSet<String>> {
+    for dir in [
+        repository.to_owned(),
+        repository.join("lfs"),
+        repository.join("lfs/pending"),
+    ] {
+        let metadata = match fs::symlink_metadata(&dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(metadata.is_dir(), "LFS pending pin directory alias");
+    }
+    let pending = repository.join("lfs/pending");
+    let mut pins = BTreeSet::new();
+    for entry in fs::read_dir(&pending)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| n.ends_with(".json")) {
+            continue;
+        }
+        pins.extend(read_pin_file(&entry.path())?);
+    }
+    Ok(pins)
+}
+
 /// Evict only explicitly reconstructible digests. Pending/retained/backup pins
-/// are supplied by their owner; unknown files are preserved. Active repositories
-/// are skipped rather than blocking the control path.
+/// are supplied by their owner and joined with durable repository-local pending
+/// pins; unknown files are preserved. Active repositories are skipped rather
+/// than blocking the control path.
 pub fn evict(
     repository: &Path,
     reconstructible: &BTreeSet<String>,
@@ -321,8 +428,12 @@ pub fn evict(
     if lease.try_lock_exclusive().is_err() {
         return Ok(0);
     }
+    let pending = pending_pins(repository)?;
     let mut removed = 0u64;
-    for digest in reconstructible.difference(pinned) {
+    for digest in reconstructible
+        .iter()
+        .filter(|digest| !pinned.contains(*digest) && !pending.contains(*digest))
+    {
         let path = object_path(repository, digest)?;
         let Some(metadata) = storage_metadata(repository, digest)? else {
             continue;

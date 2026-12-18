@@ -97,6 +97,43 @@ continues to refuse LFS on the legacy preparation path. Neither capability is
 advertised pending coordinated peer rollout. Local fixtures do not establish
 live peer interoperability.
 
+### Checkpoint staging and resumable LFS uploads (L7)
+
+Native checkpoint, recording (`POST /v1/agent/workspace/commits`), cancellation,
+result and recovery paths stage sandbox edits through `NodeGit::stage` (`git add
+--all` with existing literal submodule exclusions, plus `git add --renormalize`
+whenever `.gitattributes` changes) using the configured offline Git LFS clean
+filter. `NodeGit::inspect_commit_lfs` and `NodeGit::collect_lfs_range` recompute
+effective `.gitattributes` (`git check-attr --source=<commit>`) and canonical
+pointer inventories across every new commit in `base..head`, including
+intermediate assets reverted at the tip, while rejecting malformed, uncleaned,
+stray or uncached pointers.
+
+Read-only sources are refused before upload (`finish_result_with_checkpoint`
+rejects sibling endpoints, `finish_siblings_with_checkpoint` skips read-only
+siblings, and `retain_lfs_range` enforces `Access::Write` and checks the sealed
+workspace plan). Pending checkpoint objects are durably pinned under
+`<repo>/lfs/pending/<attempt>.json` before upload and across push conflicts or
+interrupted journals; `objects::evict` unions durable pending pins with caller
+pins and fails closed on corrupt pin records.
+
+For checkpoint-bound writes on `/v1/worker/profiled/source/{attempt}/lfs/`:
+- `write-missing` accepts `CandidateWrite` (`attempt`, `source`,
+  `checkpoint_operation`, `candidate_base`, `candidate_head`, `objects`) and
+  returns `WriteMissingReply` (`request`, `missing`, optional `offsets` map of
+  verified staged bytes per missing digest, and optional covering `receipt` if
+  the peer already finalized the range).
+- `write-object` streams raw bytes from the reconciled offset with header
+  `aq-lfs-write: {"request": <binding>, "object": {"sha256", "size"}, "offset": <u64>, "complete": <bool>}`
+  and returns `DigestSize` only on the final chunk.
+- `write-complete` validates full range coverage (including intermediate
+  objects) and returns the verified `CandidateWrite` covering receipt.
+
+Before sending any chunk or finalization, the worker persists
+`<worktree>.lfs-journal.json` and reconciles via `write-missing` so restart
+transfers only missing bytes and acknowledges once, persisting
+`<worktree>.lfs-result.json` only after full range validation.
+
 ## Read-only submodule children (M4)
 
 A sibling with `submodule_v1` is a read-only child of the primary, or of a

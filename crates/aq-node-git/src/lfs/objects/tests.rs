@@ -392,3 +392,38 @@ fn cache_aliases_cannot_be_read_or_evicted() {
         refused();
     }
 }
+
+#[test]
+fn durable_pending_pins_survive_restart_and_fail_closed_when_corrupt() {
+    let root = tempfile::tempdir().unwrap();
+    let (source, manifest, peer) = fixture();
+    let repository = repo(root.path(), &source);
+    let digest = manifest.entries[0].sha256.clone();
+    drop(acquire_fixture(root.path(), &source, &manifest, &peer).unwrap());
+
+    let owner = Uuid::from_u128(42);
+    let candidates = BTreeSet::from([digest.clone()]);
+    pin_pending(&repository, owner, &candidates).unwrap();
+    assert_eq!(pending_pins(&repository).unwrap(), candidates);
+    // Even with no active lease and an empty caller pin set, eviction keeps pending copies.
+    assert_eq!(
+        evict(&repository, &candidates, &BTreeSet::new()).unwrap(),
+        0
+    );
+    assert!(object_path(&repository, &digest).unwrap().is_file());
+
+    // A corrupt pin file fails closed so cleanup cannot remove protected objects.
+    let bad_pin = repository.join("lfs/pending/corrupt.json");
+    fs::write(&bad_pin, b"not-json").unwrap();
+    assert!(evict(&repository, &candidates, &BTreeSet::new()).is_err());
+    assert!(object_path(&repository, &digest).unwrap().is_file());
+    fs::remove_file(&bad_pin).unwrap();
+
+    // After explicit release, reconstructible objects can be evicted.
+    unpin_pending(&repository, owner).unwrap();
+    assert!(pending_pins(&repository).unwrap().is_empty());
+    assert_eq!(
+        evict(&repository, &candidates, &BTreeSet::new()).unwrap(),
+        1048576
+    );
+}
