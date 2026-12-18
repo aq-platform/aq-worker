@@ -779,7 +779,15 @@ def worker_binary_update(config, installer, origin):
                 if check.returncode:
                     raise ValueError(description + " failed: " + (check.stderr.strip()[-512:] or "no worker diagnostic"))
             checkpoint_worker = "passed"
-        os.replace(fresh, worker)
+        # Profiles share this path. Unlinking a sibling's running executable
+        # breaks current_exe() when its pollers reopen the driver.
+        installed = worker.stat()
+        same = owned_file(worker) and installed.st_nlink == 1 and installed.st_mode == fresh.stat().st_mode
+        if same:
+            with worker.open("rb") as current, fresh.open("rb") as candidate:
+                same = hashlib.file_digest(current, "sha256").digest() == hashlib.file_digest(candidate, "sha256").digest()
+        if not same:
+            os.replace(fresh, worker)
         atomic_text(path, native)
     atomic_text(config / "hosted-install.json", json.dumps({"origin": origin, "bundle_sha256": digest}) + "\n")
     released = release_refused_slots(config)
