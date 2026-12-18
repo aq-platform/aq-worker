@@ -258,7 +258,7 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
     let original = aq_node_git::Grant {
         repository_id:primary.repository_id, endpoint:format!("/v1/git/{}", primary.repository_id),
         base:primary.resolved_object.hex.clone(), task_ref:format!("refs/heads/aq/{}", source.spec.task.task_id),
-        lease:None, update_from_main:false,
+        lease:None, update_from_main:false, allow_merge: false, optional_history: false, branches: Default::default(),
     };
     let child_repository = Uuid::from_u128(22);
     let child_project = Uuid::from_u128(2);
@@ -280,7 +280,7 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
                 path:"deps/shared".into(), gitlink_oid:"b".repeat(40) }),
             git:aq_node_git::Grant { repository_id:child_repository,
                 endpoint:format!("/v1/git/workspaces/{child_project}/{child_repository}"),
-                base:"b".repeat(40), task_ref:"refs/heads/aq/child".into(), lease:None, update_from_main:false },
+                base:"b".repeat(40), task_ref:"refs/heads/aq/child".into(), lease:None, update_from_main:false, allow_merge: false, optional_history: false, branches: Default::default(), },
         }],
         submodule_pin_update_v1: None,
     };

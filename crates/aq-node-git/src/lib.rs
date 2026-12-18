@@ -18,6 +18,10 @@ pub mod client;
 pub mod gitlinks;
 pub mod lfs;
 pub mod managed;
+#[cfg(feature = "environment-try")]
+mod record_merge;
+#[cfg(feature = "environment-try")]
+pub use record_merge::MergeRefused;
 pub mod pin_update;
 mod retention;
 pub mod seed;
@@ -60,6 +64,21 @@ pub struct Grant {
     pub lease: Option<String>,
     /// From the task's latest `returned` delivery decision.
     pub update_from_main: bool,
+    /// A Home writer may ask the trusted checkpoint owner to integrate pinned branches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_merge: bool,
+    /// Automatic history may yield to the task files. Explicit grants never do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional_history: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub branches: std::collections::BTreeMap<String, BranchPin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchPin {
+    pub retention_handle: Uuid,
+    pub head: String,
 }
 
 impl Grant {
@@ -74,6 +93,27 @@ impl Grant {
                 && valid_task_ref(&self.task_ref),
             "git grant shape"
         );
+        for (alias, pin) in &self.branches {
+            ensure!(
+                self.endpoint == endpoint(self.repository_id)
+                    && !self.optional_history
+                    && alias.starts_with("requested/")
+                    && !alias.contains("..")
+                    && alias.split('/').all(|part| !part.is_empty()
+                        && !part.starts_with('.')
+                        && !part.ends_with('.')
+                        && !part.ends_with(".lock")
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+                    && !alias
+                        .match_indices('/')
+                        .any(|(i, _)| self.branches.contains_key(&alias[..i]))
+                    && oid(&pin.head)
+                    && !pin.retention_handle.is_nil(),
+                "invalid Git history pin"
+            );
+        }
         Ok(())
     }
     fn branch(&self) -> &str {
@@ -200,6 +240,10 @@ pub struct Worktree {
     pub grant: Grant,
     /// The commit the attempt started from.
     pub start: String,
+    /// HEAD recorded by the trusted node immediately after an update from main.
+    /// Never infer it from the shared cache or a later sandbox checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<String>,
     pub synced: Synced,
     /// Paths a merge of main left with conflict markers (spec 0016 §3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -260,6 +304,24 @@ fn record(path: &Path) -> PathBuf {
     path.with_extension("grant.json")
 }
 
+impl Worktree {
+    /// Resolve a channel alias against the attempt record. Never resolve a name in the shared cache.
+    pub fn merge_target(&self, alias: &str) -> Option<&str> {
+        if !self.grant.allow_merge || self.grant.endpoint != endpoint(self.grant.repository_id) {
+            return None;
+        }
+        match alias {
+            "main" => self.main.as_deref().filter(|id| oid(id)),
+            _ => self
+                .grant
+                .branches
+                .get(alias)
+                .map(|pin| pin.head.as_str())
+                .filter(|id| oid(id)),
+        }
+    }
+}
+
 /// The attempt's checkout of current main, beside its worktree (outside its tree).
 pub fn main_view(path: &Path) -> PathBuf {
     path.with_extension("main")
@@ -271,6 +333,9 @@ pub const SANDBOX_MAIN: &str = "/aq/main";
 /// Tell the agent where current main is, when the start checked it out.
 pub fn main_note(path: &Path) -> Option<String> {
     let main = NodeGit::open(path).ok()?.main?;
+    if !main_view(path).is_dir() {
+        return None;
+    }
     Some(format!(
         "\nCurrent main of this project, commit {main} as AQ fetched it when this attempt started, is copied to {SANDBOX_MAIN} for checks that compare with main (CI's origin/main). It has no .git, its files are read-only and changes there are discarded: only /aq/work is kept. If {SANDBOX_MAIN} is missing, main did not fit the sandbox copy bound.\n"
     ))
@@ -281,10 +346,22 @@ pub fn main_note(path: &Path) -> Option<String> {
 pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test committed before its fix), have AQ record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit. When your turn ends AQ commits the final /aq/work on top of the commits you recorded. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\n";
 
 /// [`COMMIT_NOTE`] when the node records commits for the attempt's worktree at `path`.
-pub fn commit_note(path: &Path) -> Option<&'static str> {
-    (cfg!(feature = "environment-try")
-        && (NodeGit::open(path).is_ok() || managed::available(path).is_some()))
-    .then_some(COMMIT_NOTE)
+pub fn commit_note(path: &Path) -> Option<String> {
+    if !cfg!(feature = "environment-try") {
+        return None;
+    }
+    let mut note = COMMIT_NOTE.to_owned();
+    if let Ok(tree) = NodeGit::open(path) {
+        if tree.merge_target("main").is_some() {
+            note.push_str("To record a merge, first record any edits separately. Prepare the merge in a temporary checkout of the supplied Git history, resolve conflicts, and copy the complete resolved tree to /aq/work without .git. Use the same commits endpoint with {\"message\":\"Merge main\",\"merge\":\"main\"} before making further edits. AQ verifies the merged tree and records both parents.\n");
+        }
+        if tree.grant.allow_merge && !tree.grant.branches.is_empty() {
+            note.push_str("For a requested branch, use its exact requested/... name from /aq/git-source as the merge field. Only granted names are available.\n");
+        }
+        Some(note)
+    } else {
+        managed::available(path).map(|_| note)
+    }
 }
 
 /// `refs/aq/unpushed/<attempt>`: in the node's shared repository, the commit of
@@ -581,7 +658,7 @@ impl Node {
     pub async fn checkpoint(
         &self,
         path: PathBuf,
-        record: Option<String>,
+        record: Option<(String, Option<String>)>,
         author: Option<GitAuthor>,
         fill: impl FnOnce(&Path) -> Result<()> + Send + 'static,
         held: impl Send + 'static,
@@ -592,7 +669,9 @@ impl Node {
             let worktree = NodeGit::open(&path)?;
             let author = author.as_ref().map(GitAuthor::identity);
             match record {
-                Some(message) => git.record(&worktree, &message, author, fill),
+                Some((message, merge)) => {
+                    git.record_snapshot(&worktree, &message, merge.as_deref(), author, fill)
+                }
                 None => {
                     let message = format!("AQ attempt {}", worktree.attempt);
                     git.checkpoint(&remote, &worktree, &message, author, fill)
@@ -791,6 +870,9 @@ impl NodeGit {
             .collect();
         let scope = (grant.endpoint.as_str(), Scope::Attempt(attempt));
         let synced = self.sync(remote, scope, &commits, &repo)?;
+        for pin in grant.branches.values() {
+            self.fetch_retained(&repo, remote, attempt, &grant.endpoint, pin)?;
+        }
         let from = grant.lease.clone().unwrap_or_else(|| grant.base.clone());
         // A worktree an earlier boot left behind for this attempt is replaced.
         self.remove_worktree(&repo, path)?;
@@ -806,7 +888,26 @@ impl NodeGit {
             (Some(_), true) => self.merge_main(path, grant, author, via)?,
             _ => vec![],
         };
+        let prepared = if grant.lease.is_some() && grant.update_from_main {
+            Some(
+                self.ok(path, &["rev-parse", "--verify", "HEAD"], None)?
+                    .trim()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        // Pin before releasing the lock. A second slot may fetch a different
+        // tip before the optional detached view is created.
+        let main_ref = format!("{TRACKING}main^{{commit}}");
+        let found = self.run(
+            &repo,
+            &["rev-parse", "--verify", "--quiet", &main_ref],
+            None,
+        )?;
+        let main = (found.ok && oid(found.stdout.trim())).then(|| found.stdout.trim().to_owned());
         let worktree = Worktree {
+            prepared,
             attempt,
             repository: repo,
             path: path.to_owned(),
@@ -814,7 +915,7 @@ impl NodeGit {
             start: from,
             synced,
             conflicts,
-            main: None,
+            main,
         };
         std::fs::write(record(path), serde_json::to_vec(&worktree)?)?;
         Ok(worktree)
@@ -832,11 +933,7 @@ impl NodeGit {
         let _lock = self.lock(id)?;
         let view = main_view(&worktree.path);
         self.remove_worktree(&repo, &view)?;
-        worktree.main = None;
-        let main = format!("{TRACKING}main^{{commit}}");
-        let found = self.run(&repo, &["rev-parse", "--verify", "--quiet", &main], None)?;
-        let commit = found.stdout.trim();
-        if found.ok && oid(commit) {
+        if let Some(commit) = worktree.main.as_deref().filter(|v| oid(v)) {
             let via = self.via(&repo, remote, Scope::Attempt(worktree.attempt), &endpoint)?;
             let target = view.to_str().context("main view path UTF-8")?;
             let add = ["worktree", "add", "--quiet", "--detach", target, commit];
@@ -844,9 +941,7 @@ impl NodeGit {
                 self.remove_worktree(&repo, &view)?;
                 return Err(error);
             }
-            worktree.main = Some(commit.to_owned());
         }
-        std::fs::write(record(&worktree.path), serde_json::to_vec(&worktree)?)?;
         Ok(())
     }
 
@@ -1104,7 +1199,32 @@ impl NodeGit {
         author: Option<(&str, &str)>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
+        self.record_snapshot(worktree, message, None, author, fill)
+    }
+
+    #[cfg(feature = "environment-try")]
+    fn record_snapshot(
+        &self,
+        worktree: &Worktree,
+        message: &str,
+        merge: Option<&str>,
+        author: Option<(&str, &str)>,
+        fill: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<String> {
+        let target = merge
+            .map(|alias| {
+                worktree
+                    .merge_target(alias)
+                    .ok_or_else(|| MergeRefused("No write grant for this merge target".into()))
+            })
+            .transpose()?;
         self.snapshot(worktree, message, author, fill, |head, commit| {
+            let commit = match target {
+                Some(target) => {
+                    self.merged_snapshot(&worktree.path, head, target, &commit, message, author)?
+                }
+                None => commit,
+            };
             if commit != head {
                 let set = ["update-ref", "--no-deref", "HEAD", &commit, head];
                 self.ok(&worktree.path, &set, None)?;

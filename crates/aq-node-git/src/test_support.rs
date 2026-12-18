@@ -225,6 +225,9 @@ impl Central {
             task_ref: format!("refs/heads/aq/{task}"),
             lease,
             update_from_main: false,
+            allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
         }
     }
     /// Writes `file` on top of `parent` and moves `r` there.
@@ -608,6 +611,9 @@ impl PinUpdateFixture {
                 task_ref: "refs/heads/aq/child-read".into(),
                 lease: None,
                 update_from_main: false,
+                allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
             },
         }
     }
@@ -641,6 +647,9 @@ impl PinUpdateFixture {
                 task_ref: "refs/heads/aq/second-read".into(),
                 lease: None,
                 update_from_main: false,
+                allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
             },
         }
     }
@@ -765,6 +774,9 @@ impl SubmoduleFixture {
                 task_ref: "refs/heads/aq/child-read".into(),
                 lease: None,
                 update_from_main: false,
+                allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
             },
         }
     }

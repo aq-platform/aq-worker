@@ -59,7 +59,7 @@ async fn sibling_upload_failure_after_home_staging_cannot_start_or_copy_back() {
                 git: aq_node_git::Grant {
                     endpoint: format!("/v1/git/workspaces/{project_id}/{repository_id}"),
                     repository_id, base, task_ref: "refs/heads/aq/staging-fixture".into(),
-                    lease: None, update_from_main: false,
+                    lease: None, update_from_main: false, allow_merge: false, optional_history: false, branches: Default::default(),
                 },
             }],
             ..Workspaces::default()
@@ -418,7 +418,7 @@ async fn submodule_child_mounts_read_only_at_the_parent_gitlink_and_never_copies
                 path: "deps/shared".into(), gitlink_oid: gitlink.clone() }),
             git: aq_node_git::Grant { repository_id: repository,
                 endpoint: format!("/v1/git/workspaces/{project}/{repository}"),
-                base: gitlink, task_ref: "refs/heads/aq/child".into(), lease: None, update_from_main: false },
+                base: gitlink, task_ref: "refs/heads/aq/child".into(), lease: None, update_from_main: false, allow_merge: false, optional_history: false, branches: Default::default(), },
         }], ..Workspaces::default() };
         std::fs::write(work.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
         let root = work.parent().unwrap().to_path_buf();
@@ -526,7 +526,7 @@ async fn m6_pin_update_mounts_delivered_c_read_only_only_after_index_journal_and
                         repository_id: child_repo,
                         endpoint: format!("/v1/git/workspaces/{child_project}/{child_repo}"),
                         base: delivered_c.clone(), task_ref: "refs/heads/aq/child".into(),
-                        lease: None, update_from_main: false,
+                        lease: None, update_from_main: false, allow_merge: false, optional_history: false, branches: Default::default(),
                     },
                 },
                 Project {
@@ -541,7 +541,7 @@ async fn m6_pin_update_mounts_delivered_c_read_only_only_after_index_journal_and
                         repository_id: second_repo,
                         endpoint: format!("/v1/git/workspaces/{second_project}/{second_repo}"),
                         base: second_pin.clone(), task_ref: "refs/heads/aq/second".into(),
-                        lease: None, update_from_main: false,
+                        lease: None, update_from_main: false, allow_merge: false, optional_history: false, branches: Default::default(),
                     },
                 },
             ],

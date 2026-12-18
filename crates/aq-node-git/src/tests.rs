@@ -545,7 +545,12 @@ fn the_main_view_checks_out_current_main_beside_the_worktree_and_ends_with_it() 
     let mut wt = node
         .start(&remote, &grant, Uuid::from_u128(39), &path)
         .unwrap();
-    assert_eq!(wt.main, None);
+    let main = central.head("refs/heads/main").unwrap();
+    assert_eq!(wt.main.as_deref(), Some(main.as_str()));
+    git(
+        &wt.repository,
+        &["update-ref", "refs/remotes/central/main", &wt.start],
+    );
     assert_eq!(main_note(&path), None);
     node.add_main_view(&remote, &mut wt).unwrap();
     let main = central.head("refs/heads/main").unwrap();
@@ -602,6 +607,7 @@ fn update_from_main_commits_a_clean_merge_of_the_main_head() {
         )
     );
     let parents = git(&path, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(wt.prepared.as_deref(), parents.split_whitespace().next());
     let (lease, main) = (
         grant.lease.clone().unwrap(),
         central.head("refs/heads/main").unwrap(),
@@ -646,6 +652,7 @@ fn update_from_main_leaves_conflict_markers_committed_and_lists_the_paths() {
         "{text}"
     );
     let parents = git(&path, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(wt.prepared.as_deref(), parents.split_whitespace().next());
     assert_eq!(parents.split(' ').count(), 3, "the merge is committed");
     assert_eq!(git(&path, &["status", "--porcelain"]), "");
     assert!(checkout_note(&path).unwrap().contains("a.txt"));
@@ -1712,4 +1719,164 @@ fn submodule_child_checks_out_exact_gitlink_and_refuses_mismatches() {
         node.end_siblings(&primary_b).await.unwrap();
         assert!(!child_b.exists());
     });
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn recorded_merge_is_pinned_and_preserves_both_parents() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let grant = returned_task(&central, "merge", false, false);
+    let path = at(state.path(), 90);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(90), &path)
+        .unwrap();
+    node.add_main_view(&remote, &mut wt).unwrap();
+    let main = wt.main.clone().unwrap();
+    let original = wt.start.clone();
+    let request = |wt: &Worktree, alias: &str, text: &str| {
+        node.record_snapshot(wt, "merge", Some(alias), None, |tree| {
+            Ok(std::fs::write(tree.join("a.txt"), text)?)
+        })
+    };
+    assert!(
+        !serde_json::to_value(&grant)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("allow_merge")
+    );
+    assert!(
+        request(&wt, "main", "main\n")
+            .unwrap_err()
+            .is::<MergeRefused>()
+    );
+    assert!(!commit_note(&path).unwrap().contains("Merge main"));
+    wt.grant.allow_merge = true;
+    for alias in ["refs/heads/main", "--help", "HEAD", "other", &main] {
+        assert!(
+            request(&wt, alias, "main\n")
+                .unwrap_err()
+                .is::<MergeRefused>()
+        );
+    }
+    let mut sibling = wt.clone();
+    sibling.grant.endpoint = format!(
+        "/v1/git/workspaces/{}/{}",
+        Uuid::from_u128(2),
+        grant.repository_id
+    );
+    assert!(
+        request(&sibling, "main", "main\n")
+            .unwrap_err()
+            .is::<MergeRefused>()
+    );
+    assert!(
+        request(&wt, "main", "stale\n")
+            .unwrap_err()
+            .to_string()
+            .contains("a.txt")
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), original);
+    // A newer main after preparation cannot change the requested parent.
+    central.commit("refs/heads/main", &main, "later", "later\n");
+    let merged = request(&wt, "main", "main\n").unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{original} {main}")
+    );
+    assert_eq!(request(&wt, "main", "main\n").unwrap(), merged);
+    assert_eq!(central.head(&grant.task_ref), Some(original));
+    std::fs::write(path.join("a.txt"), "main\n").unwrap();
+    std::fs::write(path.join("b.txt"), "after merge\n").unwrap();
+    let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "finish").unwrap() else {
+        panic!("unexpected conflict")
+    };
+    assert_eq!(central.head(&grant.task_ref), Some(commit));
+    assert_eq!(git(&path, &["rev-parse", "HEAD^"]), merged);
+    node.end(&wt).unwrap();
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let mut grant = returned_task(&central, "resolve", true, false);
+    grant.allow_merge = true;
+    let path = at(state.path(), 91);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(91), &path)
+        .unwrap();
+    node.add_main_view(&remote, &mut wt).unwrap();
+    assert!(commit_note(&path).unwrap().contains("Merge main"));
+    let err = node
+        .record_snapshot(&wt, "Merge", Some("main"), None, |tree| {
+            Ok(std::fs::write(
+                tree.join("a.txt"),
+                "<<<<<<< HEAD\nbranch\n=======\nmain\n>>>>>>> main\n",
+            )?)
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("a.txt"), "{err:#}");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), wt.start);
+    let commit = node
+        .record_snapshot(&wt, "Keep our resolution", Some("main"), None, |_| Ok(()))
+        .unwrap();
+    assert_ne!(commit, wt.start);
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{} {}", wt.start, wt.main.as_ref().unwrap())
+    );
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD^{tree}"]),
+        git(&path, &["rev-parse", "HEAD^^{tree}"])
+    );
+    node.end(&wt).unwrap();
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn retained_branch_is_fetched_verified_and_merged_by_exact_alias() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let mut grant = central.grant("explicit", None);
+    let handle = Uuid::new_v4();
+    let reference = format!("refs/aq-git/retained/{handle}");
+    let tip = central.commit(&reference, &grant.base, "feature.txt", "feature\n");
+    let alias = "requested/feature/topic";
+    grant.branches.insert(
+        alias.into(),
+        BranchPin {
+            head: tip.clone(),
+            retention_handle: handle,
+        },
+    );
+    let path = at(state.path(), 97);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(97), &path)
+        .unwrap();
+    assert!(wt.merge_target(alias).is_none());
+    wt.grant.allow_merge = true;
+    assert!(wt.merge_target("feature/topic").is_none());
+    assert_eq!(wt.merge_target(alias), Some(tip.as_str()));
+    node.record_snapshot(&wt, "integrate", Some(alias), None, |snapshot| {
+        std::fs::write(snapshot.join("feature.txt"), "feature\n")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{} {tip}", wt.start)
+    );
+    grant.branches.get_mut(alias).unwrap().head = grant.base.clone();
+    assert!(
+        node.start(&remote, &grant, Uuid::from_u128(98), &at(state.path(), 98))
+            .unwrap_err()
+            .to_string()
+            .contains("approved commit")
+    );
 }

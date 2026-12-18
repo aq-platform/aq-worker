@@ -208,8 +208,8 @@ where
     AF: std::future::Future<Output = Result<(S, Pane)>>,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
-    let (config, mut login) = read_launch(config_path)?;
-    let prompt = read_prompt(session)?;
+    let (mut config, mut login) = read_launch(config_path)?;
+    let mut prompt = read_prompt(session)?;
     let (attempt, template) = (config.owner.attempt_id, config.template.as_str());
     println!("aq-sandbox-harness: attempt {attempt} template {template}");
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -220,6 +220,10 @@ where
             write_exit(config_path, false);
             submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
         })?;
+    if config.read_only_git && !docker.readonly_sources.has_history() {
+        config.read_only_git = false;
+        prompt.extend_from_slice(b"\nOffline Git history could not be mounted. Continue in /aq/work. Report the missing history if it prevents verification or integration.\n");
+    }
     let _forwarding = (config.harness == DriverHarness::Antigravity)
         .then(|| {
             docker.antigravity_login_egress = agy_login::is_login(&login.token);

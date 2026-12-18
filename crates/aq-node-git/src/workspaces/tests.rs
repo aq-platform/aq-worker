@@ -336,6 +336,9 @@ fn trusted_checkout(
         task_ref: "refs/heads/aq/fixture".into(),
         lease: None,
         update_from_main: false,
+        allow_merge: false,
+        optional_history: false,
+        branches: Default::default(),
     };
     let tree = Worktree {
         attempt: Uuid::from_u128(11),
@@ -345,6 +348,7 @@ fn trusted_checkout(
         start: head.clone(),
         synced: Synced::Cloned,
         conflicts: vec![],
+        prepared: None,
         main: None,
     };
     write_record(&record(&checkout), &tree).unwrap();
@@ -596,6 +600,9 @@ fn sibling_checkout(
         task_ref: "refs/heads/aq/fixture".into(),
         lease: None,
         update_from_main: false,
+        allow_merge: false,
+        optional_history: false,
+        branches: Default::default(),
     };
     write_record(
         &record(&path),
@@ -607,6 +614,7 @@ fn sibling_checkout(
             start: head.clone(),
             synced: Synced::Cloned,
             conflicts: vec![],
+            prepared: None,
             main: None,
         },
     )

@@ -299,12 +299,15 @@ fn try_checkpoint(
     author: Option<aq_worker_protocol::git_author::GitAuthor>,
 ) -> aq_agent_channel::Checkpoint {
     use crate::backend::{PlacementBackend as _, SandboxState, docker_local as dl};
-    use aq_agent_channel::CheckpointError::{PushFailed, Refused};
+    use aq_agent_channel::{
+        CheckpointError::{PushFailed, Refused},
+        CommitRecord,
+    };
     let (docker, max) = (
         profile.config.docker_local.clone(),
         source.limit(profile.config.max_workspace_bytes),
     );
-    Arc::new(move |guard, record: Option<String>| {
+    Arc::new(move |guard, record: Option<CommitRecord>| {
         let (docker, source, owner, workspace) = (
             docker.clone(),
             source.clone(),
@@ -366,12 +369,30 @@ fn try_checkpoint(
                     let fill = move |tree: &Path| {
                         crate::sandbox_driver::sync_tree(tree, &entries).map(drop)
                     };
-                    node.checkpoint(workspace, record, author, fill, guard)
-                        .await
-                        .map_err(failed)
+                    node.checkpoint(
+                        workspace,
+                        record.map(|r| (r.message, r.merge)),
+                        author,
+                        fill,
+                        guard,
+                    )
+                    .await
+                    .map_err(|error| {
+                        match error.downcast_ref::<aq_node_git::MergeRefused>() {
+                            Some(reason) => {
+                                aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
+                            }
+                            None => failed(error),
+                        }
+                    })
                 }
                 SnapshotSource::Managed(managed) => managed
-                    .record(entries, record.ok_or(Refused)?, author, guard)
+                    .record(
+                        entries,
+                        record.filter(|r| r.merge.is_none()).ok_or(Refused)?.message,
+                        author,
+                        guard,
+                    )
                     .await
                     .map_err(|error| {
                         if error.is::<managed::Refused>() {

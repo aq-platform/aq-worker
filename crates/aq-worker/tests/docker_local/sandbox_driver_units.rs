@@ -143,10 +143,14 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
             task_ref: "refs/heads/aq/t".into(),
             lease: Some("b".repeat(40)),
             update_from_main: true,
+            allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
         },
         start: "b".repeat(40),
         synced: aq_node_git::Synced::Fetched,
         conflicts: vec!["src/a.rs".into()],
+        prepared: None,
         main: None,
     };
     let record = path.with_extension("grant.json");
@@ -246,10 +250,14 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
             task_ref: "refs/heads/aq/t".into(),
             lease: None,
             update_from_main: false,
+            allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
         },
         start: "a".repeat(40),
         synced: aq_node_git::Synced::Fetched,
         conflicts: vec![],
+        prepared: None,
         main: Some(main.clone()),
     };
     let record = path.with_extension("grant.json");
