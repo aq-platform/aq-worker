@@ -295,8 +295,9 @@ impl Node {
         let plan = load(primary)?;
         let outputs: Vec<_> = plan
             .workspaces
-            .into_iter()
+            .iter()
             .filter(|entry| entry.access == Access::Write)
+            .cloned()
             .collect();
         if outputs.is_empty() {
             return Ok(());
@@ -327,8 +328,14 @@ impl Node {
                         && tree.repository == git.repository(entry.git.repository_id),
                     "sibling checkout authority differs"
                 );
+                let children: Vec<_> = plan
+                    .children_of(entry.git.repository_id)
+                    .into_iter()
+                    .cloned()
+                    .collect();
                 let commit = git.commit(
                     &tree.path,
+                    &children,
                     &message,
                     author.as_ref().map(GitAuthor::identity),
                 )?;

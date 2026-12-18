@@ -1,3 +1,86 @@
+# Current-main conflict repair (2026-12-17)
+
+Integrated the runner-supplied main tree `ad6254351c6d73f2693960c676989442598bcaaa`
+from `/aq/main` into retained task tree `d0f9bed677a9342462f9fe8d98afd00b65e713fe`.
+There is no Git metadata in this sandbox. Compared both trees and retained all
+L6 hydration, authenticated transfer, capacity and candidate retention behavior.
+Restored main's M5 protected gitlink staging at primary completion, frozen result,
+checkpoint and writable sibling paths, plus its child copy-back validation and
+unit/real-Docker automation. The sibling output selection clones only writable
+entries so the sealed plan remains available to select protected children.
+
+Added `gitlinks::tests::offline_lfs_edit_and_code_only_edit_preserve_child_pins`:
+a real offline clean filter stages the specified 1 MiB asset as its exact pointer
+while a removed child placeholder keeps its authorized pin and `.gitmodules`.
+A following code-only commit keeps that pointer identical. The retained
+`prepared_primary_only_lfs_uploads_bytes_before_sandbox_start` driver regression
+still exercises prepared bytes rather than the obsolete unconditional LFS refusal.
+Capability advertisement and authorization boundaries are unchanged.
+
+All current Cargo checks use:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo CARGO_INCREMENTAL=1
+export AQ_TEST_GIT_RUNTIME=/tmp/aq-lfs-runtime
+```
+
+The official LFS 3.8.1 archive downloaded into `/tmp` matched the repository pin
+`e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75`.
+The disposable runtime uses trusted Git 2.56.0 and its HTTP helpers; no host
+installation was made. Rust/Cargo are 1.96.1. The direct `git lfs version` probe
+without the runtime on PATH failed; with its bin directory prepended it reported
+`git-lfs/3.8.1 (GitHub; linux amd64; go 1.27.3; git a662a6db)`.
+
+`cargo test -p aq-node-git --locked --lib --no-fail-fast` first exited 101 during
+integration with a partial-move compile error in sibling plan selection. After
+fixing that merge error, `cargo test -p aq-node-git --locked --lib -- --nocapture`
+exited 0: **78 passed, 0 failed, 0 ignored**, including the real-client tests and
+new combined regression. Hydration measured 1,048,576 bytes each for cache,
+working files, sandbox expansion and allocated working disk; VmRSS 29,372 KiB,
+VmHWM 37,004 KiB. The payload digest is
+`fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83`.
+
+`python3 scripts/build-budget.py --base-dir /aq/main` exited 0: full comparison
+against the supplied main above, 105 integration binaries (limit/ceiling 105).
+`build-budget.toml` is byte-identical to main. Builds, caches and downloads stay
+under `/tmp`. Source differences were reviewed against both main and the initial
+retained snapshot. No commit, push, AQ result submission, production write or
+live credential was used. Docker is unavailable; real container/image scenarios
+remain in existing automated checks and are not claimed as local passes.
+
+`cargo clippy -p aq-node-git -p aq-worker -p aq-sandbox-archive --all-targets --all-features --locked -- -D warnings`
+exited 0 on the integrated source, including the new regression.
+
+Final verification completed 2026-12-18. `cargo fmt --all -- --check` exited 0.
+`cargo test --workspace --locked --all-features --no-fail-fast` exited **101**.
+Counting the final summary for each of 172 Cargo test/doc-test targets (excluding
+nested subprocess summaries): **2,025 passed, 36 failed, 125 ignored, 0 filtered**.
+Node Git: 82 passed. Sandbox archive: 90 passed, 1 ignored. Worker library:
+377 passed, 33 ignored. The primary-only LFS Docker API regression passed;
+its binary had 106 passed, 1 failed, 7 ignored. Real Docker test functions return
+early without a daemon; their reported `ok` is not a container execution pass.
+
+Every failing test and failing setup is in unchanged source; no unrelated fixes were attempted:
+
+| Target | Passed | Failed | Cause |
+| --- | ---: | ---: | --- |
+| `aq-manual-session --lib` | 5 | 1 | tmux startup unavailable |
+| `aq-session-host --lib` | 72 | 1 | physical tmux startup unavailable |
+| `tests/supervisor_session.rs` | 3 | 7 | seven physical tmux setup failures |
+| `unittests src/bin/aq-worker/main.rs` | 123 | 5 | host home absent (1), physical tmux startup unavailable (4) |
+| `tests/controller_cli.rs` | 16 | 1 | HOME unset |
+| `tests/docker_local_backend.rs` | 106 | 1 | no root-owned system socket for owner-check fixture |
+| `tests/sandbox_mail.rs` | 0 | 2 | /usr/bin/tmux absent |
+| `tests/sandbox_observed_startup.rs` | 0 | 1 | /usr/bin/tmux absent |
+| `tests/sandbox_runner.rs` | 22 | 16 | /usr/bin/tmux absent |
+| `tests/sandbox_security.rs` | 12 | 1 | Docker CLI absent in test-b6b-root.sh |
+
+The full workspace check is therefore **not green** here. Ignored physical/live
+scenarios, full images, real Docker execution and a live central multi-service
+peer remain unrun. Cargo also warned about existing example-output filename
+collisions. Removed only generated Python bytecode absent from the initial
+snapshot; final source diff review includes the combined LFS/submodule test.
+
 # L6 recovery verification (2026-12-17)
 
 Repaired the retained tree from `e960b290420840bfef296116e0d460266acf4bd0`
