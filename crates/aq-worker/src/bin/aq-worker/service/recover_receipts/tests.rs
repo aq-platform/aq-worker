@@ -329,12 +329,11 @@ fn supervisor_cli_requires_the_full_original_binding() {
     }
 }
 
-fn reserved_archive() -> (
+fn reserved_current() -> (
     tempfile::TempDir,
     Layout,
     Binding,
     aq_worker::native::journal::Limits,
-    PathBuf,
 ) {
     use aq_admission::{startup::NativeOffer, transport::WorkerIdentity};
     use aq_worker::native::journal::{Limits, RuntimeIdentity};
@@ -400,6 +399,17 @@ fn reserved_archive() -> (
         )
         .unwrap();
     drop(journal);
+    (temp, layout, binding, limits)
+}
+
+fn reserved_archive() -> (
+    tempfile::TempDir,
+    Layout,
+    Binding,
+    aq_worker::native::journal::Limits,
+    PathBuf,
+) {
+    let (temp, layout, binding, limits) = reserved_current();
     let archived = layout.archive_current(3, false).unwrap().unwrap();
     (temp, layout, binding, limits, archived)
 }
@@ -636,50 +646,59 @@ fn retired_result_requires_exact_installation_and_complete_acknowledged_history(
     assert!(h.validate().is_err());
 }
 
-#[test]
-fn plan_joins_original_started_launch_stop_and_exact_acknowledged_result() {
+fn stopped_state_fixture(
+    refresh: bool,
+    base: &aq_worker::native::journal::State,
+    expected: &Plan,
+) -> aq_worker::native::journal::State {
     use aq_worker::native::journal::launch::NativeHostHistory;
     use serde_json::json;
+    // Plain synthetic historical data for the planner, never written into
+    // a live journal or used to construct execution authority.
+    let mut state = base.clone();
+    let f = terminal_fixture(refresh);
+    let q = &f["started_request"]["original"];
+    let stop = &f["stopped_request"]["original"];
+    let digest = Digest::of(b"synthetic history");
+    let intent = json!({"execution_digest":digest, "binding":q["binding"], "grant_id":q["grant_id"],
+        "logical_guardian_id":q["guardian_id"], "launch_id":q["launch_id"], "reservation_id":q["reservation_id"],
+        "runtime":{"runtime":q["runtime"], "qualification":q["qualification"]},
+        "terminal":{"session":q["binding"]["session"], "terminal_id":Uuid::from_u128(123), "epoch":1},
+        "host_root":"/synthetic-only", "root_device":1, "root_inode":1, "pid_namespace":"pid:[1]",
+        "profile_digest":digest, "executable":q["runtime"], "helper":q["runtime"], "tmux":q["runtime"],
+        "renderer":q["runtime"], "columns":80, "rows":24, "deadline_ns":20, "hard_deadline_ns":30,
+        "created_ns":1, "created_revision":1, "started_operation_id":q["operation_id"],
+        "stopped_operation_id":stop["evidence"]["stop_operation_id"]});
+    let mut host: NativeHostHistory = serde_json::from_value(json!({"intent":intent, "host_intent":null,
+        "guardian":null, "start_intended":true, "baseline":null, "running":null, "started_receipt":null,
+        "stopped":{"observation":stop["proof"]["observation"], "proof_digest":digest, "recorded_revision":9},
+        "uncertain":null, "terminal":null, "refresh_terminal":null})).unwrap();
+    let terminal = json!({"started":{"request":f["started_request"], "recorded_revision":7, "receipt":f["started_receipt"]},
+        "stopped":{"request":f["stopped_request"], "recorded_revision":9, "receipt":f["stopped_receipt"]}});
+    if refresh {
+        host.refresh_terminal = Some(serde_json::from_value(terminal).unwrap());
+    } else {
+        host.terminal = Some(serde_json::from_value(terminal).unwrap());
+    }
+    let mut a = state.attempts.values().next().unwrap().clone();
+    a.reservation.offer.offered.offer.binding =
+        serde_json::from_value(q["binding"].clone()).unwrap();
+    a.native_host = Some(host);
+    a.result = Some(result_fixture::acknowledged(expected));
+    state.identity.node_id = expected.binding.node_id;
+    state.identity.boot_id = expected.binding.boot_id;
+    state.attempts.clear();
+    state.attempts.insert(expected.binding.attempt_id, a);
+    state
+}
+
+#[test]
+fn plan_joins_original_started_launch_stop_and_exact_acknowledged_result() {
     for refresh in [false, true] {
         let (_temp, layout, binding, limits, _) = reserved_archive();
         let retained = history::locate(&layout, &binding, limits, &mut vec![]).unwrap();
-        // Plain synthetic historical data for the planner, never written into
-        // a live journal or used to construct execution authority.
-        let mut state = retained.state.clone();
         let expected = plan_fixture(refresh);
-        let f = terminal_fixture(refresh);
-        let q = &f["started_request"]["original"];
-        let stop = &f["stopped_request"]["original"];
-        let digest = Digest::of(b"synthetic history");
-        let intent = json!({"execution_digest":digest, "binding":q["binding"], "grant_id":q["grant_id"],
-            "logical_guardian_id":q["guardian_id"], "launch_id":q["launch_id"], "reservation_id":q["reservation_id"],
-            "runtime":{"runtime":q["runtime"], "qualification":q["qualification"]},
-            "terminal":{"session":q["binding"]["session"], "terminal_id":Uuid::from_u128(123), "epoch":1},
-            "host_root":"/synthetic-only", "root_device":1, "root_inode":1, "pid_namespace":"pid:[1]",
-            "profile_digest":digest, "executable":q["runtime"], "helper":q["runtime"], "tmux":q["runtime"],
-            "renderer":q["runtime"], "columns":80, "rows":24, "deadline_ns":20, "hard_deadline_ns":30,
-            "created_ns":1, "created_revision":1, "started_operation_id":q["operation_id"],
-            "stopped_operation_id":stop["evidence"]["stop_operation_id"]});
-        let mut host: NativeHostHistory = serde_json::from_value(json!({"intent":intent, "host_intent":null,
-            "guardian":null, "start_intended":true, "baseline":null, "running":null, "started_receipt":null,
-            "stopped":{"observation":stop["proof"]["observation"], "proof_digest":digest, "recorded_revision":9},
-            "uncertain":null, "terminal":null, "refresh_terminal":null})).unwrap();
-        let terminal = json!({"started":{"request":f["started_request"], "recorded_revision":7, "receipt":f["started_receipt"]},
-            "stopped":{"request":f["stopped_request"], "recorded_revision":9, "receipt":f["stopped_receipt"]}});
-        if refresh {
-            host.refresh_terminal = Some(serde_json::from_value(terminal).unwrap());
-        } else {
-            host.terminal = Some(serde_json::from_value(terminal).unwrap());
-        }
-        let mut a = state.attempts.values().next().unwrap().clone();
-        a.reservation.offer.offered.offer.binding =
-            serde_json::from_value(q["binding"].clone()).unwrap();
-        a.native_host = Some(host);
-        a.result = Some(result_fixture::acknowledged(&expected));
-        state.identity.node_id = expected.binding.node_id;
-        state.identity.boot_id = expected.binding.boot_id;
-        state.attempts.clear();
-        state.attempts.insert(expected.binding.attempt_id, a);
+        let state = stopped_state_fixture(refresh, &retained.state, &expected);
         let plan = history::plan(&state, expected.binding.clone()).unwrap();
         assert_eq!(plan.started_request, expected.started_request);
         assert_eq!(plan.started_receipt, expected.started_receipt);
@@ -840,5 +859,186 @@ fn unreadable_exact_terminal_custody_refuses_even_with_readable_archive() {
     assert_eq!(
         error.downcast_ref::<Refusal>().unwrap().0,
         "history_unreadable"
+    );
+}
+
+#[test]
+fn current_slot_attempt_is_located_and_reports_recovery_in_progress_when_locked() {
+    let (_temp, layout, mut binding, limits) = reserved_current();
+    let found = history::locate(&layout, &binding, limits.clone(), &mut vec![]).unwrap();
+    assert!(found.state.attempts.contains_key(&binding.attempt_id));
+    found.check().unwrap();
+    drop(found);
+
+    // Locked `current/journal` (live run) still recognizes target attempt as in-progress.
+    let live_journal = Journal::open(
+        &layout.current(3).join("journal"),
+        binding.node_id,
+        limits.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &binding, limits.clone(), &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "recovery_in_progress"
+    );
+    drop(live_journal);
+
+    // Locked `current` directory (active recovery) also reports recovery_in_progress for target,
+    // and still returns archived_attempt_missing for an unrelated absent attempt.
+    let live = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &binding, limits.clone(), &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "recovery_in_progress"
+    );
+    binding.attempt_id = Uuid::new_v4();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &binding, limits, &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "archived_attempt_missing"
+    );
+    drop(live);
+}
+
+#[tokio::test]
+async fn stopped_attempt_held_in_current_reconciles_when_acknowledged_and_blocks_typed_when_fenced()
+{
+    let (_temp, layout, base_binding, limits) = reserved_current();
+    let expected = plan_fixture(false);
+    let base = history::locate(&layout, &base_binding, limits.clone(), &mut vec![]).unwrap();
+    let state = stopped_state_fixture(false, &base.state, &expected);
+    drop(base);
+
+    let held_state = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
+    let retained =
+        history::Retained::for_test(layout.current(3), held_state, limits.clone(), state.clone());
+    let plan = history::plan_for_slot(&layout, &retained, expected.binding.clone()).unwrap();
+    let peer = http::Peer::new(&plan, &[Kind::Result]);
+    let server = http::Server::start(&plan, peer, true).await;
+    let report = recover(&server.client(), &plan, || Ok(())).await.unwrap();
+    assert_eq!(report.replayed, [Kind::Result]);
+    assert!(report.receipts_verified && report.compute_released && report.delivery_handoff);
+    drop(retained);
+
+    let mut unretained = state;
+    let attempt = expected.binding.attempt_id;
+    let entry = unretained.attempts.get_mut(&attempt).unwrap();
+    let result = entry.result.as_mut().unwrap();
+    result.report = None;
+    result.receipt = None;
+    result.source.pushed = None;
+    result.source.receipt = None;
+    result.failure = Some(aq_agent_result_local::RecoveryCode::SourceRetentionUnknown);
+
+    let held_state = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
+    let retained = history::Retained::for_test(layout.current(3), held_state, limits, unretained);
+    assert_eq!(
+        reason(
+            &history::plan_for_slot(&layout, &retained, expected.binding.clone())
+                .err()
+                .unwrap()
+        ),
+        "source_retention_pending"
+    );
+
+    let failures = layout
+        .current(3)
+        .join(format!("result-source-{attempt}.failures"));
+    write_private(
+        &failures,
+        b"5\nrefused\ngit push failed: retain_ref recovery_blocked",
+    )
+    .unwrap();
+    write_private(
+        &layout.slot_held(3),
+        format!(
+            "result_source_retention_failed: attempt {attempt}: 5 recovery passes used: git push failed: retain_ref recovery_blocked"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(
+            &history::plan_for_slot(&layout, &retained, expected.binding.clone())
+                .err()
+                .unwrap()
+        ),
+        "source_retention_fenced"
+    );
+
+    write_private(
+        &failures,
+        b"5\ntransient\nsource transfer endpoint returned 503 Service Unavailable",
+    )
+    .unwrap();
+    write_private(
+        &layout.slot_held(3),
+        format!(
+            "result_source_retention_failed: attempt {attempt}: source transfer endpoint returned 503 Service Unavailable"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(
+            &history::plan_for_slot(&layout, &retained, expected.binding.clone())
+                .err()
+                .unwrap()
+        ),
+        "source_retention_pending"
+    );
+
+    std::fs::remove_file(&failures).unwrap();
+    write_private(
+        &layout.slot_held(3),
+        format!("result_source_workspace_missing: attempt {attempt}").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(
+            &history::plan_for_slot(&layout, &retained, expected.binding.clone())
+                .err()
+                .unwrap()
+        ),
+        "result_source_workspace_missing"
+    );
+
+    write_private(
+        &layout.slot_held(3),
+        format!("copy_back_refused: attempt {attempt}: path /work/x").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(
+            &history::plan_for_slot(&layout, &retained, expected.binding.clone())
+                .err()
+                .unwrap()
+        ),
+        "local_recovery_held"
+    );
+
+    let other_attempt = Uuid::new_v4();
+    write_private(
+        &layout.slot_held(3),
+        format!("copy_back_refused: attempt {other_attempt}: path /work/x").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(
+            &history::plan_for_slot(&layout, &retained, expected.binding)
+                .err()
+                .unwrap()
+        ),
+        "source_retention_pending"
     );
 }

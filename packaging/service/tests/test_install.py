@@ -408,6 +408,18 @@ def test_receipt_recovery_cannot_use_a_worker_from_another_profile(held_slot_rec
     ("reused_slot", "slot_occupied"),
     ("unknown_fields", "invalid_scope"),
     ("wrong_output_scope", "invalid_scope"),
+    ("source_retention_fenced", "source_retention_fenced"),
+    ("source_retention_pending", "source_retention_pending"),
+    ("result_source_workspace_missing", "result_source_workspace_missing"),
+    ("result_source_workspace_changed", "result_source_workspace_changed"),
+    ("local_recovery_held", "local_recovery_held"),
+    ("recovery_in_progress", "recovery_in_progress"),
+    ("physical_stop_missing", "physical_stop_missing"),
+    ("stopped_ack_missing", "stopped_unverified"),
+    ("result_outbox_missing", "result_outbox_missing"),
+    ("result_ack_missing", "result_ack_missing"),
+    ("result_evidence_missing", "result_evidence_missing"),
+    ("launch_evidence_missing", "launch_unverified"),
 ])
 def test_receipt_recovery_typed_refusals(held_slot_receiver, case, status):
     server, job, _, worker, poll, calls = held_slot_receiver
@@ -426,8 +438,10 @@ def test_receipt_recovery_typed_refusals(held_slot_receiver, case, status):
         refusal = "slot_reassigned"
     elif case == "unknown_fields":
         job["machine_id"] = "another-machine"
-    else:
+    elif case == "wrong_output_scope":
         answer["binding"]["attempt_id"] = str(uuid.uuid4())
+    else:
+        answer["reason"] = case
     answer.update(replayed=[], release=None, handoff=None, receipts_verified=False)
     report = poll(answer)["report"]
     assert report["phase"] == "receipt_recovery" and report["ok"] is False
