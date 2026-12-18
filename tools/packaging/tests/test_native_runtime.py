@@ -300,7 +300,7 @@ def recorded_capabilities(name):
 
 
 def test_aq_git_contract_accepts_the_pinned_release_recording():
-    recorded = json.loads((FIXTURES / 'aq-git-capabilities-90af085.json').read_text())
+    recorded = json.loads((FIXTURES / 'aq-git-capabilities-71a9f7b.json').read_text())
     pin = PINS['inputs'][smoke.AQ_GIT_PIN]
     # The recording comes from the exact pinned source archive.
     assert recorded['recorded_from']['source_revision'] == pin['source_revision']
@@ -336,7 +336,7 @@ def test_aq_git_contract_refuses_the_stale_release_with_the_same_version():
     (('operations',), ['capabilities'], 'missing source operations'),
 ])
 def test_aq_git_contract_refuses_each_unsupported_source_field(path, value, message):
-    capabilities = recorded_capabilities('aq-git-capabilities-90af085.json')['result']
+    capabilities = recorded_capabilities('aq-git-capabilities-71a9f7b.json')['result']
     target = capabilities
     for key in path[:-1]:
         target = target[key]
@@ -356,7 +356,7 @@ def fake_aq_git(tmp_path, reply):
 
 
 def test_aq_git_contract_probe_runs_the_installed_binary_offline(tmp_path):
-    reply = recorded_capabilities('aq-git-capabilities-90af085.json')
+    reply = recorded_capabilities('aq-git-capabilities-71a9f7b.json')
     evidence = smoke.probe_aq_git_contract(PINS, fake_aq_git(tmp_path, reply), '/usr/bin/git')
     assert evidence['version'] == '0.2.0'
     refused = dict(reply, ok=False)
@@ -375,7 +375,7 @@ def test_aq_git_contract_evidence_records_source_commit_digest_and_probes(tmp_pa
     shutil.copyfile('/usr/bin/true', binary)
     binary.chmod(0o755)
     contract = smoke.verify_aq_git_contract(
-        recorded_capabilities('aq-git-capabilities-90af085.json')['result'], PINS)
+        recorded_capabilities('aq-git-capabilities-71a9f7b.json')['result'], PINS)
     probes = {'git': 'git version 2.56.0', 'git-lfs': 'git-lfs/3.8.1 (fixture)'}
     evidence = smoke.git_capability_evidence(PINS, contract, probes, binary)
     pin = PINS['inputs'][smoke.AQ_GIT_PIN]
@@ -436,8 +436,8 @@ def test_aq_git_source_pin_is_the_verified_protected_release():
     assert pin == {
         'version': '0.2.0',
         'repository': 'https://github.com/aq-platform/aq-git',
-        'source_revision': '90af085f77e0d96a46d4750c97cfe1b7d48d758e',
-        'sha256': 'd757b86bf27c35c1be53d670f0a50c5b1f5359c0cc149f8816f3fc9a73c92835',
+        'source_revision': '71a9f7bd3edf807403d548492361b75c4c70a89e',
+        'sha256': '711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225',
     }
     readme = (ROOT / 'packaging/native-runtime/README.md').read_text()
     assert pin['source_revision'] in readme and pin['sha256'] in readme
