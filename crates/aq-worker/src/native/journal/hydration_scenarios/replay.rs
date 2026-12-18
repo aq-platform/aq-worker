@@ -282,6 +282,7 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
                 endpoint:format!("/v1/git/workspaces/{child_project}/{child_repository}"),
                 base:"b".repeat(40), task_ref:"refs/heads/aq/child".into(), lease:None, update_from_main:false },
         }],
+        submodule_pin_update_v1: None,
     };
     drop(h.pipeline.take());
     super::rewrite(&h.root, |state| {
@@ -315,6 +316,59 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
         let source = state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap();
         source.workspace_grant = Some(plan.clone());
         source.workspace_grant.as_mut().unwrap().primary_lfs_v1.as_mut().unwrap().binding_generation += 1;
+    });
+    assert!(Journal::open(&h.root, identity().node_id, cap.clone()).is_err());
+    // M6: durable workspace_grant preserves an authorized submodule pin update
+    // and rejects a mismatched attempt_id on journal reopen.
+    let pin_update = aq_node_git::workspaces::PinUpdateEnvelope {
+        schema_version: 1,
+        operation: aq_node_git::workspaces::SUBMODULE_PIN_UPDATE_OPERATION.into(),
+        operation_id: Uuid::from_u128(9101),
+        attempt_id: h.id,
+        parent_binding_generation: primary.repository_binding_generation,
+        payload: aq_node_git::workspaces::SubmodulePinUpdatePayload {
+            parent_repository_id: primary.repository_id,
+            parent_commit: primary.resolved_object.hex.clone(),
+            modules_blob_oid: "c".repeat(40),
+            path: "deps/shared".into(),
+            old_oid: "b".repeat(40),
+            child_repository_id: child_repository,
+            child_binding_generation: 7,
+            delivered_oid: "e".repeat(40),
+            delivery_receipt_id: Uuid::from_u128(9102),
+        },
+    };
+    let mut pin_plan = plan.clone();
+    pin_plan.primary_lfs_v1 = None;
+    pin_plan.workspaces[0].lfs_v1 = None;
+    pin_plan.workspaces[0].checkout_head = "e".repeat(40);
+    pin_plan.workspaces[0].git.base = "e".repeat(40);
+    pin_plan.submodule_pin_update_v1 = Some(pin_update);
+    super::rewrite(&h.root, |state| {
+        let source = state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap();
+        source.workspace_grant = Some(pin_plan.clone());
+    });
+    let reopened = Journal::open(&h.root, identity().node_id, cap.clone()).unwrap();
+    assert_eq!(
+        reopened.state().attempts[&h.id]
+            .source
+            .as_ref()
+            .unwrap()
+            .workspace_grant
+            .as_ref(),
+        Some(&pin_plan)
+    );
+    drop(reopened);
+    super::rewrite(&h.root, |state| {
+        let source = state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap();
+        source
+            .workspace_grant
+            .as_mut()
+            .unwrap()
+            .submodule_pin_update_v1
+            .as_mut()
+            .unwrap()
+            .attempt_id = Uuid::from_u128(99999);
     });
     assert!(Journal::open(&h.root, identity().node_id, cap).is_err());
 }

@@ -137,3 +137,37 @@ CI `tests` job's Docker daemon and pinned image. It prints the `docker inspect`
 mounts, expanded bytes and child hashes as JSON, and writes them to
 `$AQ_EVIDENCE_DIR` when that is set. Without a daemon it skips, except under
 `CI`, where it fails.
+
+## Authorized delivered pin updates (M6)
+
+A child-first submodule pin update uses `Workspaces.submodule_pin_update_v1`,
+which carries a `PinUpdateEnvelope` (`schema_version: 1`, `operation:
+"submodule.pin_update"`, `operation_id`, `attempt_id`,
+`parent_binding_generation`, and scoped `payload` agreeing across peers on
+`parent_repository_id`, `parent_commit`, `modules_blob_oid`, `path`, `old_oid`,
+`child_repository_id`, `child_binding_generation`, `delivered_oid`, and
+`delivery_receipt_id`). On ordinary work `checkout_head` must still equal
+`gitlink_oid`; only a validated transition distinguishes the old parent pin `A`
+(`gitlink_oid == old_oid`) from the protected delivered commit `C`
+(`checkout_head == delivered_oid`).
+
+`NodeGit::apply_pin_update` (also wired through `Node::start_siblings`) checks
+current authority (`PinUpdateAuthorization`) and the parent worktree's `HEAD`,
+`.gitmodules` blob, and actual index before fetching `C` through the existing
+authenticated sibling machinery (`NodeGit::start`). It journals
+`PinUpdatePhase::ChildFetched` in `<primary>.pin-update.json` (preserving both
+source receipts for `A` and `C`), re-checks authority and the actual old pin in
+the index, applies `git update-index --cacheinfo 160000,<delivered_oid>,<path>`
+with direct argument passing (no shell interpolation, no `--add`), verifies that
+only the selected mode `160000` entry changed while other gitlinks, `.gitmodules`
+and non-gitlink entries stayed byte-identical, and persists
+`PinUpdatePhase::IndexUpdated`.
+
+`projects::ReadOnlySources::stage` and `gitlinks::protected` call
+`aq_node_git::pin_update::require_applied`, refusing to mount `C` or commit until
+`IndexUpdated` matches the sealed grant. Restart after `IndexUpdated` reuses the
+verified transition; interruption between fetching `C` and editing the index
+replays once and re-verifies the actual old pin. Conflicting newer pins surface
+`PinConflict` or `GitlinkMergeConflict` with both revisions visible. The child
+repository is fetched read-only and is never published or modified from the
+parent task.

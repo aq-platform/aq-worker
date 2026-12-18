@@ -265,6 +265,12 @@ fn validate_plan(
                 .clone(),
         };
         plan.validate_for_project(s.admission().project_id, &primary)?;
+        if let Some(update) = &plan.submodule_pin_update_v1 {
+            ensure!(
+                update.attempt_id == a.reservation.offer.offered.offer.binding.attempt_id,
+                "journal submodule pin update belongs to another attempt"
+            );
+        }
         ensure!(
             plan.has_resources() == a.reservation.workspace_required,
             "journal workspace requirements differ from sealed offer"

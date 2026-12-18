@@ -431,6 +431,248 @@ pub struct SubmoduleFixture {
 
 pub const CHILD_A_BYTES: &[u8] = b"child revision A\n";
 pub const CHILD_B_BYTES: &[u8] = b"child revision B, advanced main\n";
+pub const CHILD_TASK_TIP_BYTES: &[u8] = b"unverified child task tip T\n";
+pub const CHILD_C_BYTES: &[u8] = b"child delivered squash C\n";
+pub const CHILD_D_BYTES: &[u8] = b"child conflicting newer pin D\n";
+pub const SECOND_PIN_BYTES: &[u8] = b"second child pin unchanged\n";
+
+/// Disposable histories for M6 child-first pin updates:
+/// - `child_a` is the original pinned commit A;
+/// - `child_b` is child main advanced to B before preparing P;
+/// - `child_task_tip` is an unverified child task tip T (never delivered);
+/// - `child_c` is the protected delivered squash C on child main (parent B, distinct from T);
+/// - `child_d` is a conflicting newer pin D;
+/// - `second_pin` is a second registered child at `deps/other` that must stay byte-identical;
+/// - `parent_a` (`refs/heads/main`) pins `deps/shared -> A` and `deps/other -> second_pin`;
+/// - `parent_d` (`refs/heads/parent-d`) pins `deps/shared -> D` and `deps/other -> second_pin`.
+pub struct PinUpdateFixture {
+    pub child_a: String,
+    pub child_b: String,
+    pub child_task_tip: String,
+    pub child_c: String,
+    pub child_d: String,
+    pub second_pin: String,
+    pub parent_a: String,
+    pub parent_d: String,
+    pub modules_blob: String,
+}
+
+impl Central {
+    pub fn submodule_pin_update_fixture(&self) -> PinUpdateFixture {
+        let seed = self.dir.path().join("seed");
+        let quiet = |args: &[&str]| git(&seed, args);
+        quiet(&[
+            "fetch",
+            "--quiet",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        // First child: A -> B (main), A -> T (unverified task tip), B -> C (delivered squash), B -> D (conflicting pin).
+        quiet(&["checkout", "--quiet", "--orphan", "fixture-m6-child"]);
+        quiet(&["rm", "-rfq", "--ignore-unmatch", "."]);
+        let commit_child = |bytes: &[u8], message: &str| {
+            std::fs::write(seed.join("shared.txt"), bytes).unwrap();
+            quiet(&["add", "shared.txt"]);
+            quiet(&["commit", "--quiet", "-m", message]);
+            quiet(&["rev-parse", "HEAD"])
+        };
+        let child_a = commit_child(CHILD_A_BYTES, "child A");
+        let child_b = commit_child(CHILD_B_BYTES, "child B");
+        // Unverified task tip T branched from A (must never be accepted as delivered).
+        quiet(&["checkout", "--quiet", "-B", "fixture-m6-task-tip", &child_a]);
+        let child_task_tip = commit_child(CHILD_TASK_TIP_BYTES, "child task tip T");
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/aq/child-task",
+        ]);
+        // Delivered squash C on top of B (distinct commit from T and B).
+        quiet(&["checkout", "--quiet", "-B", "fixture-m6-child", &child_b]);
+        let child_c = commit_child(CHILD_C_BYTES, "child delivered squash C");
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/child-main",
+        ]);
+        // Conflicting newer pin D on top of B.
+        quiet(&["checkout", "--quiet", "-B", "fixture-m6-conflict", &child_b]);
+        let child_d = commit_child(CHILD_D_BYTES, "child conflicting newer pin D");
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/child-conflict",
+        ]);
+
+        // Second independent child at deps/other (must remain byte-identical).
+        quiet(&["checkout", "--quiet", "--orphan", "fixture-m6-second"]);
+        quiet(&["rm", "-rfq", "--ignore-unmatch", "."]);
+        std::fs::write(seed.join("other.txt"), SECOND_PIN_BYTES).unwrap();
+        quiet(&["add", "other.txt"]);
+        quiet(&["commit", "--quiet", "-m", "second child pin"]);
+        let second_pin = quiet(&["rev-parse", "HEAD"]);
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/second-main",
+        ]);
+
+        let modules_text = concat!(
+            "[submodule \"shared\"]\n",
+            "\tpath = deps/shared\n",
+            "\turl = https://example.invalid/never-followed-shared.git\n",
+            "[submodule \"other\"]\n",
+            "\tpath = deps/other\n",
+            "\turl = https://example.invalid/never-followed-other.git\n",
+        );
+        let parent = |from: &str, shared_oid: &str, branch: &str| {
+            quiet(&["checkout", "--quiet", "--force", "--detach", from]);
+            std::fs::write(seed.join(".gitmodules"), modules_text).unwrap();
+            quiet(&["add", ".gitmodules"]);
+            let info_shared = format!("160000,{shared_oid},deps/shared");
+            let info_other = format!("160000,{second_pin},deps/other");
+            quiet(&["update-index", "--add", "--cacheinfo", &info_shared]);
+            quiet(&["update-index", "--add", "--cacheinfo", &info_other]);
+            quiet(&["commit", "--quiet", "-m", "parent pins two children"]);
+            quiet(&[
+                "push",
+                "--quiet",
+                "--force",
+                "origin",
+                &format!("HEAD:{branch}"),
+            ]);
+            quiet(&["rev-parse", "HEAD"])
+        };
+        let parent_a = parent("origin/main", &child_a, "refs/heads/main");
+        let parent_d = parent(&parent_a, &child_d, "refs/heads/parent-d");
+        let modules_blob = quiet(&["rev-parse", &format!("{parent_a}:.gitmodules")]);
+        PinUpdateFixture {
+            child_a,
+            child_b,
+            child_task_tip,
+            child_c,
+            child_d,
+            second_pin,
+            parent_a,
+            parent_d,
+            modules_blob,
+        }
+    }
+
+    /// True if any smart-HTTP request pushed (`git-receive-pack`) to `/v1/git/workspaces/`.
+    pub fn child_pushes(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.contains("/v1/git/workspaces/") && req.contains("receive-pack"))
+            .cloned()
+            .collect()
+    }
+}
+
+impl PinUpdateFixture {
+    /// Read-only child grant for `deps/shared`, distinguishing old pin `A` (`gitlink_oid`)
+    /// from the delivered commit `C` (`checkout_head` / `git.base`).
+    pub fn updated_child(
+        &self,
+        (project, repository, binding_generation): (Uuid, Uuid, u64),
+        (parent_repository, parent_commit): (Uuid, &str),
+        (old_oid, delivered_oid): (&str, &str),
+    ) -> crate::workspaces::Project {
+        crate::workspaces::Project {
+            project_id: project,
+            project_revision: 1,
+            binding_generation,
+            access: crate::workspaces::Access::Read,
+            checkout_head: delivered_oid.into(),
+            lfs_v1: None,
+            submodule_v1: Some(crate::workspaces::SubmoduleSource {
+                parent_repository_id: parent_repository,
+                parent_commit: parent_commit.into(),
+                modules_blob_oid: self.modules_blob.clone(),
+                path: "deps/shared".into(),
+                gitlink_oid: old_oid.into(),
+            }),
+            git: Grant {
+                endpoint: crate::workspaces::project_endpoint(project, repository),
+                repository_id: repository,
+                base: delivered_oid.into(),
+                task_ref: "refs/heads/aq/child-read".into(),
+                lease: None,
+                update_from_main: false,
+            },
+        }
+    }
+
+    /// Ordinary unchanged read-only second child at `deps/other`.
+    pub fn second_child(
+        &self,
+        project: Uuid,
+        repository: Uuid,
+        parent_repository: Uuid,
+        parent_commit: &str,
+    ) -> crate::workspaces::Project {
+        crate::workspaces::Project {
+            project_id: project,
+            project_revision: 1,
+            binding_generation: 1,
+            access: crate::workspaces::Access::Read,
+            checkout_head: self.second_pin.clone(),
+            lfs_v1: None,
+            submodule_v1: Some(crate::workspaces::SubmoduleSource {
+                parent_repository_id: parent_repository,
+                parent_commit: parent_commit.into(),
+                modules_blob_oid: self.modules_blob.clone(),
+                path: "deps/other".into(),
+                gitlink_oid: self.second_pin.clone(),
+            }),
+            git: Grant {
+                endpoint: crate::workspaces::project_endpoint(project, repository),
+                repository_id: repository,
+                base: self.second_pin.clone(),
+                task_ref: "refs/heads/aq/second-read".into(),
+                lease: None,
+                update_from_main: false,
+            },
+        }
+    }
+
+    /// Server-authorized pin update operation envelope for `deps/shared` (`old_oid -> delivered_oid`).
+    pub fn envelope(
+        &self,
+        (operation_id, attempt_id): (Uuid, Uuid),
+        (parent_repository_id, parent_binding_generation): (Uuid, u64),
+        (child_repository_id, child_binding_generation): (Uuid, u64),
+        delivery_receipt_id: Uuid,
+    ) -> crate::workspaces::PinUpdateEnvelope {
+        crate::workspaces::PinUpdateEnvelope {
+            schema_version: 1,
+            operation: crate::workspaces::SUBMODULE_PIN_UPDATE_OPERATION.into(),
+            operation_id,
+            attempt_id,
+            parent_binding_generation,
+            payload: crate::workspaces::SubmodulePinUpdatePayload {
+                parent_repository_id,
+                parent_commit: self.parent_a.clone(),
+                modules_blob_oid: self.modules_blob.clone(),
+                path: "deps/shared".into(),
+                old_oid: self.child_a.clone(),
+                child_repository_id,
+                child_binding_generation,
+                delivered_oid: self.child_c.clone(),
+                delivery_receipt_id,
+            },
+        }
+    }
+}
 
 impl Central {
     pub fn submodule_fixture(&self) -> SubmoduleFixture {
