@@ -334,6 +334,8 @@ fn trusted_checkout(
         lease: None,
         update_from_main: false,
         allow_merge: false,
+        optional_history: false,
+        branches: Default::default(),
     };
     let tree = Worktree {
         attempt: Uuid::from_u128(11),
@@ -596,6 +598,8 @@ fn sibling_checkout(
         lease: None,
         update_from_main: false,
         allow_merge: false,
+        optional_history: false,
+        branches: Default::default(),
     };
     write_record(
         &record(&path),

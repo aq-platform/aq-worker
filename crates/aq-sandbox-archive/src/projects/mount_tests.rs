@@ -44,6 +44,8 @@ fn project(id: u128, access: Access, child: Option<(Uuid, &str)>) -> Project {
             lease: None,
             update_from_main: false,
             allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
         },
     }
 }

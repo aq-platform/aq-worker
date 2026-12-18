@@ -226,6 +226,8 @@ impl Central {
             lease,
             update_from_main: false,
             allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
         }
     }
     /// Writes `file` on top of `parent` and moves `r` there.
@@ -610,6 +612,8 @@ impl PinUpdateFixture {
                 lease: None,
                 update_from_main: false,
                 allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
             },
         }
     }
@@ -644,6 +648,8 @@ impl PinUpdateFixture {
                 lease: None,
                 update_from_main: false,
                 allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
             },
         }
     }
@@ -769,6 +775,8 @@ impl SubmoduleFixture {
                 lease: None,
                 update_from_main: false,
                 allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
             },
         }
     }

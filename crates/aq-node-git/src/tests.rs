@@ -545,7 +545,12 @@ fn the_main_view_checks_out_current_main_beside_the_worktree_and_ends_with_it() 
     let mut wt = node
         .start(&remote, &grant, Uuid::from_u128(39), &path)
         .unwrap();
-    assert_eq!(wt.main, None);
+    let main = central.head("refs/heads/main").unwrap();
+    assert_eq!(wt.main.as_deref(), Some(main.as_str()));
+    git(
+        &wt.repository,
+        &["update-ref", "refs/remotes/central/main", &wt.start],
+    );
     assert_eq!(main_note(&path), None);
     node.add_main_view(&remote, &mut wt).unwrap();
     let main = central.head("refs/heads/main").unwrap();
@@ -1830,4 +1835,48 @@ fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree()
         git(&path, &["rev-parse", "HEAD^^{tree}"])
     );
     node.end(&wt).unwrap();
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn retained_branch_is_fetched_verified_and_merged_by_exact_alias() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let mut grant = central.grant("explicit", None);
+    let handle = Uuid::new_v4();
+    let reference = format!("refs/aq-git/retained/{handle}");
+    let tip = central.commit(&reference, &grant.base, "feature.txt", "feature\n");
+    let alias = "requested/feature/topic";
+    grant.branches.insert(
+        alias.into(),
+        BranchPin {
+            head: tip.clone(),
+            retention_handle: handle,
+        },
+    );
+    let path = at(state.path(), 97);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(97), &path)
+        .unwrap();
+    assert!(wt.merge_target(alias).is_none());
+    wt.grant.allow_merge = true;
+    assert!(wt.merge_target("feature/topic").is_none());
+    assert_eq!(wt.merge_target(alias), Some(tip.as_str()));
+    node.record_snapshot(&wt, "integrate", Some(alias), None, |snapshot| {
+        std::fs::write(snapshot.join("feature.txt"), "feature\n")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{} {tip}", wt.start)
+    );
+    grant.branches.get_mut(alias).unwrap().head = grant.base.clone();
+    assert!(
+        node.start(&remote, &grant, Uuid::from_u128(98), &at(state.path(), 98))
+            .unwrap_err()
+            .to_string()
+            .contains("approved commit")
+    );
 }

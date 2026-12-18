@@ -1,5 +1,46 @@
 # Read-only Git history and PostgreSQL 17 for hosted tasks
 
+## Home history on standard workers
+
+Git-enabled DockerLocal workers with workspace bind paths send
+`AQ-Git-History: 1` on the offer poll and Home grant request. AQ can supply
+history on a standard worker without PostgreSQL. An existing task opt-out
+remains effective. Explicit history requirements, named branch requests
+and the hosted PostgreSQL default require a complete source. For automatic
+history, if the pack is incomplete or leaves too little room for the task,
+the worker logs the problem, tells the agent and launches with the files.
+The worker never substitutes the shared cache.
+
+A task label such as `git-branch:release/foo` requests a specific branch.
+The repository binding must allow `refs/heads/release/foo`. A current server
+pins its commit and retention handle for the attempt. Only the trusted node
+can fetch it. Inspect `requested/release/foo` in the offline repository.
+An unrequested branch stays private even if the node has fetched it for a
+different task.
+
+For a write-enabled Home checkout with the commit channel, first check
+whether `main` is already an ancestor of `prepared` (or `head` when there
+is no `prepared`). If integration is needed, prepare the merge in a
+temporary clone before starting edits. Start at the same task revision,
+merge the pinned target and resolve conflicts. Synchronize the complete
+resolved tree into `/aq/work`, including deletions and excluding `.git`.
+Record it before making unrelated changes.
+
+```sh
+curl --fail-with-body -sS --unix-socket /aq/channel/aq.sock \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"Merge default branch","merge":"main"}' \
+  http://aq/v1/agent/workspace/commits
+```
+
+Use the exact alias `requested/release/foo` for a requested branch.
+The node needs Git with `merge-tree --write-tree` support. It verifies
+clean paths against the merge, checks conflict markers and records both
+parents. Repeat submissions of the same resolved tree are safe. The
+offline repository remains a snapshot of launch time. Keep the temporary
+clone in sync if you record more checkpoints. Run the affected tests after
+integration and use normal result delivery.
+
 ## Hosted declaration
 
 1. Before admission, declare an effective PostgreSQL task need. The explicit

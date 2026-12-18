@@ -8,7 +8,7 @@ use std::{
 };
 
 pub const TARGET: &str = "/aq/git-source";
-pub const NOTE: &str = "\nThis attempt has an offline, read-only Git source at /aq/git-source. The head ref is the original task commit and base is the frozen grant base. Run `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source branch` to see optional refs. main is the revision supplied at /aq/main. prepared is the task commit after AQ merged main and can contain unresolved conflict markers. Verify ancestry with `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared` when both exist. Use `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff base head` or use `git -c safe.directory=/aq/git-source clone --no-local /aq/git-source /tmp/verifier` for a verifier checkout. It has no remote, credentials or push authority. It is outside /aq/work and is discarded with the attempt.\n";
+pub const NOTE: &str = "\nThis attempt has an offline, read-only Git source at /aq/git-source. The head ref is the original task commit and base is the frozen grant base. Run `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source branch` to see optional refs. requested/... refs are explicitly authorized branches. main is the revision supplied at /aq/main. prepared is the task commit after AQ merged main and can contain unresolved conflict markers. Verify ancestry with `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared` when both exist. Use `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff base head` or use `git -c safe.directory=/aq/git-source clone --no-local /aq/git-source /tmp/verifier` for a verifier checkout. It has no remote, credentials or push authority. It is outside /aq/work and is discarded with the attempt.\n";
 
 fn git(repository: &Path) -> Command {
     let mut command = Command::new("git");
@@ -34,6 +34,7 @@ fn entries(
     base: &str,
     main: Option<&str>,
     prepared: Option<&str>,
+    branches: &std::collections::BTreeMap<String, aq_node_git::BranchPin>,
     limit: u64,
 ) -> Result<Vec<crate::tar::TreeEntry>> {
     use crate::tar::TreeEntry;
@@ -58,7 +59,13 @@ fn entries(
         ("base", Some(base)),
         ("main", main),
         ("prepared", prepared),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        branches
+            .iter()
+            .map(|(name, pin)| (name.as_str(), Some(pin.head.as_str()))),
+    ) {
         let Some(pin) = pin else { continue };
         ensure!(
             pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -74,7 +81,7 @@ fn entries(
         let line = format!("{pin}\n");
         revisions.push_str(&line);
         entries.push(TreeEntry::File {
-            path: format!("refs/heads/{name}").into(),
+            path: format!("refs/heads/{name}"),
             mode: 0o444,
             data: line.into_bytes(),
         });
@@ -137,6 +144,7 @@ pub(crate) fn stage(
         &tree.grant.base,
         tree.main.as_deref(),
         tree.prepared.as_deref(),
+        &tree.grant.branches,
         limit,
     )?;
     let snapshot = private.join("git-source");
@@ -146,7 +154,9 @@ pub(crate) fn stage(
     }
     for entry in entries {
         if let crate::tar::TreeEntry::File { path, data, .. } = entry {
-            std::fs::write(snapshot.join(path), data)?;
+            let target = snapshot.join(path);
+            std::fs::create_dir_all(target.parent().context("Git ref directory")?)?;
+            std::fs::write(target, data)?;
         }
     }
     // index-pack reads the self-contained pack; it must not consult node objects.
@@ -301,6 +311,66 @@ mod tests {
     }
 
     #[test]
+    fn optional_history_does_not_displace_task_files() {
+        use crate::{docker_engine::WorkspaceBindPaths, projects::ReadOnlySources};
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, _, _, _) = fixture(dir.path());
+        let mut tree = aq_node_git::NodeGit::open(&primary).unwrap();
+        let driver = dir.path().join("config");
+        let mapping = WorkspaceBindPaths {
+            worker_root: dir.path().to_owned(),
+            daemon_root: dir.path().to_owned(),
+        };
+        let mut sources = ReadOnlySources::default();
+        assert!(
+            sources
+                .stage(&primary, 100, Some(&mapping), Some((tree.attempt, &driver)))
+                .is_err()
+        );
+        tree.grant.optional_history = true;
+        std::fs::write(
+            primary.with_extension("grant.json"),
+            serde_json::to_vec(&tree).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sources
+                .stage(&primary, 100, Some(&mapping), Some((tree.attempt, &driver)))
+                .unwrap(),
+            100
+        );
+        assert!(!sources.has_history());
+    }
+
+    #[test]
+    fn requested_branch_is_pinned_and_cannot_escape_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, _, _, other) = fixture(dir.path());
+        let mut tree = aq_node_git::NodeGit::open(&primary).unwrap();
+        let pin = aq_node_git::BranchPin {
+            head: other.clone(),
+            retention_handle: uuid::Uuid::new_v4(),
+        };
+        let record = primary.with_extension("grant.json");
+        for alias in [
+            "main",
+            "requested/../outside",
+            "requested/.git/config",
+            "requested/bad.lock",
+            "requested/*",
+        ] {
+            tree.grant.branches = [(alias.into(), pin.clone())].into();
+            std::fs::write(&record, serde_json::to_vec(&tree).unwrap()).unwrap();
+            assert!(stage(&primary, tree.attempt, dir.path(), 1 << 20).is_err());
+        }
+        tree.grant.branches = [("requested/release/a".into(), pin)].into();
+        std::fs::write(&record, serde_json::to_vec(&tree).unwrap()).unwrap();
+        let (source, _) = stage(&primary, tree.attempt, dir.path(), 1 << 20).unwrap();
+        assert_eq!(run(&source, &["rev-parse", "requested/release/a"]), other);
+        assert!(!run(&source, &["for-each-ref", "--format=%(refname)"]).contains("unrelated"));
+    }
+
+    #[test]
     fn source_pins_exact_refs_and_history_without_node_authority_or_unreachable_objects() {
         let dir = tempfile::tempdir().unwrap();
         let (primary, head, base, hidden) = fixture(dir.path());
@@ -386,10 +456,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (primary, head, base, _) = fixture(dir.path());
         let repository = primary.join(".git");
-        let error = entries(&repository, &head, &base, None, None, 200).unwrap_err();
+        let error = entries(
+            &repository,
+            &head,
+            &base,
+            None,
+            None,
+            &Default::default(),
+            200,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("copy bound"), "{error:#}");
-        assert!(entries(&repository, "HEAD", &base, None, None, 1 << 20).is_err());
-        assert!(entries(&repository, &"0".repeat(40), &base, None, None, 1 << 20).is_err());
+        assert!(
+            entries(
+                &repository,
+                "HEAD",
+                &base,
+                None,
+                None,
+                &Default::default(),
+                1 << 20
+            )
+            .is_err()
+        );
+        assert!(
+            entries(
+                &repository,
+                &"0".repeat(40),
+                &base,
+                None,
+                None,
+                &Default::default(),
+                1 << 20
+            )
+            .is_err()
+        );
         assert!(stage(&primary, uuid::Uuid::from_u128(4), dir.path(), 1 << 20).is_err());
         assert!(!dir.path().join("git-source").exists());
         let (source, _) = stage(&primary, uuid::Uuid::from_u128(3), dir.path(), 1 << 20).unwrap();

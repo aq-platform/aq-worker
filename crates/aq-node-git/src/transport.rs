@@ -86,6 +86,14 @@ impl Remote {
         format!("{}{endpoint}", self.origin)
     }
 
+    pub(crate) fn retained(&self, handle: Uuid) -> Self {
+        let mut remote = self.clone();
+        remote
+            .headers
+            .push(("AQ-Fetch-Retained".into(), handle.to_string()));
+        remote
+    }
+
     /// `GET /v1/git/grants/<attempt>`: only a 404 means no grant.
     pub async fn grant(&self, attempt: Uuid, timeout: Duration) -> Result<Option<Grant>> {
         let http = reqwest::Client::builder()
@@ -97,6 +105,7 @@ impl Remote {
             request = request.header(name, value);
         }
         let response = request
+            .header("AQ-Git-History", "1")
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("git grant request failed"))?;

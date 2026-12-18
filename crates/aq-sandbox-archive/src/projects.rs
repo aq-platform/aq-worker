@@ -313,6 +313,9 @@ fn strictly_plain(path: &str) -> bool {
 pub struct ReadOnlySources(BTreeMap<String, PathBuf>);
 
 impl ReadOnlySources {
+    pub fn has_history(&self) -> bool {
+        self.0.contains_key(crate::git_source::TARGET)
+    }
     pub fn mounts(&self) -> impl Iterator<Item = serde_json::Value> + '_ {
         self.0
             .iter()
@@ -366,12 +369,29 @@ impl ReadOnlySources {
         if let Some((attempt, driver_file)) = git {
             let mapping = daemon()?;
             let private = driver_file.parent().context("sandbox driver directory")?;
-            let (snapshot, left) = crate::git_source::stage(primary, attempt, private, remaining)?;
-            mounts.insert(
-                crate::git_source::TARGET.into(),
-                mapping.on_daemon(&snapshot)?,
+            let tree = aq_node_git::NodeGit::open(primary)?;
+            ensure!(tree.attempt == attempt, "Git source attempt differs");
+            let optional = tree.grant.optional_history;
+            let staged = crate::git_source::stage(primary, attempt, private, remaining).and_then(
+                |(snapshot, left)| {
+                    // A convenience mount must never displace the actual job.
+                    if optional {
+                        LaunchTrees::collect(primary, left).context("keep space for task files")?;
+                    }
+                    Ok((mapping.on_daemon(&snapshot)?, left))
+                },
             );
-            remaining = left;
+            match staged {
+                Ok((snapshot, left)) => {
+                    mounts.insert(crate::git_source::TARGET.into(), snapshot);
+                    remaining = left;
+                }
+                Err(error) if optional => {
+                    tracing::warn!(%attempt, %error, "optional Git history unavailable");
+                    eprintln!("aq-sandbox-harness: optional Git history unavailable: {error:#}");
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.0 = mounts;
         Ok(remaining)
