@@ -342,6 +342,7 @@ fn trusted_checkout(
         start: head.clone(),
         synced: Synced::Cloned,
         conflicts: vec![],
+        prepared: None,
         main: None,
     };
     write_record(&record(&checkout), &tree).unwrap();
@@ -604,6 +605,7 @@ fn sibling_checkout(
             start: head.clone(),
             synced: Synced::Cloned,
             conflicts: vec![],
+            prepared: None,
             main: None,
         },
     )

@@ -147,6 +147,7 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
         start: "b".repeat(40),
         synced: aq_node_git::Synced::Fetched,
         conflicts: vec!["src/a.rs".into()],
+        prepared: None,
         main: None,
     };
     let record = path.with_extension("grant.json");
@@ -250,6 +251,7 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
         start: "a".repeat(40),
         synced: aq_node_git::Synced::Fetched,
         conflicts: vec![],
+        prepared: None,
         main: Some(main.clone()),
     };
     let record = path.with_extension("grant.json");

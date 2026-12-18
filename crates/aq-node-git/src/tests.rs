@@ -602,6 +602,7 @@ fn update_from_main_commits_a_clean_merge_of_the_main_head() {
         )
     );
     let parents = git(&path, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(wt.prepared.as_deref(), parents.split_whitespace().next());
     let (lease, main) = (
         grant.lease.clone().unwrap(),
         central.head("refs/heads/main").unwrap(),
@@ -646,6 +647,7 @@ fn update_from_main_leaves_conflict_markers_committed_and_lists_the_paths() {
         "{text}"
     );
     let parents = git(&path, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(wt.prepared.as_deref(), parents.split_whitespace().next());
     assert_eq!(parents.split(' ').count(), 3, "the merge is committed");
     assert_eq!(git(&path, &["status", "--porcelain"]), "");
     assert!(checkout_note(&path).unwrap().contains("a.txt"));

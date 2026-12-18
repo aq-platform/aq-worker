@@ -67,9 +67,13 @@ qualified desktop node and its registered boot in that server policy.
 repository at `/aq/git-source`. The driver requires a native node Git worktree
 for Home and a worker-to-daemon `workspace_bind_paths` mapping. It validates
 the worktree record, attempt, grant and full commit IDs. A fresh bare repository
-contains only `refs/heads/head` (attempt start), `refs/heads/base` (frozen grant
-base) and their reachable objects. The driver checks connectivity against the
-new pack.
+exposes `head` (the task commit before preparation) and `base` (the frozen grant
+base). When available, `main` names the revision supplied at `/aq/main` and
+`prepared` names the task commit after the worker updated it from main.
+Use `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared`
+to check ancestry when both refs exist. A merge commit can still contain
+conflict markers, so check the paths in the checkout note as well.
+The driver packs only objects reachable from these pins and verifies connectivity.
 It copies no node configuration, hooks, alternates, remotes or credentials.
 
 The driver stages the source in its private directory and binds only the

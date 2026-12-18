@@ -199,6 +199,10 @@ pub struct Worktree {
     pub grant: Grant,
     /// The commit the attempt started from.
     pub start: String,
+    /// HEAD recorded by the trusted node immediately after an update from main.
+    /// Never infer it from the shared cache or a later sandbox checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<String>,
     pub synced: Synced,
     /// Paths a merge of main left with conflict markers (spec 0016 §3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -778,7 +782,17 @@ impl NodeGit {
             (Some(_), true) => self.merge_main(path, grant, author, via)?,
             _ => vec![],
         };
+        let prepared = if grant.lease.is_some() && grant.update_from_main {
+            Some(
+                self.ok(path, &["rev-parse", "--verify", "HEAD"], None)?
+                    .trim()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         let worktree = Worktree {
+            prepared,
             attempt,
             repository: repo,
             path: path.to_owned(),
