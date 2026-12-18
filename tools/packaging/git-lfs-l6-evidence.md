@@ -1,3 +1,71 @@
+# Retained L6 delivery repair (2026-12-18)
+
+Started from the runner's retained `d6e26e4f2852baa661f320a01d104c9a7e8cd44c`
+tree, without Git metadata. Compared the complete tree with supplied main
+`f8660776c51b4e637aea2cce321cf1b7e3f0f687` at `/aq/main`. The earlier source
+integration is already present: main's pin-update module/tests, checkpoint child
+protection and CI workflow remain byte-identical, with L6 integration changes in
+hydration, journal, result and mount paths. Preserved the retained cache-alias
+test fix. This comparison verifies source contents, **not Git ancestry**. The
+runner must establish the published base/ancestry, mergeability and exact-head
+CI on existing PR #307; owner review remains required. No commit, push, new PR
+or AQ result submission was made here.
+
+Fixed the two reported broader-check failures:
+
+- A socket with private permissions can be bound before it listens. Startup now
+  retries connection refusal or disappearance through the existing readiness
+  deadline and repeats trust validation. Other transport/protocol errors still
+  fail. A synchronized Python socket fixture forces the bind-before-listen gap;
+  a second regression refuses malformed and unsupported capability responses
+  without retrying. Existing trust, deadline, exit and reaping tests remain.
+- The OpenCode stop test previously waited for the fake process's child PID,
+  which did not establish that `tee` had recorded the preceding pipe write.
+  It now waits for both the PID and the exact expected transcript before sending
+  the process-group stop. It still checks process-tree termination, absence of
+  a stop marker and byte-identical preservation of the recorded event. No
+  production runner behavior was changed.
+
+All Cargo checks use `CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo`.
+Real-client checks additionally use `AQ_TEST_GIT_RUNTIME=/tmp/aq-lfs-runtime`.
+Git 2.56.0, Rust/Cargo 1.96.1 and official Git LFS 3.8.1 (`a662a6db`) were used.
+`python3 scripts/prepare-git-runtime.py packaging/native-runtime/pins.json /tmp/aq-git-inputs`
+exited 0, verifying both public inputs. The LFS archive matched pin
+`e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75`.
+Extracted only its binary with `tar --no-same-owner` into a disposable runtime
+with trusted Git/HTTP helpers. No host installation; outputs stayed under `/tmp`.
+
+| Exact command | Current-attempt outcome |
+| --- | --- |
+| `cargo test -p aq-node-git --locked --lib service::service_startup -- --nocapture` | Before repair: exit 0, 5 passed; intermittent original failure absent. |
+| `cargo test -p aq-worker --locked --all-features --test docker_local_backend stopping_the_opencode_runner -- --nocapture` | Before repair: exit 0, 1 passed; intermittent original failure absent. |
+| `cargo test -p aq-node-git --locked --lib private_bound_socket_waits_for_listen_before_capabilities -- --nocapture` | New regression before production fix: exit 101, 1 failed with `Connection refused (os error 111)`. |
+| `cargo test -p aq-node-git --locked --lib -- --nocapture` | Final source: exit 0, 86 passed, 0 failed/ignored. Includes both new startup regressions, cache-alias repair, real-client hydration, authenticated exchange, manifest checks, corruption/revocation/space refusals, restart, eviction and pin updates. An earlier run before the second new regression also passed 85 tests. |
+| `cargo test -p aq-worker --locked --all-features --test docker_local_backend -- --skip refuses_socket_not_owned_by_current_user` | Final source: exit 0, 108 passed, 0 failed, 7 ignored, 1 filtered. Repaired OpenCode stop test and prepared primary-only LFS regression passed. |
+| `cargo test -p aq-worker --locked --all-features --lib lfs_capacity -- --nocapture` | Exit 0, 1 passed; durable capacity and restart protection. |
+| `cargo test -p aq-sandbox-archive --locked --lib projects::` | Exit 0, 11 passed, 81 filtered; main's pin-update journal gate and child copy-back/mount protection remain. |
+| `cargo clippy -p aq-node-git -p aq-worker -p aq-sandbox-archive --all-targets --all-features --locked -- -D warnings` | Exit 0, warnings denied. |
+| `cargo fmt --all -- --check` | Final exit 0 after formatting the new tests. |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0, full comparison with supplied f8660776 main: 105 integration binaries, limit/ceiling 105. |
+| `cmp build-budget.toml /aq/main/build-budget.toml` | Exit 0, unchanged. |
+
+Final real-client hydration measured unique cache, working files, sandbox
+expansion and allocated working disk at 1,048,576 bytes each; VmRSS 30,476 KiB,
+VmHWM 33,020 KiB. The independent payload SHA-256 remains
+`fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83`.
+Cold and warm paths verify manifest bytes; concurrent cache tests preserve active
+objects and the hydration fixture preserves retained objects and unpublished edits.
+
+`command -v docker` exited 1. Real-Docker functions that return early are not
+container execution evidence. Full images, live multi-service exchange, the full
+workspace suite and protected exact-head CI were not run here. Seven host/live
+cases remain ignored; the root-owned socket fixture was explicitly filtered.
+The foreign-owner fixture reported unmapped UID/chown support unavailable.
+Existing CI still provisions the pinned client and image checks. Reviewed the
+repair diff against the initial files and the complete comparison with main.
+
+The sections below are historical evidence, not current-attempt passes.
+
 # Current-main integration and cache-test repair (2026-12-18)
 
 This attempt started from the runner's retained tree

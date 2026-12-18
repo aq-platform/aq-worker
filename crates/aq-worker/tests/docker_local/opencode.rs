@@ -434,9 +434,16 @@ fn stopping_the_opencode_runner_ends_its_process_tree_and_leaves_no_result() {
     command.process_group(0);
     let mut child = command.spawn().unwrap();
     let pid_file = root.join("child");
+    let transcript = root.join("home/opencode/events/run.jsonl");
+    let expected_events = format!("{first}\n");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while !pid_file.exists() || std::fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
-        assert!(std::time::Instant::now() < deadline, "fake opencode never started");
+    // The fake's write to its pipe can precede tee recording it. Wait for the
+    // observation asserted below before stopping every process in the group.
+    while !std::fs::read_to_string(&pid_file).is_ok_and(|pid| !pid.trim().is_empty())
+        || !std::fs::read_to_string(&transcript).is_ok_and(|events| events == expected_events)
+    {
+        assert!(child.try_wait().unwrap().is_none(), "runner exited before recording the event");
+        assert!(std::time::Instant::now() < deadline, "fake opencode never recorded its event");
         std::thread::sleep(Duration::from_millis(10));
     }
     let grandchild: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
@@ -455,8 +462,8 @@ fn stopping_the_opencode_runner_ends_its_process_tree_and_leaves_no_result() {
     }
     assert!(!root.join("out/stop.json").exists(), "no result for a stopped turn");
     assert_eq!(
-        std::fs::read_to_string(root.join("home/opencode/events/run.jsonl")).unwrap(),
-        format!("{first}\n"),
+        std::fs::read_to_string(transcript).unwrap(),
+        expected_events,
         "the events seen before the stop stay in the transcript"
     );
 }
