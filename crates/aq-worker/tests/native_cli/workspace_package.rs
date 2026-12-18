@@ -64,7 +64,24 @@ impl Fixture {
         let mut definition = super::super::result_profile::definition();
         definition.profile =
             aq_worker::native::adapter::result_profile::ResultAdapterKind::Claude2318DockerLocalV1;
-        definition.recipe = definition.recipe_artifact();
+        // The all-features test build emits a bundle recipe. Read the recipe
+        // compiled into the packaged worker that will validate this definition.
+        let output = Command::new(install.join("aq-worker"))
+            .arg("ms1-definitions")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut definitions: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut recipe = definitions["recipe"].take();
+        recipe
+            .as_object_mut()
+            .expect("Claude recipe")
+            .remove("body");
+        definition.recipe = serde_json::from_value(recipe).expect("Claude recipe reference");
         let composite = dir.join("composite.json");
         super::super::write_private(&composite, &definition.encode().unwrap());
         let mut executor = executor(None);
