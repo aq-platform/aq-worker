@@ -55,7 +55,7 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lock(repository: &Path) -> Result<File> {
+fn open_lock(repository: &Path) -> Result<File> {
     directory(repository)?;
     Ok(OpenOptions::new()
         .read(true)
@@ -65,6 +65,36 @@ fn lock(repository: &Path) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(repository.join("aq-lfs.lock"))?)
+}
+
+struct RepositoryLock {
+    file: File,
+    owner_pid: u32,
+}
+
+impl RepositoryLock {
+    fn from_locked(file: File) -> Self {
+        Self {
+            file,
+            owner_pid: std::process::id(),
+        }
+    }
+
+    fn shared(repository: &Path) -> Result<Self> {
+        let file = open_lock(repository)?;
+        FileExt::lock_shared(&file)?;
+        Ok(Self::from_locked(file))
+    }
+}
+
+impl Drop for RepositoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep this file description open until exec.
+        // Release the lock when the acquiring process drops the guard.
+        if self.owner_pid == std::process::id() {
+            let _ = FileExt::unlock(&self.file);
+        }
+    }
 }
 
 pub(crate) fn verified_file(path: &Path, digest: &str, size: u64) -> Result<File> {
@@ -133,7 +163,7 @@ fn stored(repository: &Path, digest: &str, size: u64) -> Result<bool> {
 /// Holds a shared repository lock until hydration/placement ends. Eviction cannot
 /// remove these objects. Paths are trusted-node paths, never sandbox metadata.
 pub struct VerifiedObjects {
-    _lease: File,
+    _lease: RepositoryLock,
     pub(super) repository: PathBuf,
     pub(super) source: SourceIdentity,
     pub(super) attempt: Uuid,
@@ -202,8 +232,7 @@ pub fn acquire(
         Ok(())
     };
     authorize()?;
-    let lease = lock(repository)?;
-    FileExt::lock_shared(&lease)?;
+    let lease = RepositoryLock::shared(repository)?;
     let mut missing = false;
     for request in &requests {
         if !stored(repository, &request.sha256, request.size)? {
@@ -341,8 +370,7 @@ pub fn pin_pending(repository: &Path, owner: Uuid, digests: &BTreeSet<String>) -
     if digests.is_empty() {
         return Ok(());
     }
-    let lease = lock(repository)?;
-    FileExt::lock_shared(&lease)?;
+    let _lease = RepositoryLock::shared(repository)?;
     directory(&repository.join("lfs"))?;
     let pending = repository.join("lfs/pending");
     directory(&pending)?;
@@ -371,8 +399,7 @@ pub fn unpin_pending(repository: &Path, owner: Uuid) -> Result<()> {
     if !repository.exists() {
         return Ok(());
     }
-    let lease = lock(repository)?;
-    FileExt::lock_shared(&lease)?;
+    let _lease = RepositoryLock::shared(repository)?;
     let pending = repository.join("lfs/pending");
     let path = pending.join(format!("{owner}.json"));
     match fs::remove_file(&path) {
@@ -424,10 +451,11 @@ pub fn evict(
     reconstructible: &BTreeSet<String>,
     pinned: &BTreeSet<String>,
 ) -> Result<u64> {
-    let lease = lock(repository)?;
+    let lease = open_lock(repository)?;
     if lease.try_lock_exclusive().is_err() {
         return Ok(0);
     }
+    let _lease = RepositoryLock::from_locked(lease);
     let pending = pending_pins(repository)?;
     let mut removed = 0u64;
     for digest in reconstructible

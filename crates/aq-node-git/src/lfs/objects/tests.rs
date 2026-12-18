@@ -229,6 +229,53 @@ fn eviction_preserves_active_retained_and_unknown_data() {
 }
 
 #[test]
+fn eviction_can_proceed_after_lease_drop_while_fork_child_is_alive() {
+    use std::{net::Shutdown, os::fd::AsRawFd, os::unix::net::UnixStream};
+
+    let root = tempfile::tempdir().unwrap();
+    let (source, manifest, peer) = fixture();
+    let repository = repo(root.path(), &source);
+    let lease = acquire_fixture(root.path(), &source, &manifest, &peer).unwrap();
+    let candidates = BTreeSet::from([manifest.entries[0].sha256.clone()]);
+    let (parent, child) = UnixStream::pair().unwrap();
+    let (parent_fd, child_fd) = (parent.as_raw_fd(), child.as_raw_fd());
+
+    // Hold the inherited descriptor open across both eviction attempts, as in
+    // the interval between fork and exec in a parallel subprocess launch.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        // Only async-signal-safe operations are allowed in this forked child.
+        unsafe {
+            libc::close(parent_fd);
+            let mut byte = 0u8;
+            let count = libc::read(child_fd, (&raw mut byte).cast(), 1);
+            libc::_exit(i32::from(count != 0));
+        }
+    }
+    drop(child);
+
+    let while_active = evict(&repository, &candidates, &BTreeSet::new());
+    drop(lease);
+    let after_release = evict(&repository, &candidates, &BTreeSet::new());
+
+    parent.shutdown(Shutdown::Write).unwrap();
+    let mut status = 0;
+    loop {
+        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+            break;
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+    }
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    assert_eq!(while_active.unwrap(), 0);
+    assert_eq!(after_release.unwrap(), 1048576);
+}
+
+#[test]
 fn object_paths_and_conflicting_sizes_are_rejected() {
     let (source, mut manifest, _) = fixture();
     for digest in ["", "../escape", &"F".repeat(64), &"0".repeat(63)] {
@@ -356,7 +403,7 @@ fn cache_aliases_cannot_be_read_or_evicted() {
     let outside = root.path().join("outside");
     fs::write(&outside, &peer.payload).unwrap();
     let candidates = BTreeSet::from([manifest.entries[0].sha256.clone()]);
-    let refused = || {
+    let verify_alias = || {
         let error = acquire_fixture(root.path(), &source, &manifest, &peer)
             .err()
             .expect("an alias cannot become a cache hit");
@@ -364,16 +411,6 @@ fn cache_aliases_cannot_be_read_or_evicted() {
             error.to_string().contains("LFS object storage alias"),
             "{error:#}"
         );
-        // Eviction deliberately skips a busy repository. A concurrently forked
-        // Git child can briefly inherit a shared lease even after its owner
-        // drops it, so both refusal and a zero-byte skip preserve the alias.
-        match evict(&repository, &candidates, &BTreeSet::new()) {
-            Ok(bytes) => assert_eq!(bytes, 0, "an alias must never be evicted"),
-            Err(error) => assert!(
-                error.to_string().contains("LFS object storage alias"),
-                "{error:#}"
-            ),
-        }
         assert!(fs::symlink_metadata(&path).is_ok(), "alias was removed");
         assert_eq!(fs::read(&outside).unwrap(), peer.payload);
     };
@@ -384,12 +421,19 @@ fn cache_aliases_cannot_be_read_or_evicted() {
         } else {
             symlink(&outside, &path).unwrap();
         }
-        // Exercise the skip deterministically, independently of process timing.
-        let lease = lock(&repository).unwrap();
-        FileExt::lock_shared(&lease).unwrap();
-        refused();
+        let lease = RepositoryLock::shared(&repository).unwrap();
+        assert_eq!(
+            evict(&repository, &candidates, &BTreeSet::new()).unwrap(),
+            0
+        );
+        verify_alias();
         drop(lease);
-        refused();
+        let error = evict(&repository, &candidates, &BTreeSet::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("LFS object storage alias"),
+            "{error:#}"
+        );
+        verify_alias();
     }
 }
 
