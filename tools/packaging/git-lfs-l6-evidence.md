@@ -1,3 +1,55 @@
+# Supplied-main repair verification (2026-12-18)
+
+This attempt began from retained task commit
+`9c747de7b4f8f9ac2b1bb585e12b2b3db93edc16` without Git metadata.
+Compared the complete supplied main tree
+`ad6254351c6d73f2693960c676989442598bcaaa` at `/aq/main` with the
+retained tree before editing. The remaining missing main change was the
+`without_children` gate in the Claude Docker checkpoint recorder. Restored
+that block verbatim: mounted read-only child contents are validated and removed,
+trusted placeholders are restored, and suspicious archives return `Refused`
+before a parent snapshot is recorded. Retained LFS hydration, authenticated
+transport, cache leases, checkpoint receipts and capacity accounting remain.
+The repaired recorder is byte-identical to supplied main. No commit or push
+was made; publication and owner merge review remain with the runner.
+
+Verified the official Git LFS archive against `packaging/native-runtime/pins.json`
+before creating a disposable `/tmp/aq-lfs-runtime`:
+`e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75`.
+Client: Git LFS 3.8.1 (`a662a6db`), Git 2.56.0; Rust/Cargo 1.96.1.
+All Cargo checks use this exact environment:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo CARGO_INCREMENTAL=1 AQ_TEST_GIT_RUNTIME=/tmp/aq-lfs-runtime
+```
+
+Results below belong to this attempt; subsequent sections are historical evidence.
+
+| Exact command | Outcome in this attempt |
+| --- | --- |
+| `cargo test -p aq-node-git --locked --lib -- --nocapture` | Exit 0: 78 passed, 0 failed, 0 ignored. Real-client fixtures enabled, including combined LFS/gitlink staging. |
+| `cargo test -p aq-worker --locked --all-features --test docker_local_backend -- --skip refuses_socket_not_owned_by_current_user` | Exit 0: 106 passed, 0 failed, 7 ignored, 1 filtered. Primary-only LFS upload and child copy-back API-double regressions passed. |
+| `cargo test -p aq-sandbox-archive --locked --lib projects::` | Exit 0: 10 passed, 0 failed, 0 ignored, 81 filtered. |
+| `cargo test -p aq-worker --locked --all-features --lib lfs_capacity -- --nocapture` | Exit 0: 1 passed, 0 failed; durable supplemental capacity survives restart. |
+| `cargo clippy -p aq-node-git -p aq-worker -p aq-sandbox-archive --all-targets --all-features --locked -- -D warnings` | Exit 0; warnings denied. |
+| `cargo fmt --all -- --check` | Exit 0. |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0: full comparison against supplied main, 105 integration binaries, limit/ceiling 105. |
+| `cmp build-budget.toml /aq/main/build-budget.toml` | Exit 0: unchanged. |
+| `cmp crates/aq-worker/src/native/launch/claude_docker.rs /aq/main/crates/aq-worker/src/native/launch/claude_docker.rs` | Exit 0: checkpoint protection matches supplied main. |
+
+Real hydration measured 1,048,576 bytes each for unique cache, working files,
+sandbox expansion and allocated working disk. VmRSS was 31,924 KiB and VmHWM
+33,992 KiB. The fixture independently verifies the payload digest with
+`sha256sum`; cold/warm manifest verification, independent repository stores,
+cache eviction pins and unpublished edits all passed.
+
+Docker CLI/daemon and full packaged images are unavailable; real-Docker tests
+that return early are not container execution evidence. Live central multi-service
+exchange and the full workspace suite were not run in this focused repair.
+The pre-existing root-owned socket fixture was explicitly filtered; seven live
+or host-dependent tests remain ignored. Historical full-suite results below do
+not constitute current-attempt passes. No capabilities were newly advertised.
+
 # Current-main conflict repair (2026-12-17)
 
 Integrated the runner-supplied main tree `ad6254351c6d73f2693960c676989442598bcaaa`
