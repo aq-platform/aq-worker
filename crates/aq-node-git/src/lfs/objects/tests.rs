@@ -355,14 +355,40 @@ fn cache_aliases_cannot_be_read_or_evicted() {
     let path = object_path(&repository, &manifest.entries[0].sha256).unwrap();
     let outside = root.path().join("outside");
     fs::write(&outside, &peer.payload).unwrap();
-    fs::remove_file(&path).unwrap();
-    symlink(&outside, &path).unwrap();
-    assert!(acquire_fixture(root.path(), &source, &manifest, &peer).is_err());
     let candidates = BTreeSet::from([manifest.entries[0].sha256.clone()]);
-    assert!(evict(&repository, &candidates, &BTreeSet::new()).is_err());
-    fs::remove_file(&path).unwrap();
-    fs::hard_link(&outside, &path).unwrap();
-    assert!(acquire_fixture(root.path(), &source, &manifest, &peer).is_err());
-    assert!(evict(&repository, &candidates, &BTreeSet::new()).is_err());
-    assert_eq!(fs::read(&outside).unwrap(), peer.payload);
+    let refused = || {
+        let error = acquire_fixture(root.path(), &source, &manifest, &peer)
+            .err()
+            .expect("an alias cannot become a cache hit");
+        assert!(
+            error.to_string().contains("LFS object storage alias"),
+            "{error:#}"
+        );
+        // Eviction deliberately skips a busy repository. A concurrently forked
+        // Git child can briefly inherit a shared lease even after its owner
+        // drops it, so both refusal and a zero-byte skip preserve the alias.
+        match evict(&repository, &candidates, &BTreeSet::new()) {
+            Ok(bytes) => assert_eq!(bytes, 0, "an alias must never be evicted"),
+            Err(error) => assert!(
+                error.to_string().contains("LFS object storage alias"),
+                "{error:#}"
+            ),
+        }
+        assert!(fs::symlink_metadata(&path).is_ok(), "alias was removed");
+        assert_eq!(fs::read(&outside).unwrap(), peer.payload);
+    };
+    for hard_link in [false, true] {
+        fs::remove_file(&path).unwrap();
+        if hard_link {
+            fs::hard_link(&outside, &path).unwrap();
+        } else {
+            symlink(&outside, &path).unwrap();
+        }
+        // Exercise the skip deterministically, independently of process timing.
+        let lease = lock(&repository).unwrap();
+        FileExt::lock_shared(&lease).unwrap();
+        refused();
+        drop(lease);
+        refused();
+    }
 }

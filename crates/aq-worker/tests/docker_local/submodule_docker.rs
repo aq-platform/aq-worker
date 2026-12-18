@@ -428,3 +428,156 @@ fn real_docker_mounts_exact_child_read_only_under_parent_and_attempts_tear_down_
         .unwrap();
     }
 }
+
+/// M6 against a real, disposable Docker daemon (runs on CI where Docker with
+/// the pinned Ubuntu image is available; skips locally without a daemon):
+/// applies one authorized A -> C pin update (delivered squash C, with B on
+/// child main and T on an unverified task branch), mounts C read-only alongside
+/// a byte-identical second pin, runs a parent build observing C, copies back,
+/// commits and pushes only the parent, and proves zero child blobs or pushes.
+#[test]
+fn real_docker_m6_pin_update_mounts_delivered_squash_c_and_preserves_second_pin_and_gitmodules() {
+    use aq_node_git::test_support::{
+        CHILD_C_BYTES, CHILD_D_BYTES, CHILD_TASK_TIP_BYTES, SECOND_PIN_BYTES,
+    };
+
+    if !daemon_available() {
+        eprintln!("skipped: no Docker daemon with {IMAGE} (CI runs this test)");
+        return;
+    }
+    let plans: Arc<Mutex<HashMap<Uuid, Workspaces>>> = Arc::default();
+    let served = plans.clone();
+    let central = Central::start_with(axum::Router::new().route(
+        "/v1/git/grants/{attempt}/workspaces",
+        axum::routing::get(
+            move |axum::extract::Path(attempt): axum::extract::Path<Uuid>| async move {
+                axum::Json(
+                    served
+                        .lock()
+                        .unwrap()
+                        .get(&attempt)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            },
+        ),
+    ));
+    let fixture = central.submodule_pin_update_fixture();
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().to_path_buf();
+    let node = config(&root).node(remote(&central));
+    let (parent_repo, child_project, child_repo, second_project, second_repo) = (
+        Uuid::from_u128(7),
+        Uuid::from_u128(31),
+        Uuid::from_u128(32),
+        Uuid::from_u128(41),
+        Uuid::from_u128(42),
+    );
+    let attempt = Uuid::from_u128(601);
+    let primary = at(&root, attempt.as_u128());
+    let grant = central.grant("m6-docker-parent", None);
+    let envelope = fixture.envelope(
+        (Uuid::from_u128(7601), attempt),
+        (parent_repo, 1),
+        (child_repo, 2),
+        Uuid::from_u128(9601),
+    );
+    let plan = Workspaces {
+        workspaces: vec![
+            fixture.updated_child(
+                (child_project, child_repo, 2),
+                (parent_repo, &fixture.parent_a),
+                (&fixture.child_a, &fixture.child_c),
+            ),
+            fixture.second_child(second_project, second_repo, parent_repo, &fixture.parent_a),
+        ],
+        submodule_pin_update_v1: Some(envelope),
+        ..Workspaces::default()
+    };
+    plans.lock().unwrap().insert(attempt, plan);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        node.start(attempt, primary.clone(), grant).await.unwrap();
+        node.start_siblings(attempt, &primary, Duration::from_secs(30), true)
+            .await
+            .unwrap();
+    });
+
+    let script = r#"set -eu
+cd /aq/work
+test -d deps/shared && test ! -e deps/shared/.git && test ! -e .git
+test -d deps/other && test ! -e deps/other/.git
+mkdir -p out
+cat a.txt deps/shared/shared.txt deps/other/other.txt > out/build.txt
+sha256sum deps/shared/shared.txt | cut -d' ' -f1 > out/child.sha256
+sha256sum deps/other/other.txt | cut -d' ' -f1 > out/second.sha256
+printf 'parent rebuilt for C\n' >> a.txt
+if printf x > deps/shared/shared.txt 2>/dev/null; then echo child-writable; exit 3; fi
+if printf x > deps/other/other.txt 2>/dev/null; then echo second-writable; exit 4; fi
+echo built-m6
+"#;
+    let tag = Uuid::new_v4().simple().to_string();
+    let (sandbox, _, _, launch) =
+        Sandbox::create_running(&format!("aq-m6-{tag}"), &primary, &root, script);
+    assert!(sandbox.run().contains("built-m6"));
+
+    let raw = sandbox.work_archive();
+    let returned = aq_sandbox_archive::tar::read_workspace_tree(&raw, 1 << 22, true).unwrap();
+    let child_hash = String::from_utf8(file(&returned, "out/child.sha256").unwrap()).unwrap();
+    assert_eq!(child_hash.trim(), sha256(CHILD_C_BYTES));
+    let second_hash = String::from_utf8(file(&returned, "out/second.sha256").unwrap()).unwrap();
+    assert_eq!(second_hash.trim(), sha256(SECOND_PIN_BYTES));
+    let kept = without_children(&primary, None, returned).unwrap();
+    launch.copy_back(&primary, &kept, &[]).unwrap();
+
+    let (_, pushed) = runtime
+        .block_on(node.finish(primary.clone(), "AQ attempt m6".into()))
+        .unwrap();
+    let aq_node_git::Pushed::Pushed { commit, .. } = pushed else {
+        panic!("parent result not pushed");
+    };
+    assert_eq!(
+        git(&primary, &["ls-tree", &commit, "deps/shared"]),
+        format!("160000 commit {}\tdeps/shared", fixture.child_c)
+    );
+    assert_eq!(
+        git(&primary, &["ls-tree", &commit, "deps/other"]),
+        format!("160000 commit {}\tdeps/other", fixture.second_pin)
+    );
+    assert_eq!(
+        git(&primary, &["rev-parse", &format!("{commit}:.gitmodules")]),
+        fixture.modules_blob
+    );
+    let reached = git(&primary, &["rev-list", "--objects", &commit]);
+    for bytes in [
+        CHILD_A_BYTES,
+        CHILD_B_BYTES,
+        CHILD_TASK_TIP_BYTES,
+        CHILD_C_BYTES,
+        CHILD_D_BYTES,
+        SECOND_PIN_BYTES,
+    ] {
+        assert!(
+            !reached.contains(&blob_id(&primary, bytes)),
+            "child blob entered parent Git objects"
+        );
+    }
+    assert!(central.child_pushes().is_empty());
+    drop(sandbox);
+    runtime.block_on(node.end_siblings(&primary)).unwrap();
+    let evidence = json!({
+        "evidence": "m6-real-docker",
+        "image": IMAGE,
+        "parent_commit": commit,
+        "old_pin_a": fixture.child_a,
+        "delivered_pin_c": fixture.child_c,
+        "second_pin": fixture.second_pin,
+        "modules_blob": fixture.modules_blob,
+        "child_sha256_observed": child_hash.trim(),
+        "child_pushes": 0,
+    });
+    println!("{evidence}");
+}

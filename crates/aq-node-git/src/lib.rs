@@ -18,6 +18,7 @@ pub mod client;
 pub mod gitlinks;
 pub mod lfs;
 pub mod managed;
+pub mod pin_update;
 mod retention;
 pub mod seed;
 pub mod service;
@@ -878,6 +879,10 @@ impl NodeGit {
         if merged.ok {
             return Ok(vec![]);
         }
+        if let Some(conflict) = self.find_gitlink_merge_conflict(dir)? {
+            let _ = self.run(dir, &["merge", "--abort"], None);
+            return Err(conflict.into());
+        }
         let unmerged = ["diff", "--name-only", "-z", "--diff-filter=U"];
         let conflicts: Vec<String> = (self.ok(dir, &unmerged, None)?.split('\0'))
             .filter(|p| !p.is_empty())
@@ -1124,6 +1129,8 @@ impl NodeGit {
         // One checkpoint per attempt at a time, even one its caller gave up on.
         let one = std::fs::File::open(record(&worktree.path))?;
         one.lock_exclusive()?;
+        // The second worktree is checked out at HEAD, so each child's
+        // placeholder is there; its gitlink is excluded from staging anyway.
         let children = gitlinks::protected(&worktree.path, worktree.grant.repository_id)?;
         let head = self.ok(&worktree.path, &["rev-parse", "HEAD"], None)?;
         {
@@ -1133,8 +1140,15 @@ impl NodeGit {
             let add = ["worktree", "add", "--quiet", "--detach", target, &head];
             self.ok(repo, &add, None)?;
         }
-        let kept =
-            fill(&tree).and_then(|()| keep(&head, self.commit(&tree, &children, message, author)?));
+        let kept = self
+            .apply_verified_pin_to_snapshot(
+                &worktree.path,
+                &tree,
+                worktree.grant.repository_id,
+                &head,
+            )
+            .and_then(|()| fill(&tree))
+            .and_then(|()| keep(&head, self.commit(&tree, &children, message, author)?));
         let _lock = self.lock(worktree.grant.repository_id)?;
         self.remove_worktree(repo, &tree)?;
         kept

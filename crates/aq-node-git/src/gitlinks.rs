@@ -38,7 +38,20 @@ pub fn exclusions(children: &[SubmoduleSource]) -> Vec<String> {
 /// repository). The declaration supplies no authority: only the plan does.
 pub(crate) fn protected(primary: &Path, repository: Uuid) -> Result<Vec<SubmoduleSource>> {
     let plan = workspaces::load(primary)?;
-    Ok(plan.children_of(repository).into_iter().cloned().collect())
+    let applied = pin_update::require_applied(primary, &plan)?;
+    Ok(plan
+        .children_of(repository)
+        .into_iter()
+        .map(|child| {
+            let mut expected = child.clone();
+            if let Some(journal) = &applied
+                && journal.envelope.targets(child)
+            {
+                expected.gitlink_oid = journal.envelope.payload.delivered_oid.clone();
+            }
+            expected
+        })
+        .collect())
 }
 
 impl NodeGit {

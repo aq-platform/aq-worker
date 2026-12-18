@@ -37,6 +37,7 @@ impl HydratedLfsSources {
             self.git.source_working_tree(
                 &path,
                 self.sources.inventories.get(&identity.repository_id),
+                self.sources.plan.pin_update_for(identity.repository_id),
             )?;
         }
         for lease in &self._objects {
@@ -238,7 +239,11 @@ impl NodeGit {
         {
             self.source_attempt(&path, &identity, request.attempt)?;
             let manifest = sources.inventories.get(&identity.repository_id);
-            self.source_working_tree(&path, manifest)?;
+            self.source_working_tree(
+                &path,
+                manifest,
+                request.plan.pin_update_for(identity.repository_id),
+            )?;
             if let Some(manifest) = manifest {
                 for entry in &manifest.entries {
                     verify_hydrated_entry(&path, entry)?;

@@ -1,3 +1,80 @@
+# Current-main integration and cache-test repair (2026-12-18)
+
+This attempt started from the runner's retained tree
+`3c93ccac4b49fedcf1a7738d2e3745ed61e249f4`, **not current main**. There is
+no `.git` directory. Compared the complete supplied main tree at `/aq/main`,
+identified by the runner as `f8660776c51b4e637aea2cce321cf1b7e3f0f687`, and
+integrated its missing source changes. Main's pin-update module and tests,
+registered-child protection, journal validation and replay, Docker scenarios,
+and pane regression repair are retained. L6's authenticated transfer, cache,
+hydration, candidate retention and disk accounting remain. Merged the source
+working-tree gate to accept only a validated inventory's hydrated bytes and
+the exact authorized staged pin change. Main's pin journal remains required
+before mounting and native launch. Reviewed differences against both supplied
+main and the initial retained snapshot. Git ancestry cannot be established
+without metadata; the runner owns publication/base selection and exact-head CI.
+
+`cache_aliases_cannot_be_read_or_evicted` passed in isolation before editing.
+Its old assertion required eviction to return an error even though eviction
+explicitly skips busy repositories with `Ok(0)`. A concurrent fork can inherit
+a shared lease briefly. The repaired test deliberately holds a shared lease
+for both symlink and hard-link cases, then retries after dropping it. It accepts
+only an alias-specific error or a zero-byte skip, checks alias presence and
+unchanged external bytes, and requires the specific alias refusal on reads.
+No production eviction behavior was relaxed. This reproduces the busy-lease
+condition deterministically; the earlier CI process timing was not observed here.
+
+All Cargo commands in this section use:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo AQ_TEST_GIT_RUNTIME=/tmp/aq-lfs-runtime
+```
+
+Git 2.56.0 and Rust/Cargo 1.96.1 are installed. Git LFS was initially absent.
+`python3 scripts/prepare-git-runtime.py packaging/native-runtime/pins.json /tmp/aq-git-inputs`
+exited 0 and verified both official downloads. LFS archive SHA-256:
+`e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75`.
+The runtime under `/tmp/aq-lfs-runtime` contains Git and official LFS 3.8.1
+(`a662a6db`) plus trusted HTTP helpers. Extraction with default ownership flags
+reported unmappable archive ownership; extracting the binary again with
+`tar --no-same-owner -xzf /tmp/aq-git-inputs/git-lfs-linux-amd64-v3.8.1.tar.gz -C /tmp/aq-git-extract git-lfs-3.8.1/git-lfs`
+exited 0. No host installation was made.
+
+| Exact command | Current outcome |
+| --- | --- |
+| `cargo test -p aq-node-git --locked --lib cache_aliases_cannot_be_read_or_evicted -- --nocapture` | Before repair: exit 0, 1 passed; timing-dependent busy case was absent. |
+| `cargo test -p aq-node-git --locked --lib -- --nocapture` | Initial integration compile failed with 7 argument/method errors, fixed before testing. Next run: exit 101, 83 passed, 1 failed (`service::service_startup::supervisor_starts_child_with_ordinary_settings_and_reaps_it`: connection refused). This run preceded the cache-test repair. |
+| `cargo test -p aq-node-git --locked --lib lfs -- --nocapture` | After repair: exit 0, 18 passed, 0 failed, 0 ignored. Includes the repaired alias test, real filters, authenticated native exchange, interruption, authorization and disk refusal. |
+| `cargo test -p aq-node-git --locked --lib workspaces::tests::hydration -- --nocapture` | Exit 0, 3 passed. Real cold/warm client, independent read-only assets, verified manifests and pointer-after-success refusal. |
+| `cargo test -p aq-node-git --locked --lib pin_update::tests -- --nocapture` | Exit 0, 6 passed. Restored main's pin authorization, interruption, restart and conflicting-pin tests. |
+| `cargo test -p aq-worker --locked --all-features --lib lfs_capacity -- --nocapture` | Exit 0, 1 passed. Durable LFS disk accounting. |
+| `cargo test -p aq-worker --locked --all-features --lib extended_workspace_journal_restart -- --nocapture` | Exit 0, 1 passed. Preserves original identities and main's pin-update journal checks. |
+| `cargo test -p aq-worker --locked --all-features --test docker_local_backend -- --skip refuses_socket_not_owned_by_current_user` | Exit 101, 107 passed, 1 failed, 7 ignored, 1 filtered. Prepared primary-only LFS and M6 mount API regressions passed. Failure: `stopping_the_opencode_runner_ends_its_process_tree_and_leaves_no_result`, expected pre-stop event but observed empty transcript. |
+| `cargo fmt --all -- --check` | Exit 0. |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0: full comparison against `/aq/main` at supplied f8660776; 105 integration binaries, limit/ceiling 105. |
+| `cmp build-budget.toml /aq/main/build-budget.toml` | Exit 0, unchanged. |
+| `cargo test -p aq-sandbox-archive --locked --lib projects::` | Exit 0, 11 passed, including main's pin-update mount journal gate and copy-back validation. |
+| `cargo clippy -p aq-node-git -p aq-worker -p aq-sandbox-archive --all-targets --all-features --locked -- -D warnings` | Exit 0, warnings denied. |
+
+Fresh real-client hydration measured unique cache, working files, sandbox
+expansion and allocated working disk at 1,048,576 bytes each; VmRSS and VmHWM
+were 19,152 KiB. Independent payload SHA-256:
+`fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83`.
+Both failing test source files are byte-identical to supplied main (`cmp` exited
+0 for `crates/aq-node-git/src/service/service_startup.rs` and
+`crates/aq-worker/tests/docker_local/opencode.rs`); no unrelated fix or retry.
+The broad checks are therefore **not green** in this sandbox.
+
+Docker CLI/daemon, full images, live multi-service exchange, full workspace
+suite and protected exact-head CI were not run. Real-Docker test functions that
+return early without Docker are not container execution evidence. CI retains
+those scenarios; seven host/live cases remain ignored, and the root-owned
+socket test was explicitly filtered. No commit, push, result submission,
+capability advertisement or change to owner merge review was made.
+
+Everything after the next historical heading is evidence from earlier
+attempts, not current passes.
+
 # Supplied-main repair verification (2026-12-18)
 
 This attempt began from retained task commit

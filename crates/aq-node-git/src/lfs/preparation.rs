@@ -48,7 +48,7 @@ impl Node {
                 && grant.lease.as_ref().unwrap_or(&grant.base) == &source.checkout_head,
             "LFS primary grant identity differs"
         );
-        self.start_sibling_plan(attempt, &primary, plan.clone(), true)
+        self.start_sibling_plan(attempt, &primary, plan.clone(), true, deadline)
             .await?;
         let transport = crate::transport::lfs::LfsTransport {
             remote: self.remote.clone(),

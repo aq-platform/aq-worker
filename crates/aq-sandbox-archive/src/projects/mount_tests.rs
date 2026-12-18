@@ -734,3 +734,135 @@ fn a_writable_sibling_parent_refuses_a_changed_child_and_keeps_its_tree() {
     );
     assert_eq!(collect_tree(&sibling, 1 << 20).unwrap(), before);
 }
+
+#[test]
+fn m6_pin_update_requires_index_updated_journal_before_mounting_c_and_verifies_copy_back() {
+    use aq_node_git::workspaces::{
+        PinSourceReceipt, PinUpdateEnvelope, PinUpdateJournal, PinUpdatePhase,
+        SUBMODULE_PIN_UPDATE_OPERATION, SubmodulePinUpdatePayload,
+    };
+
+    let mut fixture = Fixture::with_paths(&["deps/shared".into(), "deps/other".into()]);
+    let old_a = oid('1');
+    let delivered_c = oid('2');
+    let second = oid('3');
+    let child_repo = fixture.plan.workspaces[0].git.repository_id;
+    let child_project = fixture.plan.workspaces[0].project_id;
+    // Update first child to transition A -> C; keep second child at its original pin.
+    fixture.plan.workspaces[0].checkout_head = delivered_c.clone();
+    fixture.plan.workspaces[0].git.base = delivered_c.clone();
+    fixture.plan.workspaces[0]
+        .submodule_v1
+        .as_mut()
+        .unwrap()
+        .gitlink_oid = old_a.clone();
+    fixture.plan.workspaces[1].checkout_head = second.clone();
+    fixture.plan.workspaces[1].git.base = second.clone();
+    fixture.plan.workspaces[1]
+        .submodule_v1
+        .as_mut()
+        .unwrap()
+        .gitlink_oid = second.clone();
+    let envelope = PinUpdateEnvelope {
+        schema_version: 1,
+        operation: SUBMODULE_PIN_UPDATE_OPERATION.into(),
+        operation_id: Uuid::from_u128(8001),
+        attempt_id: Uuid::from_u128(1),
+        parent_binding_generation: 1,
+        payload: SubmodulePinUpdatePayload {
+            parent_repository_id: PRIMARY_REPOSITORY,
+            parent_commit: oid('a'),
+            modules_blob_oid: oid('d'),
+            path: "deps/shared".into(),
+            old_oid: old_a.clone(),
+            child_repository_id: child_repo,
+            child_binding_generation: 1,
+            delivered_oid: delivered_c.clone(),
+            delivery_receipt_id: Uuid::from_u128(9001),
+        },
+    };
+    fixture.plan.submodule_pin_update_v1 = Some(envelope.clone());
+    fixture.seal();
+    let child_checkout = checkout_path(&fixture.primary, child_project);
+    std::fs::write(child_checkout.join("shared.txt"), b"delivered C bytes\n").unwrap();
+
+    // Missing journal: mounting C must be refused.
+    let err = fixture.stage(1 << 20).unwrap_err();
+    assert!(
+        err.to_string().contains("not been applied"),
+        "expected refusal without journal: {err:#}"
+    );
+
+    // Interrupted journal (ChildFetched only): mounting C must still be refused.
+    let mut journal = PinUpdateJournal {
+        envelope,
+        child_project_id: child_project,
+        phase: PinUpdatePhase::ChildFetched,
+        original_pin_receipt: PinSourceReceipt {
+            repository_id: child_repo,
+            binding_generation: 1,
+            commit_oid: old_a,
+            delivery_receipt_id: None,
+        },
+        delivered_pin_receipt: PinSourceReceipt {
+            repository_id: child_repo,
+            binding_generation: 1,
+            commit_oid: delivered_c.clone(),
+            delivery_receipt_id: Some(Uuid::from_u128(9001)),
+        },
+    };
+    std::fs::write(
+        aq_node_git::pin_update::journal_path(&fixture.primary),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let err = fixture.stage(1 << 20).unwrap_err();
+    assert!(
+        err.to_string().contains("incomplete"),
+        "expected refusal when interrupted before index update: {err:#}"
+    );
+
+    // Completed journal (IndexUpdated): mounting C succeeds read-only.
+    journal.phase = PinUpdatePhase::IndexUpdated;
+    std::fs::write(
+        aq_node_git::pin_update::journal_path(&fixture.primary),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let (sources, _) = fixture.stage(1 << 20).unwrap();
+    let mounts: Vec<_> = sources.mounts().collect();
+    let shared_mount = mounts
+        .iter()
+        .find(|m| m["Target"] == "/aq/work/deps/shared")
+        .unwrap();
+    assert_eq!(shared_mount["ReadOnly"], true);
+    assert_eq!(
+        std::fs::read(readonly_path(&fixture.primary, child_project).join("shared.txt")).unwrap(),
+        b"delivered C bytes\n"
+    );
+    // Copy-back accepts exact C snapshot and refuses B bytes under deps/shared.
+    let returned_c = vec![
+        m5_dir("src"),
+        m5_file("src/parent.txt", b"parent rebuilt against C"),
+        m5_dir("deps"),
+        m5_dir("deps/shared"),
+        m5_file("deps/shared/shared.txt", b"delivered C bytes\n"),
+    ];
+    let kept = without_children(&fixture.primary, None, returned_c).unwrap();
+    assert!(kept.iter().all(|e| !e.path().starts_with("deps/shared/")));
+    let returned_b = vec![
+        m5_dir("src"),
+        m5_file("src/parent.txt", b"parent"),
+        m5_dir("deps"),
+        m5_dir("deps/shared"),
+        m5_file("deps/shared/shared.txt", b"child B bytes\n"),
+    ];
+    m5_refused(&fixture, None, returned_b, "child B bytes instead of C");
+    let note_text = note(&fixture.primary).unwrap();
+    assert!(
+        note_text.contains(&format!(
+            "/aq/work/deps/shared (read-only submodule, revision {delivered_c})"
+        )),
+        "{note_text}"
+    );
+}

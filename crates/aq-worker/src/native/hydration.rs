@@ -56,6 +56,7 @@ impl HydratedWorkspace {
                 "source workspace grant differs from durable original"
             );
             plan.require_hydration_supported()?;
+            aq_node_git::pin_update::require_applied(&self.workspace.path, plan)?;
             if plan.required_features().contains("lfs_v1") {
                 self._lfs
                     .as_ref()
