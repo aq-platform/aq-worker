@@ -328,8 +328,7 @@ impl ReadOnlySources {
         git: Option<(uuid::Uuid, &Path)>,
     ) -> Result<u64> {
         let plan = workspaces::load(primary)?;
-        plan.require_supported()?;
-        // Only a validated, index-updated pin transition may prepare and mount C.
+        plan.require_hydration_supported()?;
         aq_node_git::pin_update::require_applied(primary, &plan)?;
         let children = child_mounts(primary)?;
         let mut mounts = BTreeMap::new();

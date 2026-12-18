@@ -90,16 +90,12 @@ retain its receipt and merged candidate. Missing support for either required
 feature remains ineligible independently. These launch receipts belong to the
 recorded execution peer, not a new production receipt or checkout format.
 
-Production LFS hydration and refreshed assignment orchestration remain
-unsupported. `require_supported` refuses `lfs_v1` before sandbox launch.
-Read-only `submodule_v1` children are placed since M4 (below). Neither
-capability is advertised yet. Local recorded transports
-exercise preparation, integrity, restart and post-merge validation; they do not
-establish live peer interoperability or a successful extended sandbox launch.
-Live authenticated transfer, real extended checkout and post-update preparation
-remain integration requirements (including L6 and M4) before either capability
-can be enabled. The existing automated Docker prelaunch test continues to
-require explicit refusal of unfinished LFS hydration.
+Trusted native preparation hydrates LFS through the authenticated source exchange,
+verifies each manifest and object, and revalidates hydrated files before launch.
+The Docker driver accepts these ordinary prepared files. `require_supported`
+continues to refuse LFS on the legacy preparation path. Neither capability is
+advertised pending coordinated peer rollout. Local fixtures do not establish
+live peer interoperability.
 
 ## Read-only submodule children (M4)
 
@@ -110,9 +106,10 @@ repository cache (never child main, never `git submodule init`, never the
 declared URL). `Node::start_siblings` requires every gitlink in a parent's
 committed tree to be exactly an authorized direct child (literal path and OID),
 the parent HEAD to equal `parent_commit`, and the committed `.gitmodules` blob
-to declare that path once. A child with its own LFS rule or gitlinks
-(nesting), a stale parent commit, a wrong OID or an unknown parent is refused
-before the plan is sealed, and the trusted checkouts are left unchanged.
+to declare that path once. Legacy preparation refuses a child's LFS rules;
+trusted native LFS preparation requires that child's own authenticated inventory
+and repository-scoped objects. Nested gitlinks, a stale parent commit, a wrong
+OID or an unknown parent are refused, preserving the trusted checkouts.
 
 The trusted parent keeps the gitlink's empty placeholder directory. Staging
 (`projects::ReadOnlySources::stage`) checks that the placeholder and its

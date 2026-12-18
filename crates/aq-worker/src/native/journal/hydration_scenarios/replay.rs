@@ -372,3 +372,25 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
     });
     assert!(Journal::open(&h.root, identity().node_id, cap).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lfs_capacity_reservation_survives_restart_without_becoming_authority() {
+    let (mut h, git) = checkout_fixture().await;
+    hydrate(&h, &git.client).await.unwrap();
+    let state = h.pipeline().snapshot().await.unwrap();
+    let baseline = state.attempts[&h.id].reservation.disk_bytes;
+    let extra = 3_145_728;
+    h.pipeline().test_reserve_lfs_bytes(h.id,extra).await.unwrap();
+    h.pipeline().test_reserve_lfs_bytes(h.id,extra).await.unwrap();
+    assert!(h.pipeline().test_reserve_lfs_bytes(h.id,u64::MAX).await.is_err());
+    let state = h.pipeline().snapshot().await.unwrap();
+    assert_eq!(state.attempts[&h.id].reservation.disk_bytes,baseline);
+    assert_eq!(state.attempts[&h.id].reserved_disk_bytes().unwrap(),baseline+extra);
+    drop(h.pipeline.take());
+    let mut capacity = limits();
+    capacity.disk_bytes = 64 << 30;
+    let mut reopened = Journal::open(&h.root, identity().node_id, capacity).unwrap();
+    assert_eq!(reopened.state().attempts[&h.id].reserved_disk_bytes().unwrap(), baseline + 3_145_728);
+    assert!(reopened.reserve_lfs_bytes(h.id, 0).is_err());
+    assert_eq!(reopened.state().attempts[&h.id].reserved_disk_bytes().unwrap(), baseline + 3_145_728);
+}
