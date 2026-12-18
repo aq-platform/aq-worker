@@ -142,7 +142,7 @@ impl SlotBackend for Backend {
             &link(&worker.server_url),
             &self.git,
             primary,
-            Uuid::from_u128(7),
+            (Uuid::from_u128(7), self.task_id),
         )
         .await?;
         Ok(RecoverOutcome::TerminalRetained {
@@ -419,6 +419,18 @@ fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() 
         let mut launch = first.request.binding;
         let mut kept = Vec::new();
         for generation in 1..=2u64 {
+            // The second launch repairs a different task's leased PR branch.
+            // Its confirmed retention receipt must still name the assigned task.
+            let (task, grant) = if generation == 1 {
+                (task, grant.clone())
+            } else {
+                let original = Uuid::new_v4();
+                let mut repair = central.grant(&original.to_string(), None);
+                repair.lease =
+                    Some(central.commit(&repair.task_ref, &repair.base, "pr.txt", "original"));
+                repair.update_from_main = true;
+                (original, repair)
+            };
             let current = layout.fresh_current(1).unwrap();
             let attempt = launch.attempt_id;
             let relative = Path::new("git/worktrees").join(attempt.to_string());
@@ -475,6 +487,7 @@ fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() 
                 .is_none()
             );
             assert!(target.is_dir() && !current.exists());
+            assert_eq!(central.head(&grant.task_ref), grant.lease);
             assert_eq!(detach::pending(&target).unwrap(), Some(launch.clone()));
             let received = ledger.0.lock().unwrap()[&attempt].clone();
             assert_eq!(received.len(), 1);

@@ -205,13 +205,9 @@ impl SourceHydration<'_> {
         );
         let grant = self.grant(deadline).await?;
         if let Some(current) = &grant {
-            ensure!(
-                plan.ranges == 0
-                    && current.repository_id == plan.admission().repository_id
-                    && current.base == plan.admission().resolved_object.hex
-                    && current.task_ref == format!("refs/heads/aq/{}", plan.spec.task.task_id),
-                "git grant differs from source plan"
-            );
+            ensure!(plan.ranges == 0, "git grant differs from source plan");
+            plan.grant_task(current)
+                .context("git grant differs from source plan")?;
         }
         ensure!(
             plan.git_grant
@@ -360,11 +356,12 @@ impl SourceHydration<'_> {
     ) -> Result<Workspace> {
         let (node, grant) = checkout;
         let id = self.id;
+        plan.grant_task(&grant)
+            .context("git grant differs from source plan")?;
         ensure!(
             plan.ranges == 0
                 && grant.repository_id == manifest.source.repository_id
-                && grant.base == manifest.source.base.hex
-                && grant.task_ref == format!("refs/heads/aq/{}", plan.spec.task.task_id),
+                && grant.base == manifest.source.base.hex,
             "git grant differs from source plan"
         );
         let path = self.git.root().join("worktrees").join(id.to_string());
