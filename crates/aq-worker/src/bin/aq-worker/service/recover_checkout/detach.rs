@@ -127,6 +127,9 @@ async fn prepare(
     let primary = &history.scope.workspace.path;
     let result_root = cfg.state_dir.join("result").join(attempt.to_string());
     let source = a.source.as_ref().context("detach source absent")?;
+    // Only Git checkout custody follows the granted PR branch. Terminal receipts
+    // and the launch binding still belong to the assigned (possibly repair) task.
+    let git_task = source.checkout_task(attempt)?;
     let manifest = source
         .manifest
         .as_ref()
@@ -178,9 +181,7 @@ async fn prepare(
             Some(checkpoint) if frozen_output || !owner_detach => &checkpoint.source,
             _ => &manifest.checkpoint,
         };
-        checkout
-            .verify(&git, history, offered.manifest.bindings.task_id, &head.hex)
-            .await?
+        checkout.verify(&git, history, git_task, &head.hex).await?
     } else {
         None
     };
@@ -191,7 +192,6 @@ async fn prepare(
     let binding = binding.clone();
     let generation = binding.assignment_generation;
     let repository = manifest.source.repository_id;
-    let task = offered.manifest.bindings.task_id;
     // Keep the slot fenced until the custody move completes. For output transfers
     // the journal keeps the authoritative source receipt, including after a crash.
     fence(&cfg.state_dir, &held, &binding)?;
@@ -235,7 +235,7 @@ async fn prepare(
                 link,
                 &node,
                 primary,
-                repository,
+                (repository, git_task),
             )
             .await?;
             return Ok((generation, None));
@@ -247,7 +247,7 @@ async fn prepare(
     if managed.is_some() {
         node.retain_sibling_checkouts(attempt, primary).await?;
     } else {
-        node.retain_checkouts(attempt, primary, repository, task)
+        node.retain_checkouts(attempt, primary, repository, git_task)
             .await
             .context("preserve stopped Git checkouts")?;
     }
@@ -290,14 +290,14 @@ pub(super) async fn retain(
     link: &ServerLink,
     node: &aq_node_git::Node,
     primary: PathBuf,
-    repository: Uuid,
+    (repository, git_task): (Uuid, Uuid),
 ) -> Result<u64> {
-    let (binding, task) = identity.scope();
+    let (binding, _) = identity.scope();
     let (attempt, generation) = (binding.attempt_id, binding.assignment_generation);
     Operation::open(root, held, identity)?
         .acknowledge(link)
         .await?;
-    node.retain_checkouts(attempt, primary, repository, task)
+    node.retain_checkouts(attempt, primary, repository, git_task)
         .await
         .context("preserve stopped Git checkouts")?;
     Ok(generation)

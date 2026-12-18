@@ -66,6 +66,58 @@ impl SourceDownload {
     pub fn admission(&self) -> &SourceAdmission {
         &self.spec.source
     }
+    // The authenticated attempt grant names the only writable branch. A delivery
+    // repair advances the original task's leased PR without changing its own ID.
+    pub(crate) fn grant_task(&self, grant: &aq_node_git::Grant) -> Result<Uuid> {
+        grant.validate()?;
+        let task = grant
+            .task_ref
+            .strip_prefix("refs/heads/aq/")
+            .and_then(|id| Uuid::try_parse(id).ok())
+            .context("invalid task branch")?;
+        let leased_refresh = grant.update_from_main
+            && grant
+                .lease
+                .as_ref()
+                .is_some_and(|oid| oid.bytes().any(|b| b != b'0'));
+        ensure!(
+            !task.is_nil()
+                && grant.task_ref == format!("refs/heads/aq/{task}")
+                && (task == self.spec.task.task_id || leased_refresh)
+                && grant.repository_id == self.admission().repository_id
+                && grant.endpoint == format!("/v1/git/{}", grant.repository_id)
+                && grant.base == self.admission().resolved_object.hex,
+            "Git grant differs from source admission"
+        );
+        Ok(task)
+    }
+
+    /// Check the linked worktree against the frozen grant before acknowledging
+    /// retention. Older journals without a grant can only retain their own ref.
+    pub fn checkout_task(&self, attempt: Uuid) -> Result<Uuid> {
+        let Some(path) = &self.worktree else {
+            return Ok(self.spec.task.task_id);
+        };
+        let tree = aq_node_git::NodeGit::open(path)?;
+        let task = self
+            .git_grant
+            .as_ref()
+            .map(|grant| self.grant_task(grant))
+            .transpose()?
+            .unwrap_or(self.spec.task.task_id);
+        ensure!(
+            tree.attempt == attempt
+                && tree.grant.repository_id == self.admission().repository_id
+                && tree.grant.task_ref == format!("refs/heads/aq/{task}")
+                && self
+                    .git_grant
+                    .as_ref()
+                    .is_none_or(|grant| grant == &tree.grant),
+            "checkout differs from the original Git grant"
+        );
+        Ok(task)
+    }
+
     pub fn binding(&self) -> Result<&SourceBinding> {
         Ok(&self
             .manifest
@@ -250,13 +302,8 @@ fn validate_plan(
     ids: &mut BTreeSet<Uuid>,
 ) -> Result<()> {
     if let Some(grant) = &s.git_grant {
-        grant.validate()?;
-        ensure!(
-            grant.repository_id == s.admission().repository_id
-                && grant.base == s.admission().resolved_object.hex
-                && grant.task_ref == format!("refs/heads/aq/{}", s.spec.task.task_id),
-            "journal Git grant differs from source admission"
-        );
+        s.grant_task(grant)
+            .context("journal Git grant differs from source admission")?;
     }
     if let Some(plan) = &s.workspace_grant {
         let primary = aq_node_git::workspaces::SourceIdentity {
