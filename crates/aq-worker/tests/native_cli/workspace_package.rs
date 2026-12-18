@@ -27,6 +27,27 @@ fn check_auth(headers: &HeaderMap) {
     );
 }
 
+fn packaged_claude_recipe(executable: &Path) -> ArtifactRef {
+    // The all-features test build emits a bundle recipe. Read the recipe
+    // compiled into the packaged worker that will validate this definition.
+    let output = Command::new(executable)
+        .arg("ms1-definitions")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut definitions: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut recipe = definitions["recipe"].take();
+    recipe
+        .as_object_mut()
+        .expect("Claude recipe")
+        .remove("body");
+    serde_json::from_value(recipe).expect("Claude recipe reference")
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     worker: PathBuf,
@@ -64,24 +85,7 @@ impl Fixture {
         let mut definition = super::super::result_profile::definition();
         definition.profile =
             aq_worker::native::adapter::result_profile::ResultAdapterKind::Claude2318DockerLocalV1;
-        // The all-features test build emits a bundle recipe. Read the recipe
-        // compiled into the packaged worker that will validate this definition.
-        let output = Command::new(install.join("aq-worker"))
-            .arg("ms1-definitions")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let mut definitions: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let mut recipe = definitions["recipe"].take();
-        recipe
-            .as_object_mut()
-            .expect("Claude recipe")
-            .remove("body");
-        definition.recipe = serde_json::from_value(recipe).expect("Claude recipe reference");
+        definition.recipe = packaged_claude_recipe(&install.join("aq-worker"));
         let composite = dir.join("composite.json");
         super::super::write_private(&composite, &definition.encode().unwrap());
         let mut executor = executor(None);
@@ -246,6 +250,40 @@ async fn admission_peer() -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinH
             axum::serve(listener, app).await.unwrap();
         }),
     )
+}
+
+#[test]
+fn packaged_claude_recipe_matches_worker_runtime_contract() {
+    use aq_worker::native::adapter::result_profile::{ResultAdapterDefinition, ResultAdapterKind};
+
+    let mut definition = super::super::result_profile::definition();
+    definition.profile = ResultAdapterKind::Claude2318DockerLocalV1;
+    definition.recipe = packaged_claude_recipe(Path::new(env!("CARGO_BIN_EXE_aq-worker")));
+    assert_eq!(definition.recipe, definition.recipe_artifact());
+    ResultAdapterDefinition::decode(&definition.encode().unwrap()).unwrap();
+
+    let claude = aq_harness_catalog::catalog().harness("claude").unwrap();
+    for (recipe, accepted) in [
+        (&claude.recipe, true),
+        (&claude.bundle_recipe, cfg!(feature = "provider_records")),
+    ] {
+        definition.recipe = serde_json::from_value(serde_json::to_value(recipe).unwrap()).unwrap();
+        let decoded = ResultAdapterDefinition::decode(&definition.encode().unwrap());
+        assert_eq!(
+            decoded.is_ok(),
+            accepted,
+            "Claude recipe version {} acceptance mismatch",
+            recipe.version
+        );
+        if !accepted {
+            assert!(
+                decoded
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported result adapter contract/recipe/install reservation")
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
