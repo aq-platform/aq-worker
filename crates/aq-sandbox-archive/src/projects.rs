@@ -329,6 +329,8 @@ impl ReadOnlySources {
     ) -> Result<u64> {
         let plan = workspaces::load(primary)?;
         plan.require_supported()?;
+        // Only a validated, index-updated pin transition may prepare and mount C.
+        aq_node_git::pin_update::require_applied(primary, &plan)?;
         let children = child_mounts(primary)?;
         let mut mounts = BTreeMap::new();
         let daemon =
