@@ -289,3 +289,163 @@ def test_probe_rejects_version_prefix_match(tmp_path, monkeypatch, which):
     monkeypatch.setattr(smoke, 'command', lambda *args, **kwargs: next(sequence))
     with pytest.raises(ValueError, match='version differs from pin'):
         smoke.probe_node_git_binaries(pins, tmp_path / 'git', tmp_path / 'git-lfs')
+
+
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+PINS = json.loads((ROOT / 'packaging/native-runtime/pins.json').read_text())
+
+
+def recorded_capabilities(name):
+    return json.loads((FIXTURES / name).read_text())['reply']
+
+
+def test_aq_git_contract_accepts_the_pinned_release_recording():
+    recorded = json.loads((FIXTURES / 'aq-git-capabilities-90af085.json').read_text())
+    pin = PINS['inputs'][smoke.AQ_GIT_PIN]
+    # The recording comes from the exact pinned source archive.
+    assert recorded['recorded_from']['source_revision'] == pin['source_revision']
+    assert recorded['recorded_from']['source_archive_sha256'] == pin['sha256']
+    evidence = smoke.verify_aq_git_contract(recorded['reply']['result'], PINS)
+    assert evidence['version'] == pin['version'] == '0.2.0'
+    assert evidence['git']['direct_submodules'] == 'committed_declarations_v1'
+    assert evidence['git']['gitlink_protection'] == 'authorized_pin_update_v1'
+    assert evidence['lfs']['source_exchange'] == 'verified_range_v1'
+    assert 'lfs_v1' in evidence['feature_profiles']
+
+
+def test_aq_git_contract_refuses_the_stale_release_with_the_same_version():
+    # v0.2.0 reports the pinned version string but lacks the source contract.
+    stale = recorded_capabilities('aq-git-capabilities-v0.2.0.json')['result']
+    assert stale['version'] == PINS['inputs'][smoke.AQ_GIT_PIN]['version']
+    with pytest.raises(ValueError, match='stale aq-git|unsupported aq-git source contract'):
+        smoke.verify_aq_git_contract(stale, PINS)
+
+
+@pytest.mark.parametrize('path, value, message', [
+    (('version',), '0.1.0', 'differs from pin'),
+    (('protocol_version',), 2, 'protocol_version unsupported'),
+    (('artifact_format_version',), None, 'artifact_format_version unsupported'),
+    (('git', 'feature_profiles'), ['no_attributes_v1'], 'feature_profiles'),
+    (('git', 'lfs', 'source_exchange'), 'raw_v0', 'git.lfs.source_exchange'),
+    (('git', 'lfs', 'smudge'), True, 'git.lfs.smudge'),
+    (('git', 'lfs'), None, 'git.lfs absent'),
+    (('git', 'direct_submodules'), None, 'git.direct_submodules'),
+    (('git', 'gitlink_protection'), 'none', 'git.gitlink_protection'),
+    (('git', 'historical_child_retention'), None, 'git.historical_child_retention'),
+    (('git', 'checkout_profile'), 'all_attributes', 'git.checkout_profile'),
+    (('operations',), ['capabilities'], 'missing source operations'),
+])
+def test_aq_git_contract_refuses_each_unsupported_source_field(path, value, message):
+    capabilities = recorded_capabilities('aq-git-capabilities-90af085.json')['result']
+    target = capabilities
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    with pytest.raises(ValueError, match=message):
+        smoke.verify_aq_git_contract(capabilities, PINS)
+
+
+def fake_aq_git(tmp_path, reply):
+    script = tmp_path / 'aq-git'
+    payload = tmp_path / 'reply.json'
+    payload.write_text(reply if isinstance(reply, str) else json.dumps(reply))
+    script.write_text(f'#!/bin/sh\n[ "$4" = --git-executable ] && [ "$6" = capabilities ] || exit 9\n'
+                      f'cat "{payload}"\n')
+    script.chmod(0o755)
+    return script
+
+
+def test_aq_git_contract_probe_runs_the_installed_binary_offline(tmp_path):
+    reply = recorded_capabilities('aq-git-capabilities-90af085.json')
+    evidence = smoke.probe_aq_git_contract(PINS, fake_aq_git(tmp_path, reply), '/usr/bin/git')
+    assert evidence['version'] == '0.2.0'
+    refused = dict(reply, ok=False)
+    with pytest.raises(ValueError, match='capabilities refused'):
+        smoke.probe_aq_git_contract(PINS, fake_aq_git(tmp_path, refused), '/usr/bin/git')
+    with pytest.raises(ValueError, match='invalid JSON'):
+        smoke.probe_aq_git_contract(PINS, fake_aq_git(tmp_path, 'not json'), '/usr/bin/git')
+    stale = recorded_capabilities('aq-git-capabilities-v0.2.0.json')
+    with pytest.raises(ValueError, match='stale aq-git|unsupported aq-git source contract'):
+        smoke.probe_aq_git_contract(PINS, fake_aq_git(tmp_path, stale), '/usr/bin/git')
+
+
+def test_aq_git_contract_evidence_records_source_commit_digest_and_probes(tmp_path):
+    import shutil
+    binary = tmp_path / 'aq-git'
+    shutil.copyfile('/usr/bin/true', binary)
+    binary.chmod(0o755)
+    contract = smoke.verify_aq_git_contract(
+        recorded_capabilities('aq-git-capabilities-90af085.json')['result'], PINS)
+    probes = {'git': 'git version 2.56.0', 'git-lfs': 'git-lfs/3.8.1 (fixture)'}
+    evidence = smoke.git_capability_evidence(PINS, contract, probes, binary)
+    pin = PINS['inputs'][smoke.AQ_GIT_PIN]
+    assert evidence['aq_git']['source_revision'] == pin['source_revision']
+    assert evidence['aq_git']['source_archive_sha256'] == pin['sha256']
+    assert evidence['aq_git']['binary']['sha256'] == hashlib.sha256(binary.read_bytes()).hexdigest()
+    assert evidence['runtime_probes'] == probes
+    assert set(evidence['features']) == {'lfs_v1', 'submodule_v1'}
+    # A changed binary changes the recorded evidence the final smoke compares.
+    binary.write_bytes(binary.read_bytes() + b'changed')
+    assert smoke.git_capability_evidence(PINS, contract, probes, binary) != evidence
+
+
+def test_real_aq_git_contract(tmp_path):
+    """The actually built pinned binary (CI or AQ_TEST_AQ_GIT=/path/to/aq-git)."""
+    import os
+    import shutil
+    binary = os.environ.get('AQ_TEST_AQ_GIT')
+    if not binary:
+        pytest.skip('set AQ_TEST_AQ_GIT to a binary built from the pinned aq-git archive')
+    evidence = smoke.probe_aq_git_contract(PINS, binary, shutil.which('git'))
+    assert evidence['version'] == PINS['inputs'][smoke.AQ_GIT_PIN]['version']
+
+
+def git_archive(tmp_path):
+    repo = tmp_path / 'aq-git'
+    repo.mkdir()
+    env = {'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1', 'PATH': '/usr/bin:/bin:/usr/local/bin'}
+    run = lambda *args: subprocess.check_output(['git', '-C', str(repo), '-c', 'user.name=t',
+                                                 '-c', 'user.email=t@invalid', *args], env=env, text=True)
+    run('init', '-q')
+    (repo / 'Cargo.toml').write_text('[workspace]\n')
+    run('add', '--all')
+    run('commit', '-q', '-m', 'source')
+    commit = run('rev-parse', 'HEAD').strip()
+    archive = tmp_path / 'aq-git-source.tar.gz'
+    run('archive', '--format=tar.gz', '--output', str(archive), commit)
+    return archive, commit
+
+
+def test_aq_git_source_archive_is_bound_to_its_pinned_commit(tmp_path):
+    archive, commit = git_archive(tmp_path)
+    pin = {'source_revision': commit, 'sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+           'version': '0.2.0'}
+    assert packager.aq_git_source(archive, pin) == {
+        'source_revision': commit, 'source_archive_sha256': pin['sha256'], 'version': '0.2.0'}
+    with pytest.raises(ValueError, match='not pinned'):
+        packager.aq_git_source(archive, dict(pin, source_revision='0' * 40))
+    plain = tmp_path / 'plain.tar.gz'
+    with tarfile.open(plain, 'w:gz') as output:
+        output.add(tmp_path / 'aq-git' / 'Cargo.toml', 'Cargo.toml')
+    with pytest.raises(ValueError, match='not pinned'):
+        packager.aq_git_source(plain, pin)
+
+
+def test_aq_git_source_pin_is_the_verified_protected_release():
+    pin = PINS['inputs'][smoke.AQ_GIT_PIN]
+    assert pin == {
+        'version': '0.2.0',
+        'repository': 'https://github.com/aq-platform/aq-git',
+        'source_revision': '90af085f77e0d96a46d4750c97cfe1b7d48d758e',
+        'sha256': 'd757b86bf27c35c1be53d670f0a50c5b1f5359c0cc149f8816f3fc9a73c92835',
+    }
+    readme = (ROOT / 'packaging/native-runtime/README.md').read_text()
+    assert pin['source_revision'] in readme and pin['sha256'] in readme
+
+
+def test_aq_git_image_manifest_refuses_a_worker_built_from_a_different_commit(monkeypatch):
+    build = {'versions': {'aq-worker': '0.5.1', 'aq-agent': '0.1.0'},
+             'source_revision': '1' * 40}
+    monkeypatch.setattr(smoke, 'command', lambda *_a, **_kw: 'aq-worker 0.5.1+' + '2' * 40)
+    with pytest.raises(ValueError, match='worker binary revision differs'):
+        smoke.installed_versions({}, build, PINS)

@@ -118,7 +118,7 @@ impl Admission {
                     operation_id: Uuid::new_v4(),
                     identity: identity.clone(),
                     runtime: config.runtime.runtime.clone(),
-                    capabilities: config.capabilities.clone(),
+                    capabilities: config.registered_capabilities()?,
                     features: config.features.clone(),
                 })
                 .await?;

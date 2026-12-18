@@ -127,6 +127,15 @@ impl Central {
     }
     /// Also serves `extra` (a caller's double of other server routes) on the same origin.
     pub fn start_with(extra: Router) -> Self {
+        Self::start_routed(extra, false)
+    }
+
+    /// One bare repository per sibling ID. Unknown siblings have no repository to serve.
+    pub fn start_with_separate_siblings(extra: Router) -> Self {
+        Self::start_routed(extra, true)
+    }
+
+    fn start_routed(extra: Router, separate_siblings: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let remote = dir.path().join("remote.git");
         git(
@@ -170,6 +179,7 @@ impl Central {
         let (hold, fetches) = (Arc::default(), Arc::default());
         let router = smart_http(
             dir.path().to_owned(),
+            separate_siblings,
             Arc::clone(&seen),
             Arc::clone(&drop_push),
             Arc::clone(&refuse),
@@ -262,6 +272,7 @@ type Holds = (Arc<Mutex<Option<Arc<Hold>>>>, Arc<Mutex<Vec<String>>>);
 
 fn smart_http(
     root: PathBuf,
+    separate_siblings: bool,
     seen: Arc<Mutex<Vec<String>>>,
     drop_push: Arc<AtomicBool>,
     refuse: Arc<AtomicBool>,
@@ -274,11 +285,16 @@ fn smart_http(
                         h: HeaderMap,
                         body: Bytes| async move {
         let rest = fields["rest"].as_str();
+        let request_path = if separate_siblings && fields.contains_key("project") {
+            uri.path()
+        } else {
+            rest
+        };
         // The header aq-server spec 0017 names; a literal so the double needs no feature.
         let job = header_text(&h, "aq-environment-job");
         let seed = header_text(&h, transport::SEED_HEADER);
         seen.lock().unwrap().push(format!(
-            "{method} {rest}{} {} {}{}{}",
+            "{method} {request_path}{} {} {}{}{}",
             uri.query().map(|q| format!("?{q}")).unwrap_or_default(),
             header_text(&h, "authorization"),
             header_text(&h, transport::ATTEMPT_HEADER),
@@ -293,6 +309,18 @@ fn smart_http(
                 format!("seed={seed}")
             }
         ));
+        let repository = if separate_siblings && fields.contains_key("project") {
+            let Ok(id) = Uuid::parse_str(&fields["repository"]) else {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            };
+            let name = format!("{id}.git");
+            if !root.join(&name).is_dir() || rest == "git-receive-pack" {
+                return axum::http::StatusCode::FORBIDDEN.into_response();
+            }
+            name
+        } else {
+            "remote.git".to_owned()
+        };
         if refuse.load(Ordering::SeqCst)
             || (rest == "git-receive-pack" && refuse_push.load(Ordering::SeqCst))
         {
@@ -316,7 +344,7 @@ fn smart_http(
                 .into(),
             );
         }
-        let output = git_http_backend(&root, &method, rest, &uri, &h, body);
+        let output = git_http_backend(&root.join(repository), &method, rest, &uri, &h, body);
         let (response, body) = cgi_response(&output);
         let held = hold.lock().unwrap().clone().filter(|hold| {
             !request.is_empty()
@@ -370,7 +398,7 @@ fn header_text(headers: &HeaderMap, name: &str) -> String {
 }
 
 fn git_http_backend(
-    root: &Path,
+    repository: &Path,
     method: &axum::http::Method,
     rest: &str,
     uri: &axum::http::Uri,
@@ -379,10 +407,16 @@ fn git_http_backend(
 ) -> Vec<u8> {
     let mut child = Command::new(git_executable())
         .arg("http-backend")
-        .env("GIT_PROJECT_ROOT", root)
+        .env("GIT_PROJECT_ROOT", repository.parent().unwrap())
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("PATH_INFO", format!("/remote.git/{rest}"))
+        .env(
+            "PATH_INFO",
+            format!(
+                "/{}/{rest}",
+                repository.file_name().unwrap().to_str().unwrap()
+            ),
+        )
         .env("REQUEST_METHOD", method.as_str())
         .env("QUERY_STRING", uri.query().unwrap_or_default())
         .env("CONTENT_TYPE", header_text(headers, "content-type"))

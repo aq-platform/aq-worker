@@ -186,6 +186,42 @@ impl NativeConfig {
             _ => None,
         }
     }
+    /// Read-only sibling snapshots are bound from the slot's Git root into the sandbox.
+    fn read_only_mounts(&self) -> std::result::Result<(), String> {
+        let settings = self
+            .docker_settings()
+            .ok_or("the native executor is not docker-local")?;
+        let paths = settings.host.docker_local.project_bind_paths().ok_or(
+            "no worker-to-daemon path mapping (workspace_bind_paths or AQ_WORKER_DAEMON_STATE_ROOT)",
+        )?;
+        paths
+            .on_daemon(&self.git_root)
+            .map(drop)
+            .map_err(|e| format!("{e:#}"))
+    }
+    /// Probe `lfs_v1` and `submodule_v1` from the actual trusted runtime, now.
+    pub fn git_feature_report(&self) -> aq_node_git::features::FeatureReport {
+        let node = self.node_git.as_ref().map(|c| {
+            aq_node_git::NodeGit::new(
+                c.git.clone(),
+                c.repositories.clone(),
+                (c.author_name.clone(), c.author_email.clone()),
+                c.limits(),
+            )
+        });
+        aq_node_git::features::FeatureProbe {
+            node: node.as_ref(),
+            read_only_mounts: self.read_only_mounts(),
+        }
+        .run()
+    }
+    /// The capabilities one registration advertises: the configured ones without
+    /// any source-feature claim, plus exactly the features proven by a fresh probe.
+    pub fn registered_capabilities(&self) -> Result<Vec<Capability>> {
+        let report = self.git_feature_report();
+        crate::native::git_features::record(&report);
+        crate::native::git_features::advertised(&self.capabilities, &report)
+    }
     pub(super) async fn check_checkpoint_worker(
         &self,
         manifest: &aq_session_protocol::LaunchManifest,

@@ -465,6 +465,8 @@ impl SlotBackend for NativeSlotBackend {
                 ClaudeDockerExecutor::configured(&worker)?
                     .preflight(&config)
                     .with_context(|| format!("executor of native template {template}"))?;
+                // Reprobed on every registration, so no source feature outlives its runtime.
+                let capabilities = config.registered_capabilities()?;
                 let client = aq_worker::native::http::NativeClient::from_config(&worker)?
                     .for_node_slot(1, slots);
                 client
@@ -476,7 +478,7 @@ impl SlotBackend for NativeSlotBackend {
                             boot_id: session.boot_id,
                         },
                         runtime: config.runtime.runtime,
-                        capabilities: config.capabilities,
+                        capabilities,
                         features: config.features,
                     })
                     .await?;
