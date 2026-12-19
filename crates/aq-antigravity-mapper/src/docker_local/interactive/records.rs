@@ -6,7 +6,7 @@ use aq_session_protocol::Digest;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     ffi::CString,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -19,6 +19,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;
+/// Completed `read_file` steps remembered for a late `PostToolUse` hook.
+const MAX_READS: usize = 1024;
 
 fn open(path: &Path) -> Result<File> {
     let path = CString::new(path.as_os_str().as_encoded_bytes())?;
@@ -88,13 +90,19 @@ pub(super) struct Cursor {
     index: u64,
     pending: VecDeque<Call>,
     read_index: Option<u64>,
+    reads: BTreeSet<u64>,
     task_read: bool,
     answer: Option<(u64, usize, Digest)>,
 }
 
 impl Cursor {
+    /// The hook and the transcript must agree on the step, in either order:
+    /// the CLI can flush the tool step and deliver a later hook first.
     pub(super) fn expect_read(&mut self, index: u64) {
         self.read_index = Some(index);
+        if self.reads.contains(&index) {
+            self.task_read = true;
+        }
     }
 
     pub(super) fn task_read(&self) -> bool {
@@ -172,11 +180,13 @@ impl Cursor {
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                     }) {
-                        if self.read_index == Some(step.step_index)
-                            && call.name == "read_file"
-                            && step.status == "DONE"
-                        {
-                            self.task_read = true;
+                        if call.name == "read_file" && step.status == "DONE" {
+                            if self.read_index == Some(step.step_index) {
+                                self.task_read = true;
+                            }
+                            if self.reads.len() < MAX_READS {
+                                self.reads.insert(step.step_index);
+                            }
                         }
                         row["tool_name"] = call.name.into();
                         "tool"
