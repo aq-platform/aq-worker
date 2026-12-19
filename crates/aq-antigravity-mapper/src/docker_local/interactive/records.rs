@@ -64,6 +64,23 @@ struct Step {
     tool_calls: Option<Vec<Call>>,
 }
 
+impl Step {
+    fn usage(&self) -> serde_json::Value {
+        let mut usage = json!({});
+        for (key, count) in [
+            ("input_tokens", self.input_tokens),
+            ("output_tokens", self.output_tokens),
+            ("cache_read_tokens", self.cache_read_tokens),
+            ("thinking_tokens", self.thinking_tokens),
+        ] {
+            if let Some(n) = count {
+                usage[key] = n.into();
+            }
+        }
+        usage
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cursor {
     identity: Option<(u64, u64)>,
@@ -121,36 +138,30 @@ impl Cursor {
             let mut row = json!({"conversation_id":id,"step_index":step.step_index,"state":if step.status=="DONE" {"DONE"} else {"ERROR"}});
             let kind = match step.kind.as_str() {
                 "USER_INPUT" => "user_input",
-                "PLANNER_RESPONSE" | "CHECKPOINT" => {
+                // Context compaction is progress. Only the selected model's
+                // counters can be attributed to this session by the observer.
+                "CHECKPOINT" => {
+                    if step.model.as_deref() == Some(model) {
+                        row["usage"] = step.usage();
+                    }
+                    "checkpoint"
+                }
+                "PLANNER_RESPONSE" => {
                     ensure!(
                         step.model.as_deref() == Some(model),
-                        "Antigravity response model mismatch"
+                        "Antigravity planner response model mismatch at step {}",
+                        step.step_index
                     );
-                    let mut usage = json!({});
-                    for (key, count) in [
-                        ("input_tokens", step.input_tokens),
-                        ("output_tokens", step.output_tokens),
-                        ("cache_read_tokens", step.cache_read_tokens),
-                        ("thinking_tokens", step.thinking_tokens),
-                    ] {
-                        if let Some(n) = count {
-                            usage[key] = n.into();
-                        }
-                    }
-                    row["usage"] = usage;
+                    row["usage"] = step.usage();
                     self.pending.extend(step.tool_calls.unwrap_or_default());
                     ensure!(
                         self.pending.len() <= 1024,
                         "too many pending Antigravity tools"
                     );
-                    if step.kind == "CHECKPOINT" {
-                        "checkpoint"
-                    } else {
-                        if step.status == "DONE" && self.pending.is_empty() {
-                            self.answer = Some((self.position, line.len(), Digest::of(&line)));
-                        }
-                        "agent_response"
+                    if step.status == "DONE" && self.pending.is_empty() {
+                        self.answer = Some((self.position, line.len(), Digest::of(&line)));
                     }
+                    "agent_response"
                 }
                 "ERROR_MESSAGE" => "error_message",
                 _ => {
