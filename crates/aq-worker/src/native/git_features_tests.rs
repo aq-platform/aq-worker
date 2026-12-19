@@ -77,6 +77,28 @@ fn each_feature_is_advertised_alone_together_or_not_at_all() {
 }
 
 #[test]
+fn node_git_registers_the_leased_branch_feature() {
+    let configured = [cap("aq.profiled-launch", 1), cap(LEASED_BRANCH_FEATURE, 1)];
+    let mut proven = report(true, false);
+    proven.features.push(FeatureEvidence {
+        id: LEASED_BRANCH_FEATURE.into(),
+        supported: true,
+        refusal: None,
+    });
+    let caps = advertised(&configured, &proven).unwrap();
+    assert_eq!(
+        ids(&caps),
+        ["aq.profiled-launch", "lfs_v1", "leased_branch_v1"]
+    );
+    let mut request = register(&peer()["accepted"][0]["request"]);
+    request.capabilities = caps;
+    validate_register(&request).unwrap();
+    // Without node Git it is never claimed, configured or not.
+    let caps = advertised(&configured, &report(false, false)).unwrap();
+    assert_eq!(ids(&caps), ["aq.profiled-launch"]);
+}
+
+#[test]
 fn a_configured_claim_never_survives_without_runtime_proof() {
     // A stale native.json (or an older probe) claiming both, on a runtime proving neither.
     let configured = [

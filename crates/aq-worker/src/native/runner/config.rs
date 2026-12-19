@@ -199,7 +199,7 @@ impl NativeConfig {
             .map(drop)
             .map_err(|e| format!("{e:#}"))
     }
-    /// Probe `lfs_v1` and `submodule_v1` from the actual trusted runtime, now.
+    /// Probe `lfs_v1`, `submodule_v1` and `leased_branch_v1` from the actual trusted runtime, now.
     pub fn git_feature_report(&self) -> aq_node_git::features::FeatureReport {
         let node = self.node_git.as_ref().map(|c| {
             aq_node_git::NodeGit::new(
