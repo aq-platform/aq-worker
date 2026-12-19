@@ -451,7 +451,9 @@ impl DriverConfig {
         if self.harness == DriverHarness::Antigravity {
             docker.loopback_only = true;
         }
-        let harness = aq_sandbox_archive::cli_error::capture(runner(self.harness), self.harness);
+        // Innermost, so the harness is a direct child of the guarded shell.
+        let guarded = aq_sandbox_archive::oom::protect(runner(self.harness));
+        let harness = aq_sandbox_archive::cli_error::capture(&guarded, self.harness);
         let mut harness = aq_opencode_mapper::ollama::with_bridge(&harness, self.ollama.is_some());
         if let Some(worker) = &self.checkpoint_worker {
             harness = worker.guard(&harness)?;
