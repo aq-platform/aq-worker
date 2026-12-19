@@ -56,6 +56,8 @@ async fn replay_terminal(
                         .phase_terminal_started(&terminal.started.request)
                         .await?,
                 ))?;
+            } else if stopped.receipt.is_none() {
+                replay_gate(client, host).await;
             }
             if stopped.receipt.is_none() {
                 retain(Receipt::Stopped(
@@ -76,6 +78,8 @@ async fn replay_terminal(
                         .refresh_terminal_started(&terminal.started.request)
                         .await?,
                 ))?;
+            } else if stopped.receipt.is_none() {
+                replay_gate(client, host).await;
             }
             if stopped.receipt.is_none() {
                 retain(Receipt::RefreshStopped(
@@ -85,6 +89,13 @@ async fn replay_terminal(
         }
     }
     Ok(())
+}
+// A restart can intervene between the Started ACK and the PG marker.
+// This is additive evidence, never a reason to withhold a physical stop.
+async fn replay_gate(client: &NativeClient, host: &NativeHostHistory) {
+    if let Err(error) = crate::native::launch::services::report_gate(client, host).await {
+        tracing::warn!(attempt_id = %host.intent.binding.attempt_id, %error, "could not replay retained PostgreSQL evidence");
+    }
 }
 async fn replay_result(
     client: &NativeClient,
