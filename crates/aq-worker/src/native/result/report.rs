@@ -73,7 +73,7 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         .submission()?;
     let receipts = h.source.receipt_ids()?;
     let stop = h.stop.as_ref().context("actual result stop required")?;
-    let (evidence, _) = crate::native::journal::result_terminal_stop(a)?;
+    let (stopped, _) = crate::native::journal::result_terminal_stop(a)?;
     let aq_session_protocol::SessionIdentity::Remote {
         node_id, boot_id, ..
     } = c.launch.session
@@ -88,12 +88,13 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         report_id: c.report_id,
         supersedes: None,
         outcome: stop.outcome,
-        stop: evidence,
+        stop: stopped.evidence.clone(),
         source_receipt_ids: receipts,
         // This producer owns no complete effect ledger. Empty is an
         // honest known-ID claim, never proof of effect quiescence.
         pending_effect_ids: vec![],
         conclusion: Label::new(claim.conclusion.as_str())?,
+        agent_turns: stopped.agent_turns,
     };
     result_record::validate_report(&report)?;
     Ok(report)

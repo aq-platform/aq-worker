@@ -301,7 +301,7 @@ impl Launch<'_> {
             .join(format!("driver-{}", self.intent.launch_id));
         std::fs::DirBuilder::new().mode(0o700).create(&private)?;
         // Of the harness's private home, the node sees its transcript directory only.
-        let transcript = private.join("transcript");
+        let transcript = crate::native::launch::driver_transcript_dir(&private);
         std::fs::DirBuilder::new().mode(0o700).create(&transcript)?;
         let target = launch.harness.transcript_dir().to_owned();
         docker_local.transcript = Some((transcript.clone(), target));
