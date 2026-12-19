@@ -216,7 +216,7 @@ where
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut signals = drive::Signals { term, hup };
     let (mut docker, request, cache, workspace_budget) =
-        config.sandbox_request(config_path).inspect_err(|error| {
+        config.sandbox_request().inspect_err(|error| {
             write_exit(config_path, false);
             submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
         })?;
@@ -434,7 +434,6 @@ fn read_launch(config_path: &Path) -> Result<(DriverConfig, Login)> {
 impl DriverConfig {
     fn sandbox_request(
         &self,
-        driver_file: &Path,
     ) -> Result<(
         DockerLocalConfig,
         CreateRequest,
@@ -446,8 +445,7 @@ impl DriverConfig {
             &self.workspace,
             self.max_workspace_bytes,
             docker.workspace_bind_paths.as_ref(),
-            self.read_only_git
-                .then_some((self.owner.attempt_id, driver_file)),
+            self.read_only_git.then_some(self.owner.attempt_id),
         )?;
         docker.runner_tty = true;
         if self.harness == DriverHarness::Antigravity {

@@ -328,7 +328,7 @@ impl ReadOnlySources {
         primary: &Path,
         mut remaining: u64,
         mapping: Option<&WorkspaceBindPaths>,
-        git: Option<(uuid::Uuid, &Path)>,
+        git: Option<uuid::Uuid>,
     ) -> Result<u64> {
         let plan = workspaces::load(primary)?;
         plan.require_hydration_supported()?;
@@ -365,13 +365,15 @@ impl ReadOnlySources {
                 "read-only source mount collision"
             );
         }
-        if let Some((attempt, driver_file)) = git {
+        if let Some(attempt) = git {
             let mapping = daemon()?;
-            let private = driver_file.parent().context("sandbox driver directory")?;
+            // The driver can live under a separate short runtime path. Use
+            // the same mapped, attempt-owned directory as sibling snapshots.
+            let private = primary.with_extension("snapshots");
             let tree = aq_node_git::NodeGit::open(primary)?;
             ensure!(tree.attempt == attempt, "Git source attempt differs");
             let optional = tree.grant.optional_history;
-            let staged = crate::git_source::stage(primary, attempt, private, remaining).and_then(
+            let staged = crate::git_source::stage(primary, attempt, &private, remaining).and_then(
                 |(snapshot, left)| {
                     // A convenience mount must never displace the actual job.
                     if optional {

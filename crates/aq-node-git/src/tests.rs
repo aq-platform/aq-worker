@@ -1081,6 +1081,18 @@ fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
                 .await
                 .unwrap();
 
+            // A history-only grant owns the same snapshot lifetime as a sibling.
+            plan.lock().unwrap().read_only_git = true;
+            node.start_siblings(attempt, &primary, timeout, true)
+                .await
+                .unwrap();
+            let snapshots = primary.with_extension("snapshots");
+            std::fs::create_dir_all(snapshots.join("git-source")).unwrap();
+            node.end_siblings(&primary).await.unwrap();
+            assert!(!snapshots.exists());
+            assert!(primary.join("original").is_file());
+            plan.lock().unwrap().read_only_git = false;
+
             plan.lock().unwrap().services.push(Service::Postgres);
             assert!(
                 node.start_siblings(attempt, &primary, timeout, false)
