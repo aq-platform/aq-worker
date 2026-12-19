@@ -44,6 +44,7 @@ pub(crate) struct ProtectedPins {
 /// the attempt's sealed plan beside `primary` (none for an ordinary
 /// repository). Keeps the outgoing baseline pin `A` even when the live build
 /// holds an authorized delivered update `C`, after verifying `C` was applied.
+#[cfg(any(test, feature = "environment-try"))]
 pub(crate) fn protected(primary: &Path, repository: Uuid) -> Result<Vec<SubmoduleSource>> {
     Ok(protected_source(primary, repository)?.children)
 }
@@ -152,10 +153,6 @@ impl NodeGit {
     /// The staged gitlinks are exactly the authorized children (path and OID,
     /// mode 160000) and the staged `.gitmodules` is the committed blob each
     /// child was granted with.
-    pub(crate) fn verify_pins(&self, dir: &Path, children: &[SubmoduleSource]) -> Result<()> {
-        self.verify_pins_with_index(dir, children, None)
-    }
-
     pub(crate) fn verify_pins_with_index(
         &self,
         dir: &Path,

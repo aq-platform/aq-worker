@@ -1476,26 +1476,36 @@ fn writable_sibling_parent_pin_update_keeps_a_in_outgoing_source_and_c_in_live_i
     let plans: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Uuid, Workspaces>>> =
         Default::default();
     let served = plans.clone();
-    let central = Central::start_with(axum::Router::new().route(
-        "/v1/git/grants/{attempt}/workspaces",
-        axum::routing::get(
-            move |axum::extract::Path(attempt): axum::extract::Path<Uuid>| async move {
-                axum::Json(
-                    served
-                        .lock()
-                        .unwrap()
-                        .get(&attempt)
-                        .cloned()
-                        .unwrap_or_default(),
-                )
-            },
-        ),
-    ));
-    let mut primary_grant = central.grant("m9a-primary", None);
-    let primary_base = primary_grant.base.clone();
+    let results: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    let received = results.clone();
+    let central = Central::start_with(
+        axum::Router::new()
+            .route(
+                "/v1/git/grants/{attempt}/workspaces",
+                axum::routing::get(
+                    move |axum::extract::Path(attempt): axum::extract::Path<Uuid>| async move {
+                        axum::Json(
+                            served
+                                .lock()
+                                .unwrap()
+                                .get(&attempt)
+                                .cloned()
+                                .unwrap_or_default(),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/git/grants/{attempt}/workspaces/result",
+                axum::routing::put(move |axum::Json(value): axum::Json<Value>| async move {
+                    received.lock().unwrap().push(value);
+                    axum::http::StatusCode::NO_CONTENT
+                }),
+            ),
+    );
+    let primary_grant = central.grant("m9a-primary", None);
     let fixture = central.submodule_pin_update_fixture();
     central.reject_gitlink_and_modules_changes();
-    primary_grant.base = primary_base;
 
     let sibling_project = Uuid::from_u128(21);
     let sibling_repo = Uuid::from_u128(22);
@@ -1571,7 +1581,8 @@ fn writable_sibling_parent_pin_update_keeps_a_in_outgoing_source_and_c_in_live_i
         format!("160000 {} 0\tdeps/shared", fixture.child_c)
     );
 
-    // Tampered live index on the writable sibling parent refuses snapshot projection.
+    // Tampered live index on the writable sibling parent (either target pin or
+    // unchanged sibling pin) refuses snapshot projection before touching output.
     #[cfg(feature = "environment-try")]
     {
         let before = index_bytes(&sibling_path);
@@ -1590,6 +1601,30 @@ fn writable_sibling_parent_pin_update_keeps_a_in_outgoing_source_and_c_in_live_i
             &before,
         )
         .unwrap();
+
+        let bad_other = format!("160000,{},deps/other", fixture.child_d);
+        git(&sibling_path, &["update-index", "--cacheinfo", &bad_other]);
+        let err = node(state.path())
+            .checkpoint(
+                &remote(&central),
+                &wt_primary,
+                "try other",
+                None,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unrelated submodule pins"),
+            "{err:#}"
+        );
+        std::fs::write(
+            git(
+                &sibling_path,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            ),
+            &before,
+        )
+        .unwrap();
     }
 
     // Sibling edit + finish_siblings keeps A on outgoing branch and C in sibling live index.
@@ -1599,6 +1634,16 @@ fn writable_sibling_parent_pin_update_keeps_a_in_outgoing_source_and_c_in_live_i
         .block_on(async_node.finish_siblings(attempt, &primary, None))
         .unwrap();
     let pushed_sibling = central.head("refs/heads/aq/m9a-sibling").unwrap();
+    assert_eq!(
+        results.lock().unwrap().as_slice(),
+        &[json!({
+            "workspaces": [{
+                "project_id": sibling_project,
+                "repository_id": sibling_repo,
+                "result": {"status": "pushed", "head": pushed_sibling},
+            }]
+        })]
+    );
     assert_eq!(
         git(&sibling_path, &["ls-tree", &pushed_sibling, "deps/shared"]),
         format!("160000 commit {}\tdeps/shared", fixture.child_a)
@@ -1790,6 +1835,11 @@ fn ordinary_non_update_tasks_retain_behavior_and_source_projection_never_authori
         PinUpdatePhase::IndexUpdated,
     );
     write_record(&journal_path(&wt.path), &fake_journal).unwrap();
+    assert!(
+        h.node
+            .finish(&h.remote, &wt, "finish with stray journal")
+            .is_err()
+    );
     #[cfg(feature = "environment-try")]
     assert!(
         h.node

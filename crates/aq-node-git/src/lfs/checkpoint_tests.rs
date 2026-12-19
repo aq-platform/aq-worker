@@ -1912,6 +1912,7 @@ fn pin_update_checkpoint_record_and_result_preserve_lfs_objects_and_keep_a() {
                 .contains(&v2_digest)
         );
     }
+    let _ = (&ng, &wt);
 
     // Final stopped result keeps A in outgoing commit, C in live index, and uploads v1 + v2 LFS objects.
     let _ = std::fs::remove_dir(primary.join("deps/shared"));

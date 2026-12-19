@@ -274,10 +274,6 @@ fn cleanup_stale_pin_staging(index_dir: &Path) -> Result<()> {
 }
 
 impl NodeGit {
-    pub(crate) fn inspect_staged(&self, dir: &Path) -> Result<StagedSnapshot> {
-        self.inspect_staged_with_index(dir, None)
-    }
-
     pub(crate) fn inspect_staged_with_index(
         &self,
         dir: &Path,
