@@ -274,6 +274,40 @@ PUBLIC_FILE_CONSTANTS = {
 OCI_PUBLIC_FILE_CONSTANTS = {
     'usr/share/postgresql/17/postgres.bki': (
         'cca00d600b22f06bf190b8b7e060da4937bde84c909904b9a8c38206203117eb', 953550),
+    # Playwright 1.64.1 and Chrome for Testing 156.0.8078.4, revision 1248.
+    # Only the original npm and Linux x64 archive members at their installed paths.
+    'opt/aq-browser/browsers/chromium-1248/chrome-linux64/chrome': (
+        '377a9fc07b495c3b8d0ab8ec1fdfd153641759f9756fea34d8dfce4de82f5025', 301186376),
+    'opt/aq-browser/browsers/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell': (
+        '4fa61f0ba0b4f89b7bec242c32ca16d3bccf69dbfef0651924a9ba8fede5f9d6', 207474000),
+    'opt/aq-browser/node_modules/playwright-core/lib/coreBundle.js': (
+        '829521b67ed7be90c7d6d6098ff39f2241562d47e4ad7ccab13710924a56001d', 3585406),
+    'opt/aq-browser/node_modules/playwright-core/lib/utilsBundle.js': (
+        '75f1431ea7ee00b2b291a0a72d4fa1c07ae04d999f21a00cd03b8f454a5840fc', 3085095),
+    'opt/aq-browser/node_modules/playwright-core/lib/vite/dashboard/assets/codeMirrorModule-CQ8RZGBm.js': (
+        '56b9c6a50c09dfac28eea5ec3e76c8ae85a26009b20ebac9928959cf3c3312bb', 307374),
+    'opt/aq-browser/node_modules/playwright-core/lib/vite/dashboard/assets/index-hRvO4yU2.js': (
+        '3a05ed0b026442a1459952df25b9a836d4fa1a917838cf6f9357daefc0e42285', 336491),
+    'opt/aq-browser/node_modules/playwright-core/lib/vite/htmlReport/report.js': (
+        '0ecf5329ce34f0b809753392b8715521c30eeb46e24f7749d2537c06aa5bcea4', 415889),
+    'opt/aq-browser/node_modules/playwright-core/lib/vite/recorder/assets/codeMirrorModule-DK72OMRi.js': (
+        '44cc2e8413f941b4ce136fae229ce375a0bfe15e9f1172dc0deb0230791149f4', 307374),
+    'opt/aq-browser/node_modules/playwright-core/lib/vite/traceViewer/assets/codeMirrorModule-BEB2e8M3.js': (
+        '0da75d228abc1d8b940aa04ec086570dace7b2e7b2ccc5f4bc16f05e79bdb7d7', 307393),
+    'opt/aq-browser/node_modules/playwright-core/lib/vite/traceViewer/sw.bundle.js': (
+        'd1d6fec6687eb3fd93a8990bd9daa3951422695afffae2382f97f10811cf1c30', 96737),
+    'opt/aq-browser/node_modules/playwright-core/types/types.d.ts': (
+        'c458c9da21dde7732dd440f4f2f861ec66ef89813955a591157ec30e4a90186e', 1150893),
+    'opt/aq-browser/node_modules/playwright/lib/common/index.js': (
+        '763942536de84a031a24c86dbfe8be1a971382ad1d66ffcef1201e77cd05d5ea', 116354),
+    'opt/aq-browser/node_modules/playwright/lib/index.js': (
+        '90336f507074874af66f1d681d4fd7727f5946d1f37a3621d748caa3a8ae0485', 36907),
+    'opt/aq-browser/node_modules/playwright/lib/matchers/expect.js': (
+        '0e5d49c2c2b2fb2a20f60726153cb0bd109d0124394029035f43497a82b05eed', 547222),
+    'opt/aq-browser/node_modules/playwright/lib/transform/babelBundle.js': (
+        'cd656ca6a9857b3efbbb7e015a2fa3abd4bc0e88956661cc9b14d9d7f142f093', 2825513),
+    'opt/aq-browser/node_modules/playwright/lib/transform/esmLoader.js': (
+        '57039f70e2f357e7c7bce4a40aebf543b0ecad77958e0a0a923f2f180f82cd61', 289806),
 }
 
 
@@ -417,13 +451,17 @@ def bundle_harnesses(value):
     require(isinstance(value, dict) and (value.get('schema_version'), value.get('platform')) == (1, 'linux/amd64'),
             'unsupported bundle manifest')
     harnesses = value.get('harnesses')
-    require(isinstance(harnesses, list) and 1 <= len(harnesses) <= 32, 'invalid bundle harnesses')
+    require(isinstance(harnesses, list) and (0 if value.get('runtime_variant') == 'slim' else 1) <= len(harnesses) <= 32, 'invalid bundle harnesses')
     return harnesses
 
 
 def validate_bundle(value):
     harnesses = bundle_harnesses(value)
-    for item in [value.get(k) for k in ['runner', 'session_host', 'aq_git', 'node']] + harnesses:
+    slim = value.get('runtime_variant') == 'slim'
+    if slim:
+        require(not harnesses and 'node' not in value, 'slim bundle contains an agent runtime')
+    keys = ['runner', 'session_host', 'aq_git'] + ([] if slim else ['node'])
+    for item in [value.get(k) for k in keys] + harnesses:
         validate_artifact(item)
     require(len({item['name'] for item in harnesses}) == len(harnesses), 'duplicate harness')
     return value

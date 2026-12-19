@@ -24,7 +24,7 @@
 //! `aq-agent-channel`) holds the AQ credential, and the driver only mounts its
 //! socket directory at `/aq/channel` and sets `AQ_CHANNEL`. No channel socket,
 //! no launch (`agent_channel_unavailable`).
-use crate::backend::docker_local::tar::{TreeEntry, read_tree, tree_archive};
+use crate::backend::docker_local::tar::{TreeEntry, tree_archive};
 use crate::backend::docker_local::{
     DockerLocalBackend, DockerLocalConfig, DockerTransport, MISSING_TEMPLATE,
 };
@@ -117,9 +117,9 @@ pub struct DriverConfig {
     #[cfg(feature = "provider_records")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_bundle: Option<aq_node_service::harness_bundles::BundleMount>,
-    /// OpenCode's Ollama route: the endpoint its relay (OpenCode mount only) reaches.
+    /// OpenCode local route: the endpoint its relay (OpenCode mount only) reaches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+    pub ollama: Option<aq_opencode_mapper::ollama::Target>,
 }
 
 impl DriverConfig {
@@ -208,8 +208,8 @@ where
     AF: std::future::Future<Output = Result<(S, Pane)>>,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
-    let (config, mut login) = read_launch(config_path)?;
-    let prompt = read_prompt(session)?;
+    let (mut config, mut login) = read_launch(config_path)?;
+    let mut prompt = read_prompt(session)?;
     let (attempt, template) = (config.owner.attempt_id, config.template.as_str());
     println!("aq-sandbox-harness: attempt {attempt} template {template}");
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -220,6 +220,10 @@ where
             write_exit(config_path, false);
             submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
         })?;
+    if config.read_only_git && !docker.readonly_sources.has_history() {
+        config.read_only_git = false;
+        prompt.extend_from_slice(b"\nOffline Git history could not be mounted. Continue in /aq/work. Report the missing history if it prevents verification or integration.\n");
+    }
     let _forwarding = (config.harness == DriverHarness::Antigravity)
         .then(|| {
             docker.antigravity_login_egress = agy_login::is_login(&login.token);
@@ -233,7 +237,7 @@ where
         })
         .transpose()?;
     let relay = |e| aq_opencode_mapper::ollama::NodeRelay::start(docker.transcript.as_ref(), e);
-    let _ollama = config.ollama.map(relay).transpose()?;
+    let _ollama = config.ollama.clone().map(relay).transpose()?;
     let mut backend = connect(docker).await.context("connect sandbox daemon")?;
     let sandbox = match backend.create(&request).await {
         Ok(s) => s,

@@ -126,6 +126,7 @@ impl SourceFailure {
             "native endpoint returned ",
             "The requested URL returned error: ",
             "RPC failed; HTTP ",
+            "LFS candidate transfer refused (",
         ]
         .into_iter()
         .find_map(|prefix| {
@@ -134,6 +135,7 @@ impl SourceFailure {
                 .1
                 .split_whitespace()
                 .next()?
+                .trim_end_matches(')')
                 .parse::<reqwest::StatusCode>()
                 .ok()
         });
@@ -156,6 +158,8 @@ impl SourceFailure {
             "source transport exchange unconfirmed",
             "source response body unconfirmed",
             "transport failed; disposition unknown",
+            "lfs candidate transfer failed",
+            "lfs candidate reply interrupted",
         ]
         .iter()
         .any(|text| cause.contains(text))
@@ -508,7 +512,12 @@ pub(super) fn disposition(
     // refusal used to take the whole worker out for good. It is archived with the
     // slot's state; a launch that recorded an intent is never released this way.
     if never_launched(&salvaged) {
-        tracing::error!(%attempt, "granted execution was never launched (no launch intent, host or result recorded): its state is archived and the slot released. The worker cannot report this closure yet, so the server keeps the attempt and its task until an operator settles it");
+        tracing::error!(
+            %attempt,
+            "granted execution was never launched (no launch intent, host or result recorded). \
+             Archiving local state and releasing the slot. The server checks for safe claim \
+             release after the launch deadline or grant expiry."
+        );
         return Ok(RecoverOutcome::Clean);
     }
     Ok(match salvaged? {

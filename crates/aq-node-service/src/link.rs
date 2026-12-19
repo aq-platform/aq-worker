@@ -85,8 +85,21 @@ impl ServerLink {
     }
     /// The live terminal of a queued attempt this node runs.
     pub async fn attempt_terminal_stream(&self, id: uuid::Uuid) -> Result<TerminalStream> {
+        self.attempt_terminal_stream_with_tui(id, false).await
+    }
+    /// Advertise the native keyboard only on this authenticated attachment.
+    pub async fn attempt_terminal_stream_with_tui(
+        &self,
+        id: uuid::Uuid,
+        antigravity_tui: bool,
+    ) -> Result<TerminalStream> {
+        let mode = if antigravity_tui {
+            "?antigravity_tui=1"
+        } else {
+            ""
+        };
         self.terminal_stream_path(&format!(
-            "/v1/worker/attempt-terminals/{id}/terminal-stream"
+            "/v1/worker/attempt-terminals/{id}/terminal-stream{mode}"
         ))
         .await
     }
@@ -225,11 +238,11 @@ impl ServerLink {
     }
     /// Read recovery receipt inventory under the original node's enrollment.
     pub async fn receipt_inventory(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        // The CLI offers one attempt. Allow for a 64 KiB Started ACK in base64.
+        // One attempt, with two bounded 64 KiB ACKs (Started and Stopped) in base64.
         self.bounded_json(
             "/v1/worker/profiled-v2/receipt-inventory",
             bytes,
-            128 * 1024,
+            192 * 1024,
             "receipt inventory",
         )
         .await

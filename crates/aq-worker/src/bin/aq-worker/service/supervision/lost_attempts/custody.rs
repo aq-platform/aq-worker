@@ -10,6 +10,8 @@ use aq_worker::{
 };
 use std::{fs, io::ErrorKind};
 
+use crate::service::journal_snapshot;
+
 pub(super) async fn sandbox_absent(docker: &DockerLocalConfig, attempt: Uuid) -> Result<()> {
     validate_socket(&docker.socket).map_err(anyhow::Error::msg)?;
     let api = Api::new(
@@ -93,39 +95,75 @@ pub(super) fn check(
     let inspect = |root: &Path| -> Result<()> {
         check_directory(root)?;
         let journal = root.join("journal");
-        for path in [
-            journal.join("journal.pending"),
-            preserved_sandbox_record(root, attempt),
-            root.join(format!("lost-proof-{attempt}.json")),
-            root.join("host").join(&launch),
-            root.join("result").join(attempt.to_string()),
-            root.join("git/worktrees").join(attempt.to_string()),
+        let mut markers = vec![];
+        for (name, path) in [
+            ("sandbox", preserved_sandbox_record(root, attempt)),
+            ("proof", root.join(format!("lost-proof-{attempt}.json"))),
+            (
+                "request",
+                root.join(format!("terminal-retention-{attempt}.request.json")),
+            ),
+            (
+                "receipt",
+                root.join(format!("terminal-retention-{attempt}.receipt.json")),
+            ),
+            ("host", root.join("host").join(&launch)),
+            ("result", root.join("result").join(attempt.to_string())),
+            (
+                "worktree",
+                root.join("git/worktrees").join(attempt.to_string()),
+            ),
         ] {
-            ensure!(!present(&path)?, "unresolved local custody");
+            if present(&path)? {
+                markers.push(name);
+            }
         }
-        let history = Journal::inspect(&journal, node, limits.clone())
-            .context("unreadable journal history")?;
-        ensure!(
-            !history.attempts.contains_key(&attempt),
-            "matching journal retained"
-        );
+        let pending = present(&journal.join("journal.pending"))?;
+        let launch_id = candidate.guardian.intent.launch_id;
+        if !markers.is_empty() {
+            if pending {
+                markers.push("pending");
+            }
+            let markers = markers.join(",");
+            ensure!(root != current, "retained {markers}");
+            check_directory(&journal).with_context(|| format!("retained {markers} no journal"))?;
+            let detail =
+                journal_snapshot::describe(&journal, node, attempt, launch_id, pending, &limits)
+                    .unwrap_or_else(|_| "unknown".into());
+            bail!("retained {markers} journal={detail}");
+        }
+        check_directory(&journal).context("journal directory unavailable")?;
         if root == current {
-            ensure!(
-                history.identity.boot_id == boot && history.attempts.is_empty(),
-                "current journal occupied or from another boot"
+            ensure!(!pending, "pending write");
+            return journal_snapshot::confirm_own_idle(&journal, node, boot);
+        }
+        if pending {
+            return journal_snapshot::unrelated_pending(
+                &journal, node, attempt, launch_id, &limits,
             );
+        }
+        match Journal::inspect(&journal, node, limits.clone()) {
+            Ok(history) => ensure!(
+                !history.attempts.contains_key(&attempt),
+                "matching journal retained"
+            ),
+            Err(error) if error.is::<RecoveryHold>() => {
+                journal_snapshot::unrelated(&journal, node, attempt, Some(launch_id))?;
+            }
+            Err(_) => bail!("archive locked or unreadable"),
         }
         Ok(())
     };
-    if present(&current)? {
-        inspect(&current)?;
-    }
     if present(&archive)? {
         check_directory(&archive)?;
         for (index, entry) in fs::read_dir(&archive)?.enumerate() {
             ensure!(index < 256, "slot history scan limit");
-            inspect(&entry?.path())?;
+            inspect(&entry?.path()).map_err(|e| anyhow::anyhow!("archive {index}: {e}"))?;
         }
     }
+    if present(&current)? {
+        inspect(&current).map_err(|e| anyhow::anyhow!("current: {e}"))?;
+    }
+    ensure!(!present(&view.slot_held(slot))?, "hold changed");
     Ok(())
 }

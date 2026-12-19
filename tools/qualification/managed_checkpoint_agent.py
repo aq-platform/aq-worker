@@ -11,14 +11,18 @@ import time
 EXECUTABLE = "qualification-agent"
 CHANNEL = "unix:/aq/channel/aq.sock"
 ROUTE = "/v1/agent/workspace/commits"
-TEST = b'#!/bin/sh\ntest "$(cat value.txt)" = green\n'
+TEST = (
+    b'#!/bin/sh\nactual=$(cat value.txt)\n'
+    b'test "$actual" = green || { echo "expected green, got $actual" >&2; exit 1; }\n'
+)
 RED_MESSAGE = "Qualification: add failing test"
 GREEN_MESSAGE = "Qualification: make test pass"
+RETRY_MESSAGE = "Qualification: unchanged retry"
 
 
-def record(socket, message):
+def post_commit(socket, message):
     reply = subprocess.run(
-        ["curl", "--disable", "--silent", "--show-error", "--fail", "--max-time", "60",
+        ["curl", "--disable", "--silent", "--show-error", "--max-time", "60",
          "--noproxy", "*", "--request", "POST",
          "--unix-socket", socket, "--header", "Content-Type: application/json",
          "--data-binary", json.dumps({"message": message}), "--write-out", "\n%{http_code}",
@@ -26,7 +30,11 @@ def record(socket, message):
         check=True, capture_output=True,
     )
     body, status = reply.stdout.rsplit(b"\n", 1)
-    status = int(status)
+    return int(status), body
+
+
+def record(socket, message):
+    status, body = post_commit(socket, message)
     if not 200 <= status < 300:
         raise ValueError("checkpoint response was not successful")
     commit = json.loads(body)["commit"]
@@ -37,6 +45,13 @@ def record(socket, message):
     return status, commit
 
 
+def check_guard_refused(socket):
+    status, _ = post_commit(socket, "   ")
+    if status != 403:
+        raise RuntimeError(f"expected content guard refusal (403), got {status}")
+    return status
+
+
 def run(socket, work=Path(".")):
     run_id = (work / "qualification-id").read_text().strip()
     with (work / "check.sh").open("xb") as check:
@@ -44,15 +59,20 @@ def run(socket, work=Path(".")):
     if subprocess.run(["/bin/sh", "check.sh"], cwd=work).returncode != 1:
         raise RuntimeError("expected failing test")
     red_status, red = record(socket, RED_MESSAGE)
+    guard_status = check_guard_refused(socket)
     (work / "value.txt").write_text("green\n")
     subprocess.run(["/bin/sh", "check.sh"], cwd=work, check=True)
     green_status, green = record(socket, GREEN_MESSAGE)
     if red == green:
         raise RuntimeError("checkpoint commits must differ")
+    retry_status, retry = record(socket, RETRY_MESSAGE)
+    if retry != green:
+        raise RuntimeError("unchanged retry must return the same commit")
     # This edit happens after the live recordings. Ordinary stopped capture must retain it.
     (work / "capture.txt").write_text(run_id + "\n")
     return (f"Outcome: done\nChanges: check.sh, value.txt, capture.txt\n"
-            f"Qualification {run_id} red={red_status}/{red}/1 green={green_status}/{green}/0")
+            f"Qualification {run_id} red={red_status}/{red}/1 green={green_status}/{green}/0 "
+            f"retry={retry_status}/{retry} guard={guard_status}")
 
 
 def main():

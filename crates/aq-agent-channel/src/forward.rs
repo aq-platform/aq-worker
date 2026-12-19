@@ -140,7 +140,7 @@ pub(crate) trait Credentials: Send + Sync {
     /// The attempt's `aq environment try` checkpoint, when it has one; with a
     /// message, the commit it records on the attempt's history.
     #[cfg(feature = "environment-try")]
-    fn checkpoint(&self, _record: Option<String>) -> Option<crate::CheckpointFuture> {
+    fn checkpoint(&self, _record: Option<crate::CommitRecord>) -> Option<crate::CheckpointFuture> {
         None
     }
 }

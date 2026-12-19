@@ -177,6 +177,9 @@ pub struct LocalIntent {
     host_boot: Uuid,
     reconciled: bool,
     fence_at_boot: bool,
+    // In-memory proof only, obtained by replaying our exact immutable request.
+    // A later process must verify the receipt again before reporting a gap.
+    pending_gap_owner: Option<Owner>,
 }
 impl LocalIntent {
     /// A boot advance then leaves the ended boot's sources collectable, so a
@@ -217,6 +220,7 @@ impl LocalIntent {
             host_boot: limits.boot_id,
             reconciled: false,
             fence_at_boot: true,
+            pending_gap_owner: None,
         })
     }
     pub fn open(root: &Path, host_boot: Uuid) -> Result<Self> {
@@ -253,6 +257,7 @@ impl LocalIntent {
             host_boot,
             reconciled: false,
             fence_at_boot: true,
+            pending_gap_owner: None,
         };
         if this.state.stage == LocalStage::CreationStarted {
             this.save(|s| s.stage = LocalStage::StoreCreated)?;
@@ -537,12 +542,13 @@ impl LocalIntent {
         let Some(owner) = s.owner else {
             return Ok(None);
         };
-        let owns_admitted_boot = owner.current_boot_id == s.admitted_node_boot_id;
+        let applied = owner.current_boot_id == s.admitted_node_boot_id
+            || self.pending_gap_owner.as_ref() == Some(&owner);
         if s.admitted_node_boot_id != self.host_boot
             || owner.phase != Phase::Active
             || owner.marker != stored.marker
             || (owner != stored
-                && !(owns_admitted_boot && stored.revision.checked_add(1) == Some(owner.revision)))
+                && !(applied && stored.revision.checked_add(1) == Some(owner.revision)))
             || s.accepted_through >= local.acked
         {
             return Ok(None);
@@ -627,6 +633,7 @@ impl LocalIntent {
             "no boot intent"
         );
         let request = self.state.boot.as_ref().context("boot request")?;
+        self.pending_gap_owner = None;
         let LiveReply(r) = self.files.step(|| reply(peer, request))?;
         let Operation::AdvanceBoot {
             expected_boot_id,
@@ -660,6 +667,15 @@ impl LocalIntent {
             "boot owner advanced; recovery required ({})",
             evidence()
         );
+        // If the committed boot has already ended, status alone cannot
+        // distinguish our pending advance from a different transition. Only
+        // the exact verified receipt plus the untouched pending spool can.
+        if r.accepted_through < projection.acked
+            && projection.next == *next_sequence
+            && self.state.owner.as_ref() == Some(&store.managed()?.owner)
+        {
+            self.pending_gap_owner = Some(r.current_owner.clone());
+        }
         ensure!(
             r.accepted_through >= projection.acked && r.accepted_through < *next_sequence,
             "boot accepted cursor outside retained prefix ({})",

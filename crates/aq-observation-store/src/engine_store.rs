@@ -760,9 +760,11 @@ impl Store {
         file: Option<&crate::reader::FileBatch<'_>>,
     ) -> Result<CollectedFrame> {
         ensure!(
-            frames.len() <= 32
+            (frames.len() <= engine::framing::MAX_RECORDS
                 && frames.iter().map(|f| f.bytes.len()).sum::<usize>()
-                    <= engine::framing::MAX_READ_BYTES,
+                    <= engine::framing::MAX_READ_BYTES)
+                || (file.is_some()
+                    && matches!(frames, [f] if f.bytes.len() <= engine::MAX_CODEX_TOOL_RECORD_BYTES)),
             "collection batch bounds"
         );
         if frames.is_empty() {

@@ -1,5 +1,24 @@
 # Desktop observation transport incident 45814e55
 
+## Follow-up for another restart during the gap
+
+If the service restarts again before cursor recovery, the committed boot
+can differ from the current registration. For an owner exactly one revision
+ahead, the worker now also accepts the matching receipt for its pending
+`AdvanceBoot` as evidence to **report** the gap. It verifies the server's
+current owner, the current registration and the untouched spool endpoint.
+Missing receipts or a status response alone leave this case blocked.
+
+The companion server must verify the immutable receipt and receive this
+worker's report on its current registration before an owner can recover the
+cursor. Neither a report nor a restart skips any sequence. The marker,
+pending operation and sealed outbox remain unchanged until authorized
+recovery. The new test
+`gap_survives_another_restart_after_the_previous_boot_committed` exercises
+this sequence with a format-5 store from the preceding worker release.
+
+## Original incident evidence
+
 Task: ae5a6c8d-cf7b-4d9e-9c1a-5b6f7e8a9ca5.
 
 ## Duplicate evidence and dependency

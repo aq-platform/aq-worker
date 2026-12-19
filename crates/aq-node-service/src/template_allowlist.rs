@@ -31,7 +31,10 @@ pub fn supports_docker_recipe(selected: &aq_admission_sandbox::ArtifactRef) -> b
             && selected.digest.as_str() == recipe.digest
     };
     aq_harness_catalog::catalog().harnesses.iter().any(|h| {
-        matches(&h.recipe) || cfg!(feature = "provider_records") && matches(&h.bundle_recipe)
+        matches(&h.recipe)
+            || cfg!(feature = "provider_records")
+                && (matches(&h.bundle_recipe)
+                    || h.native_terminal_recipe.as_ref().is_some_and(matches))
     })
 }
 
@@ -55,23 +58,26 @@ impl TemplateAllowlistConfig {
         &self,
         ad: &TemplateAdvertisement,
         configured: &[(&str, bool)],
-        ollama_configured: bool,
+        endpoints: Option<aq_opencode_mapper::ollama::Endpoints>,
         base: &[aq_session_protocol::ArtifactRef],
         qualifications: &BTreeMap<String, aq_session_protocol::ArtifactRef>,
     ) -> Result<()> {
         use aq_session_protocol::Validate;
         // OpenCode on Ollama only with a named Ollama endpoint.
-        let ollama = self.opencode && ollama_configured;
+        use aq_opencode_mapper::{magnitude, ollama};
+        let ollama = self.opencode && endpoints.is_some();
+        let magnitude = self.opencode && endpoints.and_then(|e| e.magnitude).is_some();
         let advertised = [
             ("opencode", self.opencode),
             ("antigravity", self.antigravity),
-            (aq_opencode_mapper::ollama::QUALIFICATION, ollama),
+            (ollama::QUALIFICATION, ollama),
+            (magnitude::QUALIFICATION, magnitude),
         ];
         for (harness, enabled) in advertised {
             ensure!(
                 qualifications.contains_key(harness) == enabled
                     && (!enabled
-                        || harness == aq_opencode_mapper::ollama::QUALIFICATION
+                        || matches!(harness, ollama::QUALIFICATION | magnitude::QUALIFICATION)
                         || (configured
                             .iter()
                             .any(|(name, enabled)| *name == harness && *enabled)
@@ -88,6 +94,13 @@ impl TemplateAllowlistConfig {
                 qualifications[aq_opencode_mapper::ollama::QUALIFICATION]
                     == crate::ollama_inventory::qualification(),
                 "incorrect OpenCode Ollama route qualification"
+            );
+        }
+        if magnitude {
+            ensure!(
+                qualifications[magnitude::QUALIFICATION]
+                    == crate::ollama_inventory::magnitude_qualification(),
+                "incorrect OpenCode Magnitude route qualification"
             );
         }
         let mut seen = std::collections::BTreeSet::new();

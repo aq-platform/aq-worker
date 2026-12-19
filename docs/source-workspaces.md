@@ -41,3 +41,167 @@ Worker implementation version is 0.3.1 and journal format is 3. Format 1/2 migra
 Initial 0.3.0 candidate checks on 2026-10-30: 73 ordinary workspace tests passed (66 retained baseline plus seven new protocol/source/migration cases), the explicit pinned real aq-git/workspace/actual worker binary fixture passed in 2.90 seconds excluding compilation, formatting passed, and strict Clippy passed across all workspace targets/features. The ordinary suite includes the retained Linux guardian crash cases; the real fixture uses the small configured source profile. These developer results do not establish production harness, WAN transfer, filesystem hard quota or many-agent performance acceptance.
 
 The 0.3.1 recovery fix retries the same durable stopped observation before delivering the final report. A retryable network/endpoint failure during this exchange previously exited the driver before entering its result-report retry loop. The bounded retry keeps the original observation/report identities and stopped proof, never renews execution authority, and preserves data on exhaustion or permanent credential refusal. A deterministic actual-worker HTTP fixture injects a post-stop 503, proves the old failure, then verifies identical observation replay, one report and no renewed grant/relaunch. The full 74-test suite, formatting and strict Clippy validate the corrected candidate; the prior real source-workspace fixture remains source-profile evidence, without claiming it was rerun for this narrow retry fix.
+
+## Extended workspace source validation
+
+The supplemental `GET /v1/git/grants/{attempt}/workspaces` response keeps
+`workspaces[]` for siblings. Optional `primary_lfs_v1` describes the primary;
+optional sibling `lfs_v1` and `submodule_v1` describe that sibling. An LFS-only
+primary is a workspace resource even when the sibling list is empty. Absent
+extensions preserve the existing JSON representation.
+
+`NodeGit::verify_workspace_sources` joins a trusted primary admission and
+supplemental plan to the retained checkouts. It verifies attempt association,
+exact revisions, clean trees, sibling grants, committed pointers, child pins and
+committed `.gitmodules` declarations, and rejects omitted source requirements.
+Its returned typed inventories remain in memory. Inventory bytes never belong
+in the 32 KiB grant or journal plan.
+
+The source-transfer owner supplies `ManifestTransport`. Its request binds the
+attempt, repository, binding generation, checkout revision, SHA-256 and byte
+length. Verification rejects changed or truncated bytes before parsing. This
+interface deliberately defines no additional HTTP endpoint: the existing native
+source API1 client transfers a primary Git bundle and does not implement this
+extended manifest exchange.
+
+A `SourceRevisionChanged` error carries the approved identity and actual
+trusted checkout revision for source preparation. The preparation owner must
+obtain fresh authorization for that revision and its requirements. Verification
+with a fresh plan preserves the original worktree grant and merged candidate;
+it does not renew access, replay the merge, or authorize a sandbox launch.
+Restart likewise preserves identities without restoring launch authority.
+
+`NodeGit::verify_authorized_workspace_sources` also joins the primary project
+and checks an injected `SourceAuthorization` before transfer and after final
+checkout inspection. The existing execution owner must supply current grant,
+deadline and operation-receipt checks; the journal is never that authority.
+Errors from this owner are sanitized. The returned `VerifiedWorkspaceSources`
+exposes typed identities, placement descriptors and verified inventories to
+hydration/mount consumers, without persisting inventory bytes or granting launch
+permission. An assignment expiring during transfer cannot produce these inputs.
+
+Per owner clarification (decision `1472fcd9-bcee-4661-9ea1-4e1a57972f8a`,
+revision 2), X3 exercises this boundary using injected local recorded transport
+and fixture grants. The primary-only >32 KiB inventory case now includes explicit
+expiry, renewal, restart and operation receipt replay. The return fixture covers
+main adding an LFS rule, a gitlink, and both; stale assignments fail, a refreshed
+compatible assignment reaches the recorded launch boundary once, and retries
+retain its receipt and merged candidate. Missing support for either required
+feature remains ineligible independently. These launch receipts belong to the
+recorded execution peer, not a new production receipt or checkout format.
+
+Trusted native preparation hydrates LFS through the authenticated source exchange,
+verifies each manifest and object, and revalidates hydrated files before launch.
+The Docker driver accepts these ordinary prepared files. `require_supported`
+continues to refuse LFS on the legacy preparation path. Neither capability is
+advertised pending coordinated peer rollout. Local fixtures do not establish
+live peer interoperability.
+
+### Checkpoint staging and resumable LFS uploads (L7)
+
+Native checkpoint, recording (`POST /v1/agent/workspace/commits`), cancellation,
+result and recovery paths stage sandbox edits through `NodeGit::stage` (`git add
+--all` with existing literal submodule exclusions, plus `git add --renormalize`
+whenever `.gitattributes` changes) using the configured offline Git LFS clean
+filter. `NodeGit::inspect_commit_lfs` and `NodeGit::collect_lfs_range` recompute
+effective `.gitattributes` (`git check-attr --source=<commit>`) and canonical
+pointer inventories across every new commit in `base..head`, including
+intermediate assets reverted at the tip, while rejecting malformed, uncleaned,
+stray or uncached pointers.
+
+Read-only sources are refused before upload (`finish_result_with_checkpoint`
+rejects sibling endpoints, `finish_siblings_with_checkpoint` skips read-only
+siblings, and `retain_lfs_range` enforces `Access::Write` and checks the sealed
+workspace plan). Pending checkpoint objects are durably pinned under
+`<repo>/lfs/pending/<attempt>.json` before upload and across push conflicts or
+interrupted journals; `objects::evict` unions durable pending pins with caller
+pins and fails closed on corrupt pin records.
+
+For checkpoint-bound writes on `/v1/worker/profiled/source/{attempt}/lfs/`:
+- `write-missing` accepts `CandidateWrite` (`attempt`, `source`,
+  `checkpoint_operation`, `candidate_base`, `candidate_head`, `objects`) and
+  returns `WriteMissingReply` (`request`, `missing`, optional `offsets` map of
+  verified staged bytes per missing digest, and optional covering `receipt` if
+  the peer already finalized the range).
+- `write-object` streams raw bytes from the reconciled offset with header
+  `aq-lfs-write: {"request": <binding>, "object": {"sha256", "size"}, "offset": <u64>, "complete": <bool>}`
+  and returns `DigestSize` only on the final chunk.
+- `write-complete` validates full range coverage (including intermediate
+  objects) and returns the verified `CandidateWrite` covering receipt.
+
+Before sending any chunk or finalization, the worker persists
+`<worktree>.lfs-journal.json` and reconciles via `write-missing` so restart
+transfers only missing bytes and acknowledges once, persisting
+`<worktree>.lfs-result.json` only after full range validation.
+
+## Read-only submodule children (M4)
+
+A sibling with `submodule_v1` is a read-only child of the primary, or of a
+writable sibling, whose repository matches `parent_repository_id`. The child is
+its own exact checkout at `checkout_head == gitlink_oid` from its own
+repository cache (never child main, never `git submodule init`, never the
+declared URL). `Node::start_siblings` requires every gitlink in a parent's
+committed tree to be exactly an authorized direct child (literal path and OID),
+the parent HEAD to equal `parent_commit`, and the committed `.gitmodules` blob
+to declare that path once. Legacy preparation refuses a child's LFS rules;
+trusted native LFS preparation requires that child's own authenticated inventory
+and repository-scoped objects. Nested gitlinks, a stale parent commit, a wrong
+OID or an unknown parent are refused, preserving the trusted checkouts.
+
+The trusted parent keeps the gitlink's empty placeholder directory. Staging
+(`projects::ReadOnlySources::stage`) checks that the placeholder and its
+ancestors are real directories and that the placeholder is empty. It copies the
+child checkout without `.git` into the per-attempt snapshot and charges its
+expanded bytes to the workspace budget. It then bind-mounts the snapshot
+read-only at `/aq/work/<path>` (or `/aq/projects/<parent>/<path>`). Target
+collisions and overlaps are refused. Uploads leave the placeholder out, so the
+daemon creates the mount point. Copy-back (driver and recovery) drops anything
+returned at or below a child path and restores the trusted placeholder, so the
+parent's gitlink is never changed. Only the docker-local backend accepts
+children: `Provisioning::from_plan` refuses them for native-host and synthetic
+backends, and staging without a worker-to-daemon mapping fails.
+
+Tests: `aq-node-git` `submodule_child_checks_out_exact_gitlink_and_refuses_mismatches`
+(real Git, A versus advanced main B, two attempts torn down independently);
+`aq-sandbox-archive` `projects::mount_tests` (one and six children, ordinary
+siblings, unsafe placeholders, missing snapshot, space, backends, malicious
+paths); the docker-local driver test with the Docker API double; and
+`submodule_docker::real_docker_*` in `docker_local_backend`, which uses the
+CI `tests` job's Docker daemon and pinned image. It prints the `docker inspect`
+mounts, expanded bytes and child hashes as JSON, and writes them to
+`$AQ_EVIDENCE_DIR` when that is set. Without a daemon it skips, except under
+`CI`, where it fails.
+
+## Authorized delivered pin updates (M6)
+
+A child-first submodule pin update uses `Workspaces.submodule_pin_update_v1`,
+which carries a `PinUpdateEnvelope` (`schema_version: 1`, `operation:
+"submodule.pin_update"`, `operation_id`, `attempt_id`,
+`parent_binding_generation`, and scoped `payload` agreeing across peers on
+`parent_repository_id`, `parent_commit`, `modules_blob_oid`, `path`, `old_oid`,
+`child_repository_id`, `child_binding_generation`, `delivered_oid`, and
+`delivery_receipt_id`). On ordinary work `checkout_head` must still equal
+`gitlink_oid`; only a validated transition distinguishes the old parent pin `A`
+(`gitlink_oid == old_oid`) from the protected delivered commit `C`
+(`checkout_head == delivered_oid`).
+
+`NodeGit::apply_pin_update` (also wired through `Node::start_siblings`) checks
+current authority (`PinUpdateAuthorization`) and the parent worktree's `HEAD`,
+`.gitmodules` blob, and actual index before fetching `C` through the existing
+authenticated sibling machinery (`NodeGit::start`). It journals
+`PinUpdatePhase::ChildFetched` in `<primary>.pin-update.json` (preserving both
+source receipts for `A` and `C`), re-checks authority and the actual old pin in
+the index, applies `git update-index --cacheinfo 160000,<delivered_oid>,<path>`
+with direct argument passing (no shell interpolation, no `--add`), verifies that
+only the selected mode `160000` entry changed while other gitlinks, `.gitmodules`
+and non-gitlink entries stayed byte-identical, and persists
+`PinUpdatePhase::IndexUpdated`.
+
+`projects::ReadOnlySources::stage` and `gitlinks::protected` call
+`aq_node_git::pin_update::require_applied`, refusing to mount `C` or commit until
+`IndexUpdated` matches the sealed grant. Restart after `IndexUpdated` reuses the
+verified transition; interruption between fetching `C` and editing the index
+replays once and re-verifies the actual old pin. Conflicting newer pins surface
+`PinConflict` or `GitlinkMergeConflict` with both revisions visible. The child
+repository is fetched read-only and is never published or modified from the
+parent task.

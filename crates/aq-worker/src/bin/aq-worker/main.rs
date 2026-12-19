@@ -122,6 +122,12 @@ enum Cmd {
         #[arg(long)]
         native_config: PathBuf,
     },
+    /// Probe `lfs_v1` and `submodule_v1` from the installed runtime and print the
+    /// evidence and the capabilities a registration would advertise (JSON).
+    GitFeatures {
+        #[arg(long)]
+        native_config: PathBuf,
+    },
     /// Operator release: destroy the preserved (stopped) docker-local sandbox
     /// of one attempt, recording the reason as destroy evidence.
     ReleaseNativeSandbox {
@@ -500,6 +506,7 @@ async fn run(cli: Cli, sandbox_agent: Option<aq_session_host::users::AgentIdenti
         Cmd::SandboxHarness { driver_config } => native_commands::harness(driver_config).await,
         Cmd::HarnessCheckpoint { wait_id } => harness_checkpoint::run(wait_id).await,
         Cmd::CheckNative { native_config } => native_commands::check(path, native_config),
+        Cmd::GitFeatures { native_config } => native_commands::git_features(native_config),
         Cmd::ReleaseNativeSandbox {
             native_config,
             attempt_id,

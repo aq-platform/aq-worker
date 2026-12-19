@@ -112,6 +112,10 @@ The existing `docker_local_backend` fixture covers the private token file, both 
 
 The login route buffers up to 8 MiB of CLI output and checks the leased and final on-disk tokens and email before publishing the full transcript or final message. The driver checks both sets of values before copying workspace files back. Fixtures inject generated values to exercise both refusals. On forced termination the worker can still read the login file from the stopped sandbox for write-back.
 
+### Terminal progress during execution
+
+With a terminal attached, the runner displays a start line after a valid `init` event and a local count of model, tool or checkpoint steps. A step may show “in progress”, “finished” or “failed”. The first eight steps and each later power of two have at most two lines each. The runner ignores repeated deltas, older step indices, other conversations and events after the terminal result. It copies no CLI text, identifiers, native step numbers or tool details to the pane. Login progress uses the same original and current credential checks as diagnostics, so a login rewrite can suppress an update. The private stderr capture, transcript, stop marker and exit status remain authoritative. The CLI still receives the prompt on a pipe and accepts no terminal input.
+
 ### Login observations during execution
 
 The login runner creates a private `login-observations.jsonl` before starting the CLI. It emits only identifiers, step state, usage counters and terminal status for the §9 parser. Prompt text, assistant deltas, tool payloads and error messages stay out of this stream. Consequently the login observation stream does not produce assistant text references. During a login rewrite, the runner defers records in the private buffer until it can check them against both logins. The node follows that one file even when attaching after publication of `run.jsonl`. API-key and older runners still use `run.jsonl`.

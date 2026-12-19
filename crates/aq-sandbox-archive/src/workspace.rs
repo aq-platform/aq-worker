@@ -167,6 +167,28 @@ pub fn sync_tree(root: &Path, entries: &[TreeEntry]) -> Result<Vec<String>> {
     // From here the worktree changes: a failure leaves part of the tree behind.
     apply_tree(root, entries, &wanted, &omitted).context(CopyBackIncomplete)
 }
+
+/// Compare with the tree uploaded at launch, not the live node copy. A repeated
+/// copy-back may already have copied the sandbox's edits onto that node copy.
+pub(crate) fn changes_since(root: &Path, original: &[TreeEntry]) -> Result<Vec<String>> {
+    let current = collect_tree(root, u64::MAX).context(CopyBackIncomplete)?;
+    fn index(entries: &[TreeEntry]) -> BTreeMap<&str, &TreeEntry> {
+        entries
+            .iter()
+            .filter(|e| !git_path(e.path()))
+            .map(|e| (e.path(), e))
+            .collect()
+    }
+    let (before, after) = (index(original), index(&current));
+    Ok(before
+        .keys()
+        .chain(after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|p| before.get(*p) != after.get(*p))
+        .map(|p| (*p).to_owned())
+        .collect())
+}
 /// The path checks of `sync_tree` into `root`, without writing: an error carrying
 /// [`CopyBackRefused`] when `sync_tree` would refuse `entries`.
 pub fn check_tree_in(root: &Path, entries: &[TreeEntry]) -> Result<()> {
@@ -187,8 +209,12 @@ pub fn check_tree(entries: &[TreeEntry]) -> Result<BTreeSet<String>> {
 fn checked_paths(entries: &[TreeEntry], omitted: &BTreeSet<String>) -> Result<BTreeSet<String>> {
     let mut wanted = BTreeSet::new();
     let kept = || entries.iter().filter(|e| !omitted.contains(e.path()));
-    for entry in kept() {
+    for entry in entries {
         let rel = entry.path();
+        check_result_directory_path(rel).with_context(|| RefusedPath::new(rel))?;
+        if omitted.contains(rel) {
+            continue;
+        }
         checked_entry(entry).with_context(|| RefusedPath::new(rel))?;
         if !git_path(rel) {
             wanted.insert(rel.to_owned());
@@ -205,6 +231,16 @@ fn checked_paths(entries: &[TreeEntry], omitted: &BTreeSet<String>) -> Result<BT
     }
     Ok(wanted)
 }
+
+fn check_result_directory_path(rel: &str) -> Result<()> {
+    ensure!(
+        !rel.split('/')
+            .any(|part| matches!(part, "$AQ_AGENT_RESULT_DIR" | "${AQ_AGENT_RESULT_DIR}")),
+        "result submissions belong outside the checkout; unexpanded result directory"
+    );
+    Ok(())
+}
+
 pub(crate) fn checked_entry(entry: &TreeEntry) -> Result<()> {
     let rel = entry.path();
     ensure!(plain_path(rel), "copy-back path shape");
@@ -382,6 +418,27 @@ mod tests {
     use aq_handoff_note::preserved_claim;
 
     #[test]
+    fn literal_result_directory_is_refused_before_any_checkout_write() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("keep.txt"), "original").unwrap();
+        for variable in ["$AQ_AGENT_RESULT_DIR", "${AQ_AGENT_RESULT_DIR}"] {
+            let entries = [TreeEntry::File {
+                path: format!("{variable}/submissions/request.json"),
+                mode: 0o600,
+                data: b"{}".to_vec(),
+            }];
+            let error = sync_tree(root.path(), &entries).unwrap_err();
+            assert_eq!(refusal_code(&error), Some("copy_back_refused"));
+            assert_eq!(refused_path(&error), Some(entries[0].path()));
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("keep.txt")).unwrap(),
+                "original"
+            );
+            assert!(!root.path().join(variable).exists());
+        }
+    }
+
+    #[test]
     fn copy_back_refuses_symlinked_parents_and_escaping_links() {
         let root = tempfile::tempdir().unwrap();
         let link = |path: &str, target: &str| TreeEntry::Symlink {
@@ -444,6 +501,38 @@ mod tests {
             preserved_claim(&refused, "sb", &config)
                 .unwrap()
                 .starts_with("Sandbox sb preserved;")
+        );
+    }
+
+    /// A stopped sandbox can no longer compare against a trusted baseline. Even
+    /// unchanged examples and evidence logs must pass its credential check.
+    #[test]
+    fn tracked_worker_files_pass_the_salvage_credential_check() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !root.join(".git").exists() {
+            return; // Source archives have no Git index. CI runs in a checkout.
+        }
+        // Tokens cannot span lines. Keep the scan bounded to candidate lines
+        // and never include their contents in assertion output.
+        let candidates = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["grep", "--cached", "--no-color", "-ahF", "-e"])
+            .arg(aq_agent_channel::CREDENTIAL_PREFIX)
+            .args(["-e", "sk-ant-", "--"])
+            .output()
+            .unwrap();
+        assert!(
+            candidates.status.success(),
+            "expected public prefix examples"
+        );
+        let sample = TreeEntry::File {
+            path: "tracked examples".into(),
+            mode: 0o644,
+            data: candidates.stdout,
+        };
+        assert!(
+            !credential_shaped(&[sample]),
+            "assemble mock credentials at runtime and redact evidence"
         );
     }
 

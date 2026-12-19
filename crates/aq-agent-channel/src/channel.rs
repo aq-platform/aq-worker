@@ -148,9 +148,9 @@ impl Credentials for Shared {
     /// Bounded by the request timeout, so it fails as `checkpoint_push_failed`
     /// before the exchange itself times out.
     #[cfg(feature = "environment-try")]
-    fn checkpoint(&self, record: Option<String>) -> Option<crate::CheckpointFuture> {
+    fn checkpoint(&self, record: Option<crate::CommitRecord>) -> Option<crate::CheckpointFuture> {
         let (push, record_only) = self.checkpoint.read().ok()?.clone()?;
-        if record_only && record.is_none() {
+        if record_only && record.as_ref().is_none_or(|r| r.merge.is_some()) {
             return None;
         }
         let Ok(guard) = self.checkpointing.clone().try_lock_owned() else {
@@ -554,8 +554,13 @@ async fn drain_refused_input(stream: &mut UnixStream) {
 }
 
 fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
-    let (status, code, message, effect) = match failure {
-        Failure::Refused(why) => (403, "channel_refused", why, "not_applied"),
+    let (status, code, message, effect) = match &failure {
+        Failure::Refused(why) => (403, "channel_refused", *why, "not_applied"),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::MergeRefused(reason))
+        | Failure::Checkpoint(crate::CheckpointError::MergeRefused(reason)) => {
+            (422, "merge_refused", reason.as_str(), "not_applied")
+        }
         Failure::Framing => (
             400,
             "channel_refused",

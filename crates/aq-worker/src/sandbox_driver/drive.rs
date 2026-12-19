@@ -31,13 +31,10 @@ impl<T: DockerTransport> Drive<'_, T> {
         AF: std::future::Future<Output = Result<(S, Pane)>>,
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
     {
-        let workspace = collect_tree(&self.config.workspace, self.workspace_budget)?;
+        let original =
+            projects::LaunchTrees::collect(&self.config.workspace, self.workspace_budget)?;
         let login = self.login;
-        let projects = projects::upload_trees(
-            &self.config.workspace,
-            projects::after_tree(self.workspace_budget, &workspace)?,
-        )?;
-        self.stage(prompt, &workspace, &projects).await?;
+        self.stage(prompt, &original).await?;
         // The sandbox's terminal on this pane, from here until the sandbox stops.
         let id = &self.sandbox.backend_id;
         let attach = format!(
@@ -80,8 +77,8 @@ impl<T: DockerTransport> Drive<'_, T> {
         }
         let redactions = [login.redact.as_slice(), &latest].concat();
         let tokens = redactions.iter().map(|t| t.as_slice()).collect();
-        let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
-        self.copy_back(ended, &secrets, pane_leak, &redactions)
+        let secrets = Secrets::of_tokens(tokens, original.home.iter().flat_map(tree_bytes));
+        self.copy_back(ended, &secrets, pane_leak, &redactions, &original)
             .await
     }
     pub(super) async fn preserve(
@@ -125,12 +122,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         submit_claim(self.config, claim);
         Ok(3)
     }
-    async fn stage(
-        &mut self,
-        prompt: &[u8],
-        workspace: &[TreeEntry],
-        projects: &[projects::ProjectTree],
-    ) -> Result<()> {
+    async fn stage(&mut self, prompt: &[u8], original: &projects::LaunchTrees) -> Result<()> {
         self.backend
             .put_archive(
                 self.sandbox,
@@ -143,19 +135,26 @@ impl<T: DockerTransport> Drive<'_, T> {
             .docker_local
             .template_image(&self.config.template);
         let daemon = (self.config.docker_local.socket.as_path(), image);
-        let archive = aq_sandbox_archive::build_cache::work_archive(self.cache, workspace, daemon)
-            .await
-            .context("prepare sandbox workspace archive")?;
+        let archive = aq_sandbox_archive::build_cache::work_archive(
+            self.cache,
+            &original.upload_home(),
+            daemon,
+        )
+        .await
+        .context("prepare sandbox workspace archive")?;
         self.backend
             .put_archive(self.sandbox, archive)
             .await
             .context("sandbox workspace upload")?;
-        for tree in projects {
+        for tree in &original.siblings {
             let target = &tree.target;
             self.backend
                 .put_archive(
                     self.sandbox,
-                    tree_archive(target.trim_start_matches('/'), &tree.entries)?,
+                    tree_archive(
+                        target.trim_start_matches('/'),
+                        &original.upload_sibling(tree),
+                    )?,
                 )
                 .await
                 .context("sandbox related project upload")?;
@@ -273,6 +272,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         secrets: &Secrets<'_>,
         pane_leak: bool,
         redact: &[Zeroizing<Vec<u8>>],
+        original: &projects::LaunchTrees,
     ) -> Result<Drove> {
         let container_id = self
             .backend
@@ -298,20 +298,20 @@ impl<T: DockerTransport> Drive<'_, T> {
             .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
             .await
             .unwrap_or_default();
-        let archive = self
+        // Read-only mounts consume staging space but never come back.
+        let max = config.max_workspace_bytes;
+        let entries = self
             .backend
-            .get_archive(
-                self.sandbox,
-                "/aq/work",
-                usize::try_from(self.workspace_budget)?.saturating_mul(2),
-            )
+            .stopped_work_tree(self.sandbox, max)
             .await
             .context("workspace copy-back")?;
-        let entries = read_tree(&archive, self.workspace_budget)?;
+        // A read-only child mounted below /aq/work comes back with the work
+        // volume; it never enters the parent checkout.
+        let entries = projects::without_children(&config.workspace, None, entries)?;
         let (backend, sandbox) = (&*self.backend, self.sandbox);
         let siblings = projects::returned_trees(
             &config.workspace,
-            projects::after_tree(self.workspace_budget, &entries)?,
+            projects::after_tree(max, &entries)?,
             |project, limit| async move {
                 Ok(backend
                     .stopped_project_tree(sandbox, project, limit)
@@ -334,11 +334,11 @@ impl<T: DockerTransport> Drive<'_, T> {
         // Inspect the original stream for leaks before replacing it with a redacted error.
         let stream = aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redact)
             .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });
-        let mut changed = Vec::new();
-        if leak.is_none() {
-            changed = sync_tree(&config.workspace, &entries)?;
-            changed.extend(projects::apply(&siblings)?);
-        }
+        let changed = if leak.is_none() {
+            original.copy_back(&config.workspace, &entries, &siblings)?
+        } else {
+            Vec::new()
+        };
         Ok(Drove {
             rc,
             changed,

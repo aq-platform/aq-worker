@@ -299,12 +299,15 @@ fn try_checkpoint(
     author: Option<aq_worker_protocol::git_author::GitAuthor>,
 ) -> aq_agent_channel::Checkpoint {
     use crate::backend::{PlacementBackend as _, SandboxState, docker_local as dl};
-    use aq_agent_channel::CheckpointError::{PushFailed, Refused};
+    use aq_agent_channel::{
+        CheckpointError::{PushFailed, Refused},
+        CommitRecord,
+    };
     let (docker, max) = (
         profile.config.docker_local.clone(),
         source.limit(profile.config.max_workspace_bytes),
     );
-    Arc::new(move |guard, record: Option<String>| {
+    Arc::new(move |guard, record: Option<CommitRecord>| {
         let (docker, source, owner, workspace) = (
             docker.clone(),
             source.clone(),
@@ -349,17 +352,47 @@ fn try_checkpoint(
             if aq_sandbox_archive::workspace::credential_shaped(&entries) {
                 return Err(Refused);
             }
+            // A running sandbox's archive returns a read-only child's mounted
+            // files with /aq/work: they never enter the parent's snapshot, and
+            // the trusted placeholder comes back so its gitlink stays.
+            let entries =
+                crate::sandbox_driver::projects::without_children(&workspace, None, entries)
+                    .map_err(|error| {
+                        if aq_sandbox_archive::workspace::refusal_code(&error).is_some() {
+                            Refused
+                        } else {
+                            failed(error)
+                        }
+                    })?;
             match source {
                 SnapshotSource::Worktree(node) => {
                     let fill = move |tree: &Path| {
                         crate::sandbox_driver::sync_tree(tree, &entries).map(drop)
                     };
-                    node.checkpoint(workspace, record, author, fill, guard)
-                        .await
-                        .map_err(failed)
+                    node.checkpoint(
+                        workspace,
+                        record.map(|r| (r.message, r.merge)),
+                        author,
+                        fill,
+                        guard,
+                    )
+                    .await
+                    .map_err(|error| {
+                        match error.downcast_ref::<aq_node_git::MergeRefused>() {
+                            Some(reason) => {
+                                aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
+                            }
+                            None => failed(error),
+                        }
+                    })
                 }
                 SnapshotSource::Managed(managed) => managed
-                    .record(entries, record.ok_or(Refused)?, author, guard)
+                    .record(
+                        entries,
+                        record.filter(|r| r.merge.is_none()).ok_or(Refused)?.message,
+                        author,
+                        guard,
+                    )
                     .await
                     .map_err(|error| {
                         if error.is::<managed::Refused>() {
@@ -427,7 +460,7 @@ struct HarnessLaunch {
     codex_runtime_bundle: Option<PathBuf>,
     /// The public half of a leased Codex login, kept for its write-back.
     login_lease: Option<aq_agent_channel::login::LoginLease>,
-    ollama: Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+    ollama: Option<aq_opencode_mapper::ollama::Target>,
 }
 /// Exactly one material of `provider` that this manifest asks for.
 fn provider_material<'a>(
@@ -612,38 +645,6 @@ fn opencode_launch(
         ollama,
     })
 }
-fn antigravity_launch(
-    scope: &LaunchExecutionScope,
-    m: &aq_session_protocol::LaunchManifest,
-    profile: &ClaudeDockerHostProfile,
-) -> Result<HarnessLaunch> {
-    use aq_antigravity_mapper::docker_local;
-    let host = profile
-        .antigravity
-        .as_ref()
-        .context("Antigravity docker-local settings absent")?;
-    let materials = provider_material(scope, m, "google");
-    let material = docker_local::material(&materials)?;
-    let token = docker_local::read_credential(material.read_private()?)?;
-    let login_lease = docker_local::credential_lease(&token, || login_lease(material, &token))?;
-    let container = crate::native::runner::sandbox::confinement::ConfinementMode::declared(m)?
-        == crate::native::runner::sandbox::confinement::ConfinementMode::Container;
-    Ok(HarnessLaunch {
-        token,
-        executable: host
-            .executable
-            .to_str()
-            .context("Antigravity executable UTF-8")?
-            .into(),
-        arguments: docker_local::arguments(&m.harness, &m.model, container)?,
-        environment: [("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into())].into(),
-        settings_json: String::new(),
-        harness: crate::sandbox_driver::DriverHarness::Antigravity,
-        login_lease,
-        ..Default::default()
-    })
-}
-
 /// Registers the launched attempt's transcript with the node's observation store;
 /// `account` is the account reference of the launch's login lease of a provider.
 /// Nothing here can fail the launch: an attempt without a source runs unobserved.

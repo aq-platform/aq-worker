@@ -264,7 +264,8 @@ impl NativeClient {
     }
     pub async fn register(&self, request: &Register) -> Result<Register> {
         let document = TransportDocument::Register(request.clone());
-        document.validate()?;
+        // Source feature records are validated separately from the legacy allowlist.
+        super::git_features::validate_register(request)?;
         ensure!(request.identity.node_id == self.node, "native node scope");
         let _slot = self.control_slots.try_acquire()?;
         // #121 answers lock timeouts with 503; the server replays a registration by operation id.
@@ -276,14 +277,12 @@ impl NativeClient {
             )
         };
         let response = fetch_retried(boot_ns()? + FETCH_SPAN.as_nanos() as u64, send).await?;
-        let response = transport::decode_transport(&body(response, 65_536).await?)?;
+        let registered = super::git_features::decode_register(&body(response, 65_536).await?)?;
         ensure!(
-            serde_json::to_value(&response)? == serde_json::to_value(&document)?,
+            serde_json::to_value(TransportDocument::Register(registered.clone()))?
+                == serde_json::to_value(&document)?,
             "native registration correlation"
         );
-        let TransportDocument::Register(registered) = response else {
-            unreachable!()
-        };
         Ok(registered)
     }
     pub async fn started(&self, request: &started::Request) -> Result<started::Receipt> {

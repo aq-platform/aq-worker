@@ -545,7 +545,12 @@ fn the_main_view_checks_out_current_main_beside_the_worktree_and_ends_with_it() 
     let mut wt = node
         .start(&remote, &grant, Uuid::from_u128(39), &path)
         .unwrap();
-    assert_eq!(wt.main, None);
+    let main = central.head("refs/heads/main").unwrap();
+    assert_eq!(wt.main.as_deref(), Some(main.as_str()));
+    git(
+        &wt.repository,
+        &["update-ref", "refs/remotes/central/main", &wt.start],
+    );
     assert_eq!(main_note(&path), None);
     node.add_main_view(&remote, &mut wt).unwrap();
     let main = central.head("refs/heads/main").unwrap();
@@ -602,6 +607,7 @@ fn update_from_main_commits_a_clean_merge_of_the_main_head() {
         )
     );
     let parents = git(&path, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(wt.prepared.as_deref(), parents.split_whitespace().next());
     let (lease, main) = (
         grant.lease.clone().unwrap(),
         central.head("refs/heads/main").unwrap(),
@@ -646,6 +652,7 @@ fn update_from_main_leaves_conflict_markers_committed_and_lists_the_paths() {
         "{text}"
     );
     let parents = git(&path, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(wt.prepared.as_deref(), parents.split_whitespace().next());
     assert_eq!(parents.split(' ').count(), 3, "the merge is committed");
     assert_eq!(git(&path, &["status", "--porcelain"]), "");
     assert!(checkout_note(&path).unwrap().contains("a.txt"));
@@ -933,6 +940,8 @@ fn sibling_grants_checkout_exact_revisions_and_replay_only_writable_outputs() {
         grant.repository_id = id;
         grant.endpoint = project_endpoint(id, id);
         Project {
+            lfs_v1: None,
+            submodule_v1: None,
             project_id: id,
             project_revision: 5,
             binding_generation: 2,
@@ -1094,6 +1103,8 @@ fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
             let checkout_head = git.base.clone();
             *plan.lock().unwrap() = Workspaces {
                 workspaces: vec![Project {
+                    lfs_v1: None,
+                    submodule_v1: None,
                     project_id: project,
                     project_revision: 1,
                     binding_generation: 1,
@@ -1482,4 +1493,390 @@ fn slots_that_need_a_repository_while_it_seeds_share_the_one_seed() {
     assert_eq!(fetches, ["depth"]);
     assert_eq!(hold.held.load(Ordering::SeqCst), 1);
     assert!(seeding(&repositories).is_empty());
+}
+
+#[test]
+fn returned_main_lfs_rule_or_gitlink_refuses_plain_grant_and_preserves_merged_candidate() {
+    for submodule in [false, true] {
+        let central = Central::start();
+        let state = tempfile::tempdir().unwrap();
+        let grant = returned_task(&central, "new-requirements", false, true);
+        let main = central.head("refs/heads/main").unwrap();
+        if submodule {
+            let seed = central.dir.path().join("seed");
+            git(&seed, &["checkout", "--detach", &main]);
+            std::fs::write(
+                seed.join(".gitmodules"),
+                "[submodule \"shared\"]\n path = deps/shared\n url = ./child\n",
+            )
+            .unwrap();
+            git(&seed, &["add", ".gitmodules"]);
+            git(
+                &seed,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{main},deps/shared"),
+                ],
+            );
+            git(&seed, &["commit", "-m", "gitlink"]);
+            git(&seed, &["push", "origin", "HEAD:refs/heads/main"]);
+        } else {
+            central.commit(
+                "refs/heads/main",
+                &main,
+                ".gitattributes",
+                "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+            );
+        }
+        let node = config(state.path()).node(remote(&central));
+        let attempt = Uuid::from_u128(900);
+        let path = at(state.path(), 900);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                node.start(attempt, path.clone(), grant.clone())
+                    .await
+                    .unwrap();
+                let candidate = git(&path, &["rev-parse", "HEAD"]);
+                assert_ne!(candidate, grant.lease.clone().unwrap());
+                let error = node
+                    .start_siblings(attempt, &path, Duration::from_secs(10), false)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("unsupported workspace source hydration")
+                );
+                assert_eq!(git(&path, &["rev-parse", "HEAD"]), candidate);
+                assert_eq!(std::fs::read(path.join("b.txt")).unwrap(), b"branch\n");
+                assert!(NodeGit::open(&path).is_ok());
+            });
+    }
+}
+
+/// M4: a read-only submodule child is its own exact checkout at the gitlink
+/// OID (never child main), refused for any mismatch before the plan is sealed,
+/// and two attempts on different revisions of one child tear down independently.
+#[test]
+fn submodule_child_checks_out_exact_gitlink_and_refuses_mismatches() {
+    use axum::{Json, Router, extract::Path as UrlPath, routing::get};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use workspaces::{Workspaces, checkout_path};
+
+    let plans: Arc<Mutex<HashMap<Uuid, Workspaces>>> = Arc::default();
+    let served = plans.clone();
+    let central = Central::start_with(Router::new().route(
+        "/v1/git/grants/{attempt}/workspaces",
+        get(move |UrlPath(attempt): UrlPath<Uuid>| async move {
+            Json(
+                served
+                    .lock()
+                    .unwrap()
+                    .get(&attempt)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        }),
+    ));
+    let fixture = central.submodule_fixture();
+    assert_eq!(
+        central.head("refs/heads/child-main").as_ref(),
+        Some(&fixture.child_b),
+        "child main advanced past the pinned revision"
+    );
+    let state = tempfile::tempdir().unwrap();
+    let node = config(state.path()).node(remote(&central));
+    let (parent_repository, child_project, child_repository) =
+        (Uuid::from_u128(7), Uuid::from_u128(31), Uuid::from_u128(32));
+    let child = |commit: &str, gitlink: &str| {
+        fixture.child(
+            child_project,
+            child_repository,
+            parent_repository,
+            commit,
+            gitlink,
+        )
+    };
+    let timeout = Duration::from_secs(20);
+    let (first, second) = (Uuid::from_u128(301), Uuid::from_u128(302));
+    let (primary_a, primary_b) = (at(state.path(), 301), at(state.path(), 302));
+    let mut parent_b = central.grant("parent-b", None);
+    parent_b.base = fixture.parent_b.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        node.start(first, primary_a.clone(), central.grant("parent-a", None))
+            .await
+            .unwrap();
+        node.start(second, primary_b.clone(), parent_b)
+            .await
+            .unwrap();
+        assert_eq!(git(&primary_a, &["rev-parse", "HEAD"]), fixture.parent_a);
+        // The trusted parent keeps an empty placeholder; nothing is initialized.
+        let placeholder = primary_a.join("deps/shared");
+        assert!(placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none());
+
+        let plan = |project| Workspaces {
+            workspaces: vec![project],
+            ..Workspaces::default()
+        };
+        let mut stranger = child(&fixture.parent_a, &fixture.child_a);
+        stranger.submodule_v1.as_mut().unwrap().parent_repository_id = Uuid::from_u128(99);
+        let mut moved = child(&fixture.parent_a, &fixture.child_a);
+        moved.submodule_v1.as_mut().unwrap().path = "deps/other".into();
+        let mut plain = child(&fixture.parent_a, &fixture.child_a);
+        plain.submodule_v1 = None;
+        let cases = [
+            // Wrong OID: child main (B) is not the recorded gitlink.
+            (
+                child(&fixture.parent_a, &fixture.child_b),
+                "submodule gitlinks differ",
+            ),
+            (
+                child(&fixture.parent_b, &fixture.child_a),
+                "parent commit differs",
+            ),
+            (stranger, "unauthorized gitlink"),
+            (moved, "submodule gitlinks differ"),
+            // An ordinary read-only sibling cannot stand in for the gitlink.
+            (
+                plain,
+                "unsupported workspace source hydration (submodule_v1)",
+            ),
+        ];
+        for (project, expected) in cases {
+            plans.lock().unwrap().insert(first, plan(project));
+            let error = node
+                .start_siblings(first, &primary_a, timeout, true)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(!primary_a.with_extension("workspaces.json").exists());
+            assert!(!checkout_path(&primary_a, child_project).exists());
+        }
+
+        plans
+            .lock()
+            .unwrap()
+            .insert(first, plan(child(&fixture.parent_a, &fixture.child_a)));
+        plans
+            .lock()
+            .unwrap()
+            .insert(second, plan(child(&fixture.parent_b, &fixture.child_b)));
+        node.start_siblings(first, &primary_a, timeout, true)
+            .await
+            .unwrap();
+        node.start_siblings(second, &primary_b, timeout, true)
+            .await
+            .unwrap();
+        let (child_a, child_b) = (
+            checkout_path(&primary_a, child_project),
+            checkout_path(&primary_b, child_project),
+        );
+        assert_eq!(git(&child_a, &["rev-parse", "HEAD"]), fixture.child_a);
+        assert_eq!(git(&child_b, &["rev-parse", "HEAD"]), fixture.child_b);
+        assert_eq!(
+            std::fs::read(child_a.join("shared.txt")).unwrap(),
+            CHILD_A_BYTES
+        );
+        assert_eq!(
+            std::fs::read(child_b.join("shared.txt")).unwrap(),
+            CHILD_B_BYTES
+        );
+        // A separate repository cache per child repository, never the parent's.
+        assert_ne!(
+            NodeGit::open(&child_a).unwrap().repository,
+            NodeGit::open(&primary_a).unwrap().repository
+        );
+        // A restart replays the sealed plan without changing either checkout.
+        node.start_siblings(first, &primary_a, timeout, true)
+            .await
+            .unwrap();
+        assert!(
+            git(
+                &primary_a,
+                &["status", "--porcelain", "--ignore-submodules=none"]
+            )
+            .is_empty()
+        );
+
+        node.end_siblings(&primary_a).await.unwrap();
+        assert!(!child_a.exists());
+        assert_eq!(git(&child_b, &["rev-parse", "HEAD"]), fixture.child_b);
+        assert!(git(&child_b, &["status", "--porcelain"]).is_empty());
+        assert_eq!(
+            std::fs::read(child_b.join("shared.txt")).unwrap(),
+            CHILD_B_BYTES
+        );
+        node.end_siblings(&primary_b).await.unwrap();
+        assert!(!child_b.exists());
+    });
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn recorded_merge_is_pinned_and_preserves_both_parents() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let grant = returned_task(&central, "merge", false, false);
+    let path = at(state.path(), 90);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(90), &path)
+        .unwrap();
+    node.add_main_view(&remote, &mut wt).unwrap();
+    let main = wt.main.clone().unwrap();
+    let original = wt.start.clone();
+    let request = |wt: &Worktree, alias: &str, text: &str| {
+        node.record_snapshot(wt, "merge", Some(alias), None, |tree| {
+            Ok(std::fs::write(tree.join("a.txt"), text)?)
+        })
+    };
+    assert!(
+        !serde_json::to_value(&grant)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("allow_merge")
+    );
+    assert!(
+        request(&wt, "main", "main\n")
+            .unwrap_err()
+            .is::<MergeRefused>()
+    );
+    assert!(!commit_note(&path).unwrap().contains("Merge main"));
+    wt.grant.allow_merge = true;
+    for alias in ["refs/heads/main", "--help", "HEAD", "other", &main] {
+        assert!(
+            request(&wt, alias, "main\n")
+                .unwrap_err()
+                .is::<MergeRefused>()
+        );
+    }
+    let mut sibling = wt.clone();
+    sibling.grant.endpoint = format!(
+        "/v1/git/workspaces/{}/{}",
+        Uuid::from_u128(2),
+        grant.repository_id
+    );
+    assert!(
+        request(&sibling, "main", "main\n")
+            .unwrap_err()
+            .is::<MergeRefused>()
+    );
+    assert!(
+        request(&wt, "main", "stale\n")
+            .unwrap_err()
+            .to_string()
+            .contains("a.txt")
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), original);
+    // A newer main after preparation cannot change the requested parent.
+    central.commit("refs/heads/main", &main, "later", "later\n");
+    let merged = request(&wt, "main", "main\n").unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{original} {main}")
+    );
+    assert_eq!(request(&wt, "main", "main\n").unwrap(), merged);
+    assert_eq!(central.head(&grant.task_ref), Some(original));
+    std::fs::write(path.join("a.txt"), "main\n").unwrap();
+    std::fs::write(path.join("b.txt"), "after merge\n").unwrap();
+    let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "finish").unwrap() else {
+        panic!("unexpected conflict")
+    };
+    assert_eq!(central.head(&grant.task_ref), Some(commit));
+    assert_eq!(git(&path, &["rev-parse", "HEAD^"]), merged);
+    node.end(&wt).unwrap();
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let mut grant = returned_task(&central, "resolve", true, false);
+    grant.allow_merge = true;
+    let path = at(state.path(), 91);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(91), &path)
+        .unwrap();
+    node.add_main_view(&remote, &mut wt).unwrap();
+    assert!(commit_note(&path).unwrap().contains("Merge main"));
+    let err = node
+        .record_snapshot(&wt, "Merge", Some("main"), None, |tree| {
+            Ok(std::fs::write(
+                tree.join("a.txt"),
+                "<<<<<<< HEAD\nbranch\n=======\nmain\n>>>>>>> main\n",
+            )?)
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("a.txt"), "{err:#}");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), wt.start);
+    let commit = node
+        .record_snapshot(&wt, "Keep our resolution", Some("main"), None, |_| Ok(()))
+        .unwrap();
+    assert_ne!(commit, wt.start);
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{} {}", wt.start, wt.main.as_ref().unwrap())
+    );
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD^{tree}"]),
+        git(&path, &["rev-parse", "HEAD^^{tree}"])
+    );
+    node.end(&wt).unwrap();
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn retained_branch_is_fetched_verified_and_merged_by_exact_alias() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let mut grant = central.grant("explicit", None);
+    let handle = Uuid::new_v4();
+    let reference = format!("refs/aq-git/retained/{handle}");
+    let tip = central.commit(&reference, &grant.base, "feature.txt", "feature\n");
+    let alias = "requested/feature/topic";
+    grant.branches.insert(
+        alias.into(),
+        BranchPin {
+            head: tip.clone(),
+            retention_handle: handle,
+        },
+    );
+    let path = at(state.path(), 97);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(97), &path)
+        .unwrap();
+    assert!(wt.merge_target(alias).is_none());
+    wt.grant.allow_merge = true;
+    assert!(wt.merge_target("feature/topic").is_none());
+    assert_eq!(wt.merge_target(alias), Some(tip.as_str()));
+    node.record_snapshot(&wt, "integrate", Some(alias), None, |snapshot| {
+        std::fs::write(snapshot.join("feature.txt"), "feature\n")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{} {tip}", wt.start)
+    );
+    grant.branches.get_mut(alias).unwrap().head = grant.base.clone();
+    assert!(
+        node.start(&remote, &grant, Uuid::from_u128(98), &at(state.path(), 98))
+            .unwrap_err()
+            .to_string()
+            .contains("approved commit")
+    );
 }

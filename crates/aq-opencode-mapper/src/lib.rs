@@ -37,6 +37,7 @@
 //! - Confinement: OpenCode has no OS sandbox of its own, so only `container`
 //!   mode is qualified; `native` is refused.
 pub mod docker_local;
+pub mod magnitude;
 pub mod ollama;
 
 use anyhow::{Context, Result, ensure};
@@ -130,6 +131,12 @@ pub fn validate_settings<'a>(
             && model.spending_budget.is_none(),
         "OpenCode recipe unsupported settings"
     );
+    if magnitude::selected(model.model.as_str())?.is_some() {
+        ensure!(
+            route == ollama::SANDBOX_ROUTE,
+            "Magnitude requires the local OpenCode bridge"
+        );
+    }
     let effort = reasoning_effort(model)?;
     validate_route(harness, container, route)?;
     Ok(effort)
@@ -188,7 +195,16 @@ pub fn render(
         private_home,
     } = paths;
     let home = private_home.to_str().context("OpenCode home UTF8")?;
-    let model_ref = format!("{}/{}", route.provider(), model.model.as_str());
+    let name = model.model.as_str();
+    let model_ref = if magnitude::selected(name)?.is_some() {
+        ensure!(
+            route == ollama::SANDBOX_ROUTE,
+            "Magnitude requires the local OpenCode bridge"
+        );
+        name.to_owned()
+    } else {
+        format!("{}/{name}", route.provider())
+    };
     let arguments = vec![
         "run".to_owned(),
         "--format".to_owned(),
@@ -260,16 +276,36 @@ fn config(
     };
     let mut provider =
         serde_json::json!({ "openai": { "models": { settings.model.as_str(): options } } });
+    // A cold local model can take over five minutes. Keep both OpenCode timers
+    // together so its stream timer cannot expire while waiting for headers.
+    // The worker still enforces the task deadline.
+    let local_options = |url: String| {
+        serde_json::json!({
+            "baseURL": url, "timeout": false, "headerTimeout": 1_800_000, "chunkTimeout": 1_800_000,
+        })
+    };
+    let mut enabled = route.provider();
     match route {
         OpenCodeRoute::ResponsesProxy { port } => {
             provider["openai"]["options"] =
                 serde_json::json!({ "baseURL": format!("http://127.0.0.1:{port}/v1") });
         }
+        OpenCodeRoute::Ollama { host, port }
+            if let Some(raw) = model.strip_prefix(magnitude::PREFIX) =>
+        {
+            enabled = "magnitude";
+            provider = serde_json::json!({ "magnitude": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Magnitude",
+                "options": local_options(format!("http://{host}:{port}/inference/v1")),
+                "models": { raw: {"limit":{"context":65536,"output":16384}} },
+            } });
+        }
         OpenCodeRoute::Ollama { host, port } => {
             provider = serde_json::json!({ "ollama": {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "Ollama",
-                "options": { "baseURL": format!("http://{host}:{port}/v1") },
+                "options": local_options(format!("http://{host}:{port}/v1")),
                 "models": { settings.model.as_str(): {} },
             } });
         }
@@ -279,7 +315,7 @@ fn config(
         "$schema": "https://opencode.ai/config.json",
         "model": model,
         "small_model": model,
-        "enabled_providers": [route.provider()],
+        "enabled_providers": [enabled],
         "provider": provider,
         "autoupdate": false,
         "share": "disabled",

@@ -26,6 +26,7 @@ DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
 RECEIVER_VERSION = "2"
 HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
 RECEIPT_RECOVERY = "receipt_recovery_v1"
+RECOVERY_ACK = "receipt_recovery_ack_v1"
 CACHED_RECOVERY = "receipt_recovery_cached_v1"
 RECEIPT_INVENTORY_CONTRACT = "receipt-inventory-v2"
 SLOT_RELEASE = "slot_release_v1"
@@ -126,7 +127,12 @@ def template_executor_pins(config, native, definitions, harness, selection):
     raw = path.read_bytes()
     definition = json.loads(raw)
     recipe = definitions.get(harness + "_recipe")
-    recipes = [{key: recipe[key] for key in ("id", "version", "digest")}] if recipe else []
+    candidates = [recipe]
+    if harness == "antigravity" and "antigravity_native_recipe" in definitions:
+        native_recipe = definitions["antigravity_native_recipe"]
+        if json.loads(native_recipe["body"])["cli_version"] == json.loads(recipe["body"])["cli_version"]:
+            candidates.append(native_recipe)
+    recipes = [{key: item[key] for key in ("id", "version", "digest")} for item in candidates if item]
     if bundle_recipe(recipe):
         # Catalog recipe v2 adds one field to the canonical v1 image recipe.
         body = json.loads(recipe["body"])
@@ -148,6 +154,12 @@ def template_executor_pins(config, native, definitions, harness, selection):
 
 def configure_template_harnesses(package, config, native, entry):
     """Apply the same machine-local opt-in during install and receiver update."""
+    # Bundle-only allowlists do not participate in the legacy template opt-in.
+    allowlist_path = package / TEMPLATE_ALLOWLIST
+    if allowlist_path.is_file():
+        entries = json.loads(allowlist_path.read_text())["entries"]
+        if len(entries) == 1 and "harness_versions" not in entries[0]:
+            return
     policy = config / "template-harnesses.json"
     if not policy.exists():
         return
@@ -214,6 +226,8 @@ def prepared_template(package, config, origin, socket):
     # One repository per project for the whole profile, shared by every slot.
     if "node_git" in template:
         template["node_git"]["repositories"] = str(config / "state/node-git")
+        if (package / "git-runtime/bin/git").is_file():
+            template["node_git"]["git"] = str(package / "git-runtime/bin/git")
     configure_template_harnesses(package, config, template, entry)
     return template, entry["image"]
 
@@ -321,6 +335,9 @@ def configure(package, config, origin, podman, slots, digest, claude_token=None)
     if node_count(current) != slots:
         raise ValueError("The profile already has a different node count. Keep the existing count or choose another profile.")
     metadata = json.loads((package / "bootstrap.json").read_text())
+    if (package / "git-runtime/bin/git").is_file() and "aq_git" in current:
+        contents = set_toml_value(contents, "aq_git", "git_executable", str(package / "git-runtime/bin/git"))
+        atomic_text(service, contents)
     manual = "manual" in current
     if metadata["manual_sessions"] and not manual and claude_token is not None:
         atomic_text(service, contents.rstrip() + manual_settings(package, podman, slots, claude_token))
@@ -454,6 +471,8 @@ def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce
         kinds = LOCAL_RECEIVER_KINDS if local_diagnostics else HOSTED_RECEIVER_KINDS
         if receipt_recovery:
             kinds += (RECEIPT_RECOVERY, CACHED_RECOVERY)
+            if receipt_recovery == RECOVERY_ACK:
+                kinds += (RECOVERY_ACK,)
         headers["X-AQ-Receiver-Features"] = ",".join(kinds)
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + endpoint, data=data, headers=headers)
@@ -598,11 +617,18 @@ def release_refused_slots(config):
     return released
 
 
+def bundle_directory(digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Invalid installed worker bundle digest.")
+    root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "agent-q/installer"
+    return root / digest
+
+
 def unpacked_bundle(archive, digest):
     """The bundle's package directory, as the bootstrap unpacks it: the native template names its
     definitions and programs by their paths there."""
-    root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "agent-q/installer"
-    package = root / digest
+    package = bundle_directory(digest)
+    root = package.parent
     if package.is_dir():
         return package
     root.mkdir(parents=True, exist_ok=True)
@@ -753,7 +779,15 @@ def worker_binary_update(config, installer, origin):
                 if check.returncode:
                     raise ValueError(description + " failed: " + (check.stderr.strip()[-512:] or "no worker diagnostic"))
             checkpoint_worker = "passed"
-        os.replace(fresh, worker)
+        # Profiles share this path. Unlinking a sibling's running executable
+        # breaks current_exe() when its pollers reopen the driver.
+        installed = worker.stat()
+        same = owned_file(worker) and installed.st_nlink == 1 and installed.st_mode == fresh.stat().st_mode
+        if same:
+            with worker.open("rb") as current, fresh.open("rb") as candidate:
+                same = hashlib.file_digest(current, "sha256").digest() == hashlib.file_digest(candidate, "sha256").digest()
+        if not same:
+            os.replace(fresh, worker)
         atomic_text(path, native)
     atomic_text(config / "hosted-install.json", json.dumps({"origin": origin, "bundle_sha256": digest}) + "\n")
     released = release_refused_slots(config)
@@ -1185,6 +1219,7 @@ def worker_service_report(config):
         "active": run("systemctl", "--user", "is-active", unit).strip()[:32],
         "version": run(str(Path.home() / ".local/share/agent-q/runtime/aq-worker"), "--version").strip()[:96],
         "umask": service_umask(unit, run),
+        "terminal_relay": terminal_relay_report(config),
     }
     try:
         add_worker_template_report(config, report)
@@ -1328,6 +1363,7 @@ HOLD_EVIDENCE_GAPS = {
     "hold_attempt_missing", "hold_journal_attempt_mismatch", "expected_attempt_mismatch",
     "expected_generation_mismatch", "physical_stop_missing", "stopped_receipt_missing",
     "result_scope_missing", "consistent_recovery_history_missing", "sandbox_executor_missing",
+    "exact_output_retention_receipt_missing",
     "unique_sandbox_identity_missing", "sandbox_staging_proof_missing", "journal_format",
     "journal_checksum", "journal_node_mismatch", "journal_inconsistent", "journal_missing",
     "journal_unreadable", "expected_boot_mismatch", "history_scan_limit",
@@ -1583,6 +1619,19 @@ RECOVERY_STATUSES = {
     "server_evidence_ambiguous": "conflict",
     "outbox_changed": "conflict",
     "result_outbox_changed": "conflict",
+    "source_retention_fenced": "source_retention_fenced",
+    "source_retention_pending": "source_retention_pending",
+    "result_source_workspace_missing": "result_source_workspace_missing",
+    "result_source_workspace_changed": "result_source_workspace_changed",
+    "local_recovery_held": "local_recovery_held",
+    "recovery_in_progress": "recovery_in_progress",
+    "physical_stop_missing": "physical_stop_missing",
+    "launch_evidence_missing": "launch_unverified",
+    "stopped_outbox_missing": "stopped_unverified",
+    "stopped_ack_missing": "stopped_unverified",
+    "result_outbox_missing": "result_outbox_missing",
+    "result_ack_missing": "result_ack_missing",
+    "result_evidence_missing": "result_evidence_missing",
 }
 
 
@@ -1658,6 +1707,11 @@ def pinned_service_command(config, worker_fd, args, timeout):
 
 def recovery_capable(config, worker_fd):
     try:
+        features = pinned_service_command(config, worker_fd, ["receipt-recovery-contract", "--features"], 5)
+        if features.returncode == 0 and features.stdout == (
+            RECEIPT_INVENTORY_CONTRACT + "\n" + RECOVERY_ACK + "\n"
+        ).encode():
+            return RECOVERY_ACK
         result = pinned_service_command(config, worker_fd, ["receipt-recovery-contract"], 5)
         return result.returncode == 0 and result.stdout == (RECEIPT_INVENTORY_CONTRACT + "\n").encode()
     except (OSError, subprocess.SubprocessError):
@@ -1736,8 +1790,9 @@ def sync_diagnostics_slot(package, config, slot):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         worker_fd = None
     try:
-        if worker_fd is not None and recovery_capable(config, worker_fd):
-            sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot, receipt_recovery=True),
+        recovery = worker_fd is not None and recovery_capable(config, worker_fd)
+        if recovery:
+            sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot, receipt_recovery=recovery),
                             recovery_worker_fd=worker_fd)
         else:
             sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot))
@@ -1887,12 +1942,13 @@ def sync_logins(package, config):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     failed = poll_slots(package, config, slots)
-    # The worker process owns agent lifetime; its separate relay owns disposable
-    # terminal attachments. Hosted installs must start both, including workers
-    # whose manual settings arrived later through Push Claude token.
+    # A broken attempt relay must not block repair of the independent host shell.
     if state is not None:
         try:
             ensure_terminal_relay(package, config)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            failed = True
+        try:
             ensure_host_terminal(config)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             failed = True
@@ -1924,7 +1980,7 @@ def host_bundle_files(archive, destination):
         raise ValueError("Host terminal companion is missing from the pinned bundle.")
 
 
-def enable_relay(target, unit, name):
+def enable_relay(target, unit, name, worker=None):
     changed = not target.exists() or target.read_text() != unit
     if changed:
         atomic_text(target, unit)
@@ -1935,6 +1991,9 @@ def enable_relay(target, unit, name):
         ).returncode
         == 0
     )
+    if not changed and active and worker is not None and relay_process(name, worker) == "stale":
+        # Recover a missed restart, even when the unit file is already up to date.
+        changed = True
     if changed or not active:
         subprocess.run(["systemctl", "--user", "enable", name], check=True, capture_output=True, timeout=15)
         subprocess.run(
@@ -2021,22 +2080,56 @@ def ensure_host_terminal(config):
     enable_relay(target, unit, name)
 
 
+def terminal_bundle(config):
+    # The login timer can still name its first package. The receiver commits
+    # this digest after replacing the runtime and template on a successful update.
+    marker = json.loads((config / "hosted-install.json").read_text())
+    return bundle_directory(marker.get("bundle_sha256") if isinstance(marker, dict) else None)
+
+
+def relay_process(name, worker):
+    """Only compare the process executable. Never read terminal bytes or arguments."""
+    result = subprocess.run(["systemctl", "--user", "show", name, "--property=MainPID", "--value"],
+                            capture_output=True, text=True, timeout=10)
+    pid = result.stdout.strip()
+    if result.returncode or not pid.isdecimal():
+        return "unknown"
+    if int(pid) <= 1:
+        return "inactive"
+    try:
+        return "current" if worker.samefile(Path("/proc") / pid / "exe") else "stale"
+    except OSError:
+        return "unknown"
+
+
+def terminal_relay_report(config):
+    try:
+        profile = checked_profile(config.name)
+        return relay_process("aq-terminal-relay-" + profile + ".service", terminal_bundle(config) / "aq-worker")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+
+
 def ensure_terminal_relay(package, config):
     state = read_toml(config / "service.toml")
-    if not state.get("manual"):
+    # Queued attempts use the same companion without requiring a manual login.
+    if not state.get("manual") and not state.get("native_template"):
         return
     profile = checked_profile(state["profile"])
+    if (config / "hosted-install.json").exists():
+        package = terminal_bundle(config)
     worker = package / "aq-worker"
-    if not worker.is_file() or not os.access(worker, os.X_OK):
+    if package.is_symlink() or worker.is_symlink() or not worker.is_file() or not os.access(worker, os.X_OK):
         raise ValueError("The installed worker terminal runtime is missing.")
-    (Path(state["state_root"]) / "manual-agents").mkdir(parents=True, mode=0o700, exist_ok=True)
+    if state.get("manual"):
+        (Path(state["state_root"]) / "manual-agents").mkdir(parents=True, mode=0o700, exist_ok=True)
     root = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "systemd/user"
     root.mkdir(parents=True, exist_ok=True)
     name = "aq-terminal-relay-" + profile + ".service"
     target = root / name
     command = " ".join(systemd_argument(value) for value in (worker, "terminal-relay", "--service-config", config / "service.toml"))
     unit = "[Unit]\nDescription=AQ interactive terminal transport (" + profile + ")\nAfter=aq-node@" + profile + ".service\n[Service]\nType=simple\nUMask=0077\nExecStart=" + command + "\nRestart=always\nRestartSec=2\nTimeoutStopSec=10\nKillMode=mixed\n[Install]\nWantedBy=default.target\n"
-    enable_relay(target, unit, name)
+    enable_relay(target, unit, name, worker)
 
 
 def sync_slot(package, config, slot):

@@ -113,6 +113,13 @@ impl NodePeer for Server {
         let reads = s.status_requests;
         s.gap_reports.push((reads, gap.clone()));
         let owner = s.owner.as_ref().unwrap();
+        let committed = s.boot_requests.iter().any(|request| {
+            s.receipts
+                .get(&request.operation_id)
+                .is_some_and(|receipt| {
+                    receipt.validate_against(request).is_ok() && &receipt.resulting_owner == owner
+                })
+        });
         ensure!(
             gap.node_id == NODE
                 && gap.admitted_boot_id == s.boot
@@ -123,7 +130,7 @@ impl NodePeer for Server {
                 && gap.worker_acknowledged_through > s.through
                 && (gap.worker_owner_revision == owner.revision
                     || (gap.worker_owner_revision + 1 == owner.revision
-                        && owner.current_boot_id == s.boot)),
+                        && (owner.current_boot_id == s.boot || committed))),
             "cursor gap report HTTP status 409"
         );
         ensure!(

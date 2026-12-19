@@ -1,6 +1,6 @@
 # Terminal stream: resize policy and Unicode widths
 
-`aq-worker manual-terminal-relay` (`crates/aq-worker/src/bin/aq-worker/manual_stream.rs`)
+`aq-worker terminal-relay` (`crates/aq-worker/src/bin/aq-worker/manual_stream.rs`)
 streams two kinds of tmux pane to the dashboard over the server's terminal-stream
 WebSocket:
 
@@ -10,6 +10,22 @@ WebSocket:
 
 Both kinds follow the same resize policy. Host shells (`host_terminal`) are not agent
 or supervisor panes and are not covered here.
+
+## Hosted worker updates
+
+The hosted receiver maintains `aq-terminal-relay-<profile>.service` for queued
+attempts even on a machine without manual agent logins. The relay parses the
+same native template as the worker. After a successful update, the next
+login sync reads the bundle digest from `hosted-install.json` and points the
+relay at that installed bundle. Older timers can keep passing their original
+package path. A stale relay restarts independently of the agent worker.
+
+After the next sync, the sandbox startup diagnostic reports
+`details.worker.terminal_relay`. A value of `current` means the service runs
+the executable from the installed bundle. `stale` indicates another executable,
+`inactive` means systemd reports no main process, and `unknown` means the
+receiver could not verify the executable. To verify the full connection, also
+check for a live repaint on a running attempt. The host shell has its own relay.
 
 ## Resize policy
 

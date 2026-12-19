@@ -17,7 +17,7 @@ pub const COMMIT_PATH: &str = "/v1/agent/workspace/commits";
 /// The most bytes of a recorded commit's message.
 pub const MAX_COMMIT_MESSAGE: usize = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckpointError {
     /// The workspace holds a credential shape; nothing was pushed.
     Refused,
@@ -25,6 +25,16 @@ pub enum CheckpointError {
     PushFailed,
     /// Another try of this attempt still holds its [`CheckpointGuard`].
     Busy,
+    /// The trusted node refused to merge this snapshot before recording any commit.
+    MergeRefused(String),
+}
+
+/// A workspace checkpoint record, with an optional approved branch alias.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitRecord {
+    pub message: String,
+    pub merge: Option<String>,
 }
 
 pub type CheckpointFuture = Pin<Box<dyn Future<Output = Result<String, CheckpointError>> + Send>>;
@@ -33,7 +43,7 @@ pub type CheckpointFuture = Pin<Box<dyn Future<Output = Result<String, Checkpoin
 /// commit. It keeps the guard until all of its work has ended, a blocking part
 /// that outlives a timed-out request included.
 pub type Checkpoint =
-    Arc<dyn Fn(CheckpointGuard, Option<String>) -> CheckpointFuture + Send + Sync>;
+    Arc<dyn Fn(CheckpointGuard, Option<CommitRecord>) -> CheckpointFuture + Send + Sync>;
 
 /// One checkpoint per attempt at a time: a try while another holds this is
 /// refused before any work, so an attempt holds at most one snapshot.
@@ -70,14 +80,10 @@ pub(crate) async fn record(
     body: &[u8],
     credentials: &dyn Credentials,
 ) -> Result<Forwarded, Failure> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Record {
-        message: String,
-    }
-    let Ok(Record { message }) = serde_json::from_slice(body) else {
+    let Ok(record) = serde_json::from_slice::<CommitRecord>(body) else {
         return Err(Failure::Framing);
     };
+    let message = &record.message;
     let bytes = message.as_bytes();
     let secret = crate::holds_agent_credential(bytes) || crate::holds_claude_token_shape(bytes);
     if message.trim().is_empty() || bytes.len() > MAX_COMMIT_MESSAGE || bytes.contains(&0) || secret
@@ -87,7 +93,7 @@ pub(crate) async fn record(
         ));
     }
     let recorded = credentials
-        .checkpoint(Some(message))
+        .checkpoint(Some(record))
         .ok_or(Failure::Refused(
             "the node records no commits for this attempt",
         ))?;

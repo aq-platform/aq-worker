@@ -195,3 +195,122 @@ or push was performed by this attempt.
 
 No runtime tests were run for this documentation-only change. Consolidation is
 complete; the umbrella task remains incomplete with criteria 1, 2 and 4 unmet.
+
+## Final integration evidence (2026-12-16)
+
+This section supersedes the remaining-open findings above for continuation task
+`481baec2-ac6d-4ded-9180-21ca7e6dbd4f` (content revision 8). It preserves the
+original evidence-only result `0f3c0c6a-7997-4f49-828d-f7bb0bbd97ca`, revision
+`511b970e234da09b2e7f6dcd3107012823f7f8686061cb2ae5cdf1a732b07492`, and
+PR #261 merged at `20a07ba9befa5a9c3a529a70d43bf5aebee65edd` as the starting
+point. The earlier hand-built worker and failed observation findings remain
+historical evidence; the qualifying run below uses a published release.
+
+### Evidence provenance and deployed release
+
+`aq comment list --limit 5` exited 0 and returned owner comments
+`db2e9531-aba7-4991-a6c4-2b4a69fae660` (2026-12-16T04:00:24.982Z) and
+`de9fa5bd-cf61-4073-873c-8cdd293e27f4` (2026-12-16T04:08:20.793Z), both
+revision 1 on the continuation task. The following live findings are operator
+attestations from those comments, not fresh probes or database/log inspection
+by this sandbox.
+
+| Release binding | Operator-verified value |
+| --- | --- |
+| Worker release revision | `426b209549aba75b9d62dcc9f8b67e622647b008` (PR #291) |
+| Published worker image | `ghcr.io/aq-platform/aq-worker@sha256:a8bd2c519eae20477fb59b64b96638856eb71aed174ed5485c605a495afc0f1e` |
+| Enrolled docker-local desktop | `863c386e-d38b-49a7-88c1-42bee4d9e4dc` |
+| Desktop boot | `9b7a0f71-4cc5-44ab-b7b7-921459b5ffb6` |
+| Qualifying slot / harness | Slot 3, native Antigravity CLI 1.5.25 |
+| Model | `gemini-4-hydrogen-medium` |
+
+The operator checked all four harnesses and heartbeat after deployment. This
+release contains #258, #259, #264 and #269, including completed login-observation
+fix `20fa9c9b-10b8-48c7-adcd-09144b1a3634`. No implementation or deployment
+work for that separate task is performed here.
+
+### Criterion 1: workspace edit, capture and publication — met
+
+| Qualifying run identity | Value |
+| --- | --- |
+| Task | `ae694f9c-6cc9-4db4-9165-6ee38c3c9d21` |
+| Attempt | `5cf17708-61c5-570b-8048-2325f4fa3333` |
+| Session | `6d91007f-980d-55ed-a633-1e6719ec6bd6` |
+| Started record | `e926b98c-1895-44d9-aa8d-25c4e0118e96` |
+| Captured result | `915ccf76-5ce7-4df9-b8be-f1dae6e3164e` |
+| AQ published revision | `0caef4a69ada155994732bc2e317832a513a4076` |
+| Private fixture PR | #5, CI passed |
+| Fixture merge revision | `a4f34890fa5eaab3f200b94198510d522d232158` |
+| Single settlement run | `event-sha256:4783ec641ed1ce81403a9bc5ef25afb068a67a47578676fb2b0951f9493110d3` |
+
+The operator verified that only the prescribed workspace marker changed. These
+identities bind the authorized edit and its captured, published result to the
+immutable deployed release above, satisfying the previously missing release
+requirement.
+
+### Criterion 2: live observation and usage attribution — met
+
+The authenticated session matched the exact launch, desktop boot and
+`gemini-4-hydrogen-medium` model for the qualifying attempt. Live snapshots
+contained 7, then 10, then 17 events before release. All 17 session events
+reconciled to the server aggregate, with no gap events. All 5 per-call usage
+contributions matched the model, with input and output known. Unsupported and
+unreported fields remain unknown; no zero values or numeric token totals are
+inferred. These observations establish delivery during execution and consistent
+attribution after the observation fix, rather than exit-only publication.
+
+### Criterion 4: credential checks and cancellation disposition — met
+
+The operator reported zero credential pattern matches in the qualifying run's
+exact diff, captured report, session events and 30 desktop service log lines
+from 04:03:36 through 04:05:09 UTC on 2026-12-16. The exact diff check covers
+the prescribed workspace change. This is a bounded scan of those surfaces,
+not a full workspace archive or historical journal credential attestation.
+
+For the earlier slot 5 cancellation attempt
+`674efeec-5a0f-5c7e-b716-84ae017d890b`, operator disposition
+`cdbbb5ee-c65e-4960-a920-89b83a7c0e80` records inspection, no tokens or work
+to keep, manual slot release and resolution of the stopped claim. The old
+`credential_in_workspace` quarantine and proven-stop reports above are retained;
+the historical finding is not retroactively declared clean. Cancellation was
+not repeated. This criterion is finalized using the owner's supplied cleanup
+disposition and bounded sanitized checks, not a new cancellation scan.
+
+`aq question show cdbbb5ee-c65e-4960-a920-89b83a7c0e80` exited 1 with
+`not_found` / HTTP 404 in this scope. The disposition is therefore recorded
+from the two owner comments, not claimed as independently read. No credentials
+were requested or inspected, workers altered, or further probes started.
+
+### Local verification scope
+
+The runner supplies main revision `98fea8a4d1f2c681ecdab5d26b6d2594795dfac0`
+at read-only `/aq/main`. Before this append, `diff -rq /aq/main /aq/work`
+exited 0 (identical trees). `git rev-parse HEAD` and `git status --short`
+exited 128 because this materialized workspace has no Git metadata. The runner
+will retain the final evidence edit; no local commit, push or AQ result
+submission is performed. This change updates documentation only; no runtime
+source changes or runtime tests are needed for the consolidation.
+
+Local checks on this evidence change (all exit 0 unless noted):
+
+- `export CARGO_TARGET_DIR=/tmp/aq-target` then `cargo fmt --check`: clean.
+- `python3 scripts/build-budget.py --base-dir /aq/main`: full comparison
+  against the runner-supplied revision above; 105 integration test binaries,
+  65,243 aq-worker library lines, both equal to main; build-budget OK.
+- `aq comment list --limit 5 > /tmp/antigravity-final-comments.json`: retained
+  the 2 owner comments for a local evidence consistency check.
+- `PYTHONDONTWRITEBYTECODE=1 python3 /tmp/antigravity-final-evidence-check.py`:
+  passed; checks 2 owner comments, all 13 operator UUID/revision/digest values,
+  criteria 1/2/4, event/usage counts and scan bounds, preservation of the
+  historical document, and that only this documentation file differs from main.
+  Repository scanner content/path checks plus the regular-file check report
+  zero credential content/path/link flags in the changed document. This local
+  scan does not extend the operator's production scan bounds. The temporary
+  check and comment snapshot live under `/tmp`, outside the retained workspace.
+- `diff -u /aq/main/docs/implementation/evidence/live-probes/antigravity-probe-1.md docs/implementation/evidence/live-probes/antigravity-probe-1.md`:
+  exit 1, expected evidence-only append, reviewed.
+- `diff -rq /aq/main /aq/work`: exit 1, only this evidence document differs.
+
+The three open criteria (numbered 1, 2 and 4) are met on the cited operator
+evidence. The predecessor's proven-stop finding is retained. No new live
+verification or broader credential-cleanliness claim is made.

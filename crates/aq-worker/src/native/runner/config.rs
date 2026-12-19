@@ -186,6 +186,42 @@ impl NativeConfig {
             _ => None,
         }
     }
+    /// Read-only sibling snapshots are bound from the slot's Git root into the sandbox.
+    fn read_only_mounts(&self) -> std::result::Result<(), String> {
+        let settings = self
+            .docker_settings()
+            .ok_or("the native executor is not docker-local")?;
+        let paths = settings.host.docker_local.project_bind_paths().ok_or(
+            "no worker-to-daemon path mapping (workspace_bind_paths or AQ_WORKER_DAEMON_STATE_ROOT)",
+        )?;
+        paths
+            .on_daemon(&self.git_root)
+            .map(drop)
+            .map_err(|e| format!("{e:#}"))
+    }
+    /// Probe `lfs_v1` and `submodule_v1` from the actual trusted runtime, now.
+    pub fn git_feature_report(&self) -> aq_node_git::features::FeatureReport {
+        let node = self.node_git.as_ref().map(|c| {
+            aq_node_git::NodeGit::new(
+                c.git.clone(),
+                c.repositories.clone(),
+                (c.author_name.clone(), c.author_email.clone()),
+                c.limits(),
+            )
+        });
+        aq_node_git::features::FeatureProbe {
+            node: node.as_ref(),
+            read_only_mounts: self.read_only_mounts(),
+        }
+        .run()
+    }
+    /// The capabilities one registration advertises: the configured ones without
+    /// any source-feature claim, plus exactly the features proven by a fresh probe.
+    pub fn registered_capabilities(&self) -> Result<Vec<Capability>> {
+        let report = self.git_feature_report();
+        crate::native::git_features::record(&report);
+        crate::native::git_features::advertised(&self.capabilities, &report)
+    }
     pub(super) async fn check_checkpoint_worker(
         &self,
         manifest: &aq_session_protocol::LaunchManifest,
@@ -211,19 +247,19 @@ impl NativeConfig {
     }
 
     /// Why the node cannot admit a sandbox now, if it cannot. A disk shortfall first
-    /// reclaims stale build-cache keys and checks again.
+    /// reclaims idle build outputs on the affected filesystem and checks again.
     pub(super) async fn check_backend_admission(&self) -> Result<(), AdmissionDeferral> {
         // A node that cannot complete requests to the server cannot launch what it is offered.
         aq_node_service::transport_health::deferral().map_or(Ok(()), Err)?;
-        use aq_sandbox_archive::{build_cache::BuildCacheConfig, docker_engine::admit_reclaiming};
+        use aq_sandbox_archive::docker_engine::admit_reclaiming;
         let Some(settings) = self.docker_settings() else {
             return Ok(());
         };
         let journal = fs2::available_space(self.state_dir.join("journal"));
         let minimum = crate::config::MINIMUM_FREE_JOURNAL_BYTES;
         AdmissionDeferral::check_free(journal, minimum, "native_journal")?;
-        let reclaim = || BuildCacheConfig::reclaim_off_runtime(settings.host.build_cache.clone());
-        let docker = &settings.host.docker_local;
+        let (docker, cache) = (&settings.host.docker_local, &settings.host.build_cache);
+        let reclaim = || docker.daemon.reclaim_build_cache(cache.clone());
         Ok(admit_reclaiming(|| docker.check_admission(), reclaim).await?)
     }
 
@@ -296,10 +332,7 @@ impl NativeConfig {
                 ("opencode", settings.opencode.is_some()),
                 ("antigravity", settings.antigravity.is_some()),
             ],
-            settings
-                .opencode
-                .as_ref()
-                .is_some_and(|o| o.ollama.is_some()),
+            settings.opencode.as_ref().and_then(|o| o.endpoints()),
             &self.harness_qualifications,
             &self.template_harness_qualifications,
         )
@@ -312,13 +345,13 @@ impl NativeConfig {
         resolved: Option<&TemplateDigest>,
     ) -> (
         Vec<ArtifactRef>,
-        Option<aq_opencode_mapper::ollama::OllamaEndpoint>,
+        Option<aq_opencode_mapper::ollama::Endpoints>,
     ) {
         let settings = self.docker_settings();
         let endpoint = settings
             .and_then(|s| s.opencode.as_ref())
             .filter(|_| self.template_allowlist.as_ref().is_none_or(|a| a.opencode))
-            .and_then(|o| o.ollama);
+            .and_then(|o| o.endpoints());
         aq_node_service::ollama_inventory::profile(
             &self.harness_qualifications,
             &self.template_harness_qualifications,

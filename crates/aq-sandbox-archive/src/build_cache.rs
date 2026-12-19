@@ -24,6 +24,8 @@
 //!
 //! A variant is a toolchain key. Only the newest `build_cache_keys_kept` of a project (the
 //! node's Setting) stay; an older one goes once nothing uses it.
+//! Disk pressure can also evict idle outputs within retained keys.
+mod pressure;
 use crate::{LiveLimits, tar::TreeEntry};
 use anyhow::{Context, Result, bail, ensure};
 use aq_handoff_note::now_ms;
@@ -285,11 +287,14 @@ impl Drop for CacheLock {
 
 /// An exclusive `flock`; without `wait`, an error when another process holds it.
 fn lock(path: &Path, wait: bool) -> Result<CacheLock> {
-    use std::os::fd::AsRawFd;
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
+    lock_file(file, path, wait)
+}
+fn lock_file(file: fs::File, path: &Path, wait: bool) -> Result<CacheLock> {
+    use std::os::fd::AsRawFd;
     let how = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
     // SAFETY: `file` is an open descriptor for the whole call.
     ensure!(
@@ -904,6 +909,7 @@ async fn post(socket: &Path, path: &str, body: &[u8]) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod pressure;
 
     fn config(root: &Path, project: Uuid, max_bytes: u64) -> BuildCacheConfig {
         serde_json::from_value(serde_json::json!({

@@ -1,33 +1,43 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS build
+FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS inputs
 WORKDIR /inputs
-COPY SHA256SUMS worker-source.tar build.json pins.json smoke.py aq-git-source.tar.gz git-2.56.0.tar.xz tmux-3.4.tar.gz tmux-3.4-vs16-padding.patch codex codex-code-mode-host ./
+COPY SHA256SUMS worker-source.tar build.json pins.json smoke.py aq-git-source.tar.gz git-2.56.0.tar.xz git-lfs-linux-amd64-v3.8.1.tar.gz tmux-3.4.tar.gz tmux-3.4-vs16-padding.patch codex codex-code-mode-host ./
 COPY codex-path/rg ./codex-path/rg
 COPY codex-resources/bwrap ./codex-resources/bwrap
 RUN sha256sum --check SHA256SUMS && test "$(uname -m)" = x86_64
+
+FROM inputs AS build
+ARG CARGO_PROFILE=release
+ARG CARGO_BUILD_JOBS=2
 RUN mkdir /worker /aq-git /out && tar -xf worker-source.tar -C /worker \
     && tar -xzf aq-git-source.tar.gz -C /aq-git
 WORKDIR /worker
-ENV CARGO_BUILD_JOBS=2
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    cargo build --locked --release -p aq-worker --bin aq-worker -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
-    && cp target/release/aq-worker target/release/aq-session-host target/release/aq-agent /out/
+    revision=$(sed -n 's/^  "source_revision": "\([0-9a-f]\{40\}\)",$/\1/p' /inputs/build.json) \
+    && test "${#revision}" -eq 40 \
+    && AQ_SOURCE_REVISION="$revision" cargo build --locked --profile "$CARGO_PROFILE" --features aq-worker/project_environments \
+       -p aq-worker --bin aq-worker -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
+    && cp "target/$CARGO_PROFILE/aq-worker" "target/$CARGO_PROFILE/aq-session-host" "target/$CARGO_PROFILE/aq-agent" /out/
 WORKDIR /aq-git
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    cargo build --locked --release -p aq-git-cli && cp target/release/aq-git /out/
+    if [ "$CARGO_PROFILE" = ci-image ]; then export CARGO_PROFILE_RELEASE_LTO=false; fi \
+    && cargo build --locked --release -p aq-git-cli && cp target/release/aq-git /out/
 
-FROM build AS tools
+FROM inputs AS tools
+ARG CARGO_BUILD_JOBS=2
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev libcurl4-openssl-dev libexpat1-dev gettext zlib1g-dev \
     libevent-dev libncurses-dev pkg-config bison patch && rm -rf /var/lib/apt/lists/*
-RUN mkdir /git /tmux && tar -xf /inputs/git-2.56.0.tar.xz -C /git --strip-components=1 \
+RUN mkdir /git /git-lfs /tmux && tar -xf /inputs/git-2.56.0.tar.xz -C /git --strip-components=1 \
+    && tar --no-same-owner -xzf /inputs/git-lfs-linux-amd64-v3.8.1.tar.gz -C /git-lfs --strip-components=1 \
     && tar -xzf /inputs/tmux-3.4.tar.gz -C /tmux --strip-components=1 \
     && patch -d /tmux -p1 --forward --fuzz=0 < /inputs/tmux-3.4-vs16-padding.patch
 WORKDIR /git
-RUN make -j2 prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease all \
-    && make prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease install
+RUN make -j"$CARGO_BUILD_JOBS" prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease all \
+    && make prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease install \
+    && install -m 0755 /git-lfs/git-lfs /opt/aq-git-runtime/bin/git-lfs
 WORKDIR /tmux
-RUN ./configure --prefix=/opt/tmux && make -j2 && make install
+RUN ./configure --prefix=/opt/tmux && make -j"$CARGO_BUILD_JOBS" && make install
 
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS native-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -50,13 +60,14 @@ COPY --from=build /inputs/smoke.py /usr/local/lib/aq-native-runtime-smoke.py
 RUN chmod 755 /opt/aq-runtime/* /opt/aq-runtime/codex-path/rg /opt/aq-runtime/codex-resources/bwrap \
     && for name in aq-worker aq-session-host aq-agent aq-git codex tmux; do ln -s /opt/aq-runtime/$name /usr/local/bin/$name; done \
     && ln -s /opt/aq-git-runtime/bin/git /usr/bin/git \
+    && ln -s /opt/aq-git-runtime/bin/git-lfs /usr/bin/git-lfs \
     && dpkg-query -W -f='${Package}=${Version}\n' > /usr/share/agent-q/debian-packages.txt \
     && python3 /usr/local/lib/aq-native-runtime-smoke.py --record
 ENV PATH="/opt/aq-runtime/codex-path:/opt/aq-runtime:/opt/aq-git-runtime/bin:/usr/local/bin:/usr/bin:/bin" \
     HOME=/state/home XDG_CONFIG_HOME=/config TERM=xterm-256color LANG=C.UTF-8
 USER 10001:10001
 # Exercise the installed closure as the final unprivileged user, without secrets.
-RUN python3 /usr/local/lib/aq-native-runtime-smoke.py
+RUN --network=none python3 /usr/local/lib/aq-native-runtime-smoke.py
 WORKDIR /state
 ENTRYPOINT ["/usr/bin/tini", "--", "/opt/aq-runtime/aq-worker"]
 CMD ["--help"]

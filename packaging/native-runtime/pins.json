@@ -12,14 +12,21 @@
   },
   "inputs": {
     "aq-git-source.tar.gz": {
-      "version": "0.1.0",
-      "source_revision": "f3660a89cbeac0e068105af2926dfdcb06a1daad",
-      "sha256": "8f6a2f8ce04361c3cabaff5de7274505e28a042235da18cc346086f47e4c6cd5"
+      "version": "0.2.0",
+      "repository": "https://github.com/aq-platform/aq-git",
+      "source_revision": "71a9f7bd3edf807403d548492361b75c4c70a89e",
+      "sha256": "711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225"
     },
     "git-2.56.0.tar.xz": {
       "version": "2.56.0",
       "url": "https://www.kernel.org/pub/software/scm/git/git-2.56.0.tar.xz",
       "sha256": "26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3"
+    },
+    "git-lfs-linux-amd64-v3.8.1.tar.gz": {
+      "version": "3.8.1",
+      "url": "https://github.com/git-lfs/git-lfs/releases/download/v3.8.1/git-lfs-linux-amd64-v3.8.1.tar.gz",
+      "archive_member": "git-lfs-3.8.1/git-lfs",
+      "sha256": "e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75"
     },
     "tmux-3.4.tar.gz": {
       "version": "3.4",

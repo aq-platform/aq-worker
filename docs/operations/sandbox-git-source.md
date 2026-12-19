@@ -1,5 +1,46 @@
 # Read-only Git history and PostgreSQL 17 for hosted tasks
 
+## Home history on standard workers
+
+Git-enabled DockerLocal workers with workspace bind paths send
+`AQ-Git-History: 1` on the offer poll and Home grant request. AQ can supply
+history on a standard worker without PostgreSQL. An existing task opt-out
+remains effective. Explicit history requirements, named branch requests
+and the hosted PostgreSQL default require a complete source. For automatic
+history, if the pack is incomplete or leaves too little room for the task,
+the worker logs the problem, tells the agent and launches with the files.
+The worker never substitutes the shared cache.
+
+A task label such as `git-branch:release/foo` requests a specific branch.
+The repository binding must allow `refs/heads/release/foo`. A current server
+pins its commit and retention handle for the attempt. Only the trusted node
+can fetch it. Inspect `requested/release/foo` in the offline repository.
+An unrequested branch stays private even if the node has fetched it for a
+different task.
+
+For a write-enabled Home checkout with the commit channel, first check
+whether `main` is already an ancestor of `prepared` (or `head` when there
+is no `prepared`). If integration is needed, prepare the merge in a
+temporary clone before starting edits. Start at the same task revision,
+merge the pinned target and resolve conflicts. Synchronize the complete
+resolved tree into `/aq/work`, including deletions and excluding `.git`.
+Record it before making unrelated changes.
+
+```sh
+curl --fail-with-body -sS --unix-socket /aq/channel/aq.sock \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"Merge default branch","merge":"main"}' \
+  http://aq/v1/agent/workspace/commits
+```
+
+Use the exact alias `requested/release/foo` for a requested branch.
+The node needs Git with `merge-tree --write-tree` support. It verifies
+clean paths against the merge, checks conflict markers and records both
+parents. Repeat submissions of the same resolved tree are safe. The
+offline repository remains a snapshot of launch time. Keep the temporary
+clone in sync if you record more checkpoints. Run the affected tests after
+integration and use normal result delivery.
+
 ## Hosted declaration
 
 1. Before admission, declare an effective PostgreSQL task need. The explicit
@@ -67,9 +108,13 @@ qualified desktop node and its registered boot in that server policy.
 repository at `/aq/git-source`. The driver requires a native node Git worktree
 for Home and a worker-to-daemon `workspace_bind_paths` mapping. It validates
 the worktree record, attempt, grant and full commit IDs. A fresh bare repository
-contains only `refs/heads/head` (attempt start), `refs/heads/base` (frozen grant
-base) and their reachable objects. The driver checks connectivity against the
-new pack.
+exposes `head` (the task commit before preparation) and `base` (the frozen grant
+base). When available, `main` names the revision supplied at `/aq/main` and
+`prepared` names the task commit after the worker updated it from main.
+Use `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared`
+to check ancestry when both refs exist. A merge commit can still contain
+conflict markers, so check the paths in the checkout note as well.
+The driver packs only objects reachable from these pins and verifies connectivity.
 It copies no node configuration, hooks, alternates, remotes or credentials.
 
 The driver stages the source in its private directory and binds only the

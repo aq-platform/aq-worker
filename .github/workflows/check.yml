@@ -37,12 +37,10 @@ jobs:
       pull-requests: read
       actions: read
     outputs:
-      run-rust: ${{ steps.policy.outputs.run-rust }}
       run-heavy: ${{ steps.policy.outputs.run-heavy }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          fetch-depth: 2
           persist-credentials: false
       - id: policy
         env:
@@ -68,11 +66,145 @@ jobs:
           echo "$RUNNER_TEMP/aq-installer-tests/bin" >> "$GITHUB_PATH"
           echo "PYTHONPATH=$RUNNER_TEMP/aq-installer-tests" >> "$GITHUB_ENV"
       - run: python -m pytest packaging/service/tests/test_install.py packaging/worker/tests/test_worker_ctl.py -q
+      - run: python -m pytest tools/packaging/tests/test_native_runtime.py -q -k "git_runtime or image_tamper or stripped_env or probe_rejects or pinned_download or aq_git"
+      - run: python3 -B -m unittest discover -s tools/packaging/tests -p test_prepare_native_inputs.py -v
+
+  git-lfs-image:
+    name: offline Git LFS image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build pinned trusted Git and LFS; run offline image scenarios
+        run: |
+          docker build --target git-lfs-check -f packaging/worker/Dockerfile -t aq-git-lfs:check .
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user 10001:10001 --entrypoint python3 aq-git-lfs:check \
+            /usr/local/lib/aq-native-runtime-smoke.py --check-git-lfs
+      - name: Export pinned Git for source archive generation
+        run: |
+          container=$(docker create aq-git-lfs:check)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker cp "$container:/opt/aq-git-runtime" "$RUNNER_TEMP/"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/git-runtime.tar.gz" aq-git-runtime
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: x4-git-runtime
+          path: ${{ runner.temp }}/git-runtime.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  native-rollback-worker:
+    name: build pinned worker for native rollback drill
+    runs-on: ubuntu-latest
+    env:
+      AQ_SOURCE_REVISION: 94965621727566d2121848fe930c9f6d1216c619
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.AQ_SOURCE_REVISION }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3f2778ee6a28c53e512b95bbcf7b2120993da70d # 1.96.1
+        with:
+          toolchain: 1.96.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: x4-rollback
+      - run: cargo build --locked --profile ci-image -p aq-worker --bin aq-worker --features project_environments
+      - name: Verify the rollback binary identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$AQ_SOURCE_REVISION"
+          version=$(target/ci-image/aq-worker --version)
+          [[ "$version" == *"+$AQ_SOURCE_REVISION" ]]
+          sha256sum target/ci-image/aq-worker
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: x4-rollback-worker
+          path: target/ci-image/aq-worker
+          if-no-files-found: error
+          retention-days: 1
+
+  native-workspace-image:
+    name: packaged native Git workspaces
+    needs: [git-lfs-image, native-rollback-worker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3f2778ee6a28c53e512b95bbcf7b2120993da70d # 1.96.1
+        with:
+          toolchain: 1.96.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: x4-workspaces
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: x4-git-runtime
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: x4-rollback-worker
+          path: ${{ runner.temp }}/rollback
+      - name: Build and smoke the standalone native image
+        shell: bash
+        run: |
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/git-runtime.tar.gz"
+          python3 -B scripts/prepare-native-runtime-inputs.py \
+            --git "$RUNNER_TEMP/aq-git-runtime/bin/git" "$RUNNER_TEMP/native-inputs"
+          python3 -B scripts/package-native-runtime.py --revision "$GITHUB_SHA" \
+            --inputs "$RUNNER_TEMP/native-inputs" --output "$RUNNER_TEMP/native-context"
+          docker build --platform linux/amd64 --build-arg CARGO_PROFILE=ci-image \
+            --build-arg CARGO_BUILD_JOBS=4 -t aq-native:workspace-check "$RUNNER_TEMP/native-context"
+          image=$(docker image inspect --format '{{.Id}}' aq-native:workspace-check)
+          mkdir "$RUNNER_TEMP/native-evidence" "$RUNNER_TEMP/native-installed"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint python3 "$image" /usr/local/lib/aq-native-runtime-smoke.py \
+            | tee "$RUNNER_TEMP/native-evidence/installation-smoke.json"
+          container=$(docker create "$image")
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker cp "$container:/opt/aq-runtime/." "$RUNNER_TEMP/native-installed/"
+          docker cp "$container:/opt/aq-git-runtime" "$RUNNER_TEMP/native-installed/"
+          docker cp "$container:/usr/share/agent-q/." "$RUNNER_TEMP/native-evidence/"
+          chmod 755 "$RUNNER_TEMP/rollback/aq-worker"
+          echo "$image" > "$RUNNER_TEMP/native-evidence/image.id"
+          echo "AQ_X4_NATIVE_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "AQ_X4_INSTALL=$RUNNER_TEMP/native-installed" >> "$GITHUB_ENV"
+          echo "AQ_TEST_GIT_RUNTIME=$RUNNER_TEMP/native-installed/aq-git-runtime" >> "$GITHUB_ENV"
+          echo "AQ_X4_ROLLBACK_WORKER=$RUNNER_TEMP/rollback/aq-worker" >> "$GITHUB_ENV"
+          echo "AQ_EVIDENCE_DIR=$RUNNER_TEMP/native-evidence" >> "$GITHUB_ENV"
+      - name: Qualify native registration, source, Docker and rollback
+        shell: bash
+        run: |
+          cargo test -p aq-worker --locked --all-features --test native_cli x4_ \
+            -- --ignored --nocapture | tee "$AQ_EVIDENCE_DIR/native-cli.log"
+          cargo test -p aq-worker --locked --all-features --test docker_local_backend x4_ \
+            -- --ignored --nocapture | tee "$AQ_EVIDENCE_DIR/workspaces.log"
+          export AQ_GIT_TEST_BINARY="$AQ_X4_INSTALL/aq-git"
+          export AQ_GIT_TEST_SHA256=$(sha256sum "$AQ_GIT_TEST_BINARY" | cut -d' ' -f1)
+          cargo test -p aq-worker --locked --all-features --lib pinned_git_native_source_http_import_retention_and_clean_workspace \
+            -- --ignored --nocapture | tee "$AQ_EVIDENCE_DIR/native-source.log"
+          cargo test -p aq-node-git --locked --lib lfs::checkpoint_tests \
+            -- --nocapture | tee "$AQ_EVIDENCE_DIR/checkpoint-restart.log"
+      - name: Export qualified image and runtime identity
+        shell: bash
+        run: |
+          docker image save "$AQ_X4_NATIVE_IMAGE" | gzip -1 > "$AQ_EVIDENCE_DIR/worker-native.tar.gz"
+          (cd "$AQ_EVIDENCE_DIR" && sha256sum worker-native.tar.gz > worker-native.tar.gz.sha256)
+          echo "Native workspace image $(cat "$AQ_EVIDENCE_DIR/image.id")" >> "$GITHUB_STEP_SUMMARY"
+          cat "$AQ_EVIDENCE_DIR/installation-smoke.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: always()
+        with:
+          name: native-workspaces-${{ github.sha }}
+          path: ${{ runner.temp }}/native-evidence/
+          if-no-files-found: warn
 
   lint:
     name: fmt, clippy and contracts${{ github.event_name == 'push' && github.ref_type == 'branch' && !github.ref_protected && github.ref_name != github.event.repository.default_branch && ' (branch push)' || '' }}
     needs: ci-policy
-    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-rust != 'false') }}
+    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -89,6 +221,7 @@ jobs:
       - run: python3 -B -m unittest discover -s scripts/tests -p test_build_budget.py -v
       - run: python3 -B -m unittest discover -s scripts/tests -p test_ci_push_policy.py -v
       - run: python3 -B -m unittest discover -s scripts/tests -p test_harness_tools.py -v
+      - run: python3 -B -m unittest discover -s tools/qualification/tests -p test_managed_checkpoints.py -v
       - run: python3 scripts/build-budget.py --base origin/main
       - run: cmp protocol/execution-v2.schema.json crates/aq-worker-protocol/fixtures/execution-v2.schema.json
       - run: cmp protocol/conformance-v2.json crates/aq-worker-protocol/fixtures/conformance-v2.json
@@ -101,7 +234,7 @@ jobs:
   test:
     name: tests${{ github.event_name == 'push' && github.ref_type == 'branch' && !github.ref_protected && github.ref_name != github.event.repository.default_branch && ' (branch push)' || '' }}
     needs: ci-policy
-    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-rust != 'false') }}
+    if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -115,4 +248,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y tmux
       # The numeric-UID security probe deliberately uses --pull=never.
       - run: docker pull ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
+      - name: Prepare verified LFS for the node Git fixture
+        run: |
+          python3 scripts/prepare-git-runtime.py packaging/native-runtime/pins.json "$RUNNER_TEMP/git-inputs"
+          mkdir -p "$RUNNER_TEMP/git-runtime/bin"
+          tar --no-same-owner -xzf "$RUNNER_TEMP/git-inputs/git-lfs-linux-amd64-v3.8.1.tar.gz" -C "$RUNNER_TEMP/git-inputs"
+          cp "$RUNNER_TEMP/git-inputs/git-lfs-3.8.1/git-lfs" "$RUNNER_TEMP/git-runtime/bin/git-lfs"
+          ln -s /usr/bin/git "$RUNNER_TEMP/git-runtime/bin/git"
+          echo "AQ_TEST_GIT_RUNTIME=$RUNNER_TEMP/git-runtime" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked --all-features

@@ -463,6 +463,42 @@ impl NodeGit {
         Ok(!self.ok(repo, &refs, None)?.is_empty())
     }
 
+    // A retained ref is outside refs/heads/*. Fetch just this immutable tip,
+    // without introducing another tracking branch or an alternate remote.
+    pub(crate) fn fetch_retained(
+        &self,
+        repo: &Path,
+        remote: &crate::Remote,
+        attempt: uuid::Uuid,
+        endpoint: &str,
+        pin: &crate::BranchPin,
+    ) -> Result<()> {
+        let remote = remote.retained(pin.retention_handle);
+        let via = Via::new(&remote, crate::transport::Scope::Attempt(attempt));
+        let reference = format!("refs/aq-git/retained/{}", pin.retention_handle);
+        let out = self.fetch_with(
+            repo,
+            via,
+            endpoint,
+            &reference,
+            &["--write-fetch-head"],
+            None,
+            &|| false,
+        )?;
+        fetched_ok(&out, via)?;
+        anyhow::ensure!(
+            self.ok(
+                repo,
+                &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+                None
+            )?
+            .trim()
+                == pin.head,
+            "retained branch differs from the approved commit"
+        );
+        Ok(())
+    }
+
     /// An incremental fetch of every branch into a seeded repository (blob-less
     /// when the repository is: commits and trees only, never a full fetch).
     pub(crate) fn fetch(&self, repo: &Path, via: Via, endpoint: &str) -> Result<()> {

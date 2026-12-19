@@ -90,13 +90,47 @@ class SandboxPackaging(unittest.TestCase):
         (repo / 'protocol/unrelated-private.txt').write_text('private sentinel')
         subprocess.run(['git', 'init', '-q', str(repo)], check=True)
         subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
-        subprocess.run(['git', 'commit', '-qm', 'fixture'], cwd=repo, check=True)
+        subprocess.run(['git', '-c', 'user.name=Packaging Test', '-c', 'user.email=packaging@example.invalid', 'commit', '-qm', 'fixture'], cwd=repo, check=True)
         (repo / 'crates/private-untracked.txt').write_text('private sentinel')
         self.module.ROOT = repo
         self.revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
 
     def package(self, destination, pins=None):
         return self.module.package(self.revision, self.inputs, destination, pins=pins or self.pins)
+
+    def test_slim_context_needs_only_aq_tools_and_has_no_harness_pins(self):
+        for name in self.module.RUNTIME_INPUTS:
+            if name not in self.module.SLIM_INPUTS:
+                (self.inputs / name).unlink()
+        output = self.root / 'slim'
+        self.module.package(self.revision, self.inputs, output, pins=self.pins, variant='slim')
+        pins = json.loads((output / 'runtime/pins.json').read_text())
+        self.assertEqual(set(pins['inputs']), set(self.module.OS_INPUTS + self.module.SLIM_INPUTS))
+        definition = (output / 'runtime/Dockerfile').read_text()
+        self.assertIn('--features provider_records', definition)
+        self.assertNotIn('/opt/aq/harnesses', definition)
+        self.assertNotIn('node.tar.xz', definition)
+        self.assertEqual({line.split()[1] for line in (output / 'runtime/SHA256SUMS').read_text().splitlines()},
+                         set(self.module.SLIM_INPUTS))
+
+    def test_slim_manifest_validates_without_node_or_harness_files(self):
+        root = self.root / 'installed'
+        (root / 'bin').mkdir(parents=True)
+        for name in ('aq-worker', 'aq-session-host', 'aq', 'aq-agent', 'aq-git'):
+            (root / 'bin' / name).write_bytes(b'executable')
+        pins = {**self.pins, 'runtime_variant': 'slim'}
+        pins['inputs'] = {key: value for key, value in pins['inputs'].items()
+                          if key in self.module.SLIM_INPUTS + self.module.OS_INPUTS}
+        (root / 'pins.json').write_text(json.dumps(pins))
+        (root / 'source.json').write_text(json.dumps({'runner_version': '1', 'session_host_version': '1'}))
+        manifest = runpy.run_path(str(ROOT / 'packaging/sandbox/bundle_manifest.py'))['manifest'](root)
+        scan = runpy.run_path(str(ROOT / 'packaging/sandbox/credential_scan.py'))
+        self.assertEqual(scan['validate_bundle'](manifest), manifest)
+        self.assertEqual(manifest['harnesses'], [])
+        self.assertNotIn('node', manifest)
+        manifest.pop('runtime_variant')
+        with self.assertRaisesRegex(ValueError, 'invalid bundle harnesses'):
+            scan['validate_bundle'](manifest)
 
     def test_corrupt_input_refuses(self):
         (self.inputs / 'codex').write_bytes(b'corrupt')
@@ -242,6 +276,18 @@ class SandboxPackaging(unittest.TestCase):
         output.mkdir()
         with self.assertRaisesRegex(ValueError, 'already exists'):
             self.package(output)
+
+
+class SlimSizeBudget(unittest.TestCase):
+    def test_compressed_layer_limit_is_enforced(self):
+        size = runpy.run_path(str(ROOT / 'scripts/slim-sandbox.py'))['size']
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / 'manifest.json'
+            manifest.write_text(json.dumps({'layers': [{'size': 100_000_000}, {'size': 50_000_000}]}))
+            size(manifest)
+            manifest.write_text(json.dumps({'layers': [{'size': 150_000_001}]}))
+            with self.assertRaises(AssertionError):
+                size(manifest)
 
 
 if __name__ == '__main__':

@@ -271,7 +271,9 @@ impl NativeClient {
                 request
             };
             let request = if path == "poll" && self.workspace_expansion {
-                request.header("aq-workspace-expansion", "1")
+                request
+                    .header("aq-workspace-expansion", "1")
+                    .header("aq-git-history", "1")
             } else {
                 request
             };

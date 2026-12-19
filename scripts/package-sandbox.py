@@ -18,6 +18,7 @@ PACKAGE = 'packaging/sandbox/'
 OS_INPUTS = ('git.tar.xz', 'tmux.tar.gz')
 # Committed source patches for OS inputs, read from the selected revision.
 OS_PATCHES = ('tmux-3.4-vs16-padding.patch',)
+SLIM_INPUTS = ('aq-git', 'aqv2')
 RUNTIME_INPUTS = ('aq-git', 'aqv2', 'codex', 'claude', 'opencode', 'antigravity', 'gemini.tgz', 'node.tar.xz')
 
 
@@ -99,10 +100,11 @@ def validate_inputs(pins, inputs, runtime_inputs):
             raise ValueError(f'not a regular input: {name}')
 
 
-def write_dockerfiles(os_context, runtime, pins, read, runtime_inputs):
+def write_dockerfiles(os_context, runtime, pins, read, runtime_inputs, variant):
     replacements = {'@@BASE@@': pins['base'], '@@BUILDER@@': pins['builder']}
     for kind, context, names in (('os', os_context, OS_INPUTS), ('runtime', runtime, runtime_inputs)):
-        definition = read(PACKAGE + 'Dockerfile.' + kind).decode()
+        suffix = '.slim' if kind == 'runtime' and variant == 'slim' else ''
+        definition = read(PACKAGE + 'Dockerfile.' + kind + suffix).decode()
         for token, value in replacements.items():
             definition = definition.replace(token, value)
         (context / 'Dockerfile').write_text(definition)
@@ -113,7 +115,9 @@ def write_dockerfiles(os_context, runtime, pins, read, runtime_inputs):
         (context / 'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for sha, name in sums))
 
 
-def package(revision, inputs, destination, *, pins=None):
+def package(revision, inputs, destination, *, pins=None, variant="default"):
+    if variant not in ('default', 'slim'):
+        raise ValueError('unsupported runtime variant')
     if destination.exists():
         raise ValueError('destination already exists; use a fresh context directory')
     revision = git('rev-parse', '--verify', revision + '^{commit}').decode().strip()
@@ -124,6 +128,10 @@ def package(revision, inputs, destination, *, pins=None):
     runtime_inputs = tuple(name for name in RUNTIME_INPUTS
                            if name != 'antigravity' or name in committed_pins['inputs'])
     pins = pins if pins is not None else committed_pins
+    if variant == 'slim':
+        runtime_inputs = SLIM_INPUTS
+        pins = {**pins, 'runtime_variant': 'slim',
+                'inputs': {name: pins['inputs'][name] for name in OS_INPUTS + SLIM_INPUTS}}
     validate_pins(pins, inputs, runtime_inputs)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.sandbox-', dir=destination.parent) as temporary:
@@ -140,7 +148,7 @@ def package(revision, inputs, destination, *, pins=None):
                 raise ValueError(f'patch checksum mismatch: {name}')
             (os_context / name).write_bytes(data)
             (os_context / name).chmod(0o644)
-        write_dockerfiles(os_context, runtime, pins, read, runtime_inputs)
+        write_dockerfiles(os_context, runtime, pins, read, runtime_inputs, variant)
         (runtime / 'pins.json').write_text(json.dumps(pins, sort_keys=True, indent=2) + '\n')
         (runtime / 'bundle_manifest.py').write_bytes(read(PACKAGE + 'bundle_manifest.py'))
         # Git archive exports committed paths only; no worktree traversal or homes.
@@ -180,8 +188,9 @@ def package(revision, inputs, destination, *, pins=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--variant', choices=('default', 'slim'), default='default')
     parser.add_argument('--revision', default='HEAD')
     parser.add_argument('--inputs', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
-    print(json.dumps(package(args.revision, args.inputs, args.output), sort_keys=True))
+    print(json.dumps(package(args.revision, args.inputs, args.output, variant=args.variant), sort_keys=True))

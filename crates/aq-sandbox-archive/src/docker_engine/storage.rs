@@ -94,7 +94,7 @@ impl From<PlacementRefusal> for aq_machine_load::AdmissionDeferral {
     }
 }
 
-/// A disk shortfall first reclaims what `reclaim` can (stale build-cache keys), then checks
+/// A disk shortfall first reclaims what `reclaim` can (idle build caches), then checks
 /// again when it freed anything; every other answer stands.
 pub async fn admit_reclaiming<C, F, R, G>(check: C, reclaim: R) -> Result<(), PlacementRefusal>
 where
@@ -196,6 +196,20 @@ impl PartialEq for DaemonCache {
 }
 impl Eq for DaemonCache {}
 impl DaemonCache {
+    /// A shortfall was measured on this daemon. Avoid holding its metadata
+    /// lock across a potentially expensive cache removal.
+    pub async fn reclaim_build_cache(
+        &self,
+        cache: Option<crate::build_cache::BuildCacheConfig>,
+    ) -> u64 {
+        let Some(cache) = cache else { return 0 };
+        let storage = self.0.lock().await.as_ref().map(|(_, roots)| roots.clone());
+        let Some(storage) = storage else { return 0 };
+        tokio::task::spawn_blocking(move || cache.relieve_pressure(&storage, &HostStatvfs))
+            .await
+            .unwrap_or(0)
+    }
+
     /// Admits against the cached roots of the daemon behind `socket`, reading them with
     /// `read` only when none are cached for that socket file. Concurrent checks share one read.
     pub async fn admit<F>(
