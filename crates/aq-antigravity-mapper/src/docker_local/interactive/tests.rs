@@ -302,3 +302,200 @@ fn stop_revalidates_the_final_record_even_with_same_length_and_inode() -> Result
     assert!(receive(f.hook("Stop")).is_err());
     Ok(())
 }
+
+/// A fake agy: appends transcript records and runs the hook commands installed in
+/// `$HOME/.gemini/config/hooks.json` (with their matchers) in the scripted order.
+const FAKE_AGY: &str = r#"
+use strict; use warnings; use JSON::PP;
+my $json = JSON::PP->new->canonical;
+open my $h, '<', "$ENV{HOME}/.gemini/config/hooks.json" or die "hooks: $!";
+my $hooks = decode_json(do { local $/; <$h> });
+open my $script, '<', $ARGV[0] or die "script: $!";
+while (my $line = <$script>) {
+    my $step = decode_json($line);
+    if (exists $step->{append}) {
+        open my $t, '>>', $step->{path} or die "transcript: $!";
+        print $t $json->encode($step->{append}), "\n";
+        close $t or die;
+        next;
+    }
+    my ($event, $payload) = ($step->{hook}, $step->{payload});
+    for my $group (values %$hooks) {
+        for my $entry (@{$group->{$event} || []}) {
+            my @run = ($entry);
+            if (exists $entry->{hooks}) {
+                next unless ($payload->{toolCall}{name} // '') =~ /$entry->{matcher}/;
+                @run = @{$entry->{hooks}};
+            }
+            for my $hook (@run) {
+                open my $p, '|-', 'sh', '-c', $hook->{command} or die "hook: $!";
+                print $p $json->encode($payload);
+                close $p or die "hook $event refused: $?";
+            }
+        }
+    }
+}
+"#;
+
+enum Act {
+    Append(Value),
+    Hook(&'static str, Value),
+}
+
+/// Run the fake CLI against the real hook installation and socket server.
+async fn fake_cli(f: &Fixture, acts: Vec<Act>) -> Result<(Value, Value)> {
+    let listener = install(&f.home)?;
+    let script = f.home.join("fake-agy.jsonl");
+    let mut lines = String::new();
+    for act in acts {
+        let step = match act {
+            Act::Append(record) => json!({"append":record,"path":f.path}),
+            Act::Hook(kind, patch) => {
+                let mut payload = serde_json::to_value(f.hook(kind).raw())?;
+                for (key, value) in patch.as_object().unwrap() {
+                    payload[key] = value.clone();
+                }
+                json!({"hook":kind,"payload":payload})
+            }
+        };
+        lines.push_str(&format!("{step}\n"));
+    }
+    fs::write(&script, lines)?;
+    let program = f.home.join("fake-agy.pl");
+    fs::write(&program, FAKE_AGY)?;
+    let mut child = Command::new("/usr/bin/perl")
+        .arg(&program)
+        .arg(&script)
+        .env_clear()
+        .env("HOME", &f.home)
+        .env("PATH", "/usr/bin:/bin")
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stream = Transcript::new(&f.home, &f.home, None)?;
+    let (event, status) = timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            serve(&listener, f.paths(), MODEL, &mut stream),
+            child.wait()
+        )
+    })
+    .await?;
+    let event = event?;
+    ensure!(status?.success(), "fake agy failed");
+    super::super::finish(&f.home, &f.home, stream, 0, Some(event.clone()))?;
+    let marker = serde_json::from_slice(&fs::read(f.home.join("stop.json"))?)?;
+    Ok((event, marker))
+}
+
+impl Hook {
+    /// The wire form the CLI sends on the hook's stdin.
+    fn raw(&self) -> Value {
+        json!({"hookEventName":self.hook_event_name,"modelName":self.model_name,
+            "conversationId":self.conversation_id,"rootConversationId":self.root_conversation_id,
+            "transcriptPath":self.transcript_path,"workspacePaths":self.workspace_paths,"cwd":self.cwd,
+            "lastUserInput":self.last_user_input,"fullyIdle":self.fully_idle,
+            "continuationActive":self.continuation_active,"terminationReason":self.termination_reason,
+            "error":self.error,"toolCall":self.tool_call,"result":self.result,"stepIdx":self.step_idx})
+    }
+}
+
+fn planner_read() -> Value {
+    json!({"step_index":1,"type":"PLANNER_RESPONSE","model":MODEL,"status":"DONE",
+        "tool_calls":[{"name":"read_file","args":{"Path":"/aq/in/prompt"}}]})
+}
+fn read_step() -> Value {
+    json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"tool-canary"})
+}
+fn final_step(index: u64) -> Value {
+    json!({"step_index":index,"type":"PLANNER_RESPONSE","model":MODEL,"status":"DONE","content":"Final reply"})
+}
+
+#[tokio::test]
+async fn fake_cli_confirms_the_task_read_in_either_hook_order() -> Result<()> {
+    for late in [false, true] {
+        let f = Fixture::new();
+        let none = json!({});
+        let mut acts = vec![
+            Act::Hook("SessionStart", none.clone()),
+            Act::Append(planner_read()),
+            Act::Append(read_step()),
+        ];
+        // The CLI may deliver the next PostInvocation, which consumes the
+        // flushed tool step, before the PostToolUse hook of that read.
+        if late {
+            acts.push(Act::Hook("PostInvocation", none.clone()));
+        }
+        acts.push(Act::Hook("PostToolUse", none.clone()));
+        acts.push(Act::Append(final_step(3)));
+        acts.push(Act::Hook("PostInvocation", none.clone()));
+        acts.push(Act::Hook("Stop", none));
+        let (event, marker) = fake_cli(&f, acts).await?;
+        assert_eq!(event["result"]["status"], "SUCCESS", "late={late}: {event}");
+        assert_eq!(marker, json!({"last_assistant_message":"Final reply"}));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fake_cli_unconfirmed_task_read_has_a_typed_specific_reason() -> Result<()> {
+    for (case, code) in [
+        ("no_read", "task_file_not_read"),
+        ("other_tool", "task_file_not_read"),
+        ("read_error", "task_file_read_failed"),
+        ("wrong_step", "task_file_read_unmatched"),
+    ] {
+        let f = Fixture::new();
+        let none = json!({});
+        let mut acts = vec![Act::Hook("SessionStart", none.clone())];
+        let last = match case {
+            "no_read" => 1,
+            "other_tool" => {
+                // e.g. `cat /aq/in/prompt` through run_command: no read_file hook fires.
+                acts.push(Act::Append(
+                    json!({"step_index":1,"type":"PLANNER_RESPONSE","model":MODEL,
+                    "status":"DONE","tool_calls":[{"name":"run_command"}]}),
+                ));
+                acts.push(Act::Append(read_step()));
+                acts.push(Act::Hook(
+                    "PostToolUse",
+                    json!({"toolCall":{"name":"run_command","args":{}}}),
+                ));
+                3
+            }
+            _ => {
+                acts.push(Act::Append(planner_read()));
+                acts.push(Act::Append(read_step()));
+                acts.push(Act::Hook(
+                    "PostToolUse",
+                    if case == "read_error" {
+                        json!({"error":"permission denied"})
+                    } else {
+                        json!({"stepIdx":1})
+                    },
+                ));
+                3
+            }
+        };
+        acts.push(Act::Append(final_step(last)));
+        acts.push(Act::Hook("PostInvocation", none.clone()));
+        acts.push(Act::Hook("Stop", none));
+        let (event, marker) = fake_cli(&f, acts).await?;
+        assert_eq!(event["result"]["status"], "ERROR", "{case}");
+        let message = event["result"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Antigravity did not confirm reading the task file: ")
+                && message.contains(code),
+            "{case}: {message}"
+        );
+        assert_eq!(
+            marker["subtype"],
+            super::super::TASK_FILE_UNCONFIRMED,
+            "{case}"
+        );
+        assert_eq!(marker["is_error"], true);
+        assert_eq!(marker["result"], message);
+        assert!(
+            !marker.to_string().contains("Final reply") && !marker.to_string().contains("canary")
+        );
+    }
+    Ok(())
+}
