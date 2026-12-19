@@ -1042,3 +1042,321 @@ async fn stopped_attempt_held_in_current_reconciles_when_acknowledged_and_blocks
         "source_retention_pending"
     );
 }
+
+#[tokio::test]
+async fn live_slot_stopped_attempt_reconciles_inventory_or_refuses_typed_at_unavailable_boundary() {
+    use aq_node_service::session::lock_state_root;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let (_temp, base_layout, base_binding, limits) = reserved_current();
+    // Use multi-slot node layout (node 1, slot 4) matching a live desktop slot.
+    let layout = base_layout.for_node(1);
+    let slot = 4;
+
+    // Seed an unrelated EMPTY archive (concurrently prunable) and a locked unrelated archive
+    // alongside slot 4 `current`.
+    let empty_archive = layout.archive_dir(slot).join("20261219T000000Z-empty");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&empty_archive)
+        .unwrap();
+    write_private(&empty_archive.join("EMPTY"), b"").unwrap();
+    let other_archive = layout.archive_dir(slot).join("20261219T000001Z-other");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&other_archive)
+        .unwrap();
+    let _other_lock = lock_state_root(&other_archive).unwrap();
+
+    // Move the valid reserved journal onto slot 4 `current`.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(layout.slot_state(slot))
+        .unwrap();
+    std::fs::rename(base_layout.current(3), layout.current(slot)).unwrap();
+    let mut locate_binding = base_binding.clone();
+    locate_binding.slot = slot;
+
+    // 1. Unlocked `current` on slot 4 is located even with a locked unrelated archive.
+    let mut skipped = vec![];
+    let retained = history::locate(&layout, &locate_binding, limits.clone(), &mut skipped).unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].reason, "history_unavailable");
+    assert!(
+        retained
+            .state
+            .attempts
+            .contains_key(&locate_binding.attempt_id)
+    );
+
+    // Reconcile a stopped, acknowledged attempt held in slot 4 `current`.
+    let mut expected = plan_fixture(false);
+    expected.binding.slot = slot;
+    let state = stopped_state_fixture(false, &retained.state, &expected);
+    drop(retained);
+
+    let held_state = lock_state_root(&layout.current(slot)).unwrap();
+    let retained_stopped = history::Retained::for_test(
+        layout.current(slot),
+        held_state,
+        limits.clone(),
+        state.clone(),
+    );
+    let plan =
+        history::plan_for_slot(&layout, &retained_stopped, expected.binding.clone()).unwrap();
+    let peer = http::Peer::new(&plan, &[Kind::Result]);
+    let server = http::Server::start(&plan, peer, true).await;
+    let report = recover(&server.client(), &plan, || Ok(())).await.unwrap();
+    assert_eq!(report.replayed, [Kind::Result]);
+    assert!(report.receipts_verified && report.compute_released && report.delivery_handoff);
+    drop(retained_stopped);
+
+    // 2. While `current` is locked by the live slot for this attempt, recovery refuses typed
+    // (`recovery_in_progress`) and never falsely asserts quiescent effects, even when
+    // `journal.json` is absent while `slot_held` names the attempt.
+    let live_lock = lock_state_root(&layout.current(slot)).unwrap();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &locate_binding, limits.clone(), &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "recovery_in_progress"
+    );
+    let locate_attempt = locate_binding.attempt_id;
+    let saved_journal = std::fs::read(layout.current(slot).join("journal/journal.json")).unwrap();
+    write_private(
+        &layout.slot_held(slot),
+        format!("terminal_retention_pending: attempt {locate_attempt}: awaiting confirmation")
+            .as_bytes(),
+    )
+    .unwrap();
+    std::fs::remove_file(layout.current(slot).join("journal/journal.json")).unwrap();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &locate_binding, limits.clone(), &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "recovery_in_progress"
+    );
+
+    // 3. Unavailable failure boundary: locked `current` with a locked unrelated archive
+    // returns `history_unavailable`, and once the unrelated archive lock clears, locked `current`
+    // with no hold naming this attempt returns `archived_attempt_missing` when empty,
+    // `history_unreadable` when journal files are corrupt, or `history_unavailable` when the
+    // journal directory is inaccessible.
+    std::fs::remove_file(layout.slot_held(slot)).unwrap();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &locate_binding, limits.clone(), &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "history_unavailable"
+    );
+    drop(_other_lock);
+    std::fs::remove_dir_all(&other_archive).unwrap();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &locate_binding, limits.clone(), &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "archived_attempt_missing"
+    );
+    write_private(
+        &layout.current(slot).join("journal/journal.json"),
+        b"corrupt",
+    )
+    .unwrap();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &locate_binding, limits.clone(), &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "history_unreadable"
+    );
+    std::fs::remove_file(layout.current(slot).join("journal/journal.json")).unwrap();
+    std::fs::remove_dir(layout.current(slot).join("journal")).unwrap();
+    write_private(&layout.current(slot).join("journal"), b"not a directory").unwrap();
+    assert_eq!(
+        reason(
+            &history::locate(&layout, &locate_binding, limits.clone(), &mut vec![])
+                .err()
+                .unwrap()
+        ),
+        "history_unavailable"
+    );
+    drop(live_lock);
+    std::fs::remove_file(layout.current(slot).join("journal")).unwrap();
+
+    // 4. Do not falsely assert source retention when `result` has no claim or source progress.
+    let mut unclaimed = state;
+    let attempt = expected.binding.attempt_id;
+    let entry = unclaimed.attempts.get_mut(&attempt).unwrap();
+    let res = entry.result.as_mut().unwrap();
+    res.claim = None;
+    res.stop = None;
+    res.report = None;
+    res.receipt = None;
+    res.source = Default::default();
+    res.failure = None;
+    let held_state = lock_state_root(&layout.current(slot)).unwrap();
+    let retained =
+        history::Retained::for_test(layout.current(slot), held_state, limits.clone(), unclaimed);
+    assert_eq!(
+        reason(
+            &history::plan_for_slot(&layout, &retained, expected.binding.clone())
+                .err()
+                .unwrap()
+        ),
+        "result_evidence_missing"
+    );
+    drop(retained);
+
+    // 5. Concurrent transition from `current` to `custody` still locates the attempt without
+    // returning `history_path_changed` / `unavailable`.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(layout.current(slot).join("journal"))
+        .unwrap();
+    write_private(
+        &layout.current(slot).join("journal/journal.json"),
+        &saved_journal,
+    )
+    .unwrap();
+    let custody = layout.terminal_custody(slot, locate_attempt, locate_binding.generation);
+    std::fs::rename(layout.current(slot), &custody).unwrap();
+    let found = history::locate(&layout, &locate_binding, limits, &mut vec![]).unwrap();
+    assert!(found.state.attempts.contains_key(&locate_attempt));
+    drop(found);
+}
+
+#[test]
+fn load_slot_limits_reads_capacity_without_runtime_bundle_allowlist_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let allowlist = root.join("allowlist.json");
+    let digest = "1111111111111111111111111111111111111111111111111111111111111111";
+    write_private(
+        &allowlist,
+        &serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "entries": [{
+                "name": "harness-free",
+                "version": "1",
+                "image_digest": format!("sha256:{digest}"),
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let state_dir = root.join("template-state");
+    let git_root = state_dir.join("git");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .create(&git_root)
+        .unwrap();
+
+    let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/aq-admission-0.1.13/artifacts/control.fixture.json"
+    )))
+    .unwrap();
+    let offer = &fixture["native_offer"]["offered"]["offer"];
+    let artifact = &offer["manifest"]["harness"]["adapter"];
+    let native_path = root.join("native.json");
+    let pinned = |path: &str| serde_json::json!({"artifact": artifact, "path": path});
+    let template_digest = format!("sha256:{digest}");
+    let executor_json = serde_json::json!({
+        "kind": "claude-docker-local-result-local-v1",
+        "composite_definition": root.join("composite.json"),
+        "settings": {
+            "environment": artifact,
+            "host": {
+                "claude_executable": "/opt/aq/bin/claude",
+                "columns": 120,
+                "rows": 40,
+                "root": root.join("host"),
+                "template": template_digest,
+                "helper": pinned("/var/lib/aq/aq-session-host"),
+                "tmux": pinned("/usr/bin/tmux"),
+                "max_workspace_bytes": 268435456,
+                "renderer": artifact,
+                "docker_local": {
+                    "shared_root_fs": true,
+                    "socket": root.join("docker.sock"),
+                    "templates": [{
+                        "digest": template_digest,
+                        "image": format!("registry.invalid/aq-template@{template_digest}"),
+                    }],
+                },
+            },
+        },
+    });
+    let negotiation = aq_admission::preparation_v2::Negotiation {
+        contract: aq_admission::preparation_v2::contract_artifact().unwrap(),
+        features: aq_admission::preparation_v2::required_features(),
+    };
+    let native_json = serde_json::json!({
+        "schema_version": 1,
+        "state_dir": state_dir,
+        "git_socket": root.join("git.sock"),
+        "git_root": git_root,
+        "capacity": {
+            "slots": 4,
+            "memory_bytes": 1024_u64 * 1024 * 1024,
+            "cpu_millis": 4000,
+            "disk_bytes": 10_u64 * 1024 * 1024 * 1024,
+        },
+        "runtime": {
+            "runtime": artifact,
+            "qualification": artifact,
+        },
+        "adapter": artifact,
+        "renderer": artifact,
+        "adapter_manifest": root.join("adapter.json"),
+        "adapter_manifest_digest": Digest::of(b"adapter"),
+        "capabilities": [],
+        "features": [],
+        "negotiation": negotiation,
+        "source_profile": artifact,
+        "maximum_preparation_ms": 60000,
+        "inventory_definition": root.join("inv.json"),
+        "inventory_reference": artifact,
+        "inventory_adapter": artifact,
+        "inventory_evidence": artifact,
+        "harness_qualifications": [artifact],
+        "template_allowlist": {
+            "path": allowlist,
+            "advertise": [{
+                "environment": "harness-free@1",
+                "estimated_cold_start_ms": 1000,
+                "estimated_cold_start_cost": {"currency": "USD", "micros": 10},
+            }],
+            "opencode": true,
+            "antigravity": false,
+        },
+        "template_harness_qualifications": {
+            "opencode": artifact,
+        },
+        "inventory_ttl_ms": 30000,
+        "executor": executor_json,
+    });
+    write_private(&native_path, &serde_json::to_vec(&native_json).unwrap()).unwrap();
+
+    // Without running-node installed bundle state, full NativeConfig::load refuses harness-free allowlists.
+    assert!(NativeConfig::load(&native_path).is_err());
+    // Receipt recovery only needs slot capacity bounds and loads them without failing before inventory.
+    let limits = load_slot_limits(&native_path).unwrap();
+    assert_eq!(limits.slots, 1);
+    assert_eq!(limits.memory_bytes, 1024_u64 * 1024 * 1024);
+    assert_eq!(limits.cpu_millis, 4000);
+    assert_eq!(limits.disk_bytes, 10_u64 * 1024 * 1024 * 1024);
+}
