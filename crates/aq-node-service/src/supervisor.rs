@@ -7,10 +7,10 @@ use crate::{
     git::AqGit,
 };
 use anyhow::{Context, Result};
-use aq_protocol::{ControlResponse, HandoffNotice, HandoffReason};
+use aq_protocol::{ControlResponse, HandoffNotice, HandoffReason, WorkerDecline};
 use std::{
     collections::HashSet,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -87,6 +87,30 @@ fn hold_log_key(reason: &str) -> (&str, &str) {
     }
     ("", reason)
 }
+/// Attached by the backend to the error of an attempt that failed before its launch: the slot
+/// declines it at once with the error's text, so the server closes it now, not at its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchFailure {
+    pub attempt: Uuid,
+    pub stage: &'static str,
+}
+impl std::fmt::Display for LaunchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attempt {} failed at {}", self.attempt, self.stage)
+    }
+}
+impl LaunchFailure {
+    /// The decline of the failure `e` carries, if any; its text leaves out this context.
+    pub fn decline(e: &anyhow::Error) -> Option<WorkerDecline> {
+        let failure = e.downcast_ref::<Self>()?;
+        let marker = failure.to_string();
+        let text = (e.chain().map(ToString::to_string))
+            .filter(|c| *c != marker)
+            .collect::<Vec<_>>()
+            .join(": ");
+        Some(WorkerDecline::new(failure.attempt, failure.stage, &text))
+    }
+}
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoverOutcome {
     Clean,
@@ -146,6 +170,8 @@ pub trait ControlSource: Send + Sync + 'static {
     async fn control(&self) -> Result<ControlResponse>;
     /// Posts the notice for an attempt of `slot`, under that slot's node credential.
     async fn handoff(&self, slot: u32, notice: &HandoffNotice) -> Result<()>;
+    /// Declines an attempt of `slot` that failed before launch, under that slot's credential.
+    async fn decline(&self, slot: u32, decline: &WorkerDecline) -> Result<()>;
     /// Spec 0022: the harness bundle report the next control request carries.
     fn report_harnesses(&self, _report: Vec<aq_protocol::HarnessBundleStatus>) {}
 }
@@ -184,6 +210,15 @@ impl ControlSource for MachineLink {
             return self.primary.handoff(notice).await;
         }
         self.slot(slot)?.handoff(notice).await
+    }
+    async fn decline(&self, slot: u32, decline: &WorkerDecline) -> Result<()> {
+        let reply = if slot == 1 || self.single_node {
+            self.primary.decline(decline).await
+        } else {
+            self.slot(slot)?.decline(decline).await
+        }?;
+        tracing::info!(slot, attempt_id = %decline.attempt_id, %reply, "launch failure declined");
+        Ok(())
     }
     fn report_harnesses(&self, report: Vec<aq_protocol::HarnessBundleStatus>) {
         self.primary.set_harness_report(report);

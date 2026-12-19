@@ -164,6 +164,11 @@ impl Admission {
         if *shutdown.borrow() {
             return Ok(RunDisposition::ShutdownBeforeAdmission);
         };
+        // Before its grant the slot declines a failed attempt at once, with this error.
+        let failure = aq_node_service::LaunchFailure {
+            attempt: offer.offer.offered.offer.binding.attempt_id,
+            stage: "preparation",
+        };
         let maximum = crate::native::http::boot_ns()?
             .checked_add(
                 offer
@@ -184,14 +189,16 @@ impl Admission {
                 disk,
                 workspace_required,
             )
-            .await?;
+            .await
+            .context(failure)?;
         let grant = prepare::Preparation {
             pipeline: &pipeline,
             inventory: &producer,
             config: &config,
         }
         .collect(&original, deadline, git)
-        .await?;
+        .await
+        .context(failure)?;
         drop(in_flight);
         check_root(&config, &held)?;
         if let Some(h) = &heartbeat {

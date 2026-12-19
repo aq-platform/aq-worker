@@ -204,3 +204,60 @@ fn failures_are_classified_from_their_text() {
         assert_eq!(FailureKind::of(text), kind, "{text}");
     }
 }
+/// P2: an attempt whose preparation failed is declined with its error before the slot backs
+/// off, under its own slot, once; recovery posts no handoff notice for it.
+#[tokio::test(start_paused = true)]
+async fn a_launch_failure_is_declined_with_its_error_before_the_back_off() {
+    let rig = rig(1);
+    let backend = Arc::new(FakeBackend::default());
+    let attempt = Uuid::from_u128(7);
+    script(&backend, 1, vec![Step::LaunchFail(attempt), Step::Hang]);
+    let ctl = control(vec![reply(vec![], None)]);
+    let (handle, tx) = start(&rig, &backend, &ctl);
+    while backend.run_times.lock().unwrap().len() < 2 {
+        sleep(Duration::from_secs(1)).await;
+    }
+    let declines = ctl.declines.lock().unwrap().clone();
+    assert_eq!(
+        declines,
+        [(
+            1,
+            WorkerDecline::new(attempt, "preparation", "source fetch refused")
+        )]
+    );
+    assert!(ctl.handoffs.lock().unwrap().is_empty(), "no handoff notice");
+    assert_eq!(
+        count(rig.layout.slot_declines(1)),
+        0,
+        "nothing left to send"
+    );
+    stop(handle, tx).await;
+}
+/// P2: a decline that cannot reach the server is kept and sent once it can.
+#[tokio::test(start_paused = true)]
+async fn a_decline_the_server_did_not_get_is_sent_when_it_is_back() {
+    let rig = rig(1);
+    let backend = Arc::new(FakeBackend::default());
+    let attempt = Uuid::from_u128(8);
+    script(
+        &backend,
+        1,
+        vec![Step::LaunchFail(attempt), Step::Error, Step::Hang],
+    );
+    let ctl = control(vec![reply(vec![], None)]);
+    *ctl.unreachable_declines.lock().unwrap() = 1;
+    let (handle, tx) = start(&rig, &backend, &ctl);
+    while *ctl.unreachable_declines.lock().unwrap() > 0 {
+        sleep(Duration::from_secs(1)).await;
+    }
+    assert!(ctl.declines.lock().unwrap().is_empty());
+    assert_eq!(count(rig.layout.slot_declines(1)), 1, "kept");
+    while ctl.declines.lock().unwrap().is_empty() {
+        sleep(Duration::from_secs(1)).await;
+    }
+    let declines = ctl.declines.lock().unwrap().clone();
+    assert_eq!(declines.len(), 1);
+    assert_eq!(declines[0].1.attempt_id, attempt);
+    assert_eq!(count(rig.layout.slot_declines(1)), 0);
+    stop(handle, tx).await;
+}
