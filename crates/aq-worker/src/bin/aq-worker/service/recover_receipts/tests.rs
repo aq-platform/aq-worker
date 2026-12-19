@@ -427,7 +427,7 @@ async fn archived_lookup_ignores_locked_reused_current_and_preserves_its_hold() 
     write_private(&current, other_attempt.as_bytes()).unwrap();
     let hold = format!("some_other_hold: attempt {other_attempt}");
     write_private(&layout.slot_held(3), hold.as_bytes()).unwrap();
-    let _live = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
+    let _live = aq_node_service::session::own_state_root(&layout.current(3)).unwrap();
     let original = std::fs::read(archive.join("journal/journal.json")).unwrap();
     let found = history::locate(&layout, &binding, limits, &mut vec![]).unwrap();
     assert!(found.state.attempts.contains_key(&binding.attempt_id));
@@ -889,7 +889,7 @@ fn current_slot_attempt_is_located_and_reports_recovery_in_progress_when_locked(
 
     // Locked `current` directory (active recovery) also reports recovery_in_progress for target,
     // and still returns archived_attempt_missing for an unrelated absent attempt.
-    let live = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
+    let live = aq_node_service::session::own_state_root(&layout.current(3)).unwrap();
     assert_eq!(
         reason(
             &history::locate(&layout, &binding, limits.clone(), &mut vec![])
@@ -919,7 +919,7 @@ async fn stopped_attempt_held_in_current_reconciles_when_acknowledged_and_blocks
     let state = stopped_state_fixture(false, &base.state, &expected);
     drop(base);
 
-    let held_state = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
+    let held_state = aq_node_service::session::own_state_root(&layout.current(3)).unwrap();
     let retained =
         history::Retained::for_test(layout.current(3), held_state, limits.clone(), state.clone());
     let plan = history::plan_for_slot(&layout, &retained, expected.binding.clone()).unwrap();
@@ -940,7 +940,7 @@ async fn stopped_attempt_held_in_current_reconciles_when_acknowledged_and_blocks
     result.source.receipt = None;
     result.failure = Some(aq_agent_result_local::RecoveryCode::SourceRetentionUnknown);
 
-    let held_state = aq_node_service::session::lock_state_root(&layout.current(3)).unwrap();
+    let held_state = aq_node_service::session::own_state_root(&layout.current(3)).unwrap();
     let retained = history::Retained::for_test(layout.current(3), held_state, limits, unretained);
     assert_eq!(
         reason(
@@ -1045,7 +1045,7 @@ async fn stopped_attempt_held_in_current_reconciles_when_acknowledged_and_blocks
 
 #[tokio::test]
 async fn live_slot_stopped_attempt_reconciles_inventory_or_refuses_typed_at_unavailable_boundary() {
-    use aq_node_service::session::lock_state_root;
+    use aq_node_service::session::own_state_root;
     use std::os::unix::fs::DirBuilderExt;
 
     let (_temp, base_layout, base_binding, limits) = reserved_current();
@@ -1068,7 +1068,7 @@ async fn live_slot_stopped_attempt_reconciles_inventory_or_refuses_typed_at_unav
         .mode(0o700)
         .create(&other_archive)
         .unwrap();
-    let _other_lock = lock_state_root(&other_archive).unwrap();
+    let _other_lock = own_state_root(&other_archive).unwrap();
 
     // Move the valid reserved journal onto slot 4 `current`.
     std::fs::DirBuilder::new()
@@ -1098,7 +1098,7 @@ async fn live_slot_stopped_attempt_reconciles_inventory_or_refuses_typed_at_unav
     let state = stopped_state_fixture(false, &retained.state, &expected);
     drop(retained);
 
-    let held_state = lock_state_root(&layout.current(slot)).unwrap();
+    let held_state = own_state_root(&layout.current(slot)).unwrap();
     let retained_stopped = history::Retained::for_test(
         layout.current(slot),
         held_state,
@@ -1117,7 +1117,7 @@ async fn live_slot_stopped_attempt_reconciles_inventory_or_refuses_typed_at_unav
     // 2. While `current` is locked by the live slot for this attempt, recovery refuses typed
     // (`recovery_in_progress`) and never falsely asserts quiescent effects, even when
     // `journal.json` is absent while `slot_held` names the attempt.
-    let live_lock = lock_state_root(&layout.current(slot)).unwrap();
+    let live_lock = own_state_root(&layout.current(slot)).unwrap();
     assert_eq!(
         reason(
             &history::locate(&layout, &locate_binding, limits.clone(), &mut vec![])
@@ -1206,7 +1206,7 @@ async fn live_slot_stopped_attempt_reconciles_inventory_or_refuses_typed_at_unav
     res.receipt = None;
     res.source = Default::default();
     res.failure = None;
-    let held_state = lock_state_root(&layout.current(slot)).unwrap();
+    let held_state = own_state_root(&layout.current(slot)).unwrap();
     let retained =
         history::Retained::for_test(layout.current(slot), held_state, limits.clone(), unclaimed);
     assert_eq!(
@@ -1359,4 +1359,41 @@ fn load_slot_limits_reads_capacity_without_runtime_bundle_allowlist_validation()
     assert_eq!(limits.memory_bytes, 1024_u64 * 1024 * 1024);
     assert_eq!(limits.cpu_millis, 4000);
     assert_eq!(limits.disk_bytes, 10_u64 * 1024 * 1024 * 1024);
+}
+
+/// A subprocess forked by any thread inherits `Retained`'s locked description until it execs;
+/// dropping `Retained` must still release the slot state scope (flaky EAGAIN on re-lock).
+#[test]
+fn dropped_retained_releases_scope_while_a_forked_child_holds_the_description() {
+    let (_temp, layout, binding, limits) = reserved_current();
+    let retained = history::locate(&layout, &binding, limits, &mut vec![]).unwrap();
+    let mut pipe = [0; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+        0
+    );
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        // Only async-signal-safe calls: wait for the parent's verdict, then exit without unlock.
+        let mut byte = 0u8;
+        unsafe {
+            libc::close(pipe[1]);
+            libc::read(pipe[0], (&raw mut byte).cast(), 1);
+            libc::_exit(0)
+        }
+    }
+    unsafe { libc::close(pipe[0]) };
+    drop(retained);
+    let relocked = aq_node_service::session::own_state_root(&layout.current(3));
+    unsafe { libc::close(pipe[1]) };
+    let mut status = 0;
+    while unsafe { libc::waitpid(pid, &mut status, 0) } != pid {
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINTR)
+        );
+    }
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    relocked.expect("dropping Retained must release the inherited state scope lock");
 }
