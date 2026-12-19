@@ -31,6 +31,14 @@ impl LocalPhaseHost {
             vec![],
         )?)))
     }
+    /// P18: the service is stopping and this agent keeps running. Its agent channel stops
+    /// serving but keeps its directory (the sandbox's mount) for the next start to reopen.
+    pub(crate) fn detach_channel(&self) -> Result<()> {
+        if let Some(channel) = lock(&self.entry.physical)?.channel.take() {
+            channel.detach();
+        }
+        Ok(())
+    }
     pub fn observe(&self) -> Result<HostObservation> {
         lock(&self.entry.physical)?
             .handle

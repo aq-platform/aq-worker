@@ -85,6 +85,7 @@ impl RunningHost {
         // P16: a host this worker renews locally outlives the worker. A service stop leaves
         // it running, and the next start re-adopts it (service recovery).
         if options.local_renewal && *shutdown.borrow() {
+            self.host.detach_channel()?;
             return Err(Detached(self.host.attempt_id()).into());
         }
         let (mut cause, operation) = match operation {

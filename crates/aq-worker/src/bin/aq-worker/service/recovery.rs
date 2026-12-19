@@ -52,6 +52,7 @@ impl NativeSlotBackend {
             // reports its result. It was not interrupted, so no handoff notice is sent.
             if !recovery.readopt(attempt).await? {
                 recovery.notify(attempt).await;
+                forget_agent_channel(&recovery.cfg, attempt);
             }
             recovery.one(attempt).await
         })

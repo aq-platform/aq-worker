@@ -67,6 +67,12 @@ impl ChannelMode {
         *self == Self::Required
     }
 }
+impl ClaudeDockerHostConfig {
+    /// Where each attempt's agent channel directory lives (`<root>/<attempt>`).
+    pub fn channel_root(&self) -> PathBuf {
+        self.root.join("channels")
+    }
+}
 pub use aq_antigravity_mapper::docker_local::AntigravityDockerHost;
 pub use aq_codex_mapper::docker_local::CodexDockerHost;
 pub use aq_opencode_mapper::docker_local::{OPENCODE_HOME, OpenCodeDockerHost};
@@ -153,8 +159,8 @@ impl ClaudeDockerHostProfile {
             transcript_bound: None,
         };
         profile.verify_installation()?;
-        // Channels die with their node process; drop what a dead one left.
-        aq_agent_channel::sweep(&profile.channel_root())?;
+        // No sweep: a running agent's channel directory waits for re-adoption, and recovery
+        // removes the directory of an attempt it stops (`runner::forget_agent_channel`).
         Ok(profile)
     }
     pub fn verify_installation(&self) -> Result<()> {
@@ -226,7 +232,7 @@ impl ClaudeDockerHostProfile {
         Ok(())
     }
     fn channel_root(&self) -> PathBuf {
-        self.config.root.join("channels")
+        self.config.channel_root()
     }
     /// 0006 §5.4 Launch: credential issued and proxy listening before the
     /// driver (and so the sandbox) exists; any failure refuses the launch.

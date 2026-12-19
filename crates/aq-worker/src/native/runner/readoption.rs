@@ -54,6 +54,15 @@ pub async fn readopt_running(
         return Ok(false);
     }
     tracing::warn!(%attempt, "re-adopted a running agent after the service started again");
+    // The agent's `aq` commands reach the server again through its channel, opened in the
+    // directory its sandbox has mounted. Without it the agent runs on; its calls fail.
+    let channel = match reopen_channel(worker, config, &live).await {
+        Ok(channel) => channel,
+        Err(error) => {
+            tracing::warn!(%attempt, "re-adopted agent's channel not reopened: {error:#}");
+            None
+        }
+    };
     let sequence = std::sync::atomic::AtomicU64::new(handle.observe()?.permit_sequence);
     keep_alive(
         crate::native::launch::renewal_interval(&live.resources),
@@ -75,7 +84,69 @@ pub async fn readopt_running(
         || ask(&client, &live),
     )
     .await;
+    if let Some(channel) = channel {
+        let _ = channel.stop().await;
+    }
     Ok(true)
+}
+
+/// Opens the attempt's agent channel again in its existing directory, under the current
+/// boot the server re-adopted the attempt to.
+async fn reopen_channel(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    live: &LiveHost,
+) -> Result<Option<aq_agent_channel::AgentChannel>> {
+    let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &config.executor
+    else {
+        return Ok(None);
+    };
+    if !settings.host.agent_channel.is_required() {
+        return Ok(None);
+    }
+    let aq_session_protocol::SessionIdentity::Remote {
+        node_id,
+        attempt_id,
+        assignment_generation,
+        session_id,
+        ..
+    } = live.intent.binding.session
+    else {
+        anyhow::bail!("not a remote node session");
+    };
+    let identity = aq_agent_channel::AttemptIdentity {
+        node_id,
+        boot_id: live.current.boot_id,
+        attempt_id,
+        session_id,
+        generation: assignment_generation,
+    };
+    let deadline_ns = live.intent.deadline_ns.min(live.intent.hard_deadline_ns);
+    let left_ms = deadline_ns.saturating_sub(crate::native::http::boot_ns()?) / 1_000_000;
+    let link = aq_agent_channel::NodeLink::new(
+        &worker.server_url,
+        &worker.credential,
+        worker.cf_client_id.as_deref(),
+        worker.cf_client_secret.as_deref(),
+    )?;
+    let directory = settings.host.channel_root().join(attempt_id.to_string());
+    let not_after_ms = aq_handoff_note::now_ms().saturating_add(left_ms);
+    Ok(Some(link.open(identity, directory, not_after_ms).await?))
+}
+
+/// Removes the agent channel directory of an attempt that recovery stops instead of
+/// re-adopting; nothing else removes it once its node process is gone.
+pub fn forget_agent_channel(config: &NativeConfig, attempt: Uuid) {
+    let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &config.executor
+    else {
+        return;
+    };
+    let directory = settings.host.channel_root().join(attempt.to_string());
+    if let Err(error) = std::fs::remove_dir_all(&directory)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%attempt, "agent channel directory not removed: {error:#}");
+    }
 }
 
 /// Renews until the host is no longer running, or the server answers that the attempt is

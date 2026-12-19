@@ -31,8 +31,9 @@ use aq_worker::{
     native::journal::{Journal, RecoveryHold},
     native::runner::{
         ClaudeDockerExecutor, ExecutorConfig, NativeConfig, NativeExecutor, RunDisposition,
-        SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, lock_recovery_scope,
-        readopt_running, retained_attempts, run_node_slot, run_until_attempt, salvage_interrupted,
+        SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, forget_agent_channel,
+        lock_recovery_scope, readopt_running, retained_attempts, run_node_slot, run_until_attempt,
+        salvage_interrupted,
     },
 };
 use clap::{Args, Subcommand};
