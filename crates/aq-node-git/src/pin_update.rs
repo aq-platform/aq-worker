@@ -212,7 +212,8 @@ fn resolve_parent_root(
     }
     let tree = NodeGit::open(primary).context("primary parent checkout record unavailable")?;
     ensure!(
-        tree.grant.repository_id == update.payload.parent_repository_id,
+        tree.attempt == update.attempt_id
+            && tree.grant.repository_id == update.payload.parent_repository_id,
         "submodule pin update parent repository differs from primary grant"
     );
     Ok(primary.to_owned())

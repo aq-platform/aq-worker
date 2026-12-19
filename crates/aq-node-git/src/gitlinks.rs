@@ -51,11 +51,7 @@ pub(crate) fn protected(primary: &Path, repository: Uuid) -> Result<Vec<Submodul
 pub(crate) fn protected_source(primary: &Path, repository: Uuid) -> Result<ProtectedPins> {
     let plan = workspaces::load(primary)?;
     let applied = pin_update::require_applied(primary, &plan)?;
-    let children = plan
-        .children_of(repository)
-        .into_iter()
-        .cloned()
-        .collect();
+    let children = plan.children_of(repository).into_iter().cloned().collect();
     let pin_update = applied
         .map(|journal| journal.envelope)
         .filter(|envelope| envelope.payload.parent_repository_id == repository);

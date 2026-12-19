@@ -266,6 +266,41 @@ impl Central {
         let seen = self.seen.lock().unwrap();
         seen.iter().filter(|l| l.contains(needle)).count()
     }
+
+    /// Install a `pre-receive` hook on central's bare repositories matching the
+    /// production Git service rule: reject every new source commit (including
+    /// transient changes later reverted) that changes a mode `160000` gitlink
+    /// or `.gitmodules`.
+    pub fn reject_gitlink_and_modules_changes(&self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let git_bin = git_executable().replace('\'', "'\"'\"'");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             git_bin='{git_bin}'\n\
+             while read -r _old new _ref; do\n\
+               case \"$new\" in\n\
+                 0000000000000000000000000000000000000000) continue ;;\n\
+               esac\n\
+               for commit in $(\"$git_bin\" rev-list \"$new\" --not --all); do\n\
+                 if \"$git_bin\" diff-tree --no-commit-id -r -m --root \"$commit\" | grep -Eq '(^:(160000|[0-7]+ 160000) |\t\"?(\\.gitmodules|.*/\\.gitmodules)\"?$)'; then\n\
+                   echo \"rejected: new source commit $commit changes a gitlink or .gitmodules\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+               done\n\
+             done\n"
+        );
+        for entry in std::fs::read_dir(self.dir.path()).unwrap() {
+            let repo = entry.unwrap().path();
+            if repo.is_dir() && repo.extension().is_some_and(|e| e == "git") {
+                let hooks = repo.join("hooks");
+                std::fs::create_dir_all(&hooks).unwrap();
+                let hook = hooks.join("pre-receive");
+                std::fs::write(&hook, &script).unwrap();
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
 }
 
 type Holds = (Arc<Mutex<Option<Arc<Hold>>>>, Arc<Mutex<Vec<String>>>);

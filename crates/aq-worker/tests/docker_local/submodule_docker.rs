@@ -482,6 +482,7 @@ fn real_docker_m6_pin_update_mounts_delivered_squash_c_and_preserves_second_pin_
         ),
     ));
     let fixture = central.submodule_pin_update_fixture();
+    central.reject_gitlink_and_modules_changes();
     let state = tempfile::tempdir().unwrap();
     let root = state.path().to_path_buf();
     let node = config(&root).node(remote(&central));
@@ -553,15 +554,23 @@ echo built-m6
     launch.copy_back(&primary, &kept, &[]).unwrap();
 
     let (_, pushed) = runtime
-        .block_on(node.finish(primary.clone(), "AQ attempt m6".into()))
+        .block_on(node.finish(primary.clone(), "AQ attempt m9a".into()))
         .unwrap();
     let aq_node_git::Pushed::Pushed { commit, .. } = pushed else {
         panic!("parent result not pushed");
     };
     assert_eq!(
         git(&primary, &["ls-tree", &commit, "deps/shared"]),
-        format!("160000 commit {}\tdeps/shared", fixture.child_c)
+        format!("160000 commit {}\tdeps/shared", fixture.child_a)
     );
+    assert_eq!(
+        git(
+            &primary,
+            &["ls-files", "--stage", "--", ":(literal)deps/shared"]
+        ),
+        format!("160000 {} 0\tdeps/shared", fixture.child_c)
+    );
+    assert!(git(&primary, &["show", &format!("{commit}:a.txt")]).contains("parent rebuilt for C"));
     assert_eq!(
         git(&primary, &["ls-tree", &commit, "deps/other"]),
         format!("160000 commit {}\tdeps/other", fixture.second_pin)
