@@ -422,10 +422,12 @@ fn a_recorded_failing_test_is_published_as_the_parent_of_the_passing_result() {
             seen.lock().unwrap().is_empty(),
             "aq-server never sees a recorded commit"
         );
+        // The record answers before its push, which runs in the background.
+        node.pushed(&path).await;
         assert_eq!(
-            central.head("refs/heads/aq/r1"),
-            None,
-            "recording publishes nothing"
+            central.head("refs/heads/aq/r1").as_ref(),
+            Some(&recorded),
+            "a recorded commit reaches the task branch during the attempt"
         );
         assert_eq!(git::git(&path, &["rev-parse", "HEAD"]), recorded);
 
