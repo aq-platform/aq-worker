@@ -242,15 +242,48 @@ fn make_journal(
     }
 }
 
-struct StagedSnapshot {
-    gitlinks: Vec<(String, String)>,
-    non_gitlinks: Vec<String>,
-    modules_blob: Option<String>,
+pub(crate) struct StagedSnapshot {
+    pub(crate) gitlinks: Vec<(String, String)>,
+    pub(crate) non_gitlinks: Vec<String>,
+    pub(crate) modules_blob: Option<String>,
+}
+
+fn cleanup_stale_pin_staging(index_dir: &Path) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(index_dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if name.starts_with("aq-pin-source-") && path.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else if matches!(
+            name,
+            "index.aq-pin-source" | "index.aq-pin-source.lock" | "index.aq-pins"
+        ) && path.is_file()
+        {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 impl NodeGit {
-    fn inspect_staged(&self, dir: &Path) -> Result<StagedSnapshot> {
-        let staged = self.ok(dir, &["ls-files", "--stage", "-z"], None)?;
+    pub(crate) fn inspect_staged(&self, dir: &Path) -> Result<StagedSnapshot> {
+        self.inspect_staged_with_index(dir, None)
+    }
+
+    pub(crate) fn inspect_staged_with_index(
+        &self,
+        dir: &Path,
+        index_override: Option<&Path>,
+    ) -> Result<StagedSnapshot> {
+        let staged =
+            self.ok_with_index(dir, &["ls-files", "--stage", "-z"], None, index_override)?;
         let mut gitlinks = Vec::new();
         let mut non_gitlinks = Vec::new();
         for entry in staged.split('\0').filter(|e| !e.is_empty()) {
@@ -268,10 +301,12 @@ impl NodeGit {
                 non_gitlinks.push(entry.to_owned());
             }
         }
-        let modules = self.run(
+        let modules = self.run_as_with_index(
             dir,
             &["rev-parse", "--verify", "--quiet", ":.gitmodules"],
             None,
+            None,
+            index_override,
         )?;
         let modules_blob = modules.ok.then(|| modules.stdout.trim().to_owned());
         Ok(StagedSnapshot {
@@ -347,7 +382,7 @@ impl NodeGit {
         Ok(())
     }
 
-    fn check_staged_pins(
+    pub(crate) fn check_staged_pins(
         &self,
         parent_root: &Path,
         children: &[SubmoduleSource],
@@ -355,7 +390,26 @@ impl NodeGit {
         expected_target_oid: &str,
         allow_already_delivered: bool,
     ) -> Result<(StagedSnapshot, bool)> {
-        let snap = self.inspect_staged(parent_root)?;
+        self.check_staged_pins_with_index(
+            parent_root,
+            children,
+            envelope,
+            expected_target_oid,
+            allow_already_delivered,
+            None,
+        )
+    }
+
+    pub(crate) fn check_staged_pins_with_index(
+        &self,
+        parent_root: &Path,
+        children: &[SubmoduleSource],
+        envelope: &PinUpdateEnvelope,
+        expected_target_oid: &str,
+        allow_already_delivered: bool,
+        index_override: Option<&Path>,
+    ) -> Result<(StagedSnapshot, bool)> {
+        let snap = self.inspect_staged_with_index(parent_root, index_override)?;
         ensure!(
             snap.modules_blob.as_deref() == Some(envelope.payload.modules_blob_oid.as_str()),
             "staged .gitmodules differs from authorized modules_blob_oid"
@@ -530,6 +584,13 @@ impl NodeGit {
         let child_path = checkout_path(primary, child.project_id);
         self.verify_child_checkout(&child_path, child, envelope.attempt_id)?;
 
+        let index = PathBuf::from(self.ok(
+            &parent_root,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            None,
+        )?);
+        let kept = index.with_extension("aq-pin-update");
+
         if journal.phase == PinUpdatePhase::IndexUpdated {
             self.check_staged_pins(
                 &parent_root,
@@ -538,6 +599,9 @@ impl NodeGit {
                 &envelope.payload.delivered_oid,
                 false,
             )?;
+            if kept.is_file() {
+                std::fs::remove_file(&kept)?;
+            }
             return Ok(PinUpdateOutcome::Reused);
         }
 
@@ -551,15 +615,12 @@ impl NodeGit {
         if already_delivered {
             let done = make_journal(envelope, child.project_id, PinUpdatePhase::IndexUpdated);
             write_record(&journal_path(primary), &done)?;
+            if kept.is_file() {
+                std::fs::remove_file(&kept)?;
+            }
             return Ok(PinUpdateOutcome::Reused);
         }
 
-        let index = PathBuf::from(self.ok(
-            &parent_root,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-            None,
-        )?);
-        let kept = index.with_extension("aq-pin-update");
         std::fs::copy(&index, &kept).context("keep the parent index before pin update")?;
 
         let cacheinfo = format!(
@@ -611,43 +672,184 @@ impl NodeGit {
         self.commit_pin_update_index(primary, plan, envelope, authority)
     }
 
-    /// Apply a verified `IndexUpdated` pin transition into a temporary snapshot
-    /// worktree (`<path>.try`) when its `HEAD` still records `parent_commit` (`A`).
+    /// Validate that the live parent index still holds delivered `C`, unchanged
+    /// sibling pins, and exact `.gitmodules`, then construct the outgoing
+    /// ordinary source commit in a temporary Git index with only the selected
+    /// gitlink restored to `A` (`old_oid`).
+    ///
+    /// With no parent edits, returns `HEAD` without inventing a commit. On
+    /// parent edits, commits `A` + parent edits, updates `HEAD`, and atomically
+    /// refreshes the live index to match the committed non-gitlink tree while
+    /// preserving `C`. Any refusal leaves the live index untouched.
+    pub(crate) fn commit_outgoing_with_pin_update(
+        &self,
+        dir: &Path,
+        children: &[SubmoduleSource],
+        envelope: &PinUpdateEnvelope,
+        message: &str,
+        author: Option<(&str, &str)>,
+    ) -> Result<String> {
+        let (live_before, _) = self.check_staged_pins(
+            dir,
+            children,
+            envelope,
+            &envelope.payload.delivered_oid,
+            false,
+        )?;
+        let index = PathBuf::from(self.ok(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            None,
+        )?);
+        let index_dir = index.parent().context("parent index directory")?;
+        cleanup_stale_pin_staging(index_dir)?;
+        let staging_dir = tempfile::Builder::new()
+            .prefix("aq-pin-source-")
+            .tempdir_in(index_dir)?;
+        let temp_index = staging_dir.path().join("index");
+        std::fs::copy(&index, &temp_index)
+            .context("copy parent index for outgoing source staging")?;
+
+        let old_cacheinfo = format!(
+            "160000,{},{}",
+            envelope.payload.old_oid, envelope.payload.path
+        );
+        self.ok_with_index(
+            dir,
+            &["update-index", "--cacheinfo", &old_cacheinfo],
+            None,
+            Some(&temp_index),
+        )?;
+        let (restored, _) = self.check_staged_pins_with_index(
+            dir,
+            children,
+            envelope,
+            &envelope.payload.old_oid,
+            false,
+            Some(&temp_index),
+        )?;
+        ensure!(
+            restored.non_gitlinks == live_before.non_gitlinks,
+            "restoring outgoing gitlink A altered non-gitlink index entries"
+        );
+
+        self.stage_with_index(dir, children, Some(&temp_index))?;
+
+        let head = self.ok(dir, &["rev-parse", "HEAD"], None)?;
+        let head_tree = self.ok(dir, &["rev-parse", &format!("{head}^{{tree}}")], None)?;
+        let tree = self.ok_with_index(
+            dir,
+            &["-c", "core.fsync=all", "write-tree"],
+            None,
+            Some(&temp_index),
+        )?;
+        let staged_after = self.inspect_staged_with_index(dir, Some(&temp_index))?;
+        if tree == head_tree {
+            if staged_after.non_gitlinks != live_before.non_gitlinks {
+                self.refresh_live_pin_index(dir, children, envelope, &temp_index, &index)?;
+            }
+            return Ok(head);
+        }
+        let commit = self.ok_as(
+            dir,
+            &[
+                "-c",
+                "core.fsync=all",
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-m",
+                message,
+            ],
+            None,
+            author,
+        )?;
+        self.ok(
+            dir,
+            &[
+                "-c",
+                "core.fsync=all",
+                "update-ref",
+                "--no-deref",
+                "HEAD",
+                &commit,
+                &head,
+            ],
+            None,
+        )?;
+        self.refresh_live_pin_index(dir, children, envelope, &temp_index, &index)?;
+        Ok(commit)
+    }
+
+    fn refresh_live_pin_index(
+        &self,
+        dir: &Path,
+        children: &[SubmoduleSource],
+        envelope: &PinUpdateEnvelope,
+        temp_index: &Path,
+        live_index: &Path,
+    ) -> Result<()> {
+        let delivered_cacheinfo = format!(
+            "160000,{},{}",
+            envelope.payload.delivered_oid, envelope.payload.path
+        );
+        self.ok_with_index(
+            dir,
+            &["update-index", "--cacheinfo", &delivered_cacheinfo],
+            None,
+            Some(temp_index),
+        )?;
+        self.check_staged_pins_with_index(
+            dir,
+            children,
+            envelope,
+            &envelope.payload.delivered_oid,
+            false,
+            Some(temp_index),
+        )?;
+        std::fs::rename(temp_index, live_index)
+            .context("refresh live parent index after outgoing source commit")?;
+        Ok(())
+    }
+
+    /// Before projecting a snapshot (`<path>.try`), verify any active pin update
+    /// is applied (`IndexUpdated`) and still staged at `delivered_oid` (`C`) in
+    /// its live parent index, while the outgoing snapshot index remains at `old_oid` (`A`).
     #[cfg(feature = "environment-try")]
-    pub(crate) fn apply_verified_pin_to_snapshot(
+    pub(crate) fn verify_pin_for_snapshot(
         &self,
         primary: &Path,
         snapshot_dir: &Path,
         repository: Uuid,
-        snapshot_head: &str,
     ) -> Result<()> {
         let plan = workspaces::load(primary)?;
         let Some(journal) = require_applied(primary, &plan)? else {
             return Ok(());
         };
         let update = &journal.envelope;
-        if update.payload.parent_repository_id != repository
-            || snapshot_head != update.payload.parent_commit
-        {
-            return Ok(());
-        }
-        let children: Vec<_> = plan.children_of(repository).into_iter().cloned().collect();
+        let parent_root = resolve_parent_root(primary, &plan, update)?;
+        let parent_children: Vec<_> = plan
+            .children_of(update.payload.parent_repository_id)
+            .into_iter()
+            .cloned()
+            .collect();
         self.check_staged_pins(
-            snapshot_dir,
-            &children,
+            &parent_root,
+            &parent_children,
             update,
-            &update.payload.old_oid,
+            &update.payload.delivered_oid,
             false,
         )?;
-        let cacheinfo = format!(
-            "160000,{},{}",
-            update.payload.delivered_oid, update.payload.path
-        );
-        self.ok(
-            snapshot_dir,
-            &["update-index", "--cacheinfo", &cacheinfo],
-            None,
-        )?;
+        if update.payload.parent_repository_id == repository {
+            self.check_staged_pins(
+                snapshot_dir,
+                &parent_children,
+                update,
+                &update.payload.old_oid,
+                false,
+            )?;
+        }
         Ok(())
     }
 
