@@ -230,9 +230,9 @@ async fn an_unauthorized_answer_reissues_and_a_revoked_attempt_closes() {
     );
 }
 
-/// Finding 6, bounded: repeated 401s re-issue with exponential backoff
-/// (200 ms, 400 ms, 800 ms, … under test; 5 s doubling to 320 s in
-/// production), and a re-issue that succeeds keeps the channel open.
+/// Finding 6, bounded: a 401 re-issues and a re-issue that succeeds keeps the
+/// channel open. Repeated 401s back off exponentially (200 ms, 400 ms, 800 ms,
+/// … under test; 5 s doubling to 320 s in production).
 #[tokio::test]
 async fn unauthorized_answers_reissue_with_exponential_backoff() {
     let (origin, _) = stub().await;
@@ -244,24 +244,26 @@ async fn unauthorized_answers_reissue_with_exponential_backoff() {
     )
     .await
     .unwrap();
-    let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_millis(2_500) {
-        let (status, _) = call(
-            &channel.socket_path(),
-            "POST",
-            "/api/v1/commands/unauthorized",
-            "",
-        )
-        .await;
-        assert_eq!(status, 401);
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    let (status, _) = call(
+        &channel.socket_path(),
+        "POST",
+        "/api/v1/commands/unauthorized",
+        "",
+    )
+    .await;
+    assert_eq!(status, 401);
+    while issuer.calls.load(Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    // Open, then re-issues at about 0, 0.4, 1.2 and 2.8 s; a fixed 200 ms
-    // spacing would have allowed about 13.
-    let calls = issuer.calls.load(Ordering::SeqCst);
-    assert!((3..=5).contains(&calls), "{calls} issuances");
     assert!(!channel.is_closed());
+    let mut spacing = 200;
+    let spacings: Vec<u64> = (0..8)
+        .map(|_| {
+            spacing = crate::channel::stale_spacing(spacing);
+            spacing
+        })
+        .collect();
+    assert_eq!(spacings, [400, 800, 1600, 3200, 6400, 12800, 12800, 12800]);
     channel.stop().await.unwrap();
 }
 

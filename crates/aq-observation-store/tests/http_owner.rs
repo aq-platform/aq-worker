@@ -8,7 +8,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -59,16 +59,29 @@ fn reply() -> Vec<u8> {
     )
     .unwrap()
 }
-fn serve(response: Vec<u8>) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<Vec<u8>>) {
+/// Serves every connection made before `join`. The client call has returned by
+/// then, so a retry it made is already queued and counted.
+struct Served {
+    done: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Vec<u8>>,
+}
+impl Served {
+    fn join(self) -> std::thread::Result<Vec<u8>> {
+        self.done.store(true, Ordering::SeqCst);
+        self.thread.join()
+    }
+}
+fn serve(response: Vec<u8>) -> (String, Arc<AtomicUsize>, Served) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", l.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
     let c = count.clone();
-    let h = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    let thread = std::thread::spawn(move || {
         let mut captured = vec![];
-        while std::time::Instant::now() < deadline {
+        loop {
             match l.accept() {
                 Ok((mut s, _)) => {
                     c.fetch_add(1, Ordering::SeqCst);
@@ -76,14 +89,16 @@ fn serve(response: Vec<u8>) -> (String, Arc<AtomicUsize>, std::thread::JoinHandl
                     s.write_all(&response).ok();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
+                    if finished.load(Ordering::SeqCst) {
+                        return captured;
+                    }
+                    std::thread::yield_now();
                 }
                 Err(e) => panic!("{e}"),
             }
         }
-        captured
     });
-    (origin, count, h)
+    (origin, count, Served { done, thread })
 }
 fn response(code: &str, headers: &str, body: &[u8]) -> Vec<u8> {
     let mut b = format!(
