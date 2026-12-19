@@ -527,20 +527,29 @@ impl Node {
                 git.ok(&path, &["rev-parse", "HEAD"], None)?.trim() == expected,
                 "retained checkout revision differs"
             );
-            ensure!(
-                git.ok(
-                    &path,
-                    &[
-                        "status",
-                        "--porcelain=v1",
-                        "--untracked-files=all",
-                        "--ignore-submodules=none"
-                    ],
-                    None
-                )?
-                .is_empty(),
-                "retained checkout has uncommitted changes"
-            );
+            let plan = workspaces::load(&path)?;
+            if let Some(update) = plan.pin_update_for(repository) {
+                pin_update::require_applied(&path, &plan)?;
+                ensure!(
+                    git.only_authorized_pin_diff(&path, update)?,
+                    "retained checkout has uncommitted changes"
+                );
+            } else {
+                ensure!(
+                    git.ok(
+                        &path,
+                        &[
+                            "status",
+                            "--porcelain=v1",
+                            "--untracked-files=all",
+                            "--ignore-submodules=none"
+                        ],
+                        None
+                    )?
+                    .is_empty(),
+                    "retained checkout has uncommitted changes"
+                );
+            }
             Ok(())
         })
         .await
@@ -610,10 +619,10 @@ impl Node {
                 }
                 head
             } else {
-                let children = gitlinks::protected(&path, tree.grant.repository_id)?;
-                let hex = git.commit(
+                let pins = gitlinks::protected_source(&path, tree.grant.repository_id)?;
+                let hex = git.commit_protected(
                     &path,
-                    &children,
+                    &pins,
                     &format!("AQ attempt {attempt}"),
                     author.as_ref().map(GitAuthor::identity),
                 )?;
@@ -1034,8 +1043,8 @@ impl NodeGit {
         message: &str,
         author: Option<(&str, &str)>,
     ) -> Result<Pushed> {
-        let children = gitlinks::protected(&worktree.path, worktree.grant.repository_id)?;
-        let commit = self.commit(&worktree.path, &children, message, author)?;
+        let pins = gitlinks::protected_source(&worktree.path, worktree.grant.repository_id)?;
+        let commit = self.commit_protected(&worktree.path, &pins, message, author)?;
         self.push_task_ref(remote, worktree, commit)
     }
 
@@ -1076,6 +1085,21 @@ impl NodeGit {
             Some(via),
         )?;
         Ok(refs.split_once('\t') == Some((commit, grant.task_ref.as_str())))
+    }
+
+    pub(crate) fn commit_protected(
+        &self,
+        dir: &Path,
+        pins: &gitlinks::ProtectedPins,
+        message: &str,
+        author: Option<(&str, &str)>,
+    ) -> Result<String> {
+        match &pins.pin_update {
+            Some(envelope) => {
+                self.commit_outgoing_with_pin_update(dir, &pins.children, envelope, message, author)
+            }
+            None => self.commit(dir, &pins.children, message, author),
+        }
     }
 
     /// Commits the whole tree at `dir` on its HEAD, as `workspace.checkpoint
@@ -1279,12 +1303,7 @@ impl NodeGit {
             self.ok(repo, &add, None)?;
         }
         let kept = self
-            .apply_verified_pin_to_snapshot(
-                &worktree.path,
-                &tree,
-                worktree.grant.repository_id,
-                &head,
-            )
+            .verify_pin_for_snapshot(&worktree.path, &tree, worktree.grant.repository_id)
             .and_then(|()| fill(&tree))
             .and_then(|()| keep(&head, self.commit(&tree, &children, message, author)?));
         let _lock = self.lock(worktree.grant.repository_id)?;
@@ -1419,6 +1438,20 @@ impl NodeGit {
         self.ok_as(dir, args, via, None)
     }
 
+    fn ok_with_index(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        via: Option<Via>,
+        index_override: Option<&Path>,
+    ) -> Result<String> {
+        let out = self.run_as_with_index(dir, args, via, None, index_override)?;
+        if !out.ok {
+            return Err(anyhow::anyhow!(failure(args[0], &out, via)));
+        }
+        Ok(out.stdout.trim().to_owned())
+    }
+
     fn ok_as(
         &self,
         dir: &Path,
@@ -1446,7 +1479,21 @@ impl NodeGit {
         via: Option<Via>,
         author: Option<(&str, &str)>,
     ) -> Result<Output> {
-        self.exec(self.command(dir, args, via, author), None)
+        self.run_as_with_index(dir, args, via, author, None)
+    }
+
+    fn run_as_with_index(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        via: Option<Via>,
+        author: Option<(&str, &str)>,
+        index_override: Option<&Path>,
+    ) -> Result<Output> {
+        self.exec(
+            self.command_with_index(dir, args, via, author, index_override),
+            None,
+        )
     }
 
     pub(crate) fn run_with_stdin(&self, dir: &Path, args: &[&str], stdin: &[u8]) -> Result<Output> {
@@ -1465,6 +1512,17 @@ impl NodeGit {
         args: &[&str],
         via: Option<Via>,
         author: Option<(&str, &str)>,
+    ) -> Command {
+        self.command_with_index(dir, args, via, author, None)
+    }
+
+    fn command_with_index(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        via: Option<Via>,
+        author: Option<(&str, &str)>,
+        index_override: Option<&Path>,
     ) -> Command {
         let mut command = Command::new(&self.git);
         command.arg("-C").arg(dir);
@@ -1537,6 +1595,9 @@ impl NodeGit {
             .process_group(0);
         if let Some(via) = via {
             via.remote.apply(&mut command, via.scope);
+        }
+        if let Some(index) = index_override {
+            command.env("GIT_INDEX_FILE", index);
         }
         command
     }

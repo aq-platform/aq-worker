@@ -1035,6 +1035,16 @@ impl NodeGit {
             !self.checkout_features(path)?.contains(LFS_FEATURE),
             "unsupported workspace source hydration (lfs_v1)"
         );
+        self.require_authorized_submodules(path, children)
+    }
+    /// Refuse any gitlink other than exactly the authorized direct `children`
+    /// (literal path and OID) of a parent whose HEAD is their `parent_commit`.
+    /// Callers that allow LFS must still validate `lfs_v1` separately.
+    pub(crate) fn require_authorized_submodules(
+        &self,
+        path: &Path,
+        children: &[&SubmoduleSource],
+    ) -> Result<()> {
         let tree = self.inspect_source_git(path, &["ls-tree", "-r", "-z", "HEAD"], None)?;
         let gitlinks: BTreeSet<&str> = tree
             .split('\0')
