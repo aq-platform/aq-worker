@@ -57,11 +57,17 @@ impl RunningHost {
         };
         // The guardian's first local permit already runs during setup. Renew
         // independently of Started HTTP, gate observation and result polling.
+        let driver_dir = self.host.claude_driver_dir();
         let operation = tokio::select! {
             result = self.observe(relay, &mut shutdown, &mut state) => result,
             () = renew_permit(|sequence| {
-                if let Err(error) = self.host.renew_local(sequence, self.deadline_ns / 1_000_000) {
-                    tracing::warn!(attempt_id = %self.host.attempt_id(), %error, "local host permit renewal refused");
+                let renewed = self.host.renew_local(sequence, self.deadline_ns / 1_000_000);
+                if let Err(error) = &renewed {
+                    tracing::warn!(attempt_id = %self.host.attempt_id(), sequence, "local host permit renewal refused: {error:#}");
+                }
+                // A stop for an expired permit names this (recovery's salvage note).
+                if let Some(dir) = &driver_dir {
+                    crate::native::launch::record_permit_renewal(dir, sequence, &renewed);
                 }
             }), if options.local_renewal => unreachable!(),
         };

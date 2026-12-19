@@ -99,6 +99,33 @@ pub fn agent_turns(host_root: &std::path::Path, launch_id: Uuid) -> Option<u32> 
         }
     }
 }
+/// The last local permit renewal of a launch, in its driver directory: `sequence N renewed`
+/// or `sequence N refused: <error>`. Recovery puts it beside a permit-expiry stop.
+const PERMIT_RENEWAL: &str = "permit-renewal";
+pub fn record_permit_renewal(dir: &std::path::Path, sequence: u64, renewed: &Result<()>) {
+    let line = match renewed {
+        Ok(()) => format!("sequence {sequence} renewed"),
+        Err(e) => {
+            let e: String = format!("{e:#}").chars().take(200).collect();
+            format!("sequence {sequence} refused: {e}")
+        }
+    };
+    if let Err(e) = std::fs::write(dir.join(PERMIT_RENEWAL), line) {
+        tracing::warn!(dir = %dir.display(), "permit renewal not recorded: {e}");
+    }
+}
+/// A host's stop reason; an expired permit also says how its last renewal went, or that none
+/// was attempted.
+pub fn host_stop_text(dir: &std::path::Path, reason: Option<&str>) -> Option<String> {
+    let reason = reason?;
+    if reason != "execution permit expired" {
+        return Some(reason.to_owned());
+    }
+    let last = std::fs::read_to_string(dir.join(PERMIT_RENEWAL))
+        .map(|line| format!("last renewal: {line}"))
+        .unwrap_or_else(|_| "no renewal was attempted".into());
+    Some(format!("{reason} ({last})"))
+}
 /// MS1 review S3a: after the host stopped, the launch's leased token file is
 /// removed whatever happened to the driver (it normally deleted it itself).
 pub fn wipe_claude_driver_secrets(dir: &std::path::Path) {
@@ -125,5 +152,45 @@ impl HeldLaunchHistory {
 impl LocalStoppedHistory {
     pub fn attempt_id(&self) -> Uuid {
         self.entry.id
+    }
+}
+#[cfg(test)]
+mod permit_renewal_tests {
+    use super::*;
+    /// P10: a renewal error reaches the stop text of an expired permit, and so the salvage
+    /// note the server stores as the failure detail.
+    #[test]
+    fn an_expired_permit_names_its_last_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let expired = Some("execution permit expired");
+        assert_eq!(
+            host_stop_text(dir.path(), expired).unwrap(),
+            "execution permit expired (no renewal was attempted)"
+        );
+        record_permit_renewal(dir.path(), 2, &Ok(()));
+        record_permit_renewal(
+            dir.path(),
+            3,
+            &Err(anyhow::anyhow!("renewal requires live running session")),
+        );
+        let text = host_stop_text(dir.path(), expired).unwrap();
+        assert_eq!(
+            text,
+            "execution permit expired (last renewal: sequence 3 refused: renewal requires live running session)"
+        );
+        let note = aq_handoff_note::salvage_note(
+            aq_protocol::HandoffReason::Restart,
+            &[],
+            Some(&Some(text)),
+        );
+        assert!(
+            note.contains("sequence 3 refused: renewal requires live running session"),
+            "{note}"
+        );
+        assert_eq!(
+            host_stop_text(dir.path(), Some("harness pane exited")).as_deref(),
+            Some("harness pane exited")
+        );
+        assert_eq!(host_stop_text(dir.path(), None), None);
     }
 }
