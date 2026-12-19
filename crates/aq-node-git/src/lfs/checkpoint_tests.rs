@@ -1322,10 +1322,11 @@ fn cancellation_retention_disk_cleanup_protection_and_read_only_refusal() {
     });
 }
 
-/// Criterion 3 (conflict retention): a push conflict records `refs/aq/unpushed/<attempt>`
-/// and keeps the pending LFS pin across `node.end` so disk cleanup cannot delete it.
+/// Criterion 3 (conflict retention): a push that meets another writer's head is
+/// refused and keeps its commit on the worktree's HEAD with the pending LFS pin,
+/// so disk cleanup cannot delete it before a later push.
 #[test]
-fn push_conflict_preserves_pending_lfs_pin_across_worktree_end() {
+fn push_conflict_keeps_the_commit_and_its_pending_lfs_pin() {
     let tools = tempfile::tempdir().unwrap();
     let git_bin = test_git_with_lfs(tools.path());
     let peer = Arc::new(Mutex::new(PeerState::default()));
@@ -1393,7 +1394,7 @@ fn push_conflict_preserves_pending_lfs_pin_across_worktree_end() {
             .unwrap()
             .unwrap(),
         );
-        // Move task_ref centrally so the push hits Pushed::Conflict.
+        // Move task_ref centrally so the push meets another writer's head.
         central.commit(&grant.task_ref, &base, "other.txt", "concurrent\n");
         std::fs::write(primary.join("design/brand logo.bin"), &v2).unwrap();
         let pushed = node
@@ -1408,10 +1409,10 @@ fn push_conflict_preserves_pending_lfs_pin_across_worktree_end() {
                 }),
                 async |_| Ok(()),
             )
-            .await
-            .unwrap();
-        assert_eq!(pushed, Pushed::Conflict);
-        node.end(primary.clone()).await.unwrap();
+            .await;
+        assert!(pushed.is_err());
+        let kept = git(&primary, &["rev-parse", "HEAD"]);
+        assert_ne!(kept, base);
         let repo = ng.repository(grant.repository_id);
         assert!(objects::pending_pins(&repo).unwrap().contains(&v2_digest));
         assert_eq!(
@@ -1725,10 +1726,16 @@ fn recorded_snapshot_stages_lfs_and_pins_intermediate_object() {
     std::fs::write(&v1_cache, &v1).unwrap();
 
     let recorded = ng
-        .record(&wt, "record revision 2", None, |snapshot| {
-            std::fs::write(snapshot.join("design/brand logo.bin"), &v2)?;
-            Ok(())
-        })
+        .record(
+            &remote(&central),
+            &wt,
+            "record revision 2",
+            None,
+            |snapshot| {
+                std::fs::write(snapshot.join("design/brand logo.bin"), &v2)?;
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(
         git(
@@ -1896,7 +1903,7 @@ fn pin_update_checkpoint_record_and_result_preserve_lfs_objects_and_keep_a() {
         );
 
         let recorded = ng
-            .record(&wt, "record lfs+pin", None, |tree| {
+            .record(&remote(&central), &wt, "record lfs+pin", None, |tree| {
                 let _ = std::fs::remove_dir(tree.join("deps/shared"));
                 std::fs::write(tree.join("design/brand logo.bin"), &v2)?;
                 Ok(())

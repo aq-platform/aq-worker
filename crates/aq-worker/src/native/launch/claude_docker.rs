@@ -378,11 +378,15 @@ fn try_checkpoint(
                     )
                     .await
                     .map_err(|error| {
-                        match error.downcast_ref::<aq_node_git::MergeRefused>() {
-                            Some(reason) => {
-                                aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
-                            }
-                            None => failed(error),
+                        if let Some(reason) = error.downcast_ref::<aq_node_git::MergeRefused>() {
+                            aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
+                        } else if let Some(unpushed) = error.downcast_ref::<aq_node_git::NotPushed>()
+                        {
+                            aq_agent_channel::CheckpointError::NotPushed(format!(
+                                "{unpushed}. AQ retries the push at your next record and when you hand back."
+                            ))
+                        } else {
+                            failed(error)
                         }
                     })
                 }

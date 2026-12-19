@@ -235,8 +235,11 @@ fn stopped_result_push_reuses_the_frozen_commit_after_a_lost_reply() {
     );
 }
 
+/// Another writer's head on the task ref refuses the push with its reason. It
+/// is never forced, and the commit stays on the attempt's HEAD for a later push,
+/// which lands once the ref is back at a head the attempt may write from.
 #[test]
-fn a_task_ref_moved_since_the_offer_is_a_push_conflict_and_never_forced() {
+fn a_task_ref_another_writer_moved_is_refused_never_forced_and_the_commit_kept() {
     let central = Central::start();
     let state = tempfile::tempdir().unwrap();
     let (node, remote) = (node(state.path()), remote(&central));
@@ -244,31 +247,41 @@ fn a_task_ref_moved_since_the_offer_is_a_push_conflict_and_never_forced() {
         &central.remote(),
         &["commit-tree", "main^{tree}", "-p", "main", "-m", "other"],
     );
-    git(
-        &central.remote(),
-        &["update-ref", "refs/heads/aq/c1", &other],
-    );
+    let main = central.head("refs/heads/main");
     // No lease (the offer saw no branch), and a stale lease.
-    let stale = central.head("refs/heads/main");
-    for (n, lease) in [None, stale].into_iter().enumerate() {
-        let grant = central.grant("c1", lease);
+    for (n, lease) in [None, main.clone()].into_iter().enumerate() {
+        git(
+            &central.remote(),
+            &["update-ref", "refs/heads/aq/c1", &other],
+        );
+        let grant = central.grant("c1", lease.clone());
         let path = at(state.path(), 20 + n as u128);
         let wt = node
             .start(&remote, &grant, Uuid::from_u128(20 + n as u128), &path)
             .unwrap();
         std::fs::write(path.join("d.txt"), "four\n").unwrap();
-        assert_eq!(
-            node.finish(&remote, &wt, "conflict").unwrap(),
-            Pushed::Conflict
+        let refused = node.finish(&remote, &wt, "conflict").unwrap_err();
+        assert!(
+            format!("{refused:#}").contains(&format!("is at {other}")),
+            "{refused:#}"
         );
         assert_eq!(central.head("refs/heads/aq/c1"), Some(other.clone()));
+        let kept = git(&path, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&path, &["show", "HEAD:d.txt"]), "four");
+        // The ref is back where the grant leased it: the same commit lands.
+        match &lease {
+            Some(lease) => git(
+                &central.remote(),
+                &["update-ref", "refs/heads/aq/c1", lease],
+            ),
+            None => git(&central.remote(), &["update-ref", "-d", "refs/heads/aq/c1"]),
+        };
+        let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "retry").unwrap() else {
+            panic!("the retried push conflicted")
+        };
+        assert_eq!(commit, kept);
+        assert_eq!(central.head("refs/heads/aq/c1"), Some(kept));
         node.end(&wt).unwrap();
-        // The unpushed edits outlive the worktree, under a local ref only.
-        let kept = unpushed_ref(Uuid::from_u128(20 + n as u128));
-        let repo = node.repository(Uuid::from_u128(7));
-        git(&repo, &["gc", "--quiet", "--prune=now"]);
-        assert_eq!(git(&repo, &["show", &format!("{kept}:d.txt")]), "four");
-        assert_eq!(central.head(&kept), None);
     }
 }
 
@@ -810,13 +823,13 @@ fn the_final_result_push_still_succeeds_after_a_checkpoint() {
     node.end(&wt).unwrap();
 }
 
-/// A recorded commit moves only the attempt's HEAD: nothing is pushed, the
-/// worktree's files stay as they are, an unchanged tree records nothing, a
-/// HEAD that moved meanwhile is never overwritten, and the result is
-/// committed on top of the recorded commit.
+/// A recorded commit moves the attempt's HEAD and is pushed to the task ref at
+/// once: the worktree's files stay as they are, an unchanged tree records
+/// nothing, a HEAD that moved meanwhile is never overwritten, and the result is
+/// committed on top of the recorded commit, under the lease the record moved.
 #[cfg(feature = "environment-try")]
 #[test]
-fn a_recorded_commit_moves_only_head_and_the_result_descends_from_it() {
+fn a_recorded_commit_is_pushed_at_once_and_the_result_descends_from_it() {
     let central = Central::start();
     let state = tempfile::tempdir().unwrap();
     let node = node(&state.path().join("repositories"));
@@ -827,7 +840,9 @@ fn a_recorded_commit_moves_only_head_and_the_result_descends_from_it() {
         .unwrap();
     let base = git(&path, &["rev-parse", "HEAD"]);
     let live = |tree: &Path| -> Result<()> { Ok(std::fs::write(tree.join("t.txt"), "test\n")?) };
-    let recorded = node.record(&wt, "Add failing test", None, live).unwrap();
+    let recorded = node
+        .record(&remote, &wt, "Add failing test", None, live)
+        .unwrap();
     assert_ne!(recorded, base);
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), recorded);
     assert_eq!(git(&path, &["rev-parse", &format!("{recorded}^")]), base);
@@ -839,12 +854,15 @@ fn a_recorded_commit_moves_only_head_and_the_result_descends_from_it() {
         !path.join("t.txt").exists(),
         "the worktree's files are untouched"
     );
-    assert_eq!(central.head("refs/heads/aq/c2"), None, "nothing is pushed");
+    assert_eq!(central.head("refs/heads/aq/c2").as_ref(), Some(&recorded));
     assert_eq!(central.head(&crate::try_ref(attempt)), None);
     let worktrees = || git(&wt.repository, &["worktree", "list"]).lines().count();
     assert_eq!(worktrees(), 2, "the snapshot's own worktree is removed");
     // The same tree again records nothing.
-    assert_eq!(node.record(&wt, "again", None, live).unwrap(), recorded);
+    assert_eq!(
+        node.record(&remote, &wt, "again", None, live).unwrap(),
+        recorded
+    );
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), recorded);
     // HEAD moved while the snapshot ran: the snapshot's commit is not kept.
     let race = |tree: &Path| -> Result<()> {
@@ -852,19 +870,76 @@ fn a_recorded_commit_moves_only_head_and_the_result_descends_from_it() {
         git(&path, &["update-ref", "--no-deref", "HEAD", &base]);
         Ok(())
     };
-    assert!(node.record(&wt, "raced", None, race).is_err());
+    assert!(node.record(&remote, &wt, "raced", None, race).is_err());
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), base);
     git(&path, &["update-ref", "--no-deref", "HEAD", &recorded]);
-    // The copy-back's final tree is committed on the recorded commit.
+    // A refused push keeps the recorded commit and says why; the next record
+    // pushes it.
+    central.refuse_push.store(true, Ordering::SeqCst);
+    let second = |tree: &Path| -> Result<()> {
+        std::fs::write(tree.join("t.txt"), "test\n")?;
+        Ok(std::fs::write(tree.join("u.txt"), "more\n")?)
+    };
+    let refused = node.record(&remote, &wt, "More", None, second).unwrap_err();
+    let NotPushed {
+        commit: more,
+        reason,
+    } = refused.downcast_ref::<NotPushed>().unwrap();
+    assert!(reason.contains("refused (HTTP 403)"), "{reason}");
+    assert_eq!(&git(&path, &["rev-parse", "HEAD"]), more);
+    assert_eq!(central.head("refs/heads/aq/c2").as_ref(), Some(&recorded));
+    central.refuse_push.store(false, Ordering::SeqCst);
+    assert_eq!(
+        &node.record(&remote, &wt, "More", None, second).unwrap(),
+        more
+    );
+    assert_eq!(central.head("refs/heads/aq/c2").as_ref(), Some(more));
+    // The copy-back's final tree is committed on the recorded commits.
     std::fs::write(path.join("t.txt"), "test\n").unwrap();
+    std::fs::write(path.join("u.txt"), "more\n").unwrap();
     std::fs::write(path.join("a.txt"), "fixed\n").unwrap();
     let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "AQ attempt").unwrap() else {
         panic!("the push conflicted")
     };
     assert_eq!(central.head("refs/heads/aq/c2").as_ref(), Some(&commit));
     let parent = git(&central.remote(), &["rev-parse", &format!("{commit}^")]);
-    assert_eq!(parent, recorded);
+    assert_eq!(&parent, more);
     node.end(&wt).unwrap();
+}
+
+/// One writer per task ref: a second attempt holding the same grant's lease
+/// cannot push over the first attempt's recorded commit.
+#[cfg(feature = "environment-try")]
+#[test]
+fn a_second_writer_cannot_push_over_a_recorded_commit() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = node(&state.path().join("repositories"));
+    let remote = remote(&central);
+    let grant = central.grant("c3", None);
+    let (first, second) = (at(state.path(), 52), at(state.path(), 53));
+    let one = node
+        .start(&remote, &grant, Uuid::from_u128(52), &first)
+        .unwrap();
+    let two = node
+        .start(&remote, &grant, Uuid::from_u128(53), &second)
+        .unwrap();
+    let write = |text: &'static str| {
+        move |tree: &Path| -> Result<()> { Ok(std::fs::write(tree.join("w.txt"), text)?) }
+    };
+    let recorded = node
+        .record(&remote, &one, "one", None, write("one\n"))
+        .unwrap();
+    let refused = node
+        .record(&remote, &two, "two", None, write("two\n"))
+        .unwrap_err();
+    let unpushed = refused.downcast_ref::<NotPushed>().unwrap();
+    assert!(unpushed.reason.contains("another writer"), "{refused:#}");
+    std::fs::write(second.join("w.txt"), "two\n").unwrap();
+    assert!(node.finish(&remote, &two, "two").is_err());
+    assert_eq!(central.head("refs/heads/aq/c3"), Some(recorded));
+    node.end(&one).unwrap();
+    node.end(&two).unwrap();
 }
 
 #[test]
@@ -1748,7 +1823,7 @@ fn recorded_merge_is_pinned_and_preserves_both_parents() {
     let main = wt.main.clone().unwrap();
     let original = wt.start.clone();
     let request = |wt: &Worktree, alias: &str, text: &str| {
-        node.record_snapshot(wt, "merge", Some(alias), None, |tree| {
+        node.record_snapshot(&remote, wt, "merge", Some(alias), None, |tree| {
             Ok(std::fs::write(tree.join("a.txt"), text)?)
         })
     };
@@ -1799,7 +1874,8 @@ fn recorded_merge_is_pinned_and_preserves_both_parents() {
         format!("{original} {main}")
     );
     assert_eq!(request(&wt, "main", "main\n").unwrap(), merged);
-    assert_eq!(central.head(&grant.task_ref), Some(original));
+    // The recorded merge is on the task branch before the attempt ends.
+    assert_eq!(central.head(&grant.task_ref), Some(merged.clone()));
     std::fs::write(path.join("a.txt"), "main\n").unwrap();
     std::fs::write(path.join("b.txt"), "after merge\n").unwrap();
     let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "finish").unwrap() else {
@@ -1825,7 +1901,7 @@ fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree()
     node.add_main_view(&remote, &mut wt).unwrap();
     assert!(commit_note(&path).unwrap().contains("Merge main"));
     let err = node
-        .record_snapshot(&wt, "Merge", Some("main"), None, |tree| {
+        .record_snapshot(&remote, &wt, "Merge", Some("main"), None, |tree| {
             Ok(std::fs::write(
                 tree.join("a.txt"),
                 "<<<<<<< HEAD\nbranch\n=======\nmain\n>>>>>>> main\n",
@@ -1835,7 +1911,14 @@ fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree()
     assert!(err.to_string().contains("a.txt"), "{err:#}");
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), wt.start);
     let commit = node
-        .record_snapshot(&wt, "Keep our resolution", Some("main"), None, |_| Ok(()))
+        .record_snapshot(
+            &remote,
+            &wt,
+            "Keep our resolution",
+            Some("main"),
+            None,
+            |_| Ok(()),
+        )
         .unwrap();
     assert_ne!(commit, wt.start);
     assert_eq!(
@@ -1875,7 +1958,7 @@ fn retained_branch_is_fetched_verified_and_merged_by_exact_alias() {
     wt.grant.allow_merge = true;
     assert!(wt.merge_target("feature/topic").is_none());
     assert_eq!(wt.merge_target(alias), Some(tip.as_str()));
-    node.record_snapshot(&wt, "integrate", Some(alias), None, |snapshot| {
+    node.record_snapshot(&remote, &wt, "integrate", Some(alias), None, |snapshot| {
         std::fs::write(snapshot.join("feature.txt"), "feature\n")?;
         Ok(())
     })

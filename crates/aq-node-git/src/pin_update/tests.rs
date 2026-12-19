@@ -484,7 +484,7 @@ fn authorized_a_to_c_changes_one_gitlink_preserves_second_pin_and_gitmodules_wit
 
         let recorded = h
             .node
-            .record(&wt, "AQ record m9a", None, |tree| {
+            .record(&h.remote, &wt, "AQ record m9a", None, |tree| {
                 apply_edits(tree, "recorded edit\n");
                 Ok(())
             })
@@ -1187,7 +1187,7 @@ fn conflicting_newer_pin_exposes_both_revisions_in_index_merge_and_push() {
     );
 
     // 3. Push conflict when task ref already moved to `parent_d`: outgoing source
-    //    commit (keeping A + parent edit) is preserved at `refs/aq/unpushed/<attempt>`
+    //    commit (keeping A + parent edit) is refused and kept on the worktree's HEAD
     //    while live index keeps C and central task ref holds D.
     git(
         &h.central.remote(),
@@ -1205,15 +1205,12 @@ fn conflicting_newer_pin_exposes_both_revisions_in_index_merge_and_push() {
         .apply_pin_update(&h.remote, &wt_push.path, &plan_p, &env_p, &auth_p)
         .unwrap();
     std::fs::write(wt_push.path.join("a.txt"), "conflict edit\n").unwrap();
-    let pushed = h
-        .node
-        .finish(&h.remote, &wt_push_same_ref, "parent push conflict")
-        .unwrap();
-    assert_eq!(pushed, Pushed::Conflict);
-    let unpushed = git(
-        &wt_push.path,
-        &["rev-parse", &unpushed_ref(wt_push.attempt)],
+    assert!(
+        h.node
+            .finish(&h.remote, &wt_push_same_ref, "parent push conflict")
+            .is_err()
     );
+    let unpushed = git(&wt_push.path, &["rev-parse", "HEAD"]);
     assert_eq!(
         git(&wt_push.path, &["ls-tree", &unpushed, "deps/shared"]),
         format!("160000 commit {}\tdeps/shared", h.fixture.child_a)
@@ -1379,7 +1376,7 @@ fn pin_only_update_keeps_base_source_without_inventing_commit_and_retains_truthf
 
         let recorded = h
             .node
-            .record(&wt, "AQ record pin-only", None, |tree| {
+            .record(&h.remote, &wt, "AQ record pin-only", None, |tree| {
                 omit_placeholders(tree);
                 Ok(())
             })

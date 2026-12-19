@@ -426,7 +426,7 @@ fn checkpoint_record_and_result_after_restart_keep_the_exact_index_and_metadata(
 
     let recorded = parent
         .node
-        .record(&wt, "Record", None, live("recorded\n"))
+        .record(&parent.remote, &wt, "Record", None, live("recorded\n"))
         .unwrap();
     parent.assert_parent_only(&path, &recorded);
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), recorded);

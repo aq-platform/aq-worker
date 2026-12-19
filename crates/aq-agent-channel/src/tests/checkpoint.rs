@@ -423,9 +423,9 @@ fn a_recorded_failing_test_is_published_as_the_parent_of_the_passing_result() {
             "aq-server never sees a recorded commit"
         );
         assert_eq!(
-            central.head("refs/heads/aq/r1"),
-            None,
-            "recording publishes nothing"
+            central.head("refs/heads/aq/r1").as_ref(),
+            Some(&recorded),
+            "a recorded commit is on the task branch at once"
         );
         assert_eq!(git::git(&path, &["rev-parse", "HEAD"]), recorded);
 
@@ -534,6 +534,12 @@ async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
             "unknown",
         ),
         (Ok("HEAD"), 502, "commit_failed", "unknown"),
+        (
+            Err(CheckpointError::NotPushed("commit c is recorded".into())),
+            502,
+            "commit_not_pushed",
+            "applied",
+        ),
     ] {
         channel.set_checkpoint(fake(outcome).0);
         let (got, answer) = send(&socket, "POST", path, r#"{"message":"m"}"#).await;

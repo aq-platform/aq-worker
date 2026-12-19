@@ -393,7 +393,7 @@ pub fn pin_pending(repository: &Path, owner: Uuid, digests: &BTreeSet<String>) -
 }
 
 /// Release an owner's durable pending LFS pin once its objects are confirmed
-/// covered by a verified central receipt and no unpushed local ref needs them.
+/// covered by a verified central receipt and no unpushed commit needs them.
 pub fn unpin_pending(repository: &Path, owner: Uuid) -> Result<()> {
     ensure!(!owner.is_nil(), "invalid LFS pending pin owner");
     if !repository.exists() {

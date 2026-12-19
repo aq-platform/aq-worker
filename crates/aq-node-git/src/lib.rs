@@ -260,9 +260,32 @@ pub struct Worktree {
 pub enum Pushed {
     /// The task ref is at `commit` in central aq-git.
     Pushed { task_ref: String, commit: String },
-    /// The task ref is no longer at the lease: `push_conflict`.
+    /// The ref is no longer at the lease: `push_conflict`. A sibling
+    /// workspace's push reports it; the attempt's own task ref never does
+    /// (a moved one is a [`NodeGit::push_task_ref`] error, retried), so it is
+    /// read only from results journaled before that.
     Conflict,
 }
+
+/// A recorded commit is on the attempt's HEAD, but its push to the task ref
+/// failed for `reason`. The next record and the result push retry it.
+#[derive(Debug)]
+pub struct NotPushed {
+    pub commit: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for NotPushed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "commit {} is recorded but not yet pushed to the task branch: {}",
+            self.commit, self.reason
+        )
+    }
+}
+
+impl std::error::Error for NotPushed {}
 
 /// A receive-pack request was explicitly denied by the HTTP endpoint.
 #[derive(Debug)]
@@ -344,7 +367,7 @@ pub fn main_note(path: &Path) -> Option<String> {
 
 /// How an agent with a channel records a commit ([`NodeGit::record`]); its
 /// route is aq-agent-channel's `COMMIT_PATH`.
-pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test committed before its fix), have AQ record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit. When your turn ends AQ commits the final /aq/work on top of the commits you recorded. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\n";
+pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test committed before its fix), have AQ record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit, and AQ pushes it to the task branch at once (if that push fails, the answer says why and the commit is kept and pushed later). When your turn ends AQ commits the final /aq/work on top of the commits you recorded. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\n";
 
 /// [`COMMIT_NOTE`] when the node records commits for the attempt's worktree at `path`.
 pub fn commit_note(path: &Path) -> Option<String> {
@@ -363,13 +386,6 @@ pub fn commit_note(path: &Path) -> Option<String> {
     } else {
         managed::available(path).map(|_| note)
     }
-}
-
-/// `refs/aq/unpushed/<attempt>`: in the node's shared repository, the commit of
-/// an attempt whose push met a moved task ref ([`Pushed::Conflict`]). Never
-/// pushed, fetched or pruned; it keeps the edits after the worktree ends.
-pub fn unpushed_ref(attempt: Uuid) -> String {
-    format!("refs/aq/unpushed/{attempt}")
 }
 
 /// `refs/heads/aq-try/<attempt>`: where an attempt's `aq environment try`
@@ -690,9 +706,14 @@ impl Node {
             let worktree = NodeGit::open(&path)?;
             let author = author.as_ref().map(GitAuthor::identity);
             match record {
-                Some((message, merge)) => {
-                    git.record_snapshot(&worktree, &message, merge.as_deref(), author, fill)
-                }
+                Some((message, merge)) => git.record_snapshot(
+                    &remote,
+                    &worktree,
+                    &message,
+                    merge.as_deref(),
+                    author,
+                    fill,
+                ),
                 None => {
                     let message = format!("AQ attempt {}", worktree.attempt);
                     git.checkpoint(&remote, &worktree, &message, author, fill)
@@ -1029,9 +1050,8 @@ impl NodeGit {
 
     /// After the stopped-writer proof and the copy-back (whose secret scan runs
     /// before this): commits the whole tree, as `workspace.checkpoint mode:all`
-    /// did, and pushes it to the task ref under the grant's lease. A lost or
-    /// refused push is retried with the same lease; a lease mismatch is
-    /// [`Pushed::Conflict`], whose commit stays at [`unpushed_ref`]. Never forces.
+    /// did, and pushes it to the task ref under the attempt's lease
+    /// ([`NodeGit::push_task_ref`]). Never forces.
     pub fn finish(&self, remote: &Remote, worktree: &Worktree, message: &str) -> Result<Pushed> {
         self.finish_as(remote, worktree, message, None)
     }
@@ -1048,6 +1068,11 @@ impl NodeGit {
         self.push_task_ref(remote, worktree, commit)
     }
 
+    /// Pushes `commit` to the task ref under the attempt's lease, which moves
+    /// with the attempt's own pushes: the ref must be at the grant's lease or
+    /// at an ancestor of `commit` (a commit this attempt pushed before). Any
+    /// other head is another writer's, and the push is an error: the commit
+    /// stays on the attempt's HEAD and a later push retries it. Never forces.
     fn push_task_ref(
         &self,
         remote: &Remote,
@@ -1055,22 +1080,42 @@ impl NodeGit {
         commit: String,
     ) -> Result<Pushed> {
         let grant = &worktree.grant;
+        let head = self.task_ref_head(remote, worktree)?;
+        let ours = head == grant.lease
+            || head.as_deref().is_some_and(|head| {
+                let ancestry = ["merge-base", "--is-ancestor", head, &commit];
+                self.run(&worktree.path, &ancestry, None)
+                    .is_ok_and(|out| out.ok)
+            });
+        let moved = || {
+            anyhow::anyhow!(
+                "the task ref {} is at {}, not at this attempt's lease {} or a commit it pushed: \
+                 another writer moved it; commit {commit} is kept for a later push",
+                grant.task_ref,
+                head.as_deref().unwrap_or("nothing"),
+                grant.lease.as_deref().unwrap_or("(no branch)"),
+            )
+        };
+        if !ours {
+            return Err(moved());
+        }
         let lease = format!(
             "--force-with-lease={}:{}",
             grant.task_ref,
-            grant.lease.as_deref().unwrap_or_default()
+            head.as_deref().unwrap_or_default()
         );
-        let pushed = self.push(remote, worktree, &lease, &grant.task_ref, commit.clone())?;
-        if pushed == Pushed::Conflict {
-            // The commit is the only copy of the attempt's edits once its worktree
-            // ends (and `gc` runs): keep it under a local ref of the shared repository.
-            let kept = unpushed_ref(worktree.attempt);
-            self.ok(&worktree.path, &["update-ref", &kept, &commit], None)?;
+        match self.push(remote, worktree, &lease, &grant.task_ref, commit.clone())? {
+            Pushed::Conflict => Err(moved()),
+            pushed => Ok(pushed),
         }
-        Ok(pushed)
     }
 
     fn task_ref_at(&self, remote: &Remote, worktree: &Worktree, commit: &str) -> Result<bool> {
+        Ok(self.task_ref_head(remote, worktree)?.as_deref() == Some(commit))
+    }
+
+    /// The task ref's head in central aq-git, if the branch exists.
+    fn task_ref_head(&self, remote: &Remote, worktree: &Worktree) -> Result<Option<String>> {
         let grant = &worktree.grant;
         let url = remote.url(&grant.endpoint);
         let via = self.via(
@@ -1084,7 +1129,10 @@ impl NodeGit {
             &["ls-remote", "--refs", &url, &grant.task_ref],
             Some(via),
         )?;
-        Ok(refs.split_once('\t') == Some((commit, grant.task_ref.as_str())))
+        Ok(refs
+            .split_once('\t')
+            .filter(|(head, r)| *r == grant.task_ref && oid(head))
+            .map(|(head, _)| head.to_owned()))
     }
 
     pub(crate) fn commit_protected(
@@ -1222,25 +1270,29 @@ impl NodeGit {
 
     /// The agent's recorded commit (for example a failing test before its
     /// fix): the live tree committed as [`NodeGit::checkpoint`] commits it, then
-    /// the attempt's HEAD moved to it only if HEAD has not moved since. Nothing
-    /// is pushed and the worktree's files and index stay as they are: the
-    /// result ([`NodeGit::finish_as`]) commits the copied-back tree on this
-    /// HEAD, so the recorded commit is an ancestor of the delivered one. A tree
-    /// equal to HEAD's records nothing and answers HEAD, so a repeat is a no-op.
+    /// the attempt's HEAD moved to it only if HEAD has not moved since, and
+    /// HEAD pushed to the task ref ([`NodeGit::push_task_ref`]). The worktree's
+    /// files and index stay as they are: the result ([`NodeGit::finish_as`])
+    /// commits the copied-back tree on this HEAD, so the recorded commit is an
+    /// ancestor of the delivered one. A tree equal to HEAD's records nothing
+    /// and answers HEAD, so a repeat only retries the push. A failed push is
+    /// [`NotPushed`]; HEAD keeps the commit.
     #[cfg(feature = "environment-try")]
     pub fn record(
         &self,
+        remote: &Remote,
         worktree: &Worktree,
         message: &str,
         author: Option<(&str, &str)>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
-        self.record_snapshot(worktree, message, None, author, fill)
+        self.record_snapshot(remote, worktree, message, None, author, fill)
     }
 
     #[cfg(feature = "environment-try")]
     fn record_snapshot(
         &self,
+        remote: &Remote,
         worktree: &Worktree,
         message: &str,
         merge: Option<&str>,
@@ -1270,6 +1322,15 @@ impl NodeGit {
                 }
                 let set = ["update-ref", "--no-deref", "HEAD", &commit, head];
                 self.ok(&worktree.path, &set, None)?;
+            }
+            // Only a primary worktree's result is pushed ([`Node::finish_result`]).
+            if worktree.grant.endpoint == endpoint(worktree.grant.repository_id) {
+                (self.push_task_ref(remote, worktree, commit.clone())).map_err(|error| {
+                    NotPushed {
+                        commit: commit.clone(),
+                        reason: format!("{error:#}"),
+                    }
+                })?;
             }
             Ok(commit)
         })
@@ -1322,16 +1383,8 @@ impl NodeGit {
         self.discard(worktree.grant.repository_id, &main_view(&worktree.path))?;
         self.discard(worktree.grant.repository_id, &worktree.path)?;
         std::fs::remove_file(record(&worktree.path))?;
-        let unpushed = unpushed_ref(worktree.attempt);
-        let has_unpushed = self
-            .run(
-                &worktree.repository,
-                &["show-ref", "--verify", "--quiet", &unpushed],
-                None,
-            )?
-            .ok;
         let journal = worktree.path.with_extension("lfs-journal.json");
-        if !has_unpushed && !journal.exists() {
+        if !journal.exists() {
             lfs::objects::unpin_pending(&worktree.repository, worktree.attempt)?;
             let receipt = worktree.path.with_extension("lfs-result.json");
             if receipt.is_file() {
