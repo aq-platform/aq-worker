@@ -280,7 +280,8 @@ async fn opt_in_git_source_and_postgres_share_a_sandbox_without_exposing_node_gi
     let source = host["Mounts"].as_array().unwrap().iter()
         .find(|mount| mount["Target"] == aq_sandbox_archive::git_source::TARGET).unwrap();
     assert_eq!(source["ReadOnly"], true, "daemon must refuse writes, including receive-pack");
-    let snapshot = run.dir.path().join("private/git-source");
+    let snapshot = run.dir.path().join("work.snapshots/git-source");
+    assert!(!run.dir.path().join("private/git-source").exists());
     assert_eq!(source["Source"], snapshot.to_str().unwrap());
     let work = run.dir.path().join("work");
     assert_eq!(git(&snapshot, &["rev-parse", "head"]), git(&work, &["rev-parse", "HEAD"]));
