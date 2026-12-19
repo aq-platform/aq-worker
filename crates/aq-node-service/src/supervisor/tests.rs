@@ -262,7 +262,7 @@ impl ControlSource for FakeControl {
         let mut unreachable = self.unreachable_declines.lock().unwrap();
         if *unreachable > 0 {
             *unreachable -= 1;
-            anyhow::bail!("request to /v2/worker/decline failed: connection refused");
+            anyhow::bail!("request to /v2/worker/launch-failure failed: connection refused");
         }
         self.declines.lock().unwrap().push((slot, d.clone()));
         Ok(())

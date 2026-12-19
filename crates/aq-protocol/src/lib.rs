@@ -377,7 +377,7 @@ pub struct HandoffNotice {
     pub reason: HandoffReason,
 }
 
-/// POST /v2/worker/decline: the node holding an offered or preparing attempt will not launch
+/// POST /v2/worker/launch-failure: the node holding an offered or preparing attempt will not launch
 /// it. `stage` is at most 64 bytes, `error` at most 1024 (see [`WorkerDecline::new`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

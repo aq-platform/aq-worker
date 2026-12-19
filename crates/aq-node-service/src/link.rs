@@ -224,7 +224,7 @@ impl ServerLink {
     /// Declines an attempt this node holds and will not launch. The reply's `changed` is false
     /// for a repeat; 403, 404 and 409 come back as a `LinkError`.
     pub async fn decline(&self, decline: &aq_protocol::WorkerDecline) -> Result<serde_json::Value> {
-        self.post("/v2/worker/decline", decline).await
+        self.post("/v2/worker/launch-failure", decline).await
     }
     pub async fn handoff(&self, notice: &HandoffNotice) -> Result<()> {
         self.post::<_, serde_json::Value>("/v1/worker/handoffs", notice)
