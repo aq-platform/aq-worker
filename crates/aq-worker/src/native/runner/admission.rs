@@ -169,6 +169,12 @@ impl Admission {
             attempt: offer.offer.offered.offer.binding.attempt_id,
             stage: "preparation",
         };
+        if let Some(helpers) = config.codex_helpers(&offer.offer.offered.offer.manifest) {
+            let stage = "harness_bundle";
+            let fetch = || codex_package(helpers);
+            (aq_sandbox_archive::codex_runtime::ensure(helpers, fetch).await)
+                .context(aq_node_service::LaunchFailure { stage, ..failure })?;
+        }
         let maximum = crate::native::http::boot_ns()?
             .checked_add(
                 offer
@@ -232,6 +238,35 @@ impl Admission {
         }
         Ok(RunDisposition::AttemptStopped)
     }
+}
+/// The pinned Codex npm package the helpers come from, downloaded beside their directory.
+async fn codex_package(helpers: &std::path::Path) -> Result<std::fs::File> {
+    use tokio::io::AsyncWriteExt as _;
+    const MAX_BYTES: usize = 512 << 20;
+    let parent = helpers
+        .parent()
+        .context("Codex helper directory has no parent")?;
+    let file = parent.join(format!(".codex-package-{}", Uuid::new_v4()));
+    let url = aq_sandbox_archive::codex_runtime::package_url();
+    let downloaded = async {
+        let mut response = reqwest::get(&url).await?.error_for_status()?;
+        let mut out = tokio::fs::File::create(&file).await?;
+        let mut written = 0;
+        while let Some(chunk) = response.chunk().await? {
+            written += chunk.len();
+            ensure!(
+                written <= MAX_BYTES,
+                "Codex package exceeds {MAX_BYTES} bytes"
+            );
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+        Ok(std::fs::File::open(&file)?)
+    }
+    .await
+    .with_context(|| format!("download {url}"));
+    let _ = std::fs::remove_file(&file);
+    downloaded
 }
 async fn check_completed(config: &NativeConfig, pipeline: &InputPipeline, id: Uuid) -> Result<()> {
     let state = pipeline.snapshot().await?;
