@@ -2,7 +2,10 @@ use super::super::hold_code;
 use super::super::recover_checkout::terminal_retention;
 use super::super::recovery::SourceFailure;
 use super::*;
-use aq_node_service::session::{check_state_root, lock_state_root};
+use aq_node_service::{
+    owner_lock::OwnerLock,
+    session::{check_state_root, own_state_root},
+};
 use aq_worker::native::{
     journal::{Limits, MAX_BYTES, State},
     result::history::ResultHistory,
@@ -23,18 +26,13 @@ fn canonical_digest(value: &impl Serialize) -> Result<Digest> {
 
 pub(super) struct Retained {
     root: PathBuf,
-    held: std::fs::File,
+    held: OwnerLock,
     limits: Limits,
     pub state: State,
 }
 #[cfg(test)]
 impl Retained {
-    pub(super) fn for_test(
-        root: PathBuf,
-        held: std::fs::File,
-        limits: Limits,
-        state: State,
-    ) -> Self {
+    pub(super) fn for_test(root: PathBuf, held: OwnerLock, limits: Limits, state: State) -> Self {
         Self {
             root,
             held,
@@ -354,7 +352,7 @@ fn scan_retained_roots(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(refuse("history_unavailable")),
         }
-        let held = match lock_state_root(&root) {
+        let held = match own_state_root(&root) {
             Ok(held) => held,
             Err(e) if is_not_found(&e) => continue,
             Err(e) if is_lock_contention(&e) => {
@@ -458,7 +456,7 @@ pub(super) fn locate(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => current_vanished = true,
             Err(_) if matched.is_some() => {}
             Err(_) => return Err(refuse("history_unavailable")),
-            Ok(_) => match lock_state_root(&current) {
+            Ok(_) => match own_state_root(&current) {
                 Ok(held) => {
                     if !current.join("EMPTY").exists() {
                         match Journal::inspect(
