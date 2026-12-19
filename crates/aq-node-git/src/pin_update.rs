@@ -339,7 +339,22 @@ impl NodeGit {
             .cloned()
             .collect();
         let refs: Vec<&SubmoduleSource> = children.iter().collect();
-        self.require_authorized_checkout(parent_root, &refs)?;
+        let parent_source = envelope.parent_source();
+        let parent_allows_lfs = plan
+            .primary_lfs_v1
+            .as_ref()
+            .is_some_and(|lfs| lfs.identity() == parent_source)
+            || plan.workspaces.iter().any(|p| {
+                p.git.repository_id == parent_source.repository_id
+                    && p.lfs_v1
+                        .as_ref()
+                        .is_some_and(|lfs| lfs.identity() == parent_source)
+            });
+        if parent_allows_lfs {
+            self.require_authorized_submodules(parent_root, &refs)?;
+        } else {
+            self.require_authorized_checkout(parent_root, &refs)?;
+        }
         Ok(children)
     }
 
@@ -364,7 +379,16 @@ impl NodeGit {
             "child checkout HEAD ({head}) differs from authorized delivered_oid ({})",
             child.checkout_head
         );
-        self.require_authorized_checkout(child_path, &[])?;
+        let child_source = child.source_identity();
+        if child
+            .lfs_v1
+            .as_ref()
+            .is_some_and(|lfs| lfs.identity() == child_source)
+        {
+            self.require_authorized_submodules(child_path, &[])?;
+        } else {
+            self.require_authorized_checkout(child_path, &[])?;
+        }
         let status = self.ok(
             child_path,
             &[
