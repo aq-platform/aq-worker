@@ -420,6 +420,11 @@ def test_receipt_recovery_cannot_use_a_worker_from_another_profile(held_slot_rec
     ("result_ack_missing", "result_ack_missing"),
     ("result_evidence_missing", "result_evidence_missing"),
     ("launch_evidence_missing", "launch_unverified"),
+    ("history_path_changed", "conflict"),
+    ("central_stopped_receipt_missing_before_result", "conflict"),
+    ("history_unavailable", "unavailable"),
+    ("history_unreadable", "unavailable"),
+    ("delivery_handoff_unverified", "unavailable"),
 ])
 def test_receipt_recovery_typed_refusals(held_slot_receiver, case, status):
     server, job, _, worker, poll, calls = held_slot_receiver

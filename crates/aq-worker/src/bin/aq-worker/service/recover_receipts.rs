@@ -44,6 +44,18 @@ pub struct RecoverReceipts {
     attempt_id: Uuid,
 }
 
+fn load_slot_limits(path: &Path) -> Result<aq_worker::native::journal::Limits> {
+    let bytes = aq_handoff_note::read_private(path, 65536)?;
+    let native: NativeConfig = serde_json::from_slice(&bytes)?;
+    let mut limits = native.capacity;
+    limits.slots = 1;
+    ensure!(
+        limits.memory_bytes > 0 && limits.cpu_millis > 0 && limits.disk_bytes > 0,
+        "invalid native capacity"
+    );
+    Ok(limits)
+}
+
 impl RecoverReceipts {
     pub(super) async fn run(&self) -> Result<()> {
         let binding = Binding {
@@ -54,32 +66,38 @@ impl RecoverReceipts {
             generation: self.generation,
             attempt_id: self.attempt_id,
         };
-        let (machine, config) = loaded(&self.profile)?;
-        ensure!(
-            config.machine_key == binding.machine_key,
-            "machine_identity_conflict"
-        );
-        ensure!(
-            machine.enrolled_nodes().contains(&self.node),
-            "node_not_enrolled"
-        );
-        ensure!(
-            aq_protocol::valid_machine_key(&binding.machine_key)
-                && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&binding.slot)
-                && binding.generation > 0
-                && !binding.attempt_id.is_nil()
-                && !binding.node_id.is_nil()
-                && !binding.boot_id.is_nil(),
-            "invalid_recovery_binding"
-        );
+        let defaults =
+            Layout::for_profile(&self.profile).map_err(|_| refuse("profile_unavailable"))?;
+        let config = ServiceConfig::inspect(&defaults.service_toml())
+            .map_err(|_| refuse("service_configuration_unavailable"))?;
+        let machine = Layout::for_service(&defaults.config_dir, &config);
+        if config.machine_key != binding.machine_key {
+            return Err(refuse("machine_identity_conflict"));
+        }
+        if !machine.enrolled_nodes().contains(&self.node) {
+            return Err(refuse("node_not_enrolled"));
+        }
+        if !aq_protocol::valid_machine_key(&binding.machine_key)
+            || !(1..=aq_protocol::MAX_NODE_SLOTS).contains(&binding.slot)
+            || binding.generation == 0
+            || binding.attempt_id.is_nil()
+            || binding.node_id.is_nil()
+            || binding.boot_id.is_nil()
+        {
+            return Err(refuse("invalid_recovery_binding"));
+        }
         let layout = machine.for_node(self.node);
-        let worker = WorkerConfig::load(&layout.slot_enrollment(binding.slot))?;
-        ensure!(worker.node_id == binding.node_id, "node_identity_conflict");
-        let mut limits = NativeConfig::load(&config.native_template)?.capacity;
-        limits.slots = 1;
-        let client = client::EnrolledClient::new(&worker)?;
         let mut skipped_archives = vec![];
         let outcome = async {
+            let worker = WorkerConfig::load(&layout.slot_enrollment(binding.slot))
+                .map_err(|_| refuse("node_enrollment_unavailable"))?;
+            if worker.node_id != binding.node_id {
+                return Err(refuse("node_identity_conflict"));
+            }
+            let limits = load_slot_limits(&config.native_template)
+                .map_err(|_| refuse("native_template_unavailable"))?;
+            let client = client::EnrolledClient::new(&worker)
+                .map_err(|_| refuse("receipt_inventory_transport"))?;
             let retained = history::locate(&layout, &binding, limits, &mut skipped_archives)?;
             let plan = history::plan_for_slot(&layout, &retained, binding.clone())?;
             recover(&client, &plan, || retained.check()).await

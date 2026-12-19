@@ -181,6 +181,68 @@ fn is_fenced_cause(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn read_attempt_hold_matches(layout: &Layout, root: &Path, binding: &Binding) -> bool {
+    read_attempt_hold(layout, root, binding).is_some_and(
+        |text| matches!(named_hold_attempt(&text), Some(Some(id)) if id == binding.attempt_id),
+    )
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+fn current_has_journal(current: &Path) -> bool {
+    current.join("journal/journal.json").exists()
+        || current.join("journal/journal.pending").exists()
+}
+
+fn check_contended_current(
+    layout: &Layout,
+    current: &Path,
+    binding: &Binding,
+    limits: &Limits,
+    has_match: bool,
+) -> Result<()> {
+    let in_progress = || {
+        refuse(if has_match {
+            "ambiguous_attempt_history"
+        } else {
+            "recovery_in_progress"
+        })
+    };
+    match inspect_current_snapshot(current, binding.node_id, limits) {
+        Ok(Some(state)) => {
+            if state.attempts.contains_key(&binding.attempt_id) {
+                return Err(in_progress());
+            }
+            Ok(())
+        }
+        Ok(None) => {
+            if read_attempt_hold_matches(layout, current, binding) {
+                return Err(in_progress());
+            }
+            Ok(())
+        }
+        Err(_) => {
+            if read_attempt_hold_matches(layout, current, binding) {
+                return Err(in_progress());
+            }
+            if has_match {
+                return Ok(());
+            }
+            Err(refuse(if current_has_journal(current) {
+                "history_unreadable"
+            } else {
+                "history_unavailable"
+            }))
+        }
+    }
+}
+
 fn classify_missing_result_blocker(
     context: Option<(&Layout, &Path)>,
     binding: &Binding,
@@ -188,8 +250,15 @@ fn classify_missing_result_blocker(
 ) -> &'static str {
     let hold = context.and_then(|(layout, root)| read_attempt_hold(layout, root, binding));
     let failures = context.and_then(|(_, root)| read_source_failures(root, binding.attempt_id));
-    let source_unretained =
-        result.is_some_and(|r| r.source.pushed.is_none() && r.source.receipt.is_none());
+    let source_started = result.is_some_and(|r| {
+        r.claim.is_some()
+            || r.source.checkpoint.is_some()
+            || r.source.export.is_some()
+            || r.source.transfer.is_some()
+            || !r.source.operations.is_empty()
+    });
+    let source_unretained = source_started
+        && result.is_some_and(|r| r.source.pushed.is_none() && r.source.receipt.is_none());
     let source_unknown = result.is_some_and(|r| {
         r.failure == Some(aq_agent_result_local::RecoveryCode::SourceRetentionUnknown)
     });
@@ -248,18 +317,18 @@ fn classify_missing_result_blocker(
     if source_unknown || source_unretained {
         return "source_retention_pending";
     }
-    if result.is_some() {
+    if result.is_some_and(|r| r.claim.is_some()) {
         return "result_outbox_missing";
     }
     "result_evidence_missing"
 }
 
-pub(super) fn locate(
+fn scan_retained_roots(
     layout: &Layout,
     binding: &Binding,
-    limits: Limits,
+    limits: &Limits,
     skipped: &mut Vec<SkippedArchive>,
-) -> Result<Retained> {
+) -> Result<Option<Retained>> {
     let mut roots = vec![];
     let custody = layout.terminal_custody(binding.slot, binding.attempt_id, binding.generation);
     if custody.try_exists()? {
@@ -279,16 +348,64 @@ pub(super) fn locate(
     }
     let mut matched = None;
     for root in roots {
-        if root.canonicalize().ok().as_ref() != Some(&root) {
-            return Err(refuse("history_path_changed"));
+        match root.canonicalize() {
+            Ok(canon) if canon == root => {}
+            Ok(_) => return Err(refuse("history_path_changed")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(refuse("history_unavailable")),
         }
-        let held = lock_state_root(&root).map_err(|_| refuse("history_unavailable"))?;
+        let held = match lock_state_root(&root) {
+            Ok(held) => held,
+            Err(e) if is_not_found(&e) => continue,
+            Err(e) if is_lock_contention(&e) => {
+                if matches!(
+                    inspect_current_snapshot(&root, binding.node_id, limits),
+                    Ok(Some(ref state)) if state.attempts.contains_key(&binding.attempt_id)
+                ) || root == custody
+                {
+                    return Err(refuse(if matched.is_some() {
+                        "ambiguous_attempt_history"
+                    } else {
+                        "recovery_in_progress"
+                    }));
+                }
+                let reason = "history_unavailable";
+                eprintln!(
+                    "receipt recovery: skipping archive {}: {reason}",
+                    root.display()
+                );
+                skipped.push(SkippedArchive { path: root, reason });
+                continue;
+            }
+            Err(_) => return Err(refuse("history_unavailable")),
+        };
         // EMPTY archives are polling journals and cannot contain terminal evidence.
         if root.join("EMPTY").exists() {
             continue;
         }
         let state = match Journal::inspect(&root.join("journal"), binding.node_id, limits.clone()) {
             Ok(state) => state,
+            Err(e) if is_lock_contention(&e) => {
+                drop(held);
+                if matches!(
+                    inspect_current_snapshot(&root, binding.node_id, limits),
+                    Ok(Some(ref state)) if state.attempts.contains_key(&binding.attempt_id)
+                ) || root == custody
+                {
+                    return Err(refuse(if matched.is_some() {
+                        "ambiguous_attempt_history"
+                    } else {
+                        "recovery_in_progress"
+                    }));
+                }
+                let reason = "history_unavailable";
+                eprintln!(
+                    "receipt recovery: skipping archive {}: {reason}",
+                    root.display()
+                );
+                skipped.push(SkippedArchive { path: root, reason });
+                continue;
+            }
             Err(_) if root == custody => return Err(refuse("history_unreadable")),
             Err(_) => {
                 // Archive names carry no attempt identity. An unreadable archive
@@ -316,20 +433,32 @@ pub(super) fn locate(
             limits: limits.clone(),
         });
     }
+    Ok(matched)
+}
+
+pub(super) fn locate(
+    layout: &Layout,
+    binding: &Binding,
+    limits: Limits,
+    skipped: &mut Vec<SkippedArchive>,
+) -> Result<Retained> {
+    let mut matched = scan_retained_roots(layout, binding, &limits, skipped)?;
 
     // Also inspect `current` so a stopped attempt still held on this slot (e.g. awaiting
     // source retention or terminal detach) is reconciled or reports a typed blocker instead
     // of `archived_attempt_missing` (`stale_attempt`), while never disturbing a reused slot.
     let current = layout.current(binding.slot);
+    let mut current_vanished = false;
     match current.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => current_vanished = true,
         Err(_) if matched.is_some() => {}
         Err(_) => return Err(refuse("history_unavailable")),
-        Ok(_) => {
-            if current.canonicalize().ok().as_ref() != Some(&current) {
-                return Err(refuse("history_path_changed"));
-            }
-            match lock_state_root(&current) {
+        Ok(_) => match current.canonicalize() {
+            Ok(canon) if canon != current => return Err(refuse("history_path_changed")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => current_vanished = true,
+            Err(_) if matched.is_some() => {}
+            Err(_) => return Err(refuse("history_unavailable")),
+            Ok(_) => match lock_state_root(&current) {
                 Ok(held) => {
                     if !current.join("EMPTY").exists() {
                         match Journal::inspect(
@@ -346,72 +475,52 @@ pub(super) fn locate(
                                         root: current,
                                         held,
                                         state,
-                                        limits,
+                                        limits: limits.clone(),
                                     });
                                 }
                             }
                             Err(e) if is_lock_contention(&e) => {
                                 drop(held);
-                                match inspect_current_snapshot(&current, binding.node_id, &limits) {
-                                    Ok(Some(state)) => {
-                                        if state.attempts.contains_key(&binding.attempt_id) {
-                                            if matched.is_some() {
-                                                return Err(refuse("ambiguous_attempt_history"));
-                                            }
-                                            return Err(refuse("recovery_in_progress"));
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(_) if matched.is_some() => {}
-                                    Err(_) => return Err(refuse("history_unreadable")),
-                                }
+                                check_contended_current(
+                                    layout,
+                                    &current,
+                                    binding,
+                                    &limits,
+                                    matched.is_some(),
+                                )?;
                             }
                             Err(_) => {
-                                let has_journal = current.join("journal/journal.json").exists()
-                                    || current.join("journal/journal.pending").exists();
-                                if has_journal && matched.is_none() {
+                                if !current.exists() {
+                                    current_vanished = true;
+                                } else if current_has_journal(&current) && matched.is_none() {
                                     return Err(refuse("history_unreadable"));
                                 }
                             }
                         }
                     }
                 }
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(e) if is_not_found(&e) => current_vanished = true,
                 Err(e) if is_lock_contention(&e) => {
-                    match inspect_current_snapshot(&current, binding.node_id, &limits) {
-                        Ok(Some(state)) => {
-                            if state.attempts.contains_key(&binding.attempt_id) {
-                                if matched.is_some() {
-                                    return Err(refuse("ambiguous_attempt_history"));
-                                }
-                                return Err(refuse("recovery_in_progress"));
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(_) if matched.is_some() => {}
-                        Err(_) => {
-                            if read_attempt_hold(layout, &current, binding).is_some_and(|text| {
-                                matches!(named_hold_attempt(&text), Some(Some(id)) if id == binding.attempt_id)
-                            }) {
-                                return Err(refuse("recovery_in_progress"));
-                            }
-                            return Err(refuse("history_unavailable"));
-                        }
-                    }
+                    check_contended_current(layout, &current, binding, &limits, matched.is_some())?;
                 }
                 Err(_) if matched.is_some() => {}
                 Err(_) => return Err(refuse("history_unavailable")),
-            }
-        }
+            },
+        },
+    }
+
+    if matched.is_none() && current_vanished {
+        skipped.clear();
+        matched = scan_retained_roots(layout, binding, &limits, skipped)?;
     }
 
     matched.ok_or_else(|| {
         refuse(if skipped.is_empty() {
             "archived_attempt_missing"
-        } else {
+        } else if skipped.iter().any(|s| s.reason == "history_unreadable") {
             "history_unreadable"
+        } else {
+            skipped[0].reason
         })
     })
 }
