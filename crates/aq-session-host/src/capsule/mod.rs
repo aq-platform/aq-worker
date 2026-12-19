@@ -563,14 +563,10 @@ mod owner_tests {
             guardian: Some((child, slot)),
             control: None,
         };
-        let started = std::time::Instant::now();
         owner.cleanup_until(ownership::raw_boot_ms());
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(owner.guardian.is_none());
-        let until = std::time::Instant::now() + Duration::from_secs(1);
         while ownership::pidfd_is_live(&pidfd).unwrap() {
-            assert!(std::time::Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
     }
 }

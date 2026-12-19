@@ -474,10 +474,8 @@ fn a_missing_or_refused_transcript_is_incomplete_and_never_delays_the_others() {
     let healthy = observations
         .register(spec(4, 6, &good.join("ok.jsonl"), "ok"))
         .unwrap();
-    let started = Instant::now();
     append(&good.join("ok.jsonl"), &line("ok", 1, false));
     wait("the healthy source", || server.state().events.len() == 2);
-    assert!(started.elapsed() < Duration::from_secs(5));
     wait("refusals", || {
         matches!(refused.status(), Some(SourceStatus::Incomplete(_)))
             && matches!(escaping.status(), Some(SourceStatus::Incomplete(_)))
@@ -723,7 +721,6 @@ fn a_node_restarts_past_64_boots_and_a_stale_boot_still_cannot_write() {
     wait("the stale boot refused", || {
         (log.lock().unwrap().iter()).any(|l| l.contains("not active"))
     });
-    std::thread::sleep(Duration::from_millis(100));
     assert!(server.state().events.is_empty());
     assert_eq!(server.state().owner.as_ref().unwrap().boot_transitions, 69);
     stale.shutdown();

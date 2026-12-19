@@ -734,7 +734,7 @@ impl<'a> Rotation<'a> {
         let base = RETRY.as_millis() as u64;
         if reissue {
             self.probed = Some(version);
-            self.spacing = (self.spacing * 2).min(base * u64::from(STALE_BACKOFF_MAX));
+            self.spacing = stale_spacing(self.spacing);
         }
         self.last_issue = now;
         let expected = version + self.lost;
@@ -758,6 +758,11 @@ impl<'a> Rotation<'a> {
         }
         true
     }
+}
+
+/// The spacing before the next 401-driven re-issue: double, up to the cap.
+pub(crate) fn stale_spacing(spacing: u64) -> u64 {
+    (spacing * 2).min(RETRY.as_millis() as u64 * u64::from(STALE_BACKOFF_MAX))
 }
 
 impl Shared {

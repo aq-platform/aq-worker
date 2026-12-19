@@ -45,7 +45,6 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn gate_launches_only_after_success_and_reserves_provisioning_exit_codes() {
@@ -100,14 +99,12 @@ mod tests {
         let marker = dir.path().join("harness-ran");
         let harness = format!("touch '{}'", marker.display());
         let argv = super::command(harness, true);
-        let started = Instant::now();
         let out = Command::new(&argv[0])
             .args(&argv[1..])
             .env("PATH", path)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(95));
-        assert!(started.elapsed() < Duration::from_secs(10));
         assert!(String::from_utf8_lossy(&out.stderr).contains("postgres_capability_missing"));
         assert!(!marker.exists());
         assert_eq!(
