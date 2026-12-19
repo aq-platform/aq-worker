@@ -265,9 +265,11 @@ impl<'a> WireBytes<'a> {
 
 /// A guardian-owned read-only client, not renderer state or stop proof by itself.
 /// The guardian holds stdin without sending commands. Only a drain to EAGAIN can
-/// renew its independent short lease; loss is one-shot and never reattaches.
+/// renew its independent short lease. After a pause or loss the next poll attaches
+/// a new client with the same claim; the new client's `Attached` marks the gap.
 pub struct OutputObserver {
     terminal: terminal_io::TerminalHandle,
+    claim: Uuid,
     lease: Option<reader_lease::Client>,
     stdout: File,
     wire: Vec<u8>,
@@ -280,12 +282,16 @@ pub struct OutputObserver {
 }
 impl OutputObserver {
     pub fn open(terminal: &terminal_io::TerminalHandle) -> Result<Self> {
-        let decoder = ControlDecoder::new(&terminal.binding().pane.pane_id)?;
         terminal.output_settings()?;
         let claim = terminal.claim_output()?;
+        Self::attach(terminal, claim)
+    }
+    fn attach(terminal: &terminal_io::TerminalHandle, claim: Uuid) -> Result<Self> {
+        let decoder = ControlDecoder::new(&terminal.binding().pane.pane_id)?;
         let (lease, stdout, process) = reader_lease::Client::open(terminal, claim)?;
         Ok(Self {
             terminal: terminal.clone(),
+            claim,
             lease: Some(lease),
             stdout,
             wire: Vec::with_capacity(MAX_CONTROL_READ),
@@ -317,7 +323,9 @@ impl OutputObserver {
     /// At most one64KiB nonblocking read. A caller must keep draining while
     /// network I/O is stalled; bounded queues may discard sequenced tail data.
     pub fn poll(&mut self) -> Result<Vec<ControlEvent>> {
-        ensure!(!self.failed, "output observer is discontinuous");
+        if self.failed {
+            *self = Self::attach(&self.terminal, self.claim)?;
+        }
         let result = self.read_once();
         if result.is_err() {
             self.failed = true;
