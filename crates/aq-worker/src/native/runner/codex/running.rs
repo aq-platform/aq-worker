@@ -11,6 +11,17 @@ use crate::transfer_client::TransferClient;
 use aq_session_host::terminal_io::QualifiedClock;
 use std::time::Duration;
 
+/// The service stopped while this attempt's host ran: the host was left running for the
+/// next service start to re-adopt. Nothing was stopped or reported.
+#[derive(Debug)]
+pub struct Detached(pub Uuid);
+impl std::fmt::Display for Detached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attempt {} left running for re-adoption", self.0)
+    }
+}
+impl std::error::Error for Detached {}
+
 #[derive(Default)]
 pub(crate) struct DriveOptions {
     pub(crate) transfer: Option<TransferClient>,
@@ -60,8 +71,8 @@ impl RunningHost {
         let driver_dir = self.host.claude_driver_dir();
         let operation = tokio::select! {
             result = self.observe(relay, &mut shutdown, &mut state) => result,
-            () = renew_permit(|sequence| {
-                let renewed = self.host.renew_local(sequence, self.deadline_ns / 1_000_000);
+            () = renew_permit(self.host.renewal_interval().unwrap_or(Duration::from_secs(30)), |sequence| {
+                let renewed = self.host.renew_local(sequence);
                 if let Err(error) = &renewed {
                     tracing::warn!(attempt_id = %self.host.attempt_id(), sequence, "local host permit renewal refused: {error:#}");
                 }
@@ -71,6 +82,11 @@ impl RunningHost {
                 }
             }), if options.local_renewal => unreachable!(),
         };
+        // P16: a host this worker renews locally outlives the worker. A service stop leaves
+        // it running, and the next start re-adopts it (service recovery).
+        if options.local_renewal && *shutdown.borrow() {
+            return Err(Detached(self.host.attempt_id()).into());
+        }
         let (mut cause, operation) = match operation {
             Ok(cause) => (cause, Ok(())),
             Err(error) => (ResultStopCause::Failure, Err(error)),
@@ -303,10 +319,10 @@ impl RunningHost {
     }
 }
 
-async fn renew_permit(mut renew: impl FnMut(u64)) {
+async fn renew_permit(interval: Duration, mut renew: impl FnMut(u64)) {
     let mut sequence = 1;
     loop {
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(interval).await;
         sequence += 1;
         renew(sequence);
     }
@@ -316,7 +332,7 @@ async fn renew_permit(mut renew: impl FnMut(u64)) {
 async fn slow_setup_renews_the_original_permit_until_cleanup() {
     let mut sequences = Vec::new();
     tokio::select! {
-        () = renew_permit(|sequence| sequences.push(sequence)) => unreachable!(),
+        () = renew_permit(Duration::from_secs(30), |sequence| sequences.push(sequence)) => unreachable!(),
         () = tokio::time::sleep(Duration::from_secs(155)) => {}
     }
     assert_eq!(sequences, [2, 3, 4, 5, 6]);

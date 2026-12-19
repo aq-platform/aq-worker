@@ -1,0 +1,236 @@
+//! P18: a session host still running when the service starts is re-adopted, not stopped. The
+//! server is asked whether its attempt is current; while it is, the worker renews the host's
+//! permit until the host ends by itself. Recovery then reports its result as for any stopped
+//! host. A host the server closed, or one that died while the worker was away, follows
+//! today's recovery (stop and salvage).
+use super::*;
+use crate::native::journal::launch::NativeLaunchIntent;
+use aq_admission_sandbox::{
+    sandbox::{LiveSandbox, ReadoptionRequest, ReadoptionResult},
+    transport::WorkerIdentity,
+};
+use aq_session_host::{GuardianIdentity, HostPhase, SessionHost};
+use aq_session_protocol::ResourceLimits;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    /// The attempt still holds its task: carry on.
+    Current,
+    /// The server closed it: stop it.
+    Closed,
+}
+
+/// A retained attempt whose host reached Running and has no recorded stop.
+struct LiveHost {
+    attempt: Uuid,
+    intent: NativeLaunchIntent,
+    guardian: GuardianIdentity,
+    resources: ResourceLimits,
+    previous: WorkerIdentity,
+    current: WorkerIdentity,
+}
+
+/// Re-adopts `attempt` when its host still runs, this is a later service start than the one
+/// that launched it (`current_boot`), and the server answers that the attempt is current. It
+/// then keeps the host alive until the host ends or the server closes the attempt, and
+/// returns true. False leaves the attempt to today's recovery at once.
+pub async fn readopt_running(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    attempt: Uuid,
+    current_boot: Uuid,
+) -> Result<bool> {
+    let Some(live) = live_host(config, worker.node_id, attempt, current_boot)? else {
+        return Ok(false);
+    };
+    // Only a host whose guardian, tmux and pane are alive and unexpired is re-adopted.
+    let Ok(handle) = SessionHost::observe_existing(&live.intent.host_root, &live.guardian) else {
+        return Ok(false);
+    };
+    let client = NativeClient::from_config(worker)?;
+    if ask(&client, &live).await? == Authority::Closed {
+        tracing::warn!(%attempt, "the server closed this running attempt; it is stopped");
+        return Ok(false);
+    }
+    tracing::warn!(%attempt, "re-adopted a running agent after the service started again");
+    let sequence = std::sync::atomic::AtomicU64::new(handle.observe()?.permit_sequence);
+    keep_alive(
+        crate::native::launch::renewal_interval(&live.resources),
+        || {
+            handle
+                .observe()
+                .is_ok_and(|s| s.phase == HostPhase::Running)
+        },
+        || {
+            // A sequence a crashed renewal may have taken is skipped, never reused.
+            let next = sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let now_ms = crate::native::http::boot_ns().unwrap_or(0) / 1_000_000;
+            let permit =
+                crate::native::launch::local_permit(&live.intent, &live.resources, next, now_ms);
+            if let Err(error) = handle.renew(&permit) {
+                tracing::warn!(%attempt, "re-adopted host permit renewal refused: {error:#}");
+            }
+        },
+        || ask(&client, &live),
+    )
+    .await;
+    Ok(true)
+}
+
+/// Renews until the host is no longer running, or the server answers that the attempt is
+/// closed. An unanswered question changes nothing: the permit's absence tolerance covers it.
+pub(crate) async fn keep_alive<F>(
+    interval: Duration,
+    mut running: impl FnMut() -> bool,
+    mut renew: impl FnMut(),
+    mut ask: impl FnMut() -> F,
+) where
+    F: std::future::Future<Output = Result<Authority>>,
+{
+    while running() {
+        renew();
+        tokio::time::sleep(interval).await;
+        match ask().await {
+            Ok(Authority::Closed) => return,
+            Ok(Authority::Current) => {}
+            Err(error) => tracing::warn!("re-adoption check unanswered: {error:#}"),
+        }
+    }
+}
+
+/// The server's answer for one re-adopted attempt. The slot attempt is named in the
+/// existing re-adoption contract: its grant as the permit, its launch as the sandbox.
+async fn ask(client: &NativeClient, live: &LiveHost) -> Result<Authority> {
+    let request = ReadoptionRequest {
+        schema_version: 1,
+        operation_id: Uuid::new_v4(),
+        previous: live.previous.clone(),
+        current: live.current.clone(),
+        sandboxes: vec![LiveSandbox {
+            permit_id: live.intent.grant_id,
+            attempt_id: live.attempt,
+            grant_generation: live.intent.binding.assignment_generation,
+            sandbox_id: live.intent.launch_id,
+        }],
+    };
+    let reply = client.readopt(&request).await?;
+    authority(&reply.results, live.intent.launch_id)
+}
+
+fn authority(results: &[ReadoptionResult], launch: Uuid) -> Result<Authority> {
+    match results {
+        [ReadoptionResult::Rebound { .. }] => Ok(Authority::Current),
+        [ReadoptionResult::Refused { sandbox_id, .. }] if *sandbox_id == launch => {
+            Ok(Authority::Closed)
+        }
+        _ => anyhow::bail!("re-adoption reply does not answer for this attempt"),
+    }
+}
+
+fn live_host(
+    config: &NativeConfig,
+    node: Uuid,
+    attempt: Uuid,
+    current_boot: Uuid,
+) -> Result<Option<LiveHost>> {
+    let _held = aq_node_service::session::own_state_root(&config.state_dir)?;
+    let journal = Journal::open(
+        &config.state_dir.join("journal"),
+        node,
+        config.capacity.clone(),
+    )?;
+    let state = journal.state();
+    let Some(a) = state.attempts.get(&attempt) else {
+        return Ok(None);
+    };
+    let previous = &state.identity;
+    let host = a.native_host.as_ref().filter(|h| {
+        h.running.is_some() && h.stopped.is_none() && h.closure.is_none() && h.uncertain.is_none()
+    });
+    let (Some(host), Some(guardian)) = (host, host.and_then(|h| h.guardian.clone())) else {
+        return Ok(None);
+    };
+    // Launched by this service start: nothing restarted, so there is nothing to re-adopt.
+    if previous.boot_id == current_boot || a.result.as_ref().is_some_and(|r| r.report.is_some()) {
+        return Ok(None);
+    }
+    Ok(Some(LiveHost {
+        attempt,
+        intent: host.intent.clone(),
+        guardian,
+        resources: a.reservation.offer.offered.offer.manifest.resources.clone(),
+        previous: WorkerIdentity {
+            node_id: previous.node_id,
+            boot_id: previous.boot_id,
+        },
+        current: WorkerIdentity {
+            node_id: previous.node_id,
+            boot_id: current_boot,
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// P18: a re-adopted host is renewed every interval and never stopped while the server
+    /// says it is current; it is left when it ends by itself.
+    #[tokio::test(start_paused = true)]
+    async fn renews_until_the_host_ends() {
+        let renewals = Arc::new(Mutex::new(0));
+        let turns = Arc::new(Mutex::new(0));
+        let (r, t) = (renewals.clone(), turns.clone());
+        keep_alive(
+            Duration::from_secs(30),
+            move || {
+                *t.lock().unwrap() += 1;
+                *t.lock().unwrap() <= 4 // the harness ends on the fifth look
+            },
+            move || *r.lock().unwrap() += 1,
+            || async { Ok(Authority::Current) },
+        )
+        .await;
+        assert_eq!(*renewals.lock().unwrap(), 4);
+    }
+
+    /// An unanswered check keeps the host; a "closed" answer leaves it to the stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_answer_ends_it_and_an_unanswered_one_does_not() {
+        let answers = Arc::new(Mutex::new(vec![
+            Ok(Authority::Closed),
+            Err(anyhow::anyhow!("server unreachable")),
+            Ok(Authority::Current),
+        ]));
+        let renewals = Arc::new(Mutex::new(0));
+        let r = renewals.clone();
+        keep_alive(
+            Duration::from_secs(30),
+            || true,
+            move || *r.lock().unwrap() += 1,
+            || {
+                let next = answers.lock().unwrap().pop().unwrap();
+                async move { next }
+            },
+        )
+        .await;
+        assert_eq!(*renewals.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn refusals_close_and_foreign_answers_are_errors() {
+        let launch = Uuid::from_u128(7);
+        let refused = |sandbox_id| ReadoptionResult::Refused {
+            sandbox_id,
+            code: aq_admission_sandbox::sandbox::ReadoptionRefusal::NoCurrentGrant,
+        };
+        assert_eq!(
+            authority(&[refused(launch)], launch).unwrap(),
+            Authority::Closed
+        );
+        assert!(authority(&[refused(Uuid::from_u128(8))], launch).is_err());
+        assert!(authority(&[], launch).is_err());
+    }
+}

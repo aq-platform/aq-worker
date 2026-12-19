@@ -11,7 +11,7 @@ pub use claude_docker::{
     OpenCodeDockerSettings, destroy_claimed_sandboxes, launch_pins, release_claimed_sandboxes,
     release_preserved_sandbox, write_back_login,
 };
-pub use codex::{CodexExecutor, CodexSettings, ExecutorConfig};
+pub use codex::{CodexExecutor, CodexSettings, Detached, ExecutorConfig};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use codex::{DriveOptions, PreStop, RunningHost};
 mod heartbeat;
@@ -19,6 +19,8 @@ mod prepare;
 #[cfg(test)]
 pub(crate) use prepare::Preparation as TestPreparation;
 mod profile;
+mod readoption;
+pub use readoption::readopt_running;
 mod recovery;
 #[cfg(test)]
 pub(crate) use recovery::StoppedArchive as TestStoppedArchive;

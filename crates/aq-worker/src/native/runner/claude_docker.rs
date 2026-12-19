@@ -365,6 +365,12 @@ impl NativeExecutor for ClaudeDockerExecutor {
                     },
                 )
                 .await;
+            if driven
+                .as_ref()
+                .is_err_and(|e| e.is::<super::codex::Detached>())
+            {
+                return driven; // still running: its driver keeps its files
+            }
             if let Some(dir) = &driver_dir {
                 crate::native::launch::wipe_claude_driver_secrets(dir);
             }

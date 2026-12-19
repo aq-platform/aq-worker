@@ -32,7 +32,7 @@ use aq_worker::{
     native::runner::{
         ClaudeDockerExecutor, ExecutorConfig, NativeConfig, NativeExecutor, RunDisposition,
         SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, lock_recovery_scope,
-        retained_attempts, run_node_slot, run_until_attempt, salvage_interrupted,
+        readopt_running, retained_attempts, run_node_slot, run_until_attempt, salvage_interrupted,
     },
 };
 use clap::{Args, Subcommand};
@@ -433,10 +433,10 @@ async fn stop_attempt_sandboxes(
     }
     Ok(())
 }
-/// What a restarted node tells the server about an interrupted attempt: the reason the service
-/// recorded before the cut (a deliberate stop stays exempt from budgets), else a plain restart.
+/// What a restarted node tells the server about an interrupted attempt: the reason recorded
+/// before the cut (an owner stop stays exempt from budgets), else a plain restart.
 fn restart_reason(ctx: &SlotContext, attempt: Uuid) -> HandoffReason {
-    recorded_handoff(&ctx.host_root, &ctx.state_dir, attempt).unwrap_or(HandoffReason::Restart)
+    recorded_handoff(&ctx.host_root, attempt).unwrap_or(HandoffReason::Restart)
 }
 
 #[async_trait::async_trait]

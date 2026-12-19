@@ -222,9 +222,6 @@ struct FakeControl {
     /// An error is (status, whether the body is AQ's error schema).
     replies: Mutex<VecDeque<Result<ControlResponse, (u16, bool)>>>,
     polls: Mutex<Vec<Instant>>,
-    /// Each notice with the slot it was posted for.
-    handoffs: Mutex<Vec<(u32, HandoffNotice)>>,
-    hang_handoffs: Mutex<bool>,
     /// Each decline sent with the slot it was sent for.
     declines: Mutex<Vec<(u32, WorkerDecline)>>,
     /// The next declines fail like a lost connection.
@@ -249,14 +246,6 @@ impl ControlSource for FakeControl {
             let code = aq.then(|| "unauthorized".to_owned());
             LinkError { status, code }.into()
         })
-    }
-    async fn handoff(&self, slot: u32, n: &HandoffNotice) -> Result<()> {
-        self.handoffs.lock().unwrap().push((slot, n.clone()));
-        let hang = *self.hang_handoffs.lock().unwrap();
-        if hang {
-            std::future::pending::<()>().await;
-        }
-        Ok(())
     }
     async fn decline(&self, slot: u32, d: &WorkerDecline) -> Result<()> {
         let mut unreachable = self.unreachable_declines.lock().unwrap();
@@ -301,8 +290,6 @@ fn control(replies: Vec<Result<ControlResponse, (u16, bool)>>) -> Arc<FakeContro
     Arc::new(FakeControl {
         replies: Mutex::new(replies.into()),
         polls: Mutex::default(),
-        handoffs: Mutex::default(),
-        hang_handoffs: Mutex::default(),
         declines: Mutex::default(),
         unreachable_declines: Mutex::default(),
         reports: Mutex::default(),
@@ -456,7 +443,6 @@ fn assert_recoverable_without_marker(current: &Path, host: &Path) {
         !host.join("driver-1/handoff").exists(),
         "no owner or service marker"
     );
-    assert!(!current.join(SERVICE_STOP_MARKER).exists());
 }
 
 const REFUSED: &str = "native endpoint returned 409 Conflict";

@@ -521,9 +521,9 @@ async fn a_failed_source_transfer_is_retained_and_reported_once_by_recovery() {
 }
 
 /// Criterion 2: recovery interrupted after the export and transfer applied (finalize response
-/// lost), then after the report applied (its response lost), resumes from the journal: no
-/// second checkpoint or export, the original upload operations, one central receipt adopted,
-/// and the same report bytes and identity until it is recorded.
+/// lost) resumes from the journal: no second checkpoint or export, the original upload
+/// operations and one central receipt adopted. A report whose response is lost is resent with
+/// the same bytes and identity until it is recorded (P19).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_recovery_resumes_with_the_original_operations_and_report_bytes() {
     let slot = Slot::new().await;
@@ -544,27 +544,12 @@ async fn interrupted_recovery_resumes_with_the_original_operations_and_report_by
     assert!(slot.reconcile(id).await.is_err(), "finalize response lost");
     let h = slot.history(id);
     assert!(h.source.receipt.is_none() && h.report.is_none());
-    assert!(slot.reconcile(id).await.is_err(), "report response lost");
+    // P19: the report whose response was lost is resent in place with the same bytes.
+    let recorded = slot.reconcile(id).await.unwrap();
     let intent = slot
         .history(id)
         .report
         .expect("report intent before the report");
-    let mut journal = Journal::open(
-        &slot.config.state_dir.join("journal"),
-        slot.worker.node_id,
-        slot.config.capacity.clone(),
-    )
-    .unwrap();
-    let h = journal.state().result_history(id).unwrap();
-    std::fs::remove_dir_all(&h.scope.workspace.path).unwrap();
-    journal
-        .update_result(id, &h.digest().unwrap(), |h, _| {
-            h.failure = Some(local::RecoveryCode::ReportUnknown);
-            Ok(())
-        })
-        .unwrap();
-    drop(journal);
-    let recorded = slot.reconcile(id).await.unwrap();
     assert_eq!(recorded, ReconcileDisposition::ResultRecorded);
 
     let h = slot.history(id);

@@ -262,10 +262,12 @@ impl Journal {
 }
 impl Journal {
     /// Restart salvage (W4) for a restarted owner only; see `salvage_history`.
+    /// `outcome` is the stop's when salvage records it (a stop recorded live keeps its own).
     pub(crate) fn salvage_result(
         &mut self,
         id: Uuid,
         claim: Option<aq_agent_result_local::Submission>,
+        outcome: aq_admission::transport::ProcessOutcome,
     ) -> Result<ResultHistory> {
         self.storage.check_owner()?;
         ensure!(
@@ -278,7 +280,11 @@ impl Journal {
             .get_mut(&id)
             .context("salvage attempt absent")?;
         let mut h = a.result.take().context("salvage result scope absent")?;
+        let anchored_here = h.stop.is_none() && h.salvaged.is_none();
         salvage_history(a, &mut h, claim, self.state.revision)?;
+        if anchored_here && let Some(stop) = &mut h.stop {
+            stop.outcome = outcome;
+        }
         a.result = Some(h.clone());
         self.persist(next)?;
         Ok(h)
