@@ -126,6 +126,71 @@ fn idle_stop_projects_the_root_once_and_only_publishes_the_last_answer() -> Resu
 }
 
 #[test]
+fn compaction_preserves_the_session_and_only_attributes_matching_usage() -> Result<()> {
+    let f = Fixture::new();
+    let mut stream = Transcript::new(&f.home, &f.home, None)?;
+    let mut session = Session::default();
+    let mut receive = |kind| session.receive(f.hook(kind), f.paths(), MODEL, &mut stream);
+    receive("SessionStart")?;
+    receive("PostToolUse")?;
+    f.calls();
+    f.add(json!({"step_index":4,"type":"CHECKPOINT","status":"DONE","input_tokens":512039}));
+    f.add(
+        json!({"step_index":5,"type":"CHECKPOINT","status":"DONE","model":"aux-canary",
+        "input_tokens":515884,"content":"summary-canary","tool_calls":[{"name":"read_file"}]}),
+    );
+    receive("PostInvocation")?;
+    receive("PostInvocation")?;
+    f.add(
+        json!({"step_index":6,"type":"CHECKPOINT","status":"DONE","model":MODEL,"input_tokens":77}),
+    );
+    f.add(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","model":MODEL,"content":"After compaction"}));
+    let event = receive("Stop")?.unwrap();
+    assert_eq!(event["result"]["response"], "After compaction");
+    let rows = fs::read_to_string(f.home.join(super::super::TRANSCRIPT_FILE))?;
+    assert!(!rows.contains("canary") && !rows.contains("After compaction"));
+    let checkpoints: Vec<_> = rows
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|r| r["step_update"]["step_type"] == "checkpoint")
+        .collect();
+    assert_eq!(checkpoints.len(), 3);
+    assert!(checkpoints[0]["step_update"]["usage"].is_null());
+    assert!(checkpoints[1]["step_update"]["usage"].is_null());
+    assert_eq!(
+        checkpoints[2]["step_update"]["usage"],
+        json!({"input_tokens":77})
+    );
+    Ok(())
+}
+
+#[test]
+fn checkpoints_cannot_supply_an_answer_or_authorize_a_different_planner() -> Result<()> {
+    for kind in ["CHECKPOINT", "PLANNER_RESPONSE"] {
+        let f = Fixture::new();
+        let mut stream = Transcript::new(&f.home, &f.home, None)?;
+        let mut session = Session::default();
+        let mut receive = |event| session.receive(f.hook(event), f.paths(), MODEL, &mut stream);
+        receive("SessionStart")?;
+        receive("PostToolUse")?;
+        f.calls();
+        f.add(json!({"step_index":4,"type":kind,"status":"DONE","model":"other-canary","content":"summary-canary"}));
+        let stop = receive("Stop");
+        if kind == "CHECKPOINT" {
+            let event = stop?.unwrap();
+            assert_eq!(event["result"]["status"], "ERROR");
+            assert!(event["result"].get("response").is_none());
+        } else {
+            let error = stop.unwrap_err().to_string();
+            assert!(error.contains("model mismatch") && !error.contains("canary"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn denied_missing_or_mismatched_read_does_not_complete_a_task() -> Result<()> {
     for case in [
         "absent",
