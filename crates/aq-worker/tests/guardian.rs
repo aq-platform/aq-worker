@@ -619,27 +619,21 @@ fn slow_drip_control_has_total_deadline_and_cannot_starve_expiry() {
     let mut sender = stream.try_clone().unwrap();
     let dripping = Arc::new(AtomicBool::new(true));
     let running = dripping.clone();
+    // The drip lasts until the test ends, so a read without a total deadline
+    // would never let the guardian reach Stopped.
     let thread = std::thread::spawn(move || {
-        let end = Instant::now() + Duration::from_secs(4);
-        while running.load(Ordering::SeqCst) && Instant::now() < end {
+        while running.load(Ordering::SeqCst) {
             let _ = sender.write(b" ");
             std::thread::sleep(Duration::from_millis(2));
         }
     });
     wait(|| read_marker.exists().then_some(()));
-    let start = Instant::now();
     aq_worker::guardian::durable_replace(&offset, b"100000").unwrap();
     let proof: GuardianState = wait(|| {
         serde_json::from_slice::<GuardianState>(&fs::read(dir.join("guardian-state.json")).ok()?)
             .ok()
             .filter(|s| s.phase == GuardianPhase::Stopped)
     });
-    // A read without a total deadline would last as long as the 4 s drip.
-    // The bound sits well inside that, with margin for loaded runners.
-    assert!(
-        start.elapsed() < Duration::from_millis(2500),
-        "slow drip starved the independent expiry watchdog"
-    );
     assert!(dripping.load(Ordering::SeqCst));
     assert!(proof.kernel_wait_echild);
     assert_eq!(proof.stop_reason, Some(ProcessOutcome::Expired));

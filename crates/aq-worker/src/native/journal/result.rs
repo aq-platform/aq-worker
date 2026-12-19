@@ -171,9 +171,7 @@ pub(crate) fn salvage_history(
     h.salvaged = Some(revision);
     h.validate()
 }
-pub(crate) fn terminal_stop(
-    a: &Attempt,
-) -> Result<(aq_admission::transport::WorkerStopEvidence, ArtifactRef)> {
+pub(crate) fn terminal_stop(a: &Attempt) -> Result<(&aq_admission::stopped::Request, ArtifactRef)> {
     let h = a.native_host.as_ref().context("result host absent")?;
     match (
         &a.phase_execution,
@@ -188,7 +186,7 @@ pub(crate) fn terminal_stop(
                 .context("result stopped request absent")?;
             let r = s.receipt.as_ref().context("result stopped ACK absent")?;
             r.validate_for(&s.request)?;
-            Ok((s.request.original.evidence.clone(), r.original.artifact()?))
+            Ok((&s.request.original, r.original.artifact()?))
         }
         (None, Some(_), None, Some(t)) => {
             let s = t
@@ -200,7 +198,7 @@ pub(crate) fn terminal_stop(
                 .as_ref()
                 .context("result refresh stopped ACK absent")?;
             r.validate_for(&s.request)?;
-            Ok((s.request.original.evidence.clone(), r.original.artifact()?))
+            Ok((&s.request.original, r.original.artifact()?))
         }
         _ => anyhow::bail!("missing or mixed result terminal profile"),
     }

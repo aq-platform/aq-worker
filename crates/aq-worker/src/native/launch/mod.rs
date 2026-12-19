@@ -202,7 +202,7 @@ pub enum NativeStopOutcome {
 }
 mod host;
 pub use aq_handoff_note::driver_exit_success;
-pub use host::{claude_driver_dir, wipe_claude_driver_secrets};
+pub use host::{agent_turns, claude_driver_dir, driver_transcript_dir, wipe_claude_driver_secrets};
 mod entry;
 impl InputPipeline {
     pub fn phase_host_history(&self, id: Uuid) -> Result<Option<NativeHostHistory>> {

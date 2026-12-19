@@ -82,6 +82,23 @@ impl LocalPhaseHost {
 pub fn claude_driver_dir(host_root: &std::path::Path, launch_id: Uuid) -> std::path::PathBuf {
     host_root.join(format!("driver-{launch_id}"))
 }
+/// `<driver dir>/transcript`: the harness transcript directory, mounted into the sandbox.
+pub fn driver_transcript_dir(driver_dir: &std::path::Path) -> std::path::PathBuf {
+    driver_dir.join("transcript")
+}
+/// The agent turns of a stopped launch, from its transcript directory. None
+/// (unknown) for a launch without one, or when it cannot be read.
+pub fn agent_turns(host_root: &std::path::Path, launch_id: Uuid) -> Option<u32> {
+    let dir = driver_transcript_dir(&claude_driver_dir(host_root, launch_id));
+    match aq_handoff_note::agent_turns(&dir) {
+        Ok(turns) => Some(turns),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(%launch_id, %error, "agent turns unknown: transcript unreadable");
+            None
+        }
+    }
+}
 /// MS1 review S3a: after the host stopped, the launch's leased token file is
 /// removed whatever happened to the driver (it normally deleted it itself).
 pub fn wipe_claude_driver_secrets(dir: &std::path::Path) {

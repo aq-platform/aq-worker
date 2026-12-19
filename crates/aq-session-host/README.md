@@ -166,7 +166,9 @@ renderer, snapshot barrier or worker scheduler adoption. See WRK-14 stage1.
 
 Candidate0.1.2 adds a bounded read-only control-mode output observer and a durable
 one-shot claim. It preserves literal bytes and reports pause/exit/loss; it cannot
-produce renderer snapshots or recreate a lost producer. Its reader client is
+produce renderer snapshots. After a pause or loss while Running, its next poll
+attaches a new read client with the same claim, and the new client's `Attached`
+event marks the gap. Its reader client is
 owned by the existing guardian; losing that reader cannot establish stopped-writer
 proof by itself. Encrypted
 IO metadata adds a required output-claim field; older IO state is refused, not
@@ -251,9 +253,9 @@ This candidate is not adopted by the worker runtime/native producer, and proves
 no provider readiness, Codex compatibility, complete tool ownership, renderer
 codec/browser agreement, physical Unicode/alternate-screen compatibility, resize
 sequencer, snapshot barrier, reconnect resynchronization or unknown-input
-resolution. Preexec observer loss is one-shot and refuses release; after exec,
-reader loss retains the existing bounded detach/discontinuity behavior, requiring
-a future qualified resynchronization protocol rather than implicit reattach.
+resolution. Preexec observer loss is one-shot and refuses release. After Running,
+a lost reader may attach again with the same claim; the bytes between the two
+clients are lost and recorded as one gap, and no renderer state is resynchronized.
 
 
 ## 0.1.7 atomic request publication

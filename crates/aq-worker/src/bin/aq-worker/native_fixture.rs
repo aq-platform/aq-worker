@@ -303,11 +303,10 @@ mod tests {
         use std::os::fd::AsRawFd;
         let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
         writer.write_all(b"{\"schema_version\":1").unwrap();
-        let started = Instant::now();
+        // The writer stays open: without the timeout this read would never end.
         assert!(
             read_continuation(reader.as_raw_fd(), std::time::Duration::from_millis(20)).is_err()
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
     #[test]
     fn preflight_pipe_accepts_one_frame_and_refuses_oversize_or_extra_frames() {

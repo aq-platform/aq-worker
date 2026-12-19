@@ -1,4 +1,5 @@
-//! Independent Git workspace source capabilities (`lfs_v1`, `submodule_v1`).
+//! Independent Git workspace source capabilities (`lfs_v1`, `submodule_v1`,
+//! `leased_branch_v1`).
 //!
 //! Each is registered only when [`aq_node_git::features`] proves it from the
 //! actual trusted runtime at registration time; a configured claim is never
@@ -8,11 +9,11 @@
 //! A worker without a feature still registers for ordinary work.
 use anyhow::{Context as _, Result, ensure};
 use aq_admission::transport::{Register, TransportDocument};
-use aq_node_git::features::FeatureReport;
+use aq_node_git::features::{FeatureReport, LEASED_BRANCH_FEATURE};
 use aq_node_git::workspaces::{LFS_FEATURE, SUBMODULE_FEATURE};
 use aq_session_protocol::{Capability, Text};
 
-pub const SOURCE_FEATURES: [&str; 2] = [LFS_FEATURE, SUBMODULE_FEATURE];
+pub const SOURCE_FEATURES: [&str; 3] = [LFS_FEATURE, SUBMODULE_FEATURE, LEASED_BRANCH_FEATURE];
 
 fn is_source(c: &Capability) -> bool {
     SOURCE_FEATURES.contains(&c.id.as_str())

@@ -126,7 +126,7 @@ fn idle_stop_projects_the_root_once_and_only_publishes_the_last_answer() -> Resu
 }
 
 #[test]
-fn compaction_preserves_the_session_and_only_attributes_matching_usage() -> Result<()> {
+fn compaction_preserves_the_session_and_attributes_usage_to_the_reported_model() -> Result<()> {
     let f = Fixture::new();
     let mut stream = Transcript::new(&f.home, &f.home, None)?;
     let mut session = Session::default();
@@ -136,7 +136,7 @@ fn compaction_preserves_the_session_and_only_attributes_matching_usage() -> Resu
     f.calls();
     f.add(json!({"step_index":4,"type":"CHECKPOINT","status":"DONE","input_tokens":512039}));
     f.add(
-        json!({"step_index":5,"type":"CHECKPOINT","status":"DONE","model":"aux-canary",
+        json!({"step_index":5,"type":"CHECKPOINT","status":"DONE","model":"aux-model",
         "input_tokens":515884,"content":"summary-canary","tool_calls":[{"name":"read_file"}]}),
     );
     receive("PostInvocation")?;
@@ -157,17 +157,23 @@ fn compaction_preserves_the_session_and_only_attributes_matching_usage() -> Resu
         .filter(|r| r["step_update"]["step_type"] == "checkpoint")
         .collect();
     assert_eq!(checkpoints.len(), 3);
+    // No reported model: no attributable counters.
     assert!(checkpoints[0]["step_update"]["usage"].is_null());
-    assert!(checkpoints[1]["step_update"]["usage"].is_null());
+    assert_eq!(
+        checkpoints[1]["step_update"]["usage"],
+        json!({"input_tokens":515884})
+    );
+    assert_eq!(checkpoints[1]["step_update"]["model"], "aux-model");
     assert_eq!(
         checkpoints[2]["step_update"]["usage"],
         json!({"input_tokens":77})
     );
+    assert!(checkpoints[2]["step_update"].get("model").is_none());
     Ok(())
 }
 
 #[test]
-fn checkpoints_cannot_supply_an_answer_or_authorize_a_different_planner() -> Result<()> {
+fn checkpoints_cannot_supply_an_answer_and_another_planner_model_is_not_fatal() -> Result<()> {
     for kind in ["CHECKPOINT", "PLANNER_RESPONSE"] {
         let f = Fixture::new();
         let mut stream = Transcript::new(&f.home, &f.home, None)?;
@@ -176,15 +182,27 @@ fn checkpoints_cannot_supply_an_answer_or_authorize_a_different_planner() -> Res
         receive("SessionStart")?;
         receive("PostToolUse")?;
         f.calls();
-        f.add(json!({"step_index":4,"type":kind,"status":"DONE","model":"other-canary","content":"summary-canary"}));
-        let stop = receive("Stop");
+        f.add(
+            json!({"step_index":4,"type":kind,"status":"DONE","model":"other-model",
+            "input_tokens":9,"content":"summary"}),
+        );
+        let event = receive("Stop")?.unwrap();
         if kind == "CHECKPOINT" {
-            let event = stop?.unwrap();
             assert_eq!(event["result"]["status"], "ERROR");
             assert!(event["result"].get("response").is_none());
         } else {
-            let error = stop.unwrap_err().to_string();
-            assert!(error.contains("model mismatch") && !error.contains("canary"));
+            // The step completes the session and its usage is the other model's.
+            assert_eq!(event["result"]["response"], "summary");
+            let rows = fs::read_to_string(f.home.join(super::super::TRANSCRIPT_FILE))?;
+            let step = rows
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<serde_json::Result<Vec<_>>>()?
+                .into_iter()
+                .find(|r| r["step_update"]["step_index"] == 4)
+                .unwrap();
+            assert_eq!(step["step_update"]["model"], "other-model");
+            assert_eq!(step["step_update"]["usage"], json!({"input_tokens":9}));
         }
     }
     Ok(())
