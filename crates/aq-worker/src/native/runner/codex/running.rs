@@ -9,7 +9,7 @@ use crate::native::{
 };
 use crate::transfer_client::TransferClient;
 use aq_session_host::terminal_io::QualifiedClock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Default)]
 pub(crate) struct DriveOptions {
@@ -28,6 +28,7 @@ struct Observation {
     clock: Option<QualifiedClock>,
     result_enabled: bool,
     local_renewal: bool,
+    gate_pending: bool,
 }
 impl RunningHost {
     pub(crate) fn new(
@@ -52,8 +53,18 @@ impl RunningHost {
             clock: options.clock,
             result_enabled: options.transfer.is_some(),
             local_renewal: options.local_renewal,
+            gate_pending: false,
         };
-        let operation = self.observe(relay, &mut shutdown, &mut state).await;
+        // The guardian's first local permit already runs during setup. Renew
+        // independently of Started HTTP, gate observation and result polling.
+        let operation = tokio::select! {
+            result = self.observe(relay, &mut shutdown, &mut state) => result,
+            () = renew_permit(|sequence| {
+                if let Err(error) = self.host.renew_local(sequence, self.deadline_ns / 1_000_000) {
+                    tracing::warn!(attempt_id = %self.host.attempt_id(), %error, "local host permit renewal refused");
+                }
+            }), if options.local_renewal => unreachable!(),
+        };
         let (mut cause, operation) = match operation {
             Ok(cause) => (cause, Ok(())),
             Err(error) => (ResultStopCause::Failure, Err(error)),
@@ -73,7 +84,7 @@ impl RunningHost {
             None => Ok(()),
         };
         let operation = operation.and(flush);
-        let stopped = self.report_stopped().await;
+        let stopped = self.report_stopped(state.gate_pending).await;
         if let Some(transfer) = options.transfer {
             self.record_result(cause, &transfer, (stopped, intake))
                 .await?;
@@ -97,18 +108,23 @@ impl RunningHost {
         let (id, deadline_ns) = (host.attempt_id(), *deadline_ns);
         let relay = pipeline.start_phase_output(host, relay_client)?;
         let snapshot = pipeline.snapshot().await?;
-        let terminal_profile = TerminalProfile::for_attempt(
-            snapshot
-                .attempts
-                .get(&id)
-                .context("native Running attempt absent")?,
-        )?;
+        let attempt = snapshot
+            .attempts
+            .get(&id)
+            .context("native Running attempt absent")?;
+        let terminal_profile = TerminalProfile::for_attempt(attempt)?;
+        let history = attempt.native_host.as_ref().context("native host absent")?;
         tokio::select! {
             receipt = terminal_profile.report_started(pipeline, id) => { receipt?; },
             _ = stop_requested(shutdown, deadline_ns) => {
                 anyhow::bail!("stop requested while Started publication outcome is unknown");
             }
         }
+        state.gate_pending = history
+            .intent
+            .provisioning
+            .as_ref()
+            .is_some_and(|p| p.postgres_gate);
         let control = if let Some(clock) = state.clock {
             Some(pipeline.start_phase_control(host, &relay, clock).await?)
         } else {
@@ -117,13 +133,32 @@ impl RunningHost {
         state.control = control.clone();
         let controller = control.map(ControlPublisher::start);
         let _publisher = OutputPublisher::start(relay);
-        self.monitor(controller, shutdown, state).await
+        // The database starts inside the driver. Keep permit renewal,
+        // cancellation and physical stop independent of its gate and HTTP.
+        let monitor = self.monitor(
+            controller,
+            shutdown,
+            state.result_enabled,
+            state.local_renewal,
+        );
+        tokio::pin!(monitor);
+        if state.gate_pending {
+            tokio::select! {
+                stop = &mut monitor => return stop,
+                report = pipeline.report_gate(history) => match report {
+                    Ok(()) => state.gate_pending = false,
+                    Err(error) => tracing::warn!(%id, %error, "PostgreSQL evidence deferred until stop"),
+                }
+            }
+        }
+        monitor.await
     }
     async fn monitor(
         &self,
         controller: Option<ControlPublisher>,
         shutdown: &mut watch::Receiver<bool>,
-        state: &Observation,
+        result_enabled: bool,
+        local_renewal: bool,
     ) -> Result<ResultStopCause> {
         let (pipeline, host, id, deadline_ns) = (
             &self.pipeline,
@@ -131,17 +166,20 @@ impl RunningHost {
             self.host.attempt_id(),
             self.deadline_ns,
         );
-        let mut timers = state.local_renewal.then(Renewals::new);
+        let mut next_poll = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            // Node-owned (sandboxed) hosts also observe owner cancellation
-            // through the node poll; the session host stops the harness.
-            if let Some(timers) = &mut timers
-                && timers.cancelled(pipeline, id).await
-            {
-                return Ok(ResultStopCause::Cancelled);
-            }
-            if let Some(timers) = &mut timers {
-                timers.renew(host, deadline_ns);
+            if local_renewal && tokio::time::Instant::now() >= next_poll {
+                next_poll = tokio::time::Instant::now() + Duration::from_secs(5);
+                match tokio::time::timeout(Duration::from_secs(4), pipeline.poll_cancellation(id))
+                    .await
+                {
+                    Ok(Ok(Some(cancellation))) => {
+                        tracing::warn!(attempt_id = %id, %cancellation, "owner cancellation observed; stopping the harness");
+                        return Ok(ResultStopCause::Cancelled);
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => tracing::debug!(attempt_id = %id, "cancellation poll unavailable"),
+                }
             }
             if controller
                 .as_ref()
@@ -154,7 +192,7 @@ impl RunningHost {
                 cancelled,
                 || Ok(crate::native::http::boot_ns()? >= deadline_ns),
                 || Ok(host.observe()?.phase == HostPhase::Running),
-                state.result_enabled.then(|| pipeline.poll_result_claim(id)),
+                result_enabled.then(|| pipeline.poll_result_claim(id)),
             )
             .await?
             {
@@ -202,15 +240,20 @@ impl RunningHost {
         }
         Ok(intake_closed)
     }
-    async fn report_stopped(&self) -> Result<()> {
+    async fn report_stopped(&self, gate_pending: bool) -> Result<()> {
         let (pipeline, id) = (&self.pipeline, self.host.attempt_id());
         let state = pipeline.snapshot().await?;
-        let terminal_profile = TerminalProfile::for_attempt(
-            state
-                .attempts
-                .get(&id)
-                .context("native stopped attempt absent")?,
-        )?;
+        let attempt = state
+            .attempts
+            .get(&id)
+            .context("native stopped attempt absent")?;
+        let terminal_profile = TerminalProfile::for_attempt(attempt)?;
+        if gate_pending
+            && let Some(history) = &attempt.native_host
+            && let Err(error) = pipeline.report_gate(history).await
+        {
+            tracing::warn!(%id, %error, "could not replay retained PostgreSQL evidence");
+        }
         terminal_profile.report_stopped(pipeline, id).await
     }
     async fn record_result(
@@ -254,42 +297,21 @@ impl RunningHost {
     }
 }
 
-struct Renewals {
-    sequence: u64,
-    next_renewal: Instant,
-    next_poll: Instant,
+async fn renew_permit(mut renew: impl FnMut(u64)) {
+    let mut sequence = 1;
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        sequence += 1;
+        renew(sequence);
+    }
 }
-impl Renewals {
-    fn new() -> Self {
-        Self {
-            sequence: 1,
-            next_renewal: Instant::now() + Duration::from_secs(30),
-            next_poll: Instant::now() + Duration::from_secs(3),
-        }
+
+#[tokio::test(start_paused = true)]
+async fn slow_setup_renews_the_original_permit_until_cleanup() {
+    let mut sequences = Vec::new();
+    tokio::select! {
+        () = renew_permit(|sequence| sequences.push(sequence)) => unreachable!(),
+        () = tokio::time::sleep(Duration::from_secs(155)) => {}
     }
-    async fn cancelled(&mut self, pipeline: &InputPipeline, id: Uuid) -> bool {
-        if Instant::now() >= self.next_poll {
-            self.next_poll = Instant::now() + Duration::from_secs(5);
-            match tokio::time::timeout(Duration::from_secs(4), pipeline.poll_cancellation(id)).await
-            {
-                Ok(Ok(Some(cancellation))) => {
-                    tracing::warn!(attempt_id = %id, %cancellation, "owner cancellation observed; stopping the harness");
-                    return true;
-                }
-                Ok(Ok(None)) => {}
-                _ => tracing::debug!(attempt_id = %id, "cancellation poll unavailable"),
-            }
-        }
-        false
-    }
-    fn renew(&mut self, host: &LocalPhaseHost, deadline_ns: u64) {
-        let id = host.attempt_id();
-        if Instant::now() >= self.next_renewal {
-            self.sequence += 1;
-            if let Err(error) = host.renew_local(self.sequence, deadline_ns / 1_000_000) {
-                tracing::warn!(attempt_id = %id, "local host permit renewal refused: {error:#}");
-            }
-            self.next_renewal = Instant::now() + Duration::from_secs(30);
-        }
-    }
+    assert_eq!(sequences, [2, 3, 4, 5, 6]);
 }
