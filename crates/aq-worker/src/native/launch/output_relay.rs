@@ -537,9 +537,9 @@ fn append_available_output(
         Ok(events) => {
             let empty = events.is_empty();
             for event in events {
-                if tail.state() != TailState::Discontinuous && tail.accept(&event).is_err() {
-                    let _ = tail.accept(&ControlEvent::CommandError);
-                }
+                // A refused event leaves the tail discontinuous until the
+                // observer's re-attached client reports `Attached`.
+                let _ = tail.accept(&event);
             }
             stopped && empty
         }

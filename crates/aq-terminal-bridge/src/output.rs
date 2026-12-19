@@ -101,10 +101,21 @@ impl OutputTail {
         self.gaps.iter()
     }
     pub fn accept(&mut self, event: &ControlEvent) -> Result<()> {
-        ensure!(
-            self.state != TailState::Discontinuous,
-            "tail producer discontinuous; no implicit restart"
-        );
+        if self.state == TailState::Discontinuous {
+            ensure!(
+                matches!(event, ControlEvent::Attached),
+                "tail producer discontinuous until a new read client attaches"
+            );
+            // The bytes lost between the two clients get one missing sequence.
+            let sequence = self.next;
+            self.next = self
+                .next
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("output sequence exhausted"))?;
+            self.add_gap(sequence)?;
+            self.state = TailState::InitialIncomplete;
+            return Ok(());
+        }
         match event {
             ControlEvent::Bytes(bytes) => {
                 ensure!(
@@ -148,22 +159,39 @@ impl OutputTail {
         }
         Ok(())
     }
+    /// Gaps stay ordered and merged, so eviction reaching a re-attach gap joins it.
     fn add_gap(&mut self, sequence: u64) -> Result<()> {
-        if let Some(last) = self.gaps.back_mut()
-            && last.last_missing.checked_add(1) == Some(sequence)
-        {
-            last.last_missing = sequence;
-            return Ok(());
+        let at = self.gaps.partition_point(|g| g.last_missing < sequence);
+        let before = at
+            .checked_sub(1)
+            .filter(|&i| self.gaps[i].last_missing.checked_add(1) == Some(sequence));
+        let after = self
+            .gaps
+            .get(at)
+            .is_some_and(|g| Some(g.first_missing) == sequence.checked_add(1))
+            .then_some(at);
+        match (before, after) {
+            (Some(before), Some(after)) => {
+                self.gaps[before].last_missing = self.gaps[after].last_missing;
+                self.gaps.remove(after);
+            }
+            (Some(before), None) => self.gaps[before].last_missing = sequence,
+            (None, Some(after)) => self.gaps[after].first_missing = sequence,
+            (None, None) => {
+                ensure!(
+                    self.gaps.len() < MAX_TAIL_GAPS,
+                    "output gap metadata capacity"
+                );
+                self.gaps.insert(
+                    at,
+                    OutputGap {
+                        terminal: self.terminal.clone(),
+                        first_missing: sequence,
+                        last_missing: sequence,
+                    },
+                );
+            }
         }
-        ensure!(
-            self.gaps.len() < MAX_TAIL_GAPS,
-            "output gap metadata capacity"
-        );
-        self.gaps.push_back(OutputGap {
-            terminal: self.terminal.clone(),
-            first_missing: sequence,
-            last_missing: sequence,
-        });
         Ok(())
     }
 }
@@ -212,7 +240,7 @@ mod tests {
         assert_eq!(tail.state(), TailState::InitialIncomplete);
     }
     #[test]
-    fn pause_and_exit_never_fabricate_gap_extent_snapshot_or_restart() {
+    fn pause_refuses_bytes_until_a_new_client_attaches_then_one_sequence_marks_the_loss() {
         let mut tail = tail();
         tail.accept(&ControlEvent::Bytes(vec![0xe9, 0x9b])).unwrap();
         tail.accept(&ControlEvent::Paused).unwrap();
@@ -220,6 +248,35 @@ mod tests {
         assert_eq!(tail.gaps().count(), 0);
         assert_eq!(tail.next_sequence(), 2);
         assert!(tail.accept(&ControlEvent::Bytes(vec![0xaa])).is_err());
+        tail.accept(&ControlEvent::Attached).unwrap();
+        tail.accept(&ControlEvent::Bytes(vec![0xbb])).unwrap();
+        assert_eq!(tail.state(), TailState::InitialIncomplete);
+        let gaps: Vec<_> = tail
+            .gaps()
+            .map(|g| (g.first_missing, g.last_missing))
+            .collect();
+        assert_eq!(gaps, [(2, 2)]);
+        let frames: Vec<_> = tail
+            .frames()
+            .map(|f| (f.sequence, f.bytes.clone()))
+            .collect();
+        assert_eq!(frames, [(1, vec![0xe9, 0x9b]), (3, vec![0xbb])]);
+    }
+    #[test]
+    fn eviction_joins_re_attach_gaps_so_gap_metadata_stays_bounded() {
+        let mut tail = tail();
+        for _ in 0..2 * MAX_TAIL_GAPS {
+            tail.accept(&ControlEvent::Bytes(b"abcd".to_vec())).unwrap();
+            tail.accept(&ControlEvent::Exited).unwrap();
+            tail.accept(&ControlEvent::Attached).unwrap();
+        }
+        tail.accept(&ControlEvent::Bytes(b"abcdefgh".to_vec()))
+            .unwrap();
+        let gaps: Vec<_> = tail
+            .gaps()
+            .map(|g| (g.first_missing, g.last_missing))
+            .collect();
+        assert_eq!(gaps, [(1, tail.next_sequence() - 3)]);
     }
     #[test]
     fn node_reserves_policy_capacity_and_never_rebinds_a_terminal_id() {
