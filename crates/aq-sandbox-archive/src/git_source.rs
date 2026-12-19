@@ -127,7 +127,7 @@ fn entries(
     Ok(entries)
 }
 
-/// Stage beneath the driver's private directory, which its launch owner removes.
+/// Stage with the attempt's read-only snapshots for ordinary workspace cleanup.
 /// A requested source that cannot fit refuses launch; it is never silently widened
 /// to a shared repository or omitted. Returns the bytes left for source trees.
 pub(crate) fn stage(
@@ -147,6 +147,7 @@ pub(crate) fn stage(
         &tree.grant.branches,
         limit,
     )?;
+    std::fs::create_dir_all(private)?;
     let snapshot = private.join("git-source");
     std::fs::create_dir(&snapshot)?;
     for dir in ["refs", "refs/heads", "objects", "objects/pack"] {
@@ -311,12 +312,40 @@ mod tests {
     }
 
     #[test]
+    fn git_history_uses_the_mapped_attempt_state() {
+        use crate::{docker_engine::WorkspaceBindPaths, projects::ReadOnlySources};
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, head, _, _) = fixture(dir.path());
+        let tree = aq_node_git::NodeGit::open(&primary).unwrap();
+        let mapping = WorkspaceBindPaths {
+            worker_root: dir.path().to_owned(),
+            daemon_root: "/daemon".into(),
+        };
+        let mut sources = ReadOnlySources::default();
+        let left = sources
+            .stage(&primary, 1 << 20, Some(&mapping), Some(tree.attempt))
+            .unwrap();
+        assert!(left < 1 << 20);
+        let mounts: Vec<_> = sources.mounts().collect();
+        assert_eq!(
+            mounts,
+            [crate::docker_engine::bind(
+                "/daemon/work.snapshots/git-source",
+                TARGET,
+                true
+            )]
+        );
+        let source = primary.with_extension("snapshots").join("git-source");
+        assert_eq!(run(&source, &["rev-parse", "head"]), head);
+        assert!(!primary.join("git-source").exists());
+    }
+
+    #[test]
     fn optional_history_does_not_displace_task_files() {
         use crate::{docker_engine::WorkspaceBindPaths, projects::ReadOnlySources};
         let dir = tempfile::tempdir().unwrap();
         let (primary, _, _, _) = fixture(dir.path());
         let mut tree = aq_node_git::NodeGit::open(&primary).unwrap();
-        let driver = dir.path().join("config");
         let mapping = WorkspaceBindPaths {
             worker_root: dir.path().to_owned(),
             daemon_root: dir.path().to_owned(),
@@ -324,7 +353,7 @@ mod tests {
         let mut sources = ReadOnlySources::default();
         assert!(
             sources
-                .stage(&primary, 100, Some(&mapping), Some((tree.attempt, &driver)))
+                .stage(&primary, 100, Some(&mapping), Some(tree.attempt))
                 .is_err()
         );
         tree.grant.optional_history = true;
@@ -335,7 +364,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sources
-                .stage(&primary, 100, Some(&mapping), Some((tree.attempt, &driver)))
+                .stage(&primary, 100, Some(&mapping), Some(tree.attempt))
                 .unwrap(),
             100
         );
