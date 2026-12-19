@@ -513,18 +513,16 @@ fn a_restart_resends_only_the_unacknowledged_batch_and_resumes_the_surviving_sou
     }
     let (node, observations, _) = start(&temp, 60, &server);
     let new = transcripts(&temp, "new");
-    let second = observations
-        .register(spec(9, 60, &new.join("b.jsonl"), "b"))
-        .unwrap();
+    let second_spec = spec(9, 60, &new.join("b.jsonl"), "b");
+    let second = observations.register(second_spec.clone()).unwrap();
     append(&new.join("b.jsonl"), &line("b", 1, false));
     wait("the new boot's source", || {
         (server.state().events.iter()).any(|e| e.body.provenance.source_id == second.source_id())
     });
     // The attempt of the ended boot survived: registering the same source
     // again resumes it from its stored cursor, under the same source ID.
-    let resumed = observations
-        .register(spec(4, 6, &old.join("a.jsonl"), "a"))
-        .unwrap();
+    let resumed_spec = spec(4, 6, &old.join("a.jsonl"), "a");
+    let resumed = observations.register(resumed_spec.clone()).unwrap();
     assert_eq!(resumed.source_id(), first_id);
     append(&old.join("a.jsonl"), &line("a", 3, false));
     wait("the resumed source", || {
@@ -538,11 +536,15 @@ fn a_restart_resends_only_the_unacknowledged_batch_and_resumes_the_surviving_sou
     assert_resumed_delivery(&server.state(), first_id);
     // Finished and earlier-boot sources leave the store once acknowledged.
     drop((second, resumed));
-    wait("release", || {
+    for released_spec in [second_spec, resumed_spec] {
+        wait("the source released at the attempt's end", || {
+            observations.register(released_spec.clone()).is_ok()
+        });
+    }
+    {
         let state = server.state();
-        state.through == state.events.len() as u64 && state.through >= 7
-    });
-    std::thread::sleep(Duration::from_millis(100));
+        assert!(state.through == state.events.len() as u64 && state.through >= 7);
+    }
     node.shutdown();
     let mut peer = server.clone();
     let root = std::fs::canonicalize(temp.path().join("observations"))
