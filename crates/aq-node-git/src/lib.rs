@@ -318,6 +318,16 @@ fn failure(command: &str, out: &Output, via: Option<Via>) -> String {
     format!("git {command} failed ({:?}): {}", out.code, said.trim())
 }
 
+/// The server refused the request with 403: the attempt's grant is gone.
+fn forbidden(out: &Output) -> bool {
+    !out.ok
+        && out.stderr.lines().any(|line| {
+            (line.starts_with("fatal: unable to access '")
+                && line.ends_with("': The requested URL returned error: 403"))
+                || line.starts_with("error: RPC failed; HTTP 403 curl ")
+        })
+}
+
 /// The repository id of `<root>/<repository-id>.git`.
 fn repository_of(repo: &Path) -> Option<Uuid> {
     let name = repo.file_name()?.to_str()?.strip_suffix(".git")?;
@@ -1124,12 +1134,22 @@ impl NodeGit {
             Scope::Attempt(worktree.attempt),
             &grant.endpoint,
         )?;
-        let refs = self.ok(
+        let out = self.run(
             &worktree.path,
             &["ls-remote", "--refs", &url, &grant.task_ref],
             Some(via),
         )?;
-        Ok(refs
+        if forbidden(&out) {
+            return Err(PublicationRefused {
+                attempt: worktree.attempt,
+                target: grant.task_ref.clone(),
+            }
+            .into());
+        }
+        ensure!(out.ok, failure("ls-remote", &out, Some(via)));
+        Ok(out
+            .stdout
+            .trim()
             .split_once('\t')
             .filter(|(head, r)| *r == grant.task_ref && oid(head))
             .map(|(head, _)| head.to_owned()))
@@ -1222,14 +1242,7 @@ impl NodeGit {
                 _ => last = Some(out),
             }
         }
-        if last.as_ref().is_some_and(|out| {
-            !out.ok
-                && out.stderr.lines().any(|line| {
-                    (line.starts_with("fatal: unable to access '")
-                        && line.ends_with("': The requested URL returned error: 403"))
-                        || line.starts_with("error: RPC failed; HTTP 403 curl ")
-                })
-        }) {
+        if last.as_ref().is_some_and(forbidden) {
             return Err(PublicationRefused {
                 attempt: worktree.attempt,
                 target: target.to_owned(),
