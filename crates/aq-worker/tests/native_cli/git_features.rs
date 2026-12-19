@@ -66,7 +66,7 @@ fn git_features_replace_configured_claims_with_per_feature_runtime_proof() {
     write_private(&native, &serde_json::to_vec(&config).unwrap());
     let report = git_features(&native);
     assert!(ids(&report).is_empty(), "{report}");
-    for id in ["lfs_v1", "submodule_v1"] {
+    for id in ["lfs_v1", "submodule_v1", "leased_branch_v1"] {
         let evidence = feature(&report, id);
         assert_eq!(evidence["supported"], false);
         assert!(
@@ -77,8 +77,8 @@ fn git_features_replace_configured_claims_with_per_feature_runtime_proof() {
         );
     }
 
-    // Trusted node Git with a working client: asset support only. This executor
-    // cannot bind read-only children, so linked support stays off.
+    // Trusted node Git with a working client: asset and leased-branch support.
+    // This executor cannot bind read-only children, so linked support stays off.
     config["node_git"] = json!({
         "repositories": dir.path().join("repositories"),
         "git": runtime(dir.path()),
@@ -87,7 +87,7 @@ fn git_features_replace_configured_claims_with_per_feature_runtime_proof() {
     });
     write_private(&native, &serde_json::to_vec(&config).unwrap());
     let report = git_features(&native);
-    assert_eq!(ids(&report), ["lfs_v1"], "{report}");
+    assert_eq!(ids(&report), ["lfs_v1", "leased_branch_v1"], "{report}");
     assert_eq!(feature(&report, "lfs_v1")["supported"], true);
     assert!(
         feature(&report, "submodule_v1")["refusal"]
@@ -112,7 +112,7 @@ fn git_features_replace_configured_claims_with_per_feature_runtime_proof() {
     let report = git_features(&native);
     assert_ne!(report["report"]["runtime_fingerprint"], fingerprint);
     if !system_client {
-        assert!(ids(&report).is_empty(), "{report}");
+        assert_eq!(ids(&report), ["leased_branch_v1"], "{report}");
         assert_eq!(feature(&report, "lfs_v1")["supported"], false);
     }
 }

@@ -144,23 +144,30 @@ impl Cursor {
             );
             self.answer = None;
             let mut row = json!({"conversation_id":id,"step_index":step.step_index,"state":if step.status=="DONE" {"DONE"} else {"ERROR"}});
+            // A step of another model (an auxiliary planner, a compaction model) is
+            // recorded under the model it reports: its usage is that model's.
+            let reported = step.model.as_deref().filter(|m| {
+                !m.is_empty()
+                    && m.len() <= 128
+                    && m.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            });
+            if let Some(other) = reported.filter(|m| *m != model) {
+                row["model"] = other.into();
+            }
             let kind = match step.kind.as_str() {
                 "USER_INPUT" => "user_input",
-                // Context compaction is progress. Only the selected model's
-                // counters can be attributed to this session by the observer.
+                // Context compaction is progress; its counters need a known model.
                 "CHECKPOINT" => {
-                    if step.model.as_deref() == Some(model) {
+                    if reported.is_some() {
                         row["usage"] = step.usage();
                     }
                     "checkpoint"
                 }
                 "PLANNER_RESPONSE" => {
-                    ensure!(
-                        step.model.as_deref() == Some(model),
-                        "Antigravity planner response model mismatch at step {}",
-                        step.step_index
-                    );
-                    row["usage"] = step.usage();
+                    if reported.is_some() {
+                        row["usage"] = step.usage();
+                    }
                     self.pending.extend(step.tool_calls.unwrap_or_default());
                     ensure!(
                         self.pending.len() <= 1024,

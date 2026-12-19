@@ -159,3 +159,61 @@ fn result_namespace_is_owned_and_allocates_disjoint_attempt_children() {
         .unwrap();
     assert!(ns.attempt(&path, Uuid::from_u128(3)).is_err());
 }
+
+#[test]
+fn reports_without_agent_turns_still_parse_with_their_digests() {
+    use aq_admission::{result_record, stopped, transport::ResultReport};
+    let vendor = |name: &str| -> serde_json::Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/aq-admission-0.1.13/artifacts")
+            .join(name);
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let old = vendor("result-record.fixture.json")["report"].clone();
+    let mut report: ResultReport = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(report.agent_turns, None);
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        old,
+        "absent stays absent"
+    );
+    assert_eq!(
+        result_record::report_digest(&report).unwrap().as_str(),
+        vendor("result-record.python-vectors.json")["report_digest"]
+    );
+    report.agent_turns = Some(0);
+    let sent = serde_json::to_value(&report).unwrap();
+    assert_eq!(sent["agent_turns"], 0);
+    assert_eq!(
+        serde_json::from_value::<ResultReport>(sent)
+            .unwrap()
+            .agent_turns,
+        Some(0)
+    );
+
+    let old = vendor("stopped.fixture.json");
+    let mut request: stopped::Request = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(request.agent_turns, None);
+    assert_eq!(serde_json::to_value(&request).unwrap(), old);
+    assert_eq!(
+        request.digest().unwrap().as_str(),
+        vendor("stopped.python-vectors.json")["request"]
+    );
+    request.agent_turns = Some(3);
+    let sent = serde_json::to_vec(&request).unwrap();
+    assert_eq!(stopped::decode_request(&sent).unwrap().agent_turns, Some(3));
+}
+
+#[test]
+fn agent_turns_are_unknown_without_a_transcript_directory() {
+    use crate::native::launch::{agent_turns, claude_driver_dir, driver_transcript_dir};
+    let root = tempfile::tempdir().unwrap();
+    let launch = Uuid::from_u128(5);
+    assert_eq!(agent_turns(root.path(), launch), None);
+    let dir = driver_transcript_dir(&claude_driver_dir(root.path(), launch));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(agent_turns(root.path(), launch), Some(0));
+    let finish = serde_json::json!({"type":"step_finish","part":{"id":"prt_1"}});
+    std::fs::write(dir.join("run.jsonl"), format!("{finish}\n")).unwrap();
+    assert_eq!(agent_turns(root.path(), launch), Some(1));
+}

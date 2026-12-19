@@ -551,6 +551,10 @@ pub struct ResultReport {
     pub source_receipt_ids: Vec<Uuid>,
     pub pending_effect_ids: Vec<Uuid>,
     pub conclusion: Label,
+    /// The `agent_turns` of the attempt's stopped report. Absent: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub agent_turns: Option<u32>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
