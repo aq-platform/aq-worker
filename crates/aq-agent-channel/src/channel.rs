@@ -561,11 +561,6 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
         | Failure::Checkpoint(crate::CheckpointError::MergeRefused(reason)) => {
             (422, "merge_refused", reason.as_str(), "not_applied")
         }
-        #[cfg(feature = "environment-try")]
-        Failure::Record(crate::CheckpointError::NotPushed(reason))
-        | Failure::Checkpoint(crate::CheckpointError::NotPushed(reason)) => {
-            (502, "commit_not_pushed", reason.as_str(), "applied")
-        }
         Failure::Framing => (
             400,
             "channel_refused",

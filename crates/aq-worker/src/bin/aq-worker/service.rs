@@ -799,6 +799,9 @@ fn status(profile: &str) -> Result<()> {
                 if let Some(enrolled) = &enrolled {
                     recover_checkout::detach::print_custody(&view, slot, enrolled.node_id);
                 }
+                for (attempt, why) in push_failures(&view.current(slot).join("git/worktrees")) {
+                    println!("    recorded commits of attempt {attempt} not pushed yet: {why}");
+                }
             }
             println!("  {}", usable_line(&view, &slots));
         }
@@ -812,6 +815,26 @@ fn status(profile: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+/// The background pushes of recorded commits that failed (`<worktree>.push-failed`), by
+/// attempt. The next record or the result push retries them.
+fn push_failures(worktrees: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(worktrees) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|e| e == aq_node_git::PUSH_FAILED)
+        })
+        .filter_map(|path| {
+            let attempt = path.file_stem()?.to_string_lossy().into_owned();
+            let why = std::fs::read_to_string(&path).ok()?;
+            Some((attempt, why.trim().chars().take(240).collect()))
+        })
+        .collect()
 }
 /// The service's umask line of `service status`. A umask that leaves group or world write on
 /// the worktrees the worker's Git creates fails every attempt's result source check.

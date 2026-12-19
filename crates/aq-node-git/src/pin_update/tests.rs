@@ -484,7 +484,7 @@ fn authorized_a_to_c_changes_one_gitlink_preserves_second_pin_and_gitmodules_wit
 
         let recorded = h
             .node
-            .record(&h.remote, &wt, "AQ record m9a", None, |tree| {
+            .record(&wt, "AQ record m9a", None, |tree| {
                 apply_edits(tree, "recorded edit\n");
                 Ok(())
             })
@@ -1376,7 +1376,7 @@ fn pin_only_update_keeps_base_source_without_inventing_commit_and_retains_truthf
 
         let recorded = h
             .node
-            .record(&h.remote, &wt, "AQ record pin-only", None, |tree| {
+            .record(&wt, "AQ record pin-only", None, |tree| {
                 omit_placeholders(tree);
                 Ok(())
             })

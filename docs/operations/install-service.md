@@ -229,9 +229,14 @@ before the node commits, pushes or uploads anything, so it only says the work
 - any other attempt names a central retention receipt in `source_receipt_ids`
   (a `source_transfers` row).
 
-A node-git attempt pushes each commit it records to the task ref as it is
-made, and its result commit when it stops, so central aq-git holds its work
-before the report. When the result push fails (the server refused it, or
+A node-git attempt pushes each commit it records to the task ref in the
+background as it is made, and its result commit when it stops, so central
+aq-git holds its work before the report. A failed background push does not
+fail the record: `service status` shows it as "recorded commits of attempt
+... not pushed yet", and the next record or the result push retries it. In a
+project whose files use Git LFS, aq-git refuses pushes made before the result
+(no LFS receipt yet); after the first such refusal the attempt leaves
+everything to the result push. When the result push fails (the server refused it, or
 another writer moved the task ref), the commit stays on the attempt's
 worktree HEAD and the report waits. Each recovery pass retries the push with
 the same commit until it lands, or until the server refuses the attempt as

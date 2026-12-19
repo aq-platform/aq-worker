@@ -267,25 +267,17 @@ pub enum Pushed {
     Conflict,
 }
 
-/// A recorded commit is on the attempt's HEAD, but its push to the task ref
-/// failed for `reason`. The next record and the result push retry it.
-#[derive(Debug)]
-pub struct NotPushed {
-    pub commit: String,
-    pub reason: String,
-}
+/// Beside a worktree (`<path>.push-failed`): why the last background push of
+/// its recorded commits failed, until a push lands. `service status` shows it.
+pub const PUSH_FAILED: &str = "push-failed";
 
-impl std::fmt::Display for NotPushed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "commit {} is recorded but not yet pushed to the task branch: {}",
-            self.commit, self.reason
-        )
-    }
-}
+/// Beside a worktree (`<path>.push-lfs`): aq-git refused a mid-run push for
+/// want of an LFS receipt, which only the result push has. No further mid-run
+/// push is made for the attempt.
+const PUSH_LFS: &str = "push-lfs";
 
-impl std::error::Error for NotPushed {}
+/// aq-git's `lfs_scope_denied` refusal of a push without a candidate receipt.
+const LFS_PUSH_REFUSED: &str = "An LFS push requires a verified candidate receipt";
 
 /// A receive-pack request was explicitly denied by the HTTP endpoint.
 #[derive(Debug)]
@@ -377,7 +369,7 @@ pub fn main_note(path: &Path) -> Option<String> {
 
 /// How an agent with a channel records a commit ([`NodeGit::record`]); its
 /// route is aq-agent-channel's `COMMIT_PATH`.
-pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test committed before its fix), have AQ record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit, and AQ pushes it to the task branch at once (if that push fails, the answer says why and the commit is kept and pushed later). When your turn ends AQ commits the final /aq/work on top of the commits you recorded. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\n";
+pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test committed before its fix), have AQ record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit once it is recorded. AQ pushes recorded commits to the task branch as they are made, usually within seconds; the final hand-back always pushes. When your turn ends AQ commits the final /aq/work on top of the commits you recorded. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\n";
 
 /// [`COMMIT_NOTE`] when the node records commits for the attempt's worktree at `path`.
 pub fn commit_note(path: &Path) -> Option<String> {
@@ -451,6 +443,65 @@ pub struct Node {
     git: std::sync::Arc<NodeGit>,
     remote: Remote,
     seed: seed::SeedConfig,
+    /// The background pushers of recorded commits, by worktree path.
+    pushers: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<Pusher>>>,
+}
+
+/// One background push at a time per worktree, of the HEAD that is newest
+/// when it runs: a request while one runs only asks for one more run, so a
+/// newer record replaces a pending older push instead of queueing behind it.
+struct Pusher {
+    running: tokio::sync::watch::Sender<bool>,
+    again: std::sync::atomic::AtomicBool,
+}
+
+impl Pusher {
+    fn new() -> Self {
+        Self {
+            running: tokio::sync::watch::channel(false).0,
+            again: false.into(),
+        }
+    }
+
+    /// Runs `job` on a blocking thread now, or once more after the running
+    /// job, which it then reruns: every job must push the newest HEAD.
+    fn request(self: &std::sync::Arc<Self>, job: impl Fn() + Send + Sync + 'static) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Both state changes happen under the watch's lock, so no request is lost.
+        let start = self.running.send_if_modified(|running| {
+            if *running {
+                self.again.store(true, SeqCst);
+                return false;
+            }
+            *running = true;
+            true
+        });
+        if !start {
+            return;
+        }
+        let (this, job) = (self.clone(), std::sync::Arc::new(job));
+        tokio::spawn(async move {
+            loop {
+                let job = job.clone();
+                let _ = tokio::task::spawn_blocking(move || job()).await;
+                let done = this.running.send_if_modified(|running| {
+                    if this.again.swap(false, SeqCst) {
+                        return false;
+                    }
+                    *running = false;
+                    true
+                });
+                if done {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Returns once no push runs or is pending.
+    async fn idle(&self) {
+        let _ = self.running.subscribe().wait_for(|running| !running).await;
+    }
 }
 
 impl std::fmt::Debug for Node {
@@ -485,6 +536,7 @@ impl Config {
             git: git.into(),
             remote,
             seed: self.seed.clone(),
+            pushers: Default::default(),
         }
     }
 }
@@ -590,6 +642,7 @@ impl Node {
         message: String,
         author: Option<GitAuthor>,
     ) -> Result<(Worktree, Pushed)> {
+        self.pushed(&path).await;
         let (git, remote) = (self.git.clone(), self.remote.clone());
         blocking(move || {
             let worktree = NodeGit::open(&path)?;
@@ -625,6 +678,7 @@ impl Node {
         checkpoint: Option<lfs::LfsCheckpoint>,
         freeze: impl AsyncFnOnce(aq_worker_protocol::ObjectId) -> Result<()>,
     ) -> Result<Pushed> {
+        self.pushed(&path).await;
         let git = self.git.clone();
         let (tree, head, new) = blocking(move || {
             let tree = NodeGit::open(&path)?;
@@ -711,26 +765,54 @@ impl Node {
         held: impl Send + 'static,
     ) -> Result<String> {
         let (git, remote) = (self.git.clone(), self.remote.clone());
-        blocking(move || {
+        let (recorded, at) = (record.is_some(), path.clone());
+        let commit = blocking(move || {
             let _held = held;
             let worktree = NodeGit::open(&path)?;
             let author = author.as_ref().map(GitAuthor::identity);
             match record {
-                Some((message, merge)) => git.record_snapshot(
-                    &remote,
-                    &worktree,
-                    &message,
-                    merge.as_deref(),
-                    author,
-                    fill,
-                ),
+                Some((message, merge)) => {
+                    git.record_snapshot(&worktree, &message, merge.as_deref(), author, fill)
+                }
                 None => {
                     let message = format!("AQ attempt {}", worktree.attempt);
                     git.checkpoint(&remote, &worktree, &message, author, fill)
                 }
             }
         })
-        .await
+        .await?;
+        if recorded {
+            self.push_recorded(at);
+        }
+        Ok(commit)
+    }
+
+    /// Pushes the HEAD of the attempt's worktree at `path` to its task ref in
+    /// the background ([`NodeGit::push_head`]), after any push already running
+    /// there. A failure is logged and kept for `service status`; the next
+    /// record or the result push retries it.
+    pub fn push_recorded(&self, path: PathBuf) {
+        let (git, remote) = (self.git.clone(), self.remote.clone());
+        self.pusher(&path).request(move || {
+            if record(&path).exists() {
+                let _ = git.push_head(&remote, &path);
+            }
+        });
+    }
+
+    /// Returns once no background push of the worktree at `path` runs or is pending.
+    pub async fn pushed(&self, path: &Path) {
+        let pusher = self.pushers.lock().unwrap().get(path).cloned();
+        if let Some(pusher) = pusher {
+            pusher.idle().await;
+        }
+    }
+
+    fn pusher(&self, path: &Path) -> std::sync::Arc<Pusher> {
+        let mut pushers = self.pushers.lock().unwrap();
+        (pushers.entry(path.to_owned()))
+            .or_insert_with(|| Pusher::new().into())
+            .clone()
     }
     /// [`NodeGit::checkout`] for an environment job.
     #[cfg(feature = "environment-job")]
@@ -757,6 +839,8 @@ impl Node {
     }
     /// Removes the attempt's worktree at `path`, if it is still there.
     pub async fn end(&self, path: PathBuf) -> Result<()> {
+        self.pushed(&path).await;
+        self.pushers.lock().unwrap().remove(&path);
         let git = self.git.clone();
         blocking(move || match record(&path).exists() {
             true => git.end(&NodeGit::open(&path)?),
@@ -1116,8 +1200,46 @@ impl NodeGit {
         );
         match self.push(remote, worktree, &lease, &grant.task_ref, commit.clone())? {
             Pushed::Conflict => Err(moved()),
-            pushed => Ok(pushed),
+            pushed => {
+                let failed = worktree.path.with_extension(PUSH_FAILED);
+                if failed.exists() {
+                    std::fs::remove_file(failed)?;
+                }
+                Ok(pushed)
+            }
         }
+    }
+
+    /// A mid-run push of the HEAD of the attempt's worktree at `path` (the
+    /// agent's recorded commits) to the task ref ([`NodeGit::push_task_ref`]).
+    /// Nothing to push: a sibling's worktree, a HEAD still at the start, or an
+    /// attempt whose push aq-git refused for want of an LFS receipt (logged
+    /// once; the result push handles LFS). A failure is logged and its reason
+    /// kept at `<path>.push-failed` until a push lands.
+    pub fn push_head(&self, remote: &Remote, path: &Path) -> Result<()> {
+        let worktree = Self::open(path)?;
+        let lfs = path.with_extension(PUSH_LFS);
+        if worktree.grant.endpoint != endpoint(worktree.grant.repository_id) || lfs.exists() {
+            return Ok(());
+        }
+        let head = self.ok(path, &["rev-parse", "HEAD"], None)?;
+        if head == worktree.start {
+            return Ok(());
+        }
+        let Err(error) = self.push_task_ref(remote, &worktree, head) else {
+            return Ok(());
+        };
+        let (attempt, reason) = (worktree.attempt, format!("{error:#}"));
+        if reason.contains(LFS_PUSH_REFUSED) {
+            std::fs::write(lfs, &reason)?;
+            eprintln!(
+                "aq-node-git: attempt {attempt}: no mid-run pushes, the result push carries its LFS objects: {reason}"
+            );
+            return Ok(());
+        }
+        eprintln!("aq-node-git: attempt {attempt}: recorded commits not pushed yet: {reason}");
+        std::fs::write(path.with_extension(PUSH_FAILED), &reason)?;
+        Err(error)
     }
 
     fn task_ref_at(&self, remote: &Remote, worktree: &Worktree, commit: &str) -> Result<bool> {
@@ -1283,29 +1405,27 @@ impl NodeGit {
 
     /// The agent's recorded commit (for example a failing test before its
     /// fix): the live tree committed as [`NodeGit::checkpoint`] commits it, then
-    /// the attempt's HEAD moved to it only if HEAD has not moved since, and
-    /// HEAD pushed to the task ref ([`NodeGit::push_task_ref`]). The worktree's
-    /// files and index stay as they are: the result ([`NodeGit::finish_as`])
-    /// commits the copied-back tree on this HEAD, so the recorded commit is an
-    /// ancestor of the delivered one. A tree equal to HEAD's records nothing
-    /// and answers HEAD, so a repeat only retries the push. A failed push is
-    /// [`NotPushed`]; HEAD keeps the commit.
+    /// the attempt's HEAD moved to it only if HEAD has not moved since. The
+    /// worktree's files and index stay as they are: the result
+    /// ([`NodeGit::finish_as`]) commits the copied-back tree on this HEAD, so
+    /// the recorded commit is an ancestor of the delivered one. A tree equal to
+    /// HEAD's records nothing and answers HEAD, so a repeat is a no-op.
+    /// [`Node::checkpoint`] then pushes HEAD in the background
+    /// ([`Node::push_recorded`]).
     #[cfg(feature = "environment-try")]
     pub fn record(
         &self,
-        remote: &Remote,
         worktree: &Worktree,
         message: &str,
         author: Option<(&str, &str)>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
-        self.record_snapshot(remote, worktree, message, None, author, fill)
+        self.record_snapshot(worktree, message, None, author, fill)
     }
 
     #[cfg(feature = "environment-try")]
     fn record_snapshot(
         &self,
-        remote: &Remote,
         worktree: &Worktree,
         message: &str,
         merge: Option<&str>,
@@ -1335,15 +1455,6 @@ impl NodeGit {
                 }
                 let set = ["update-ref", "--no-deref", "HEAD", &commit, head];
                 self.ok(&worktree.path, &set, None)?;
-            }
-            // Only a primary worktree's result is pushed ([`Node::finish_result`]).
-            if worktree.grant.endpoint == endpoint(worktree.grant.repository_id) {
-                (self.push_task_ref(remote, worktree, commit.clone())).map_err(|error| {
-                    NotPushed {
-                        commit: commit.clone(),
-                        reason: format!("{error:#}"),
-                    }
-                })?;
             }
             Ok(commit)
         })
@@ -1396,6 +1507,12 @@ impl NodeGit {
         self.discard(worktree.grant.repository_id, &main_view(&worktree.path))?;
         self.discard(worktree.grant.repository_id, &worktree.path)?;
         std::fs::remove_file(record(&worktree.path))?;
+        for kept in [PUSH_FAILED, PUSH_LFS] {
+            let kept = worktree.path.with_extension(kept);
+            if kept.exists() {
+                std::fs::remove_file(kept)?;
+            }
+        }
         let journal = worktree.path.with_extension("lfs-journal.json");
         if !journal.exists() {
             lfs::objects::unpin_pending(&worktree.repository, worktree.attempt)?;

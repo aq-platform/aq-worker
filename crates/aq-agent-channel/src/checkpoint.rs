@@ -27,10 +27,6 @@ pub enum CheckpointError {
     Busy,
     /// The trusted node refused to merge this snapshot before recording any commit.
     MergeRefused(String),
-    /// The commit is recorded on the attempt's history, but its push to the
-    /// task branch failed (the text names the commit and why). The next record
-    /// and the hand-back retry the push.
-    NotPushed(String),
 }
 
 /// A workspace checkpoint record, with an optional approved branch alias.

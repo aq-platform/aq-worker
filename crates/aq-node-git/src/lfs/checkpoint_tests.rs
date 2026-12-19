@@ -1726,16 +1726,10 @@ fn recorded_snapshot_stages_lfs_and_pins_intermediate_object() {
     std::fs::write(&v1_cache, &v1).unwrap();
 
     let recorded = ng
-        .record(
-            &remote(&central),
-            &wt,
-            "record revision 2",
-            None,
-            |snapshot| {
-                std::fs::write(snapshot.join("design/brand logo.bin"), &v2)?;
-                Ok(())
-            },
-        )
+        .record(&wt, "record revision 2", None, |snapshot| {
+            std::fs::write(snapshot.join("design/brand logo.bin"), &v2)?;
+            Ok(())
+        })
         .unwrap();
     assert_eq!(
         git(
@@ -1903,7 +1897,7 @@ fn pin_update_checkpoint_record_and_result_preserve_lfs_objects_and_keep_a() {
         );
 
         let recorded = ng
-            .record(&remote(&central), &wt, "record lfs+pin", None, |tree| {
+            .record(&wt, "record lfs+pin", None, |tree| {
                 let _ = std::fs::remove_dir(tree.join("deps/shared"));
                 std::fs::write(tree.join("design/brand logo.bin"), &v2)?;
                 Ok(())
