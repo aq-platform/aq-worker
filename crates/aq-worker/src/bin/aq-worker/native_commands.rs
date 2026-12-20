@@ -91,6 +91,27 @@ pub(super) async fn harness(driver_config: PathBuf) -> ExitCode {
     }
 }
 
+/// Read-only: no registration, admission or state change.
+pub(super) fn git_features(native_config: PathBuf) -> ExitCode {
+    let result = (|| -> anyhow::Result<serde_json::Value> {
+        let config = aq_worker::native::runner::NativeConfig::load(&native_config)?;
+        let report = config.git_feature_report();
+        let advertised =
+            aq_worker::native::git_features::advertised(&config.capabilities, &report)?;
+        Ok(serde_json::json!({"report": report, "advertised_capabilities": advertised}))
+    })();
+    match result {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("git feature probe refused: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 pub(super) fn check(path: PathBuf, native_config: PathBuf) -> ExitCode {
     let disposition = "native configuration check refused";
     let worker = match WorkerConfig::load(&path) {

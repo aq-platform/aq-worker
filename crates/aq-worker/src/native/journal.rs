@@ -283,6 +283,13 @@ impl Reservation {
     }
 }
 impl Attempt {
+    pub(crate) fn reserved_disk_bytes(&self) -> Result<u64> {
+        self.reservation
+            .disk_bytes
+            .checked_add(self.source.as_ref().map_or(0, |s| s.lfs_disk_bytes))
+            .context("LFS disk reservation overflow")
+    }
+
     fn validate_acceptance(&self, state: &State) -> Result<()> {
         let r = &self.reservation;
         if let Some(request) = &self.acceptance {
@@ -391,7 +398,10 @@ impl State {
                 .2
                 .checked_add(resource.cpu_millis)
                 .context("cpu overflow")?;
-            used.3 = used.3.checked_add(r.disk_bytes).context("disk overflow")?;
+            used.3 = used
+                .3
+                .checked_add(attempt.reserved_disk_bytes()?)
+                .context("disk overflow")?;
             self.validate_history(attempt, &mut identities)?;
             download_records += attempt.downloads.len() + attempt.material_downloads.len();
             download_requests += attempt
@@ -606,7 +616,7 @@ impl Journal {
             free.slots -= 1;
             free.memory_bytes -= resource.memory_bytes;
             free.cpu_millis -= resource.cpu_millis;
-            free.disk_bytes -= attempt.reservation.disk_bytes;
+            free.disk_bytes -= attempt.reserved_disk_bytes()?;
         }
         Ok(free)
     }

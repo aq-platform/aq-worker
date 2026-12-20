@@ -377,6 +377,39 @@ pub struct HandoffNotice {
     pub reason: HandoffReason,
 }
 
+/// POST /v2/worker/launch-failure: the node holding an offered or preparing attempt will not launch
+/// it. `stage` is at most 64 bytes, `error` at most 1024 (see [`WorkerDecline::new`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerDecline {
+    pub attempt_id: Uuid,
+    pub stage: String,
+    pub error: String,
+}
+impl WorkerDecline {
+    pub const MAX_STAGE_BYTES: usize = 64;
+    pub const MAX_ERROR_BYTES: usize = 1024;
+    /// Bounds both texts on a char boundary; an empty one becomes "unknown".
+    pub fn new(attempt_id: Uuid, stage: &str, error: &str) -> Self {
+        let bounded = |text: &str, max: usize| {
+            let text = text.trim();
+            let mut end = text.len().min(max);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            match &text[..end] {
+                "" => "unknown".to_owned(),
+                text => text.to_owned(),
+            }
+        };
+        Self {
+            attempt_id,
+            stage: bounded(stage, Self::MAX_STAGE_BYTES),
+            error: bounded(error, Self::MAX_ERROR_BYTES),
+        }
+    }
+}
+
 /// POST /v1/worker/qualifications. `result` is the Claude stream-json `result` event, verbatim.
 /// The response body is `QualificationPin`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -644,6 +677,18 @@ mod tests {
         rt::<HandoffNotice>(&o["handoff_notice"]);
         rt::<MeasurementSubmission>(&o["measurement_submission"]);
         rt::<QualificationPin>(&o["qualification_pin"]);
+    }
+
+    #[test]
+    fn worker_decline_bounds_texts_on_char_boundaries() {
+        let d = WorkerDecline::new(Uuid::nil(), &"s".repeat(70), &"é".repeat(600));
+        assert_eq!(d.stage.len(), 64);
+        assert_eq!(d.error.len(), 1024);
+        assert_eq!(WorkerDecline::new(Uuid::nil(), " ", "").error, "unknown");
+        let wire = serde_json::to_value(&d).unwrap();
+        let mut keys: Vec<_> = wire.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["attempt_id", "error", "stage"]);
     }
 
     #[test]

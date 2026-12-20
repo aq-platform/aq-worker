@@ -120,13 +120,50 @@ struct Hook {
     step_idx: Option<u64>,
 }
 
+/// Why the native task-file handshake failed. The codes are stable so the
+/// scheduler and supervisors can tell the cases apart in the conclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unconfirmed {
+    /// No `PostToolUse` hook reported a `read_file` of the task file.
+    NotRead,
+    /// The CLI reported a read of the task file that failed or had no line data.
+    ReadFailed,
+    /// A read was reported, but the transcript has no completed `read_file` at that step.
+    Unmatched,
+}
+
+impl Unconfirmed {
+    fn message(self) -> String {
+        let (code, detail) = match self {
+            Self::NotRead => (
+                "task_file_not_read",
+                "the model ended its turn without a read_file of /aq/in/prompt",
+            ),
+            Self::ReadFailed => (
+                "task_file_read_failed",
+                "read_file of /aq/in/prompt returned an error or no line data",
+            ),
+            Self::Unmatched => (
+                "task_file_read_unmatched",
+                "the reported read_file step is not a completed read in the transcript",
+            ),
+        };
+        format!("Antigravity did not confirm reading the task file: {code} ({detail})")
+    }
+}
+
 impl Hook {
-    fn task_read(&self) -> Option<u64> {
+    /// `None` when this is not a read of the task file at all.
+    fn task_read(&self) -> Option<Result<u64, Unconfirmed>> {
         let tool = self.tool_call.as_ref()?;
-        if self.error.as_deref() != Some("")
-            || tool["name"] != "read_file"
-            || tool["args"]["Path"] != "/aq/in/prompt"
-        {
+        if tool["name"] != "read_file" || tool["args"]["Path"] != "/aq/in/prompt" {
+            return None;
+        }
+        Some(self.read_lines().ok_or(Unconfirmed::ReadFailed))
+    }
+
+    fn read_lines(&self) -> Option<u64> {
+        if self.error.as_deref() != Some("") {
             return None;
         }
         // DONE alone can also mean a permission denial. Require a native
@@ -168,6 +205,8 @@ impl Hook {
 struct Session {
     id: Option<String>,
     records: records::Cursor,
+    /// The strongest task-file read evidence seen so far.
+    read: Option<Unconfirmed>,
 }
 
 impl Session {
@@ -203,8 +242,13 @@ impl Session {
             );
         }
         if hook.hook_event_name == "PostToolUse" {
-            if let Some(index) = hook.task_read() {
-                self.records.expect_read(index);
+            match hook.task_read() {
+                Some(Ok(index)) => {
+                    self.records.expect_read(index);
+                    self.read = Some(Unconfirmed::Unmatched);
+                }
+                Some(Err(failed)) if self.read.is_none() => self.read = Some(failed),
+                _ => {}
             }
             return Ok(None);
         }
@@ -217,9 +261,12 @@ impl Session {
             return Ok(None);
         }
         let mut result = json!({"conversation_id":id});
+        let mut event = json!({"event":"result"});
         if hook.termination_reason.as_deref() == Some("NO_TOOL_CALL") && !self.records.task_read() {
+            let reason = self.read.unwrap_or(Unconfirmed::NotRead);
             result["status"] = "ERROR".into();
-            result["message"] = "Antigravity did not confirm reading the task file".into();
+            result["message"] = reason.message().into();
+            event["aq_subtype"] = super::TASK_FILE_UNCONFIRMED.into();
         } else if hook.termination_reason.as_deref() == Some("NO_TOOL_CALL")
             && hook.error.as_deref() == Some("")
         {
@@ -239,7 +286,47 @@ impl Session {
             result["status"] = "ERROR".into();
             result["message"] = "Antigravity ended without a successful idle Stop".into();
         }
-        Ok(Some(json!({"event":"result","result":result})))
+        event["result"] = result;
+        Ok(Some(event))
+    }
+}
+
+/// Answer hooks until the root conversation's idle Stop yields a terminal event.
+async fn serve(
+    listener: &UnixListener,
+    paths: AntigravityPaths<'_>,
+    model: &str,
+    stream: &mut Transcript<'_>,
+) -> Result<Value> {
+    let mut session = Session::default();
+    loop {
+        let (mut client, _) = if session.id.is_none() {
+            timeout(Duration::from_secs(90), listener.accept())
+                .await
+                .context("Antigravity initial hook absent")??
+        } else {
+            listener.accept().await?
+        };
+        ensure!(
+            client.peer_cred()?.uid() == unsafe { libc::geteuid() },
+            "Antigravity hook owner"
+        );
+        let mut bytes = Zeroizing::new(Vec::new());
+        timeout(
+            Duration::from_secs(5),
+            (&mut client).take(LIMIT + 1).read_to_end(&mut bytes),
+        )
+        .await
+        .context("Antigravity hook timed out")??;
+        ensure!(bytes.len() as u64 <= LIMIT, "Antigravity hook too large");
+        let hook: Hook = serde_json::from_slice(&bytes)
+            .ok()
+            .context("Antigravity hook shape")?;
+        let terminal = session.receive(hook, paths, model, stream)?;
+        client.write_all(b"1").await?;
+        if let Some(event) = terminal {
+            return Ok(event);
+        }
     }
 }
 
@@ -254,37 +341,7 @@ pub(super) async fn run(
     let listener = install(paths.private_home)?;
     let mut result = None;
     let stop = async {
-        let mut session = Session::default();
-        loop {
-            let (mut client, _) = if session.id.is_none() {
-                timeout(Duration::from_secs(90), listener.accept())
-                    .await
-                    .context("Antigravity initial hook absent")??
-            } else {
-                listener.accept().await?
-            };
-            ensure!(
-                client.peer_cred()?.uid() == unsafe { libc::geteuid() },
-                "Antigravity hook owner"
-            );
-            let mut bytes = Zeroizing::new(Vec::new());
-            timeout(
-                Duration::from_secs(5),
-                (&mut client).take(LIMIT + 1).read_to_end(&mut bytes),
-            )
-            .await
-            .context("Antigravity hook timed out")??;
-            ensure!(bytes.len() as u64 <= LIMIT, "Antigravity hook too large");
-            let hook: Hook = serde_json::from_slice(&bytes)
-                .ok()
-                .context("Antigravity hook shape")?;
-            let terminal = session.receive(hook, paths, model, stream)?;
-            client.write_all(b"1").await?;
-            if let Some(event) = terminal {
-                result = Some(event);
-                break;
-            }
-        }
+        result = Some(serve(&listener, paths, model, stream).await?);
         Ok(())
     };
     let status = pty::run(command, paths.private_home, login, capability, stop).await?;

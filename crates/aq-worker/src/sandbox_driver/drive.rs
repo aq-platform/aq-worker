@@ -135,10 +135,13 @@ impl<T: DockerTransport> Drive<'_, T> {
             .docker_local
             .template_image(&self.config.template);
         let daemon = (self.config.docker_local.socket.as_path(), image);
-        let archive =
-            aq_sandbox_archive::build_cache::work_archive(self.cache, &original.home, daemon)
-                .await
-                .context("prepare sandbox workspace archive")?;
+        let archive = aq_sandbox_archive::build_cache::work_archive(
+            self.cache,
+            &original.upload_home(),
+            daemon,
+        )
+        .await
+        .context("prepare sandbox workspace archive")?;
         self.backend
             .put_archive(self.sandbox, archive)
             .await
@@ -148,7 +151,10 @@ impl<T: DockerTransport> Drive<'_, T> {
             self.backend
                 .put_archive(
                     self.sandbox,
-                    tree_archive(target.trim_start_matches('/'), &tree.entries)?,
+                    tree_archive(
+                        target.trim_start_matches('/'),
+                        &original.upload_sibling(tree),
+                    )?,
                 )
                 .await
                 .context("sandbox related project upload")?;
@@ -292,20 +298,20 @@ impl<T: DockerTransport> Drive<'_, T> {
             .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
             .await
             .unwrap_or_default();
-        let archive = self
+        // Read-only mounts consume staging space but never come back.
+        let max = config.max_workspace_bytes;
+        let entries = self
             .backend
-            .get_archive(
-                self.sandbox,
-                "/aq/work",
-                usize::try_from(self.workspace_budget)?.saturating_mul(2),
-            )
+            .stopped_work_tree(self.sandbox, max)
             .await
             .context("workspace copy-back")?;
-        let entries = read_tree(&archive, self.workspace_budget)?;
+        // A read-only child mounted below /aq/work comes back with the work
+        // volume; it never enters the parent checkout.
+        let entries = projects::without_children(&config.workspace, None, entries)?;
         let (backend, sandbox) = (&*self.backend, self.sandbox);
         let siblings = projects::returned_trees(
             &config.workspace,
-            projects::after_tree(self.workspace_budget, &entries)?,
+            projects::after_tree(max, &entries)?,
             |project, limit| async move {
                 Ok(backend
                     .stopped_project_tree(sandbox, project, limit)

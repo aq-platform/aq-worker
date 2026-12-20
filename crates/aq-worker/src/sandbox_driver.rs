@@ -24,7 +24,7 @@
 //! `aq-agent-channel`) holds the AQ credential, and the driver only mounts its
 //! socket directory at `/aq/channel` and sets `AQ_CHANNEL`. No channel socket,
 //! no launch (`agent_channel_unavailable`).
-use crate::backend::docker_local::tar::{TreeEntry, read_tree, tree_archive};
+use crate::backend::docker_local::tar::{TreeEntry, tree_archive};
 use crate::backend::docker_local::{
     DockerLocalBackend, DockerLocalConfig, DockerTransport, MISSING_TEMPLATE,
 };
@@ -144,6 +144,8 @@ impl DriverConfig {
 
 mod drive;
 mod outcome;
+#[cfg(feature = "project_environments")]
+pub mod qualify;
 use aq_sandbox_archive::workspace::tree_bytes;
 pub use aq_sandbox_archive::workspace::{collect_tree, sync_tree, token_leak};
 pub(crate) use aq_sandbox_archive::{projects, staging};
@@ -208,18 +210,22 @@ where
     AF: std::future::Future<Output = Result<(S, Pane)>>,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
-    let (config, mut login) = read_launch(config_path)?;
-    let prompt = read_prompt(session)?;
+    let (mut config, mut login) = read_launch(config_path)?;
+    let mut prompt = read_prompt(session)?;
     let (attempt, template) = (config.owner.attempt_id, config.template.as_str());
     println!("aq-sandbox-harness: attempt {attempt} template {template}");
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut signals = drive::Signals { term, hup };
     let (mut docker, request, cache, workspace_budget) =
-        config.sandbox_request(config_path).inspect_err(|error| {
+        config.sandbox_request().inspect_err(|error| {
             write_exit(config_path, false);
             submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
         })?;
+    if config.read_only_git && !docker.readonly_sources.has_history() {
+        config.read_only_git = false;
+        prompt.extend_from_slice(b"\nOffline Git history could not be mounted. Continue in /aq/work. Report the missing history if it prevents verification or integration.\n");
+    }
     let _forwarding = (config.harness == DriverHarness::Antigravity)
         .then(|| {
             docker.antigravity_login_egress = agy_login::is_login(&login.token);
@@ -430,26 +436,17 @@ fn read_launch(config_path: &Path) -> Result<(DriverConfig, Login)> {
 impl DriverConfig {
     fn sandbox_request(
         &self,
-        driver_file: &Path,
     ) -> Result<(
         DockerLocalConfig,
         CreateRequest,
         Option<aq_sandbox_archive::build_cache::Opened>,
         u64,
     )> {
-        let mut docker = self.docker_local.clone();
-        let workspace_budget = docker.readonly_sources.stage(
-            &self.workspace,
-            self.max_workspace_bytes,
-            docker.workspace_bind_paths.as_ref(),
-            self.read_only_git
-                .then_some((self.owner.attempt_id, driver_file)),
-        )?;
+        let (mut docker, workspace_budget) = self.sandbox_base()?;
         docker.runner_tty = true;
-        if self.harness == DriverHarness::Antigravity {
-            docker.loopback_only = true;
-        }
-        let harness = aq_sandbox_archive::cli_error::capture(runner(self.harness), self.harness);
+        // Innermost, so the harness is a direct child of the guarded shell.
+        let guarded = aq_sandbox_archive::oom::protect(runner(self.harness));
+        let harness = aq_sandbox_archive::cli_error::capture(&guarded, self.harness);
         let mut harness = aq_opencode_mapper::ollama::with_bridge(&harness, self.ollama.is_some());
         if let Some(worker) = &self.checkpoint_worker {
             harness = worker.guard(&harness)?;
@@ -461,7 +458,40 @@ impl DriverConfig {
             harness = bundle.guard(&harness)?;
             docker.harness_bundle = Some(bundle.clone());
         }
-        docker.runner_command = Some(postgres::command(harness, self.postgres));
+        let (mut request, cache) = self.create_request(&mut docker, harness);
+        if self.agent_channel {
+            channel_ready(self)?;
+            request = request.with_agent_channel();
+        }
+        Ok((docker, request, cache, workspace_budget))
+    }
+    /// The staged workspace and the network rule every sandbox of this
+    /// configuration has, an attempt's or a qualification's (`qualify`).
+    fn sandbox_base(&self) -> Result<(DockerLocalConfig, u64)> {
+        let mut docker = self.docker_local.clone();
+        let workspace_budget = docker.readonly_sources.stage(
+            &self.workspace,
+            self.max_workspace_bytes,
+            docker.workspace_bind_paths.as_ref(),
+            self.read_only_git.then_some(self.owner.attempt_id),
+        )?;
+        if self.harness == DriverHarness::Antigravity {
+            docker.loopback_only = true;
+        }
+        Ok((docker, workspace_budget))
+    }
+    /// The create request for `runner` behind the PostgreSQL gate: template,
+    /// resources, PostgreSQL and build cache, as every sandbox of this
+    /// configuration has them.
+    fn create_request(
+        &self,
+        docker: &mut DockerLocalConfig,
+        runner: String,
+    ) -> (
+        CreateRequest,
+        Option<aq_sandbox_archive::build_cache::Opened>,
+    ) {
+        docker.runner_command = Some(postgres::command(runner, self.postgres));
         let mut request = CreateRequest::new(
             self.owner.clone(),
             self.template.clone(),
@@ -470,12 +500,8 @@ impl DriverConfig {
         )
         .with_resources(self.resources);
         request.postgres = self.postgres;
-        if self.agent_channel {
-            channel_ready(self)?;
-            request = request.with_agent_channel();
-        }
         let cache = (self.build_cache.as_ref()).and_then(|c| c.open(&self.workspace));
         docker.cache_binds = cache.iter().flat_map(|c| c.binds()).collect();
-        Ok((docker, request, cache, workspace_budget))
+        (request, cache)
     }
 }

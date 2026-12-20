@@ -52,8 +52,8 @@ pub struct NativeClient {
     workspace_expansion: bool,
 }
 pub use aq_node_service::native_transport::{
-    FETCH_BACKOFF, FETCH_SPAN, FETCH_TRIES, HttpStatus, RouteHeaders, SANDBOX_TEMPLATE_HEADER,
-    TransportFailed, fetch_retry_wait,
+    FETCH_BACKOFF, FETCH_SPAN, FETCH_TRIES, HttpStatus, RouteHeaders, SANDBOX_COPY_BOUND_HEADER,
+    SANDBOX_TEMPLATE_HEADER, TASK_POSTGRES_HEADER, TransportFailed, fetch_retry_wait,
 };
 pub(crate) use aq_node_service::native_transport::{refused, retry_same};
 pub async fn fetch_retried<T, F>(deadline_ns: u64, call: impl FnMut() -> F) -> Result<T>
@@ -65,6 +65,14 @@ where
 
 #[cfg(feature = "test-support")]
 pub use fetch_retried as fetch_retried_for_test;
+/// What one node's sandbox can take, as measured on the host (see `with_sandbox_capacity`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SandboxCapacity {
+    /// The bound staging enforces on an attempt's sources; `None` without a sandbox executor.
+    pub copy_bound_bytes: Option<u64>,
+    /// Whether a task PostgreSQL can run in this node's sandbox.
+    pub postgres: bool,
+}
 /// No Debug/Serialize: private body bytes must not become logs or journal JSON.
 pub struct PrivateMaterial {
     pub(super) delivery: MaterialDelivery,
@@ -238,6 +246,17 @@ impl NativeClient {
             (self.route_headers).on("inventory-v2", SANDBOX_TEMPLATE_HEADER, value);
         self
     }
+    /// Reports what this node's sandbox can take with each inventory: its copy bound (`None`
+    /// reports none) and whether it runs a task PostgreSQL. Placement must not send a larger
+    /// source, or a PostgreSQL task, to a node that cannot take it.
+    pub fn with_sandbox_capacity(mut self, capacity: &SandboxCapacity) -> Self {
+        let bound = capacity.copy_bound_bytes.map(header::HeaderValue::from);
+        let postgres = header::HeaderValue::from_static(if capacity.postgres { "1" } else { "0" });
+        self.route_headers = (self.route_headers)
+            .on("inventory-v2", SANDBOX_COPY_BOUND_HEADER, bound)
+            .on("inventory-v2", TASK_POSTGRES_HEADER, Some(postgres));
+        self
+    }
     /// The headers this client adds per profiled route (slot, launch template).
     #[cfg(feature = "test-support")]
     pub fn route_headers(&self) -> &RouteHeaders {
@@ -262,9 +281,41 @@ impl NativeClient {
             .header(header::CONTENT_TYPE, "application/json");
         self.route_headers.apply(request, path)
     }
+    /// P18: whether the attempts a restarted service found running are still current
+    /// (`/v2/worker/readopt`, the node's credential). The answer is read by
+    /// `runner::readoption`.
+    pub async fn readopt(
+        &self,
+        request: &aq_admission_sandbox::sandbox::ReadoptionRequest,
+    ) -> Result<aq_admission_sandbox::sandbox::ReadoptionResponse> {
+        use aq_admission_sandbox::sandbox::SandboxDocument;
+        request.validate()?;
+        ensure!(request.current.node_id == self.node, "native node scope");
+        let _slot = self.control_slots.try_acquire()?;
+        let builder = (self.control)
+            .post(format!("{}/v2/worker/readopt", self.base))
+            .header(header::AUTHORIZATION, self.credential.clone())
+            .header(header::CONTENT_TYPE, "application/json");
+        let document = SandboxDocument::ReadoptionRequest(request.clone());
+        let response = send_json(builder, &document, 32_768).await?;
+        let SandboxDocument::ReadoptionResponse(reply) =
+            serde_json::from_slice(&body(response, 65_536).await?)?
+        else {
+            anyhow::bail!("unexpected re-adoption reply");
+        };
+        reply.validate()?;
+        ensure!(
+            reply.operation_id == request.operation_id
+                && reply.previous == request.previous
+                && reply.current == request.current,
+            "re-adoption reply names another request"
+        );
+        Ok(reply)
+    }
     pub async fn register(&self, request: &Register) -> Result<Register> {
         let document = TransportDocument::Register(request.clone());
-        document.validate()?;
+        // Source feature records are validated separately from the legacy allowlist.
+        super::git_features::validate_register(request)?;
         ensure!(request.identity.node_id == self.node, "native node scope");
         let _slot = self.control_slots.try_acquire()?;
         // #121 answers lock timeouts with 503; the server replays a registration by operation id.
@@ -276,14 +327,12 @@ impl NativeClient {
             )
         };
         let response = fetch_retried(boot_ns()? + FETCH_SPAN.as_nanos() as u64, send).await?;
-        let response = transport::decode_transport(&body(response, 65_536).await?)?;
+        let registered = super::git_features::decode_register(&body(response, 65_536).await?)?;
         ensure!(
-            serde_json::to_value(&response)? == serde_json::to_value(&document)?,
+            serde_json::to_value(TransportDocument::Register(registered.clone()))?
+                == serde_json::to_value(&document)?,
             "native registration correlation"
         );
-        let TransportDocument::Register(registered) = response else {
-            unreachable!()
-        };
         Ok(registered)
     }
     pub async fn started(&self, request: &started::Request) -> Result<started::Receipt> {
@@ -326,11 +375,17 @@ impl NativeClient {
         result_record::validate_report(request)?;
         self.scope(&request.binding)?;
         let _slot = self.bulk_slots.try_acquire()?;
-        let mut builder = self.profiled_post(&self.bulk, "results");
-        for (name, value) in headers {
-            builder = builder.header(name, value);
-        }
-        let response = send_json(builder, request, result_record::MAX_BYTES).await?;
+        // P19: a result is resent (same operation id) until the server acknowledges it.
+        let send = || {
+            let mut builder = self.profiled_post(&self.bulk, "results");
+            for (name, value) in &headers {
+                builder = builder.header(*name, value.clone());
+            }
+            send_json(builder, request, result_record::MAX_BYTES)
+        };
+        let response =
+            aq_node_service::native_transport::resend_while_unreachable(u64::MAX, send, boot_ns)
+                .await?;
         let receipt = result_record::decode_receipt(
             &body(response, result_record::MAX_BYTES).await?,
             request,

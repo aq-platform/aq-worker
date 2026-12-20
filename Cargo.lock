@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "aq-admission"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
@@ -333,7 +333,7 @@ name = "aq-node-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aq-admission 0.3.7",
+ "aq-admission 0.3.8",
  "aq-agent-channel",
  "aq-antigravity-mapper",
  "aq-codex-mapper",
@@ -505,6 +505,7 @@ dependencies = [
  "aq-node-git",
  "aq-protocol",
  "bytes",
+ "flate2",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -512,6 +513,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "thiserror",
  "tokio",
@@ -629,7 +631,7 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "aq-admission 0.1.13",
- "aq-admission 0.3.7",
+ "aq-admission 0.3.8",
  "aq-agent-channel",
  "aq-agent-client",
  "aq-agent-result-local",

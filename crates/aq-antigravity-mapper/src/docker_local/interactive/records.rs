@@ -6,7 +6,7 @@ use aq_session_protocol::Digest;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     ffi::CString,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -19,6 +19,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;
+/// Completed `read_file` steps remembered for a late `PostToolUse` hook.
+const MAX_READS: usize = 1024;
 
 fn open(path: &Path) -> Result<File> {
     let path = CString::new(path.as_os_str().as_encoded_bytes())?;
@@ -64,6 +66,23 @@ struct Step {
     tool_calls: Option<Vec<Call>>,
 }
 
+impl Step {
+    fn usage(&self) -> serde_json::Value {
+        let mut usage = json!({});
+        for (key, count) in [
+            ("input_tokens", self.input_tokens),
+            ("output_tokens", self.output_tokens),
+            ("cache_read_tokens", self.cache_read_tokens),
+            ("thinking_tokens", self.thinking_tokens),
+        ] {
+            if let Some(n) = count {
+                usage[key] = n.into();
+            }
+        }
+        usage
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cursor {
     identity: Option<(u64, u64)>,
@@ -71,13 +90,19 @@ pub(super) struct Cursor {
     index: u64,
     pending: VecDeque<Call>,
     read_index: Option<u64>,
+    reads: BTreeSet<u64>,
     task_read: bool,
     answer: Option<(u64, usize, Digest)>,
 }
 
 impl Cursor {
+    /// The hook and the transcript must agree on the step, in either order:
+    /// the CLI can flush the tool step and deliver a later hook first.
     pub(super) fn expect_read(&mut self, index: u64) {
         self.read_index = Some(index);
+        if self.reads.contains(&index) {
+            self.task_read = true;
+        }
     }
 
     pub(super) fn task_read(&self) -> bool {
@@ -119,38 +144,39 @@ impl Cursor {
             );
             self.answer = None;
             let mut row = json!({"conversation_id":id,"step_index":step.step_index,"state":if step.status=="DONE" {"DONE"} else {"ERROR"}});
+            // A step of another model (an auxiliary planner, a compaction model) is
+            // recorded under the model it reports: its usage is that model's.
+            let reported = step.model.as_deref().filter(|m| {
+                !m.is_empty()
+                    && m.len() <= 128
+                    && m.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            });
+            if let Some(other) = reported.filter(|m| *m != model) {
+                row["model"] = other.into();
+            }
             let kind = match step.kind.as_str() {
                 "USER_INPUT" => "user_input",
-                "PLANNER_RESPONSE" | "CHECKPOINT" => {
-                    ensure!(
-                        step.model.as_deref() == Some(model),
-                        "Antigravity response model mismatch"
-                    );
-                    let mut usage = json!({});
-                    for (key, count) in [
-                        ("input_tokens", step.input_tokens),
-                        ("output_tokens", step.output_tokens),
-                        ("cache_read_tokens", step.cache_read_tokens),
-                        ("thinking_tokens", step.thinking_tokens),
-                    ] {
-                        if let Some(n) = count {
-                            usage[key] = n.into();
-                        }
+                // Context compaction is progress; its counters need a known model.
+                "CHECKPOINT" => {
+                    if reported.is_some() {
+                        row["usage"] = step.usage();
                     }
-                    row["usage"] = usage;
+                    "checkpoint"
+                }
+                "PLANNER_RESPONSE" => {
+                    if reported.is_some() {
+                        row["usage"] = step.usage();
+                    }
                     self.pending.extend(step.tool_calls.unwrap_or_default());
                     ensure!(
                         self.pending.len() <= 1024,
                         "too many pending Antigravity tools"
                     );
-                    if step.kind == "CHECKPOINT" {
-                        "checkpoint"
-                    } else {
-                        if step.status == "DONE" && self.pending.is_empty() {
-                            self.answer = Some((self.position, line.len(), Digest::of(&line)));
-                        }
-                        "agent_response"
+                    if step.status == "DONE" && self.pending.is_empty() {
+                        self.answer = Some((self.position, line.len(), Digest::of(&line)));
                     }
+                    "agent_response"
                 }
                 "ERROR_MESSAGE" => "error_message",
                 _ => {
@@ -161,11 +187,13 @@ impl Cursor {
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
                     }) {
-                        if self.read_index == Some(step.step_index)
-                            && call.name == "read_file"
-                            && step.status == "DONE"
-                        {
-                            self.task_read = true;
+                        if call.name == "read_file" && step.status == "DONE" {
+                            if self.read_index == Some(step.step_index) {
+                                self.task_read = true;
+                            }
+                            if self.reads.len() < MAX_READS {
+                                self.reads.insert(step.step_index);
+                            }
                         }
                         row["tool_name"] = call.name.into();
                         "tool"

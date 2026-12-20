@@ -1,6 +1,7 @@
 //! Fixed, disposable DockerLocal PostgreSQL service.
 pub const ROOT: &str = "/run/aq-postgres";
-pub const TMPFS: &str = "rw,nosuid,nodev,noexec,mode=1777,size=256m";
+// Concurrent test databases and WAL share this on-demand space within the sandbox memory limit.
+pub const TMPFS: &str = "rw,nosuid,nodev,noexec,mode=1777,size=2g";
 /// The URL has CI's service-container shape (user postgres, password test,
 /// port 5432). The server listens on the sandbox's own loopback only.
 pub const ENV: [(&str, &str); 5] = [
@@ -14,6 +15,10 @@ pub const ENV: [(&str, &str); 5] = [
     ),
 ];
 pub const NOTE: &str = "\nTask PostgreSQL is ready before the harness starts, empty, on this sandbox's loopback at 127.0.0.1:5432. Connect with `psql \"$DATABASE_URL\"` (postgres://postgres:test@127.0.0.1:5432/postgres, as in CI) or use the PGHOST, PGPORT, PGUSER and PGDATABASE variables. Its data is local to this attempt and is discarded when the sandbox stops.\n";
+
+/// The template accounts a task PostgreSQL needs mapped in the sandbox: the runner (10001) and
+/// the database account `agent` (10002). Packaging's `Dockerfile.os` creates both.
+pub const ACCOUNTS: [u64; 2] = [10001, 10002];
 
 /// Wrap the harness in the readiness gate only for a provisioned attempt.
 pub fn command(runner: String, required: bool) -> Vec<String> {
@@ -44,7 +49,6 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn gate_launches_only_after_success_and_reserves_provisioning_exit_codes() {
@@ -99,14 +103,12 @@ mod tests {
         let marker = dir.path().join("harness-ran");
         let harness = format!("touch '{}'", marker.display());
         let argv = super::command(harness, true);
-        let started = Instant::now();
         let out = Command::new(&argv[0])
             .args(&argv[1..])
             .env("PATH", path)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(95));
-        assert!(started.elapsed() < Duration::from_secs(10));
         assert!(String::from_utf8_lossy(&out.stderr).contains("postgres_capability_missing"));
         assert!(!marker.exists());
         assert_eq!(

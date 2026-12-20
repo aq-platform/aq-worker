@@ -10,6 +10,7 @@ pub mod docker_engine;
 pub mod git_source;
 mod ignored_paths;
 pub mod inputs;
+pub mod oom;
 pub mod pane;
 pub mod placement_api;
 pub mod projects;

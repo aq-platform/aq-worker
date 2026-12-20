@@ -19,6 +19,7 @@ use aq_session_host::{
 };
 use aq_session_protocol::{ArtifactRef, Digest, HarnessSettings};
 use aq_terminal_bridge::http::{NodeCredential, RelayHttp};
+pub use running::Detached;
 pub(crate) use running::{DriveOptions, RunningHost};
 use serde::Deserialize;
 use std::path::PathBuf;

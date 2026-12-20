@@ -301,7 +301,7 @@ impl Launch<'_> {
             .join(format!("driver-{}", self.intent.launch_id));
         std::fs::DirBuilder::new().mode(0o700).create(&private)?;
         // Of the harness's private home, the node sees its transcript directory only.
-        let transcript = private.join("transcript");
+        let transcript = crate::native::launch::driver_transcript_dir(&private);
         std::fs::DirBuilder::new().mode(0o700).create(&transcript)?;
         let target = launch.harness.transcript_dir().to_owned();
         docker_local.transcript = Some((transcript.clone(), target));
@@ -343,6 +343,10 @@ impl Launch<'_> {
                     boot_id,
                     attempt_id: i.binding.attempt_id,
                 };
+                if let SnapshotSource::Worktree(node) = &source {
+                    let workspace = scope.inputs.workspace().workspace().path.clone();
+                    channel.set_fetcher(branch_fetch(node.clone(), workspace));
+                }
                 let checkpoint = try_checkpoint(
                     profile,
                     source,
@@ -390,14 +394,14 @@ impl Launch<'_> {
             NativeExecObservationProfile::new(i.renderer.clone(), i.columns, i.rows)?,
             scope.hard / 1_000_000,
         )?;
+        let now_ms = boot_ns()? / 1_000_000;
         let permit = ExecutionPermit {
             session: i.binding.session.clone(),
             manifest_digest: i.binding.launch_manifest_digest.clone(),
             sequence: 1,
-            issued_boot_ms: boot_ns()? / 1_000_000,
-            // Non-interactive local permits are capped; the executor renews them.
-            expires_boot_ms: (hard / 1_000_000)
-                .min(boot_ns()? / 1_000_000 + aq_session_host::MAX_PERMIT_MS - 5_000),
+            issued_boot_ms: now_ms,
+            // The worker's absence tolerance; the executor renews it while it runs.
+            expires_boot_ms: m.resources.permit_until(now_ms, hard / 1_000_000),
         };
         let local = aq_session_host::LocalEnvironment {
             resource_policy: aq_session_host::ResourcePolicy::CallerAdmission(

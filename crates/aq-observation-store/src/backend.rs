@@ -11,7 +11,10 @@ use std::{
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct IoStats {
@@ -137,12 +140,49 @@ fn verify_root_identity(root: &Path, directory: &Metadata) -> io::Result<()> {
     }
     Ok(())
 }
+/// Exclusive owner lock that explicitly unlocks on drop in the acquiring
+/// process, so a concurrent `fork` before `exec` closes `O_CLOEXEC`
+/// descriptors cannot keep the `flock` held after the owner drops.
+#[derive(Debug)]
+pub(crate) struct OwnerLock {
+    file: Option<File>,
+    owner_pid: u32,
+}
+impl OwnerLock {
+    pub(crate) fn acquire(file: File) -> io::Result<Self> {
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        Ok(Self {
+            file: Some(file),
+            owner_pid: std::process::id(),
+        })
+    }
+    fn into_file(mut self) -> File {
+        self.file.take().expect("owner lock file")
+    }
+}
+impl std::ops::Deref for OwnerLock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        self.file.as_ref().expect("owner lock file")
+    }
+}
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        if self.owner_pid == std::process::id()
+            && let Some(file) = &self.file
+        {
+            let _ = fs2::FileExt::unlock(file);
+        }
+    }
+}
 #[derive(Debug)]
 pub struct CappedFile {
     file: File,
     guard: Arc<IdentityGuard>,
     limit: u64,
     monitor: Monitor,
+    owner_pid: u32,
+    locked: AtomicBool,
 }
 impl CappedFile {
     pub fn open(directory: &File, create: bool, limit: u64, monitor: Monitor) -> Result<Self> {
@@ -190,6 +230,8 @@ impl CappedFile {
             guard,
             limit,
             monitor,
+            owner_pid: std::process::id(),
+            locked: AtomicBool::new(false),
         })
     }
     pub fn bind_root(mut self, root: &Path) -> Result<Self> {
@@ -267,7 +309,10 @@ impl StorageBackend for CappedFile {
             return Err(BackendError::Unsupported);
         }
         match fs2::FileExt::try_lock_exclusive(&self.file) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.locked.store(true, Ordering::Release);
+                Ok(true)
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -280,13 +325,26 @@ impl StorageBackend for CappedFile {
         if !whole(start, end) {
             return Err(BackendError::Unsupported);
         }
-        fs2::FileExt::unlock(&self.file).map_err(Into::into)
+        self.close().map_err(Into::into)
     }
     fn close(&self) -> io::Result<()> {
-        fs2::FileExt::unlock(&self.file)
+        if self.owner_pid == std::process::id() && self.locked.swap(false, Ordering::AcqRel) {
+            fs2::FileExt::unlock(&self.file)
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Drop for CappedFile {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 pub fn private_root(root: &Path, create: bool) -> Result<(File, File)> {
+    let (directory, owner) = private_root_locked(root, create)?;
+    Ok((directory, owner.into_file()))
+}
+pub(crate) fn private_root_locked(root: &Path, create: bool) -> Result<(File, OwnerLock)> {
     ensure!(root.is_absolute(), "absolute root required");
     if create {
         use std::os::unix::fs::DirBuilderExt;
@@ -332,7 +390,7 @@ pub fn private_root(root: &Path, create: bool) -> Result<(File, File)> {
     let owner = unsafe { File::from_raw_fd(fd) };
     let m = owner.metadata()?;
     ensure!(private_file(&m), "private owner lock refused");
-    fs2::FileExt::try_lock_exclusive(&owner)?;
+    let owner = OwnerLock::acquire(owner)?;
     directory.sync_all()?;
     Ok((directory, owner))
 }
@@ -394,4 +452,49 @@ pub(super) fn verify_format(directory: &File, expected: Option<&super::Digest>) 
         "unknown store format/control catalog; preserve without engine open"
     );
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    #[test]
+    fn forked_owner_lock_drop_cannot_unlock_original_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("owner.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let owner = OwnerLock::acquire(file).unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+        if pid == 0 {
+            drop(owner);
+            unsafe { libc::_exit(0) }
+        }
+        let mut status = 0;
+        loop {
+            if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+                break;
+            }
+            assert_eq!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::Interrupted
+            );
+        }
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(
+            fs2::FileExt::try_lock_exclusive(&contender).is_err(),
+            "child must not release parent's lock"
+        );
+        drop(owner);
+        fs2::FileExt::try_lock_exclusive(&contender).unwrap();
+    }
 }

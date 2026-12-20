@@ -7,7 +7,11 @@ unchanged. If that template contains only the Codex CLI, configure the optional
 same catalog-pinned Codex package as the installed executable.
 
 The launcher bounds and hashes each helper against the checked-in native-runtime
-pins before sandbox creation. Nonsecret helper files enter through the sandbox's
+pins before sandbox creation. Before a queued Codex attempt is granted, a node
+whose helpers differ from the pins reinstalls them once from the pinned Codex
+npm package (`@openai/codex@<catalog version>-linux-x64`, the source
+`scripts/prepare-native-runtime-inputs.py` uses), checks them again, and
+otherwise declines the attempt naming the file, the expected and the found value. Nonsecret helper files enter through the sandbox's
 created-only archive API. Startup verifies the installed CLI hash, copies it and
 its helpers into the session's private home, and launches the complete runtime
 there. Other sessions, templates, native permission/qualification inputs and

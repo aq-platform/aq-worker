@@ -26,7 +26,7 @@ macro_rules! report_terminal {
                 if let Some(receipt) = &h.started.receipt {
                     return Ok(receipt.clone());
                 }
-                let evidence = crate::native::launch::services::evidence(&host, true).await?;
+                let evidence = crate::native::launch::services::initial_evidence(&host);
                 let receipt = self
                     .client
                     .with_service_provisioning(evidence)

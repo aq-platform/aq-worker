@@ -217,6 +217,9 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
             .unwrap()
             .contains("/run/aq-postgres/status")
     );
+    // P50: the runner is guarded, so an out-of-memory kill takes what the harness started.
+    let runner = container.body["Cmd"].as_array().unwrap().last().unwrap();
+    assert!(runner.as_str().unwrap().contains("oom_score_adj"), "{runner}");
     let args = std::str::from_utf8(&container.layer["/aq/in/args"].data).unwrap();
     assert!(args.contains("shell_environment_policy.set.PGHOST="));
     assert!(args.contains("shell_environment_policy.set.DATABASE_URL="));
@@ -280,7 +283,8 @@ async fn opt_in_git_source_and_postgres_share_a_sandbox_without_exposing_node_gi
     let source = host["Mounts"].as_array().unwrap().iter()
         .find(|mount| mount["Target"] == aq_sandbox_archive::git_source::TARGET).unwrap();
     assert_eq!(source["ReadOnly"], true, "daemon must refuse writes, including receive-pack");
-    let snapshot = run.dir.path().join("private/git-source");
+    let snapshot = run.dir.path().join("work.snapshots/git-source");
+    assert!(!run.dir.path().join("private/git-source").exists());
     assert_eq!(source["Source"], snapshot.to_str().unwrap());
     let work = run.dir.path().join("work");
     assert_eq!(git(&snapshot, &["rev-parse", "head"]), git(&work, &["rev-parse", "HEAD"]));
@@ -558,9 +562,16 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
     let write_target = target(write);
     let run = run_driver(
         DONE,
-        &[(&read_target, b"ignore this".to_vec()), (&write_target, b"returned write".to_vec())],
+        &[
+            (&read_target, b"ignore this".to_vec()),
+            (&write_target, b"returned write".to_vec()),
+            ("/aq/work/result.txt", vec![b'x'; 24 * 1024]),
+        ],
         (b"", b""),
         |config| {
+            // The read-only snapshot fits at launch. It is absent from the return
+            // archive, whose new output exceeds the 16 KiB left after staging.
+            config.max_workspace_bytes = 64 * 1024;
             config.postgres = true;
             let root = config.workspace.parent().unwrap().to_path_buf();
             config.docker_local.workspace_bind_paths = Some(
@@ -581,6 +592,9 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
             for project in [read, write] {
                 let worktree = checkout_path(&config.workspace, project);
                 std::fs::create_dir_all(&worktree).unwrap();
+                if project == read {
+                    std::fs::write(worktree.join("reference.txt"), vec![b'r'; 48 * 1024]).unwrap();
+                }
                 std::fs::write(worktree.join("a.txt"), "starting source").unwrap();
                 std::fs::write(worktree.join(".git"), "gitdir: node-private").unwrap();
             }
@@ -610,6 +624,7 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
         b"starting source"
     );
     assert!(!readonly_path(&work, read).join(".git").exists());
+    assert_eq!(std::fs::read(work.join("result.txt")).unwrap(), vec![b'x'; 24 * 1024]);
     assert_eq!(
         std::fs::read(checkout_path(&work, write).join("a.txt")).unwrap(),
         b"returned write"

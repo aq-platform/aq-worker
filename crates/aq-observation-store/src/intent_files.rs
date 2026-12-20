@@ -13,7 +13,7 @@ const MAX: usize = 65536;
 pub(super) struct IntentFiles {
     root: PathBuf,
     directory: File,
-    lock: File,
+    lock: backend::OwnerLock,
     current: Option<File>,
     digest: Option<Digest>,
     pub monitor: Monitor,
@@ -91,12 +91,11 @@ impl IntentFiles {
                 "unknown owner member retained; recovery required"
             );
         }
-        let lock = if create {
+        let lock = backend::OwnerLock::acquire(if create {
             open(&root.join("owner.lock"), true, true)?
         } else {
             open(&root.join("owner.lock"), true, false)?
-        };
-        fs2::FileExt::try_lock_exclusive(&lock)?;
+        })?;
         directory.sync_all()?;
         let current = if create {
             ensure!(
