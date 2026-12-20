@@ -1,6 +1,7 @@
 //! Initial-only qualified physical facts; neither inventory nor receipt is authority.
 use super::*;
 mod inventory;
+pub(crate) use inventory::build_inventory_v2;
 mod observation;
 use aq_admission::{scoped_presence as wire, transport::WorkerIdentity};
 use aq_session_protocol::{ArtifactRef, Validate};

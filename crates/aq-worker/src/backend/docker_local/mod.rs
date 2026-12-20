@@ -27,6 +27,7 @@ use policy::{
     node_filter, volume_body, volume_name,
 };
 use serde_json::Value;
+use std::path::Path;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -548,6 +549,62 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             .map_err(|error| BackendError::ArchiveRefused(error.0))
     }
 
+    /// Captures `/aq/work` from a stopped sandbox while skipping leftover `.git` directories,
+    /// untracked build/cache artifact trees absent from `original_paths`, and Git-ignored paths
+    /// of `worktree_root` before charging against `max`. Heavy archive parsing runs off the
+    /// async runtime via `spawn_blocking` so worker heartbeats/peers stay responsive.
+    pub async fn capture_work_tree(
+        &self,
+        sandbox: &SandboxIdentity,
+        max: u64,
+        worktree_root: Option<&Path>,
+        original_paths: &[String],
+    ) -> Result<Vec<tar::TreeEntry>, BackendError> {
+        let observed = self.observe(sandbox).await?;
+        if observed.entry.state != SandboxState::Stopped {
+            return Err(BackendError::InvalidState);
+        }
+        let id = &sandbox.backend_id;
+        let path = transport::workspace_archive_path(
+            API_VERSION,
+            id,
+            &volume_name(id),
+            observed.container,
+        );
+        let wire_limit = max
+            .saturating_mul(32)
+            .clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
+            .min(usize::MAX as u64) as usize;
+        let raw = self
+            .download_archive(path, wire_limit)
+            .await?
+            .ok_or(BackendError::NotFound)?;
+        let after = self.observe(sandbox).await?;
+        if after.entry.state != SandboxState::Stopped || after.container != observed.container {
+            return Err(BackendError::InvalidState);
+        }
+        let root = worktree_root.map(Path::to_path_buf);
+        let original = original_paths.to_vec();
+        let container_root = observed.container;
+        tokio::task::spawn_blocking(move || {
+            let candidates = aq_sandbox_archive::tar::list_workspace_paths(&raw, container_root)
+                .map_err(|error| BackendError::ArchiveRefused(error.0))?;
+            let ignored = root
+                .as_deref()
+                .map(|r| aq_sandbox_archive::ignored_paths::ignored_capture_paths(r, &candidates))
+                .unwrap_or_default();
+            aq_sandbox_archive::tar::read_workspace_tree_skipping(
+                &raw,
+                max,
+                container_root,
+                |rel| should_skip_capture_path(rel, &original, &ignored),
+            )
+            .map_err(|error| BackendError::ArchiveRefused(error.0))
+        })
+        .await
+        .map_err(|_| BackendError::Uncertain(UnconfirmedReason::BackendFailure))?
+    }
+
     async fn download_archive(
         &self,
         path: String,
@@ -937,6 +994,35 @@ impl<T: DockerTransport> PlacementBackend for DockerLocalBackend<T> {
         }
     }
 
+    async fn stop_or_kill(
+        &mut self,
+        sandbox: &SandboxIdentity,
+    ) -> Confirmation<StoppedWriterProof> {
+        let stopped = self.stop(sandbox).await;
+        if stopped.is_confirmed() {
+            return stopped;
+        }
+        let name = &sandbox.backend_id;
+        let path = format!("/containers/{name}/kill?signal=SIGKILL");
+        let timeout = self.api_timeout();
+        match self
+            .api
+            .send_with(DockerMethod::Post, &path, None, timeout)
+            .await
+        {
+            Err(error) => return Confirmation::Unconfirmed(unconfirmed(error.into())),
+            Ok(response) if matches!(response.status, 204 | 304 | 404 | 409) => {}
+            Ok(_) => return Confirmation::Unconfirmed(UnconfirmedReason::BackendFailure),
+        }
+        match self.observe(sandbox).await {
+            Err(error) => Confirmation::Unconfirmed(unconfirmed(error)),
+            Ok(observed) if observed.entry.state == SandboxState::Running => {
+                Confirmation::Unconfirmed(UnconfirmedReason::StillRunning)
+            }
+            Ok(observed) => observed.entry.writer_proof(),
+        }
+    }
+
     async fn destroy(
         &mut self,
         sandbox: &SandboxIdentity,
@@ -971,4 +1057,61 @@ impl<T: DockerTransport> PlacementBackend for DockerLocalBackend<T> {
             ..BackendDiskUsage::default()
         }
     }
+}
+
+fn should_skip_capture_path(
+    rel: &str,
+    original: &[String],
+    ignored: &std::collections::BTreeSet<String>,
+) -> bool {
+    if rel == ".git" || rel.starts_with(".git/") || rel.ends_with("/.git") || rel.contains("/.git/")
+    {
+        return true;
+    }
+    if ignored.contains(rel) || has_parent_in(rel, ignored) {
+        return true;
+    }
+    is_leftover_build_path(rel, original)
+}
+
+fn has_parent_in(rel: &str, parents: &std::collections::BTreeSet<String>) -> bool {
+    let mut cursor = rel;
+    while let Some((prefix, _)) = cursor.rsplit_once('/') {
+        if parents.contains(prefix) {
+            return true;
+        }
+        cursor = prefix;
+    }
+    false
+}
+
+fn is_leftover_build_path(rel: &str, original: &[String]) -> bool {
+    const BUILD_DIRS: &[&str] = &[
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".next",
+        ".turbo",
+        ".gradle",
+        ".cache",
+    ];
+    let mut end = 0;
+    for part in rel.split('/') {
+        let dir_prefix = &rel[..end + part.len()];
+        if BUILD_DIRS.contains(&part) && !tracked_prefix(dir_prefix, original) {
+            return true;
+        }
+        end += part.len() + 1;
+    }
+    false
+}
+
+fn tracked_prefix(prefix: &str, original: &[String]) -> bool {
+    let sub = format!("{prefix}/");
+    original.iter().any(|p| p == prefix || p.starts_with(&sub))
 }

@@ -41,6 +41,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use aq_admission::MaterialReceipt;
 use aq_session_protocol::ArtifactRef;
+pub(crate) use granted::build_inventory_v2;
 pub use granted::{
     AcknowledgedInventory, DurableInitialGrant, GrantCommit, InventoryOperation, PresenceOperation,
     QualifiedPresenceProfile, RetainedGrantHistory, RetainedInputStats, ScopedPresenceProducer,

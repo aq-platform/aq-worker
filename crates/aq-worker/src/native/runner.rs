@@ -26,7 +26,8 @@ mod recovery;
 pub(crate) use recovery::StoppedArchive as TestStoppedArchive;
 pub use recovery::{
     ReconcileDisposition, SalvageDisposition, claimed_attempts, lock_recovery_scope,
-    reconcile_native, retained_attempts, salvage_interrupted, source_retention_unknown,
+    reconcile_native, retained_attempts, salvage_interrupted, settled_claimed_attempts,
+    source_retention_unknown,
 };
 pub(super) mod publish_output;
 use super::{
@@ -153,6 +154,107 @@ async fn node_inventory(
     let sequence = inventory.request().sequence;
     pipeline.inventory.record(sequence, deadline);
     Ok(sequence)
+}
+/// Keeps node-level inventory and `docker_local_bind_paths` freshness alive while all slots
+/// are busy (blocked in `await_capacity`) or paused on recovery holds. No-op when idle
+/// slots are already polling within the refresh window.
+pub async fn keep_node_presence(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    node: &aq_node_service::session::NodeSession,
+) -> Result<()> {
+    if !node.registered() {
+        return Ok(());
+    }
+    let ttl_ms = config.inventory_ttl_ms;
+    let need_ns = ttl_ms.saturating_mul(333_333);
+    let now = super::http::boot_ns()?;
+    let inventory_due = node.inventory.current(now, need_ns).is_none();
+    let poll_due = node.full() && node.inventory.poll_stale(now, need_ns);
+    if !inventory_due
+        && !poll_due
+        && !node
+            .inventory
+            .poll_stale(now, ttl_ms.saturating_mul(666_666))
+    {
+        return Ok(());
+    }
+    let _guard = node.inventory.gate.lock().await;
+    let now = super::http::boot_ns()?;
+    let inventory_due = node.inventory.current(now, need_ns).is_none();
+    let poll_due = (node.full() && node.inventory.poll_stale(now, need_ns))
+        || node
+            .inventory
+            .poll_stale(now, ttl_ms.saturating_mul(666_666));
+    if !inventory_due && !poll_due {
+        return Ok(());
+    }
+    let template = config.resolved_launch_template().await;
+    let workspace_expansion = config.node_git.is_some()
+        && matches!(
+            config.executor.as_ref(),
+            Some(codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. })
+                if settings.host.docker_local.project_bind_paths().is_some_and(|paths| {
+                    paths.on_daemon(&config.git_root).is_ok()
+                        || paths.on_daemon(&config.state_dir).is_ok()
+                })
+        );
+    let client = NativeClient::from_config(worker)?
+        .with_git_author_support(config.node_git.is_some())
+        .with_workspace_expansion(workspace_expansion)
+        .with_sandbox_template(template.as_ref())
+        // As every slot's inventory does (`Admission`): without these the node-level report
+        // would drop its copy bound and task PostgreSQL while all slots are busy.
+        .with_sandbox_capacity(&config.sandbox_capacity().await)
+        .for_node_slot(1, node.registered_slots().max(1));
+    let identity = aq_admission::transport::WorkerIdentity {
+        node_id: worker.node_id,
+        boot_id: node.boot_id,
+    };
+    if inventory_due {
+        let profile = config.presence_profile()?;
+        let (harnesses, ollama) = config.inventory_profile(template.as_ref());
+        let discovered = aq_node_service::ollama_inventory::Inventory::discover(ollama).await;
+        let sequence = node.inventory.next(0)?;
+        let request = super::preparation::build_inventory_v2(
+            identity.clone(),
+            &profile,
+            &harnesses,
+            discovered,
+            sequence,
+            ttl_ms,
+        )?;
+        let deadline = client.post_node_inventory(&request).await?;
+        ensure!(
+            super::http::boot_ns()? < deadline,
+            "native inventory expired on node refresh"
+        );
+        node.inventory.record(sequence, deadline);
+    }
+    let sequence = node
+        .inventory
+        .acknowledged
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if sequence > 0 && poll_due {
+        let _ = client
+            .poll(&Poll {
+                schema_version: 1,
+                operation_id: Uuid::new_v4(),
+                identity,
+                inventory_sequence: sequence,
+                available: Resources {
+                    slots: 0,
+                    memory_bytes: 0,
+                    cpu_millis: 0,
+                    disk_bytes: 0,
+                },
+                limit: 1,
+                after_offer: None,
+            })
+            .await?;
+        node.inventory.record_poll(super::http::boot_ns()?);
+    }
+    Ok(())
 }
 fn check_root(config: &NativeConfig, held: &std::fs::File) -> Result<()> {
     aq_node_service::session::check_state_root(&config.state_dir, held)
