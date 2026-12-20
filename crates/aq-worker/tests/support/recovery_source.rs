@@ -766,3 +766,123 @@ async fn stopped_without_telemetry_reports_an_explicit_hold_when_salvage_is_impo
     );
     assert!(slot.central.lock().unwrap().reports.is_empty());
 }
+
+/// Criterion 2: when capture or source checkpoint fails after the agent pushed commits via
+/// `agent_channel`, the branch head and pushed commit are retained in the journal, never
+/// marked `SourceRetentionUnknown`, and `settled_claimed_attempts` leaves an unreported
+/// claimed sandbox intact for recovery rather than causing `sandbox_absent`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_failure_retains_pushed_branch_head_and_keeps_sandbox_for_recovery() {
+    use crate::native::runner::settled_claimed_attempts;
+    use aq_node_git::test_support::{
+        Central as GitCentral, config as git_config, git as run_git, remote as git_remote,
+    };
+
+    let mut slot = Slot::new().await;
+    let central = GitCentral::start();
+    let repos = slot._dir.path().join("repositories");
+    let wt_root = slot._dir.path().join("worktrees");
+    std::fs::create_dir_all(&repos).unwrap();
+    let node_cfg = git_config(&repos);
+    slot.config.node_git = Some(node_cfg.clone());
+    let node = node_cfg.node(git_remote(&central));
+
+    let id = Uuid::from_u128(0x5ec);
+    let grant = central.grant("t-retained", None);
+    let worktree = wt_root.join(id.to_string());
+    let wt = node
+        .start(id, worktree.clone(), grant.clone())
+        .await
+        .unwrap();
+    assert_eq!(wt.path, worktree);
+    std::fs::write(worktree.join("committed.txt"), "agent work\n").unwrap();
+    run_git(&worktree, &["add", "committed.txt"]);
+    run_git(&worktree, &["commit", "-qm", "agent commit"]);
+    let pushed_hex = run_git(&worktree, &["rev-parse", "HEAD"]);
+    run_git(
+        &worktree,
+        &[
+            "push",
+            "--quiet",
+            central.remote().to_str().unwrap(),
+            &format!("HEAD:{}", grant.task_ref),
+        ],
+    );
+    assert_eq!(
+        central.head(&grant.task_ref).as_deref(),
+        Some(pushed_hex.as_str())
+    );
+
+    let mut attempt = source_unknown(&slot.config.git_root, "one", false);
+    attempt.source.as_mut().unwrap().worktree = Some(worktree.clone());
+    let history = attempt.result.as_mut().unwrap();
+    history.failure = None;
+    history.source = Default::default();
+    history.report = None;
+    history.receipt = None;
+    let mut journal = Journal::create(
+        &slot.config.state_dir.join("journal"),
+        slot.worker.node_id,
+        slot.config.capacity.clone(),
+    )
+    .unwrap();
+    let boot_id = journal.state().identity.boot_id;
+    journal.insert_synthetic(10, vec![(id, attempt)]).unwrap();
+    // MaterialStore requires a 0700 root; create_dir_all would follow the
+    // process umask (0755 on CI runners).
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(slot.config.state_dir.join("materials"))
+        .unwrap();
+    let materials = crate::native::materials::MaterialStore::open(
+        &slot.config.state_dir.join("materials"),
+        aq_admission::transport::WorkerIdentity {
+            node_id: slot.worker.node_id,
+            boot_id,
+        },
+        32,
+    )
+    .unwrap();
+    let pipeline = InputPipeline::new(
+        journal,
+        materials,
+        NativeClient::from_config(&slot.worker).unwrap(),
+    );
+    let node_arc = Arc::new(node);
+    let pushed = pipeline
+        .retain_branch_head_with_node(id, Some(node_arc))
+        .await
+        .unwrap();
+    assert!(pushed, "pushed commits must be recognized");
+    drop(pipeline);
+
+    let saved = slot.history(id);
+    assert_eq!(
+        saved.source.head.as_ref().map(|h| h.hex.as_str()),
+        Some(pushed_hex.as_str())
+    );
+    assert_eq!(
+        saved.source.pushed,
+        Some(aq_node_git::Pushed::Pushed {
+            task_ref: grant.task_ref,
+            commit: pushed_hex,
+        })
+    );
+    assert_ne!(
+        saved.failure,
+        Some(local::RecoveryCode::SourceRetentionUnknown)
+    );
+    // Because receipt is still None (capture/report did not finish), settled_claimed_attempts
+    // must NOT destroy this sandbox during post-attempt release_claimed even though a claim exists.
+    assert_eq!(
+        crate::native::runner::claimed_attempts(&slot.config, slot.worker.node_id).unwrap(),
+        vec![id]
+    );
+    assert!(
+        settled_claimed_attempts(&slot.config, slot.worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    tokio::task::spawn_blocking(move || drop(central))
+        .await
+        .unwrap();
+}

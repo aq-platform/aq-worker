@@ -261,6 +261,13 @@ pub struct Worktree {
     pub fetched: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchHeadState {
+    pub head: aq_worker_protocol::ObjectId,
+    pub committed: bool,
+    pub pushed: Option<Pushed>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Pushed {
@@ -756,6 +763,48 @@ impl Node {
                 });
             }
             git.push_task_ref(&remote, &tree, head.hex)
+        })
+        .await
+    }
+
+    /// Inspects `path`'s current worktree HEAD after waiting for any in-flight agent push,
+    /// returning whether new commits exist beyond the attempt's start and whether remote
+    /// `task_ref` already holds that commit.
+    pub async fn inspect_branch_head(
+        &self,
+        path: PathBuf,
+        attempt: Uuid,
+    ) -> Result<BranchHeadState> {
+        self.pushed(&path).await;
+        let (git, remote) = (self.git.clone(), self.remote.clone());
+        blocking(move || {
+            let tree = NodeGit::open(&path)?;
+            ensure!(
+                tree.attempt == attempt,
+                "result worktree belongs to another attempt"
+            );
+            ensure!(
+                tree.grant.endpoint == endpoint(tree.grant.repository_id),
+                "read-only or sibling source cannot be retained as primary"
+            );
+            let hex = git.ok(&path, &["rev-parse", "HEAD"], None)?;
+            let committed = hex != tree.start;
+            let pushed = if committed && git.task_ref_at(&remote, &tree, &hex)? {
+                Some(Pushed::Pushed {
+                    task_ref: tree.grant.task_ref,
+                    commit: hex.clone(),
+                })
+            } else {
+                None
+            };
+            Ok(BranchHeadState {
+                head: aq_worker_protocol::ObjectId {
+                    algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
+                    hex,
+                },
+                committed,
+                pushed,
+            })
         })
         .await
     }

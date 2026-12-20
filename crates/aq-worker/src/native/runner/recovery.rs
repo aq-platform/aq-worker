@@ -66,6 +66,18 @@ pub fn claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec<Uuid>> 
         (a.result.as_ref().and_then(|h| h.claim.as_ref())).is_some_and(|c| !preserved(&c.bytes))
     })
 }
+/// Like [`claimed_attempts`], but only includes attempts whose result report was recorded
+/// without an unresolved failure so `release_claimed` after a failed attempt keeps the sandbox
+/// intact for recovery rather than turning a failed report/retention into `sandbox_absent`.
+pub fn settled_claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec<Uuid>> {
+    attempts_where(config, node, |a| {
+        a.result.as_ref().is_some_and(|h| {
+            h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
+                && h.failure.is_none()
+                && h.receipt.is_some()
+        })
+    })
+}
 fn attempts_where(
     config: &NativeConfig,
     node: Uuid,
