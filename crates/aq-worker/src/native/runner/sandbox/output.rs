@@ -169,25 +169,19 @@ impl SandboxOutput {
             }
             tokio::select! { biased;
                 changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { return Ok(()); } }
-                _ = timer.tick() => {
-                    self.poll_observer(&mut observer)?;
-                }
+                _ = timer.tick() => self.poll_observer(&mut observer),
             }
         }
     }
-    fn poll_observer(&self, observer: &mut OutputObserver) -> Result<()> {
-        match observer.poll() {
-            Ok(events) => {
-                for event in events {
-                    self.accept(&event)?;
-                }
-            }
-            Err(error) => {
-                self.accept(&ControlEvent::CommandError)?;
-                return Err(error);
-            }
+    /// A lost observer attaches again on a later poll; until its new client
+    /// reports `Attached` the output refuses events and then records the gap.
+    fn poll_observer(&self, observer: &mut OutputObserver) {
+        let events = observer
+            .poll()
+            .unwrap_or_else(|_| vec![ControlEvent::CommandError]);
+        for event in events {
+            let _ = self.accept(&event);
         }
-        Ok(())
     }
 }
 

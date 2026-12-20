@@ -19,6 +19,7 @@ mod roots;
 mod salvage;
 mod source;
 mod stopped;
+pub mod terminal_retention;
 use aq_agent_client::completion::storage;
 use creation::{ChannelIntent, RecordedChannel};
 use history::*;

@@ -25,7 +25,7 @@ pub use channel::{AgentChannel, ChannelConfig, NodeLink, sweep};
 #[cfg(feature = "environment-try")]
 pub use checkpoint::{
     COMMIT_PATH, Checkpoint, CheckpointError, CheckpointFuture, CheckpointGuard, CommitRecord,
-    MAX_COMMIT_MESSAGE, TRY_PATH,
+    FETCH_PATH, Fetch, MAX_COMMIT_MESSAGE, TRY_PATH,
 };
 pub use forward::{AGENT_PREFIXES, NODE_PREFIXES, agent_path, node_origin};
 pub use issuer::{AttemptIdentity, CredentialIssuer, IssueError, IssueFuture, Issued, NodeIssuer};

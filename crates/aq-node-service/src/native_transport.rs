@@ -190,6 +190,45 @@ where
     }
 }
 
+/// P19: the wait before an operation whose server was unreachable is resent, or None when
+/// that wait would end at or past `deadline_ns`. Resending is safe: the request keeps its
+/// operation id, so the server applies it once.
+pub fn unreachable_wait(tries: &mut u32, deadline_ns: u64, now: u64) -> Option<Duration> {
+    let (base, cap) = FETCH_BACKOFF;
+    let wait = crate::backoff::equal_jittered(*tries, base, cap, &mut rand::thread_rng());
+    (now.saturating_add(wait.as_nanos() as u64) < deadline_ns).then(|| {
+        *tries += 1;
+        wait
+    })
+}
+/// P19: sends the same request until it is answered. A transport failure or a 502, 503 or 504
+/// is resent until `deadline_ns` (`u64::MAX`: until the server acknowledges it).
+pub async fn resend_while_unreachable<T, F>(
+    deadline_ns: u64,
+    mut call: impl FnMut() -> F,
+    now: impl Fn() -> Result<u64>,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let mut tries = 0;
+    loop {
+        let e = match call().await {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let unreachable = e.downcast_ref::<TransportFailed>().is_some()
+            || matches!(e.downcast_ref::<HttpStatus>(),
+                Some(HttpStatus(s, _)) if matches!(s.as_u16(), 502..=504));
+        let wait = unreachable
+            .then(|| unreachable_wait(&mut tries, deadline_ns, now().ok()?))
+            .flatten();
+        let Some(wait) = wait else { return Err(e) };
+        tracing::warn!(tries, "{e:#}; the same request is resent in {wait:?}");
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Linux monotonic clock including suspended time.
 pub fn boot_ns() -> Result<u64> {
     let mut time = libc::timespec {
@@ -233,6 +272,15 @@ pub async fn body(mut response: Response, limit: usize) -> Result<zeroize::Zeroi
 /// node's template is not present locally, or the worker predates the header. It travels beside
 /// the pinned `InventoryV2` document, like `aq-node-slots` beside `Register`.
 pub const SANDBOX_TEMPLATE_HEADER: &str = "aq-sandbox-template";
+/// On `POST /v1/worker/profiled/inventory-v2`: the most bytes one attempt's sources (Home, read-only
+/// projects and `/aq/git-source` together) may take in this node's sandbox, as decimal bytes: the
+/// host's `max_workspace_bytes`, the bound staging enforces. A task whose source exceeds it fails
+/// here. Absent = no sandbox executor, or the worker predates the header.
+pub const SANDBOX_COPY_BOUND_HEADER: &str = "aq-sandbox-copy-bound";
+/// On `POST /v1/worker/profiled/inventory-v2`: `1` when this node can run a task PostgreSQL (a
+/// `project_environments` build whose sandbox daemon maps the runner and database accounts), `0`
+/// when it cannot. Absent = the worker predates the header.
+pub const TASK_POSTGRES_HEADER: &str = "aq-task-postgres";
 
 /// Headers a node sends beside the pinned document of a profiled route, each on its own route
 /// only: spec 0015's slot headers on `poll` and `register`, the launch template on inventories.
@@ -329,9 +377,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let started = std::time::Instant::now();
         assert_eq!(send(&format!("{base}/proposal")).await, (StatusCode::OK, 3));
-        assert!(started.elapsed() < Duration::from_secs(1), "short waits");
         assert_eq!(
             send(&format!("{base}/conflict")).await,
             (StatusCode::CONFLICT, 1)

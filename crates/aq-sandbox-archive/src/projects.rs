@@ -46,16 +46,16 @@ impl ChildMount {
 
 /// Every authorized child of the frozen plan with its verified parent. The
 /// declaration supplies no authority: the parent must be the primary's own
-/// repository (from its trusted record) or a writable sibling of the plan.
+/// repository (from its trusted worktree or bundle source record) or a
+/// writable sibling of the plan.
 pub fn child_mounts(primary: &Path) -> Result<Vec<ChildMount>> {
     let plan = workspaces::load(primary)?;
     if !plan.has_children() {
         return Ok(Vec::new());
     }
-    let repository = aq_node_git::NodeGit::open(primary)
-        .ok()
-        .map(|tree| tree.grant.repository_id);
-    children_of_plan(&plan, repository)
+    // A bundle-restored primary has no node worktree: its verified bundle
+    // source record names the repository instead.
+    children_of_plan(&plan, workspaces::primary_repository(primary))
 }
 
 pub fn children_of_plan(
@@ -328,7 +328,7 @@ impl ReadOnlySources {
         primary: &Path,
         mut remaining: u64,
         mapping: Option<&WorkspaceBindPaths>,
-        git: Option<(uuid::Uuid, &Path)>,
+        git: Option<uuid::Uuid>,
     ) -> Result<u64> {
         let plan = workspaces::load(primary)?;
         plan.require_hydration_supported()?;
@@ -365,13 +365,15 @@ impl ReadOnlySources {
                 "read-only source mount collision"
             );
         }
-        if let Some((attempt, driver_file)) = git {
+        if let Some(attempt) = git {
             let mapping = daemon()?;
-            let private = driver_file.parent().context("sandbox driver directory")?;
+            // The driver can live under a separate short runtime path. Use
+            // the same mapped, attempt-owned directory as sibling snapshots.
+            let private = primary.with_extension("snapshots");
             let tree = aq_node_git::NodeGit::open(primary)?;
             ensure!(tree.attempt == attempt, "Git source attempt differs");
             let optional = tree.grant.optional_history;
-            let staged = crate::git_source::stage(primary, attempt, private, remaining).and_then(
+            let staged = crate::git_source::stage(primary, attempt, &private, remaining).and_then(
                 |(snapshot, left)| {
                     // A convenience mount must never displace the actual job.
                     if optional {

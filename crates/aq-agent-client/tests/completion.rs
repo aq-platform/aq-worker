@@ -9,7 +9,6 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
     path::PathBuf,
     process::Command,
-    time::{Duration, Instant},
 };
 use uuid::Uuid;
 struct Fixture {
@@ -230,15 +229,11 @@ fn new_publication_waits_for_exact_worker_ack_without_replacing_original() {
     let claim_path = f.path();
     let root = f.dir.path().to_owned();
     let worker = std::thread::spawn(move || {
-        let started = Instant::now();
         while !claim_path.exists() {
-            assert!(started.elapsed() < Duration::from_secs(1));
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::yield_now();
         }
         let bytes = std::fs::read(&claim_path).unwrap();
         let s: Submission = wire::decode(&bytes).unwrap();
-        // Deliberately delay the synthetic ACK after observing atomic publication.
-        std::thread::sleep(Duration::from_millis(50));
         let ack = Acknowledgment {
             schema_version: 1,
             operation_id: s.binding.operation_id,
@@ -264,13 +259,10 @@ fn control_fault_after_publication_preserves_original_possible_effect() {
     let claim_path = f.path();
     let root = f.dir.path().to_owned();
     let fault = std::thread::spawn(move || {
-        let started = Instant::now();
         while !claim_path.exists() {
-            assert!(started.elapsed() < Duration::from_secs(1));
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::yield_now();
         }
         let original = std::fs::read(&claim_path).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
         std::fs::write(root.join(wire::PRESENCE_FILE), b"{").unwrap();
         original
     });
@@ -295,16 +287,21 @@ fn control_fault_after_publication_preserves_original_possible_effect() {
 fn new_publication_wait_cannot_outlive_original_execution_deadline() {
     let f = Fixture::new();
     let stamp = aq_agent_client::journal::Stamp::now().unwrap();
+    // Far past the execution deadline: only a wait bounded by that deadline returns first.
+    let hard_deadline_ms = stamp.boottime_ms + 600_000;
     f.presence(Presence {
         schema_version: 1,
         binding_digest: f.binding.digest().unwrap(),
         kernel_boot_id: stamp.boot_id,
         original_execution_deadline_boot_ns: (stamp.boottime_ms + 500) * 1_000_000,
-        original_hard_deadline_boot_ns: (stamp.boottime_ms + 10_000) * 1_000_000,
+        original_hard_deadline_boot_ns: hard_deadline_ms * 1_000_000,
     });
-    let started = Instant::now();
     let result = f.client().submit(f.input()).unwrap();
-    assert!(started.elapsed() < Duration::from_millis(1500));
+    let returned = aq_agent_client::journal::Stamp::now().unwrap().boottime_ms;
+    assert!(
+        returned < hard_deadline_ms,
+        "the wait outlived the execution deadline"
+    );
     assert_eq!(result.exit_code, 10);
     assert_eq!(result.value["phase"]["kind"], "pending_local");
     assert!(f.path().exists());

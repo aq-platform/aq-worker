@@ -66,6 +66,7 @@ impl Admission {
                 after_offer: None,
             })
             .await?;
+        inventory.record_poll(crate::native::http::boot_ns()?);
         ensure!(
             page.page.offers.len() <= 1 && page.page.offers.len() == page.offer_deadlines_ns.len(),
             "native poll cardinality"

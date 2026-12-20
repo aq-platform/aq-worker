@@ -2,13 +2,17 @@
 //! `submodule_v1`. Each registration probes the actual trusted installation again,
 //! so no verdict survives an upgrade, downgrade or removed client. A missing Git LFS
 //! client makes only `lfs_v1` ineligible. A missing read-only mount mapping makes
-//! only `submodule_v1` ineligible.
+//! only `submodule_v1` ineligible. `leased_branch_v1` needs only node Git.
 use super::*;
 use crate::workspaces::{LFS_FEATURE, SUBMODULE_FEATURE};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
+/// An attempt may start on, and push only to, another task's leased branch
+/// (a delivery repair grant: nonzero `lease`, `update_from_main`). Checked at hydration
+/// (`grant_task` in aq-worker) and pushed under the lease like the task's own branch.
+pub const LEASED_BRANCH_FEATURE: &str = "leased_branch_v1";
 /// Fixed probe payload. The client's pointer must match an independent SHA-256.
 const PROBE_BYTES: &[u8] = b"aq-worker lfs_v1 probe\n";
 
@@ -74,6 +78,7 @@ impl FeatureProbe<'_> {
             None => Err("node Git is not configured (native `node_git`)".to_owned()),
             Some(node) => node.git_component().map(|c| components.push(c)),
         };
+        let leased = git.clone();
         let lfs = git.clone().and_then(|()| {
             let node = self.node.expect("checked");
             let component = node.lfs_component()?;
@@ -86,14 +91,18 @@ impl FeatureProbe<'_> {
                 .clone()
                 .map_err(|e| format!("read-only sibling mounts unavailable: {e}"))
         });
-        let features = [(LFS_FEATURE, lfs), (SUBMODULE_FEATURE, submodule)]
-            .into_iter()
-            .map(|(id, verdict)| FeatureEvidence {
-                id: id.into(),
-                supported: verdict.is_ok(),
-                refusal: verdict.err(),
-            })
-            .collect::<Vec<_>>();
+        let features = [
+            (LFS_FEATURE, lfs),
+            (SUBMODULE_FEATURE, submodule),
+            (LEASED_BRANCH_FEATURE, leased),
+        ]
+        .into_iter()
+        .map(|(id, verdict)| FeatureEvidence {
+            id: id.into(),
+            supported: verdict.is_ok(),
+            refusal: verdict.err(),
+        })
+        .collect::<Vec<_>>();
         let mut hash = Sha256::new();
         hash.update(b"aq.worker.git-features.v1\0");
         hash.update(serde_json::to_vec(&(&components, &features)).expect("plain data"));

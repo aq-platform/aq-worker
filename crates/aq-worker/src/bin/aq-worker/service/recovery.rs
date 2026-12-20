@@ -19,12 +19,6 @@ struct Recovery<'a> {
 impl NativeSlotBackend {
     pub(super) async fn recover_attempts(&self, ctx: SlotContext) -> Result<RecoverOutcome> {
         let pending = detach::pending(&ctx.state_dir)?;
-        // A confirmation without a detach intent retains the original hold.
-        if pending.is_none()
-            && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
-        {
-            return Ok(RecoverOutcome::Held(why));
-        }
         let worker = WorkerConfig::load(&ctx.enrollment)?;
         let cfg = self.native_config(&ctx)?;
         let enrollment = EnrollmentFile::load(&ctx.enrollment)?;
@@ -34,6 +28,15 @@ impl NativeSlotBackend {
                 && enrollment.server_url == worker.server_url,
             "enrollment scope changed during recovery"
         );
+        // An operator `--terminal-retention` confirmation without a detach intent retains
+        // its original hold. A normal pushed worktree attempt that crashed while obtaining
+        // its terminal-retention receipt or reporting its result must continue recovery.
+        if pending.is_none()
+            && !pushed_attempt_resuming(&cfg, worker.node_id)
+            && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
+        {
+            return Ok(RecoverOutcome::Held(why));
+        }
         let link = ServerLink::from_enrollment(&enrollment)?;
         if let Some(binding) = pending {
             return Ok(Box::pin(detach::confirm(&cfg, &worker, &link, binding.attempt_id)).await);
@@ -48,7 +51,12 @@ impl NativeSlotBackend {
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
         let recovery = &recovery;
         recover_slot(attempts, |attempt| async move {
-            recovery.notify(attempt).await;
+            // P18: a running agent is re-adopted and kept until it ends; recovery then
+            // reports its result. It was not interrupted, so no handoff notice is sent.
+            if !recovery.readopt(attempt).await? {
+                recovery.notify(attempt).await;
+                forget_agent_channel(&recovery.cfg, attempt);
+            }
             recovery.one(attempt).await
         })
         .await
@@ -158,6 +166,7 @@ impl SourceFailure {
             "source transport exchange unconfirmed",
             "source response body unconfirmed",
             "transport failed; disposition unknown",
+            "retry the stored operation",
             "lfs candidate transfer failed",
             "lfs candidate reply interrupted",
         ]
@@ -259,7 +268,12 @@ pub(super) async fn source_retries(
         save(passes, &format!("{}{cause}", kind.tag()))?;
         (passes, kind, cause, Some(e))
     };
-    if kind == SourceFailure::Refused && released.await.unwrap_or(false) {
+    if kind == SourceFailure::Refused
+        && released.await.unwrap_or_else(|e| {
+            tracing::warn!(%attempt, "source release check failed: {e:#}");
+            false
+        })
+    {
         return Ok(RecoverOutcome::Released);
     }
     if passes < limit
@@ -282,6 +296,11 @@ fn bounded_cause(cause: &str) -> String {
         .collect()
 }
 
+/// Whether `a` reached a launch: a host or a result is recorded for it.
+pub(super) fn launched(a: &aq_worker::native::journal::Attempt) -> bool {
+    a.native_host.is_some() || a.result.is_some()
+}
+
 pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> {
     let Some(attempt) = recover_checkout::terminal_retention::journaled_attempt(current)? else {
         return Ok(None);
@@ -293,8 +312,50 @@ pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> 
         .unwrap_or_else(|| held_attempt("terminal_retention_journaled", attempt));
     Ok(Some(why))
 }
+
+/// True when `cfg.state_dir`'s journal holds a pushed worktree attempt whose normal-end
+/// terminal-retention receipt or result report was interrupted (crash-safe recovery must
+/// resume and complete it rather than freezing it under an operator hold).
+fn pushed_attempt_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
+    let Ok(_held) = lock_recovery_scope(cfg) else {
+        return false;
+    };
+    let Ok(journal) = Journal::open(
+        &cfg.state_dir.join("journal"),
+        node_id,
+        cfg.capacity.clone(),
+    ) else {
+        return false;
+    };
+    journal.state().attempts.values().any(|a| {
+        a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+            && a.result
+                .as_ref()
+                .is_some_and(|h| h.source.pushed.is_some() && h.claim.is_some())
+    })
+}
 impl Recovery<'_> {
+    async fn readopt(&self, attempt: Uuid) -> Result<bool> {
+        let Some(session) = self.backend.sessions.get(&self.ctx.node_id) else {
+            return Ok(false);
+        };
+        Box::pin(readopt_running(
+            &self.worker,
+            &self.cfg,
+            attempt,
+            session.boot_id,
+        ))
+        .await
+    }
+    /// Tells the server why a launched attempt was interrupted. An attempt that never launched
+    /// (no host or result recorded) gets no notice: nothing of it was interrupted, and its
+    /// launch failure was declined (`aq_node_service::LaunchFailure`).
     async fn notify(&self, attempt: Uuid) {
+        match self.launched(attempt) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => tracing::warn!(%attempt, "handoff notice: {e:#}"),
+        }
         let notice = HandoffNotice {
             schema_version: 1,
             attempt_id: attempt,
@@ -308,6 +369,15 @@ impl Recovery<'_> {
         }
     }
 
+    fn launched(&self, attempt: Uuid) -> Result<bool> {
+        let _held = lock_recovery_scope(&self.cfg)?;
+        let root = self.cfg.state_dir.join("journal");
+        let journal = Journal::open(&root, self.worker.node_id, self.cfg.capacity.clone())?;
+        let recorded =
+            (journal.state().attempts.get(&attempt)).context("native recovery attempt absent")?;
+        Ok(launched(recorded))
+    }
+
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
         let (binding, frozen_output, source_unknown, stopped) = {
             let _held = lock_recovery_scope(&self.cfg)?;
@@ -319,6 +389,7 @@ impl Recovery<'_> {
             let binding = recorded
                 .source
                 .as_ref()
+                .filter(|s| s.worktree.is_none())
                 .and_then(|s| s.manifest.as_ref())
                 .map(|m| m.source.clone());
             let source_unknown = source_retention_unknown(recorded);
@@ -485,6 +556,9 @@ impl Recovery<'_> {
 
 pub(super) async fn confirmed_release(client: &NativeClient, request: &Reconcile) -> Result<bool> {
     let page = client.reconcile(request).await?;
+    if let [ReconcileEntry::Refused { code, .. }] = page.attempts.as_slice() {
+        bail!("the server refused to reconcile the attempt: {code:?}");
+    }
     Ok(
         matches!(page.attempts.as_slice(), [ReconcileEntry::Current { authority }]
         if matches!(authority.phase, CurrentPhase::Released { .. })),
@@ -504,7 +578,7 @@ pub(super) fn disposition(
     };
     if salvaged.as_ref().err().is_some_and(released) {
         tracing::warn!(%attempt, "the server released this attempt; its unreported result is archived, not retried");
-        return Ok(RecoverOutcome::Clean);
+        return Ok(RecoverOutcome::Released);
     }
     // The server granted this execution and the worker closed it before any launch
     // intent (for example a refused manifest). No host, sandbox or result exists, so

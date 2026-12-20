@@ -91,20 +91,56 @@ fn check_frame_coverage(tail: &TerminalOutput, seen: &[u64]) {
         "must fit the actual RelayHttp transport ceiling"
     );
 }
+/// P59: a tmux pause (`pause-after=1`) or a lost read lease used to end terminal
+/// output for the rest of the attempt, so the server's last-output time froze
+/// while the agent kept working. The drain now accepts the re-attached client.
 #[test]
-fn unknown_producer_discontinuity_does_not_invent_an_exact_gap_or_restart() {
-    let mut tail = TerminalOutput::tail_only(terminal(), &policy(8, 16)).unwrap();
-    tail.accept(&ControlEvent::Bytes(b"literal".to_vec()))
-        .unwrap();
-    tail.accept(&ControlEvent::Paused).unwrap();
-    assert!(
-        tail.accept(&ControlEvent::Bytes(b"not-restarted".to_vec()))
-            .is_err()
-    );
-    assert_eq!(
-        (tail.next_sequence(), tail.gaps().count(), tail.state()),
-        (2, 0, TailState::Discontinuous)
-    );
+fn output_after_a_lost_observer_re_attaches_is_uploaded_after_one_gap() {
+    let blank = || {
+        let renderer = aq_session_protocol::ArtifactRef {
+            id: Text::new("aq-terminal-renderer").unwrap(),
+            version: Text::new("0.1.0").unwrap(),
+            digest: Digest::of(b"pinned-test-renderer"),
+        };
+        TerminalOutput::from_blank(terminal(), &policy(64, 1024), renderer, (40, 4)).unwrap()
+    };
+    let tail_only = || TerminalOutput::tail_only(terminal(), &policy(64, 1024)).unwrap();
+    for (output, renderer) in [(tail_only as fn() -> TerminalOutput, false), (blank, true)] {
+        let paused = || Ok(vec![ControlEvent::Paused]);
+        let lost = || Err(anyhow::anyhow!("reader lease lost"));
+        for failure in [&paused as &dyn Fn() -> Result<Vec<ControlEvent>>, &lost] {
+            let mut tail = output();
+            let attached = |bytes: &[u8]| {
+                Ok(vec![
+                    ControlEvent::Attached,
+                    ControlEvent::Bytes(bytes.to_vec()),
+                ])
+            };
+            assert!(!append_available_output(
+                &mut tail,
+                attached(b"before"),
+                false
+            ));
+            let first = prepare(&tail, &peer(), 0, false).unwrap().unwrap().through;
+            assert!(!append_available_output(&mut tail, failure(), false));
+            assert_eq!(tail.state(), TailState::Discontinuous);
+            assert!(!append_available_output(
+                &mut tail,
+                attached(b"after"),
+                false
+            ));
+            let next = prepare(&tail, &peer(), first, false)
+                .unwrap()
+                .expect("output after the re-attach is uploaded");
+            assert_eq!(next.through, first + 2);
+            assert_eq!(next.request.gaps[0].first_missing, first + 1);
+            if !renderer {
+                assert_eq!(next.request.gaps[0].last_missing, first + 1);
+                assert_eq!(next.request.frames[0].sequence, first + 2);
+                assert_eq!(next.request.frames[0].bytes, b"after");
+            }
+        }
+    }
 }
 #[derive(Default)]
 struct PeerState {

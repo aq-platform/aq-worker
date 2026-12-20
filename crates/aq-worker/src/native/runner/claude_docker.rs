@@ -153,21 +153,7 @@ pub struct ClaudeDockerExecutor {
 }
 impl ClaudeDockerExecutor {
     pub fn configured(worker: &WorkerConfig) -> Result<Self> {
-        let access = match (&worker.cf_client_id, &worker.cf_client_secret) {
-            (Some(id), Some(secret)) => Some((id, secret)),
-            (None, None) => None,
-            _ => anyhow::bail!("Access client id and secret must both be set"),
-        };
-        let credential = NodeCredential::new(worker.credential.clone())?;
-        let local = reqwest::Url::parse(&worker.server_url).is_ok_and(|u| u.scheme() == "http");
-        let mut relay = if local {
-            RelayHttp::trusted_local_node(&worker.server_url, &credential)?
-        } else {
-            RelayHttp::new(&worker.server_url, &credential)?
-        };
-        if let Some((id, secret)) = access {
-            relay = relay.with_access(id, secret)?;
-        }
+        let relay = node_relay(worker)?;
         Ok(Self {
             node_id: worker.node_id,
             relay,
@@ -189,6 +175,25 @@ impl ClaudeDockerExecutor {
             )?,
         })
     }
+}
+/// The node's terminal relay connection.
+pub(crate) fn node_relay(worker: &WorkerConfig) -> Result<RelayHttp> {
+    let access = match (&worker.cf_client_id, &worker.cf_client_secret) {
+        (Some(id), Some(secret)) => Some((id, secret)),
+        (None, None) => None,
+        _ => anyhow::bail!("Access client id and secret must both be set"),
+    };
+    let credential = NodeCredential::new(worker.credential.clone())?;
+    let local = reqwest::Url::parse(&worker.server_url).is_ok_and(|u| u.scheme() == "http");
+    let mut relay = if local {
+        RelayHttp::trusted_local_node(&worker.server_url, &credential)?
+    } else {
+        RelayHttp::new(&worker.server_url, &credential)?
+    };
+    if let Some((id, secret)) = access {
+        relay = relay.with_access(id, secret)?;
+    }
+    Ok(relay)
 }
 impl ClaudeDockerExecutor {
     /// Select installed result pins for an offered harness.
@@ -365,6 +370,12 @@ impl NativeExecutor for ClaudeDockerExecutor {
                     },
                 )
                 .await;
+            if driven
+                .as_ref()
+                .is_err_and(|e| e.is::<super::codex::Detached>())
+            {
+                return driven; // still running: its driver keeps its files
+            }
             if let Some(dir) = &driver_dir {
                 crate::native::launch::wipe_claude_driver_secrets(dir);
             }

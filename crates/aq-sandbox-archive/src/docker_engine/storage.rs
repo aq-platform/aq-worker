@@ -272,6 +272,17 @@ impl DaemonCache {
     }
 }
 
+/// Whether the daemon can run a task PostgreSQL: a Podman daemon whose user namespace maps
+/// the runner and database accounts ([`crate::task_postgres::ACCOUNTS`]). A single-UID daemon,
+/// a daemon without the libpod API, or one that does not answer cannot.
+pub async fn maps_task_postgres_accounts(
+    transport: &impl DockerTransport,
+    timeout: Duration,
+) -> bool {
+    let info = daemon_info(transport, "/v4.0.0/libpod/info".into(), timeout).await;
+    info.is_ok_and(|info| super::maps_container_uids(&info, &crate::task_postgres::ACCOUNTS))
+}
+
 async fn daemon_info(
     transport: &impl DockerTransport,
     path: String,
@@ -417,6 +428,47 @@ mod tests {
             *podman.0.lock().unwrap(),
             ["/v1.44/info", "/v4.0.0/libpod/info"]
         );
+    }
+
+    /// A daemon whose libpod `/info` answers `info`; `None` has no libpod API (404).
+    struct Libpod(Option<Value>);
+    impl DockerTransport for Libpod {
+        async fn send(&self, request: DockerRequest) -> Result<DockerResponse, TransportError> {
+            assert_eq!(request.path, "/v4.0.0/libpod/info");
+            Ok(match &self.0 {
+                Some(info) => DockerResponse {
+                    status: 200,
+                    body: serde_json::to_vec(info).unwrap(),
+                },
+                None => DockerResponse {
+                    status: 404,
+                    body: Vec::new(),
+                },
+            })
+        }
+    }
+
+    /// Task PostgreSQL is advertised only from a daemon whose user namespace maps both the
+    /// runner and database accounts; a single-UID daemon (`AQ_SANDBOX_SINGLE_UID=1`) has none.
+    #[tokio::test]
+    async fn task_postgres_needs_both_accounts_mapped_by_the_daemon() {
+        let range =
+            |id: u64, size: u64| json!({"container_id": id, "host_id": 100_000, "size": size});
+        let info = |uidmap: Value| Some(json!({"host": {"idMappings": {"uidmap": uidmap}}}));
+        for (daemon, expected) in [
+            (info(json!([range(0, 1), range(1, 65_536)])), true),
+            (info(json!([range(0, 1), range(10_001, 2)])), true),
+            (info(json!([range(0, 1)])), false),
+            (info(json!([range(0, 1), range(1, 10_001)])), false),
+            (info(json!([range(0, 1), range(10_002, 1)])), false),
+            (info(json!(null)), false),
+            (Some(json!({"host": {}})), false),
+            (None, false),
+        ] {
+            let found =
+                maps_task_postgres_accounts(&Libpod(daemon.clone()), Duration::from_secs(1)).await;
+            assert_eq!(found, expected, "{daemon:?}");
+        }
     }
 
     #[tokio::test]

@@ -65,6 +65,11 @@ pub enum ReadoptionRefusal {
 pub enum ReadoptionResult {
     Rebound {
         permit: DelegatedPermit,
+        /// The highest terminal output sequence the server stores for the sandbox (0 when it
+        /// stores none): the re-adopting worker relays output above it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(skip)]
+        last_output_sequence: Option<u64>,
     },
     Refused {
         sandbox_id: Uuid,
@@ -74,7 +79,7 @@ pub enum ReadoptionResult {
 impl ReadoptionResult {
     fn sandbox_id(&self) -> Uuid {
         match self {
-            Self::Rebound { permit } => permit.binding.sandbox_id,
+            Self::Rebound { permit, .. } => permit.binding.sandbox_id,
             Self::Refused { sandbox_id, .. } => *sandbox_id,
         }
     }
@@ -105,7 +110,7 @@ impl ReadoptionResponse {
                 seen.insert(result.sandbox_id()),
                 ContractError::InvalidShape,
             )?;
-            if let ReadoptionResult::Rebound { permit } = result {
+            if let ReadoptionResult::Rebound { permit, .. } = result {
                 permit.validate()?;
                 check(
                     permit.binding.node == self.current,
@@ -152,7 +157,7 @@ impl ReadoptionResponse {
                 .iter()
                 .find(|s| s.sandbox_id == result.sandbox_id())
                 .ok_or(ContractError::BindingMismatch)?;
-            if let ReadoptionResult::Rebound { permit } = result {
+            if let ReadoptionResult::Rebound { permit, .. } = result {
                 let old = previous_permits
                     .iter()
                     .find(|p| p.permit_id == listed.permit_id)

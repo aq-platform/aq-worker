@@ -152,6 +152,7 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
         conflicts: vec!["src/a.rs".into()],
         prepared: None,
         main: None,
+        fetched: Default::default(),
     };
     let record = path.with_extension("grant.json");
     std::fs::write(&record, serde_json::to_vec(&worktree).unwrap()).unwrap();
@@ -259,6 +260,7 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
         conflicts: vec![],
         prepared: None,
         main: Some(main.clone()),
+        fetched: Default::default(),
     };
     let record = path.with_extension("grant.json");
     std::fs::write(&record, serde_json::to_vec(&worktree).unwrap()).unwrap();

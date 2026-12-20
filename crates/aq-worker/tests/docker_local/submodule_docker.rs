@@ -482,6 +482,7 @@ fn real_docker_m6_pin_update_mounts_delivered_squash_c_and_preserves_second_pin_
         ),
     ));
     let fixture = central.submodule_pin_update_fixture();
+    central.reject_gitlink_and_modules_changes();
     let state = tempfile::tempdir().unwrap();
     let root = state.path().to_path_buf();
     let node = config(&root).node(remote(&central));
@@ -553,15 +554,23 @@ echo built-m6
     launch.copy_back(&primary, &kept, &[]).unwrap();
 
     let (_, pushed) = runtime
-        .block_on(node.finish(primary.clone(), "AQ attempt m6".into()))
+        .block_on(node.finish(primary.clone(), "AQ attempt m9a".into()))
         .unwrap();
     let aq_node_git::Pushed::Pushed { commit, .. } = pushed else {
         panic!("parent result not pushed");
     };
     assert_eq!(
         git(&primary, &["ls-tree", &commit, "deps/shared"]),
-        format!("160000 commit {}\tdeps/shared", fixture.child_c)
+        format!("160000 commit {}\tdeps/shared", fixture.child_a)
     );
+    assert_eq!(
+        git(
+            &primary,
+            &["ls-files", "--stage", "--", ":(literal)deps/shared"]
+        ),
+        format!("160000 {} 0\tdeps/shared", fixture.child_c)
+    );
+    assert!(git(&primary, &["show", &format!("{commit}:a.txt")]).contains("parent rebuilt for C"));
     assert_eq!(
         git(&primary, &["ls-tree", &commit, "deps/other"]),
         format!("160000 commit {}\tdeps/other", fixture.second_pin)
@@ -599,4 +608,36 @@ echo built-m6
         "child_pushes": 0,
     });
     println!("{evidence}");
+}
+
+/// P50 against a real daemon: under the sandbox's memory limit, a child of the harness that
+/// allocates past it is killed, and the harness lives on to read its failure.
+#[test]
+fn real_docker_oom_kills_the_harness_child_not_the_harness() {
+    if !daemon_available() {
+        return;
+    }
+    // The harness (the runner's direct child) starts a build that waits until the guard
+    // raised its score, then allocates without bound; the harness reports how it ended.
+    let runner = r#"bash -c '
+bash -c "for i in \$(seq 600); do read a < /proc/self/oom_score_adj; [ \"\$a\" = 1000 ] && break; sleep 0.1; done; tail /dev/zero"
+echo "harness alive, build exit $?"'
+rc=$?
+exit "$rc""#;
+    let script = aq_sandbox_archive::oom::protect(runner);
+    let out = docker(&[
+        "run",
+        "--rm",
+        "--pull=never",
+        "--memory=64m",
+        "--memory-swap=64m",
+        "--user=1000:1000",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        IMAGE,
+        "/bin/bash",
+        "-c",
+        &script,
+    ]);
+    assert!(out.contains("harness alive, build exit 137"), "{out}");
 }

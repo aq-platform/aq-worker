@@ -104,3 +104,24 @@ fn a_pushed_result_names_its_ref_and_head_instead_of_a_retention_receipt() {
         [("AQ-Push-Conflict", "true".into())]
     );
 }
+
+/// M9a pin-only result: keeps the original base as the outgoing head without
+/// inventing a commit, while retaining exact operation association and pushed headers.
+#[test]
+fn pin_only_pushed_result_retains_original_base_and_operation_association() {
+    let mut h = recorded_history();
+    let base = h.scope.source.base.clone();
+    let task_ref = "refs/heads/aq/pin-only".to_owned();
+    h.source.head = Some(base.clone());
+    h.source.pushed = Some(aq_node_git::Pushed::Pushed {
+        task_ref: task_ref.clone(),
+        commit: base.hex.clone(),
+    });
+    assert!(h.source.receipt_ids().unwrap().is_empty());
+    assert_eq!(
+        h.source.pushed_headers(),
+        [("AQ-Pushed-Ref", task_ref), ("AQ-Pushed-Head", base.hex),]
+    );
+    assert!(!h.scope.binding.operation_id.is_nil());
+    h.validate().unwrap();
+}

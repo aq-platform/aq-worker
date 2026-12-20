@@ -439,7 +439,7 @@ const FETCH: [&str; 5] = [
 ];
 
 /// Why a fetch failed, without the remote's secrets.
-fn fetched_ok(out: &Output, via: Via) -> Result<()> {
+pub(crate) fn fetched_ok(out: &Output, via: Via) -> Result<()> {
     if !out.ok {
         let said = settled(&format!("{}{}", out.stdout, out.stderr));
         bail!(
@@ -600,6 +600,13 @@ impl NodeGit {
                     return Err(e);
                 }
             }
+            if !fetched && !self.fetched(repo)? {
+                let _ = std::fs::remove_file(&path);
+                let reason = "repository has no advertised branches";
+                seed.progress = format!("stopped: {reason}");
+                publish(&self.repositories, &seed);
+                anyhow::bail!("{reason}");
+            }
             unmoved = shallow.is_some() && std::fs::read(repo.join("shallow")).ok() == shallow;
             seed.stored_bytes = stored(repo);
         }
@@ -609,7 +616,7 @@ impl NodeGit {
     /// blob-less when `via` names a promisor remote, stopped at once when
     /// `interrupt` holds.
     #[allow(clippy::too_many_arguments)]
-    fn fetch_with<'a>(
+    pub(crate) fn fetch_with<'a>(
         &self,
         repo: &Path,
         via: Via,

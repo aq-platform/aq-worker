@@ -134,7 +134,7 @@ async fn a_saved_git_403_releases_only_an_attempt_aq_confirms_released() {
     use aq_admission::{
         ArtifactRef, Digest, LaunchBinding, SessionIdentity, Text,
         control::{
-            ControlReply, CurrentAuthority, CurrentPhase, LaunchOwner, ReconcileEntry,
+            ControlReply, CurrentAuthority, CurrentPhase, FailureCode, LaunchOwner, ReconcileEntry,
             ReconcilePage, Versions,
         },
         transport::{JournalEvidence, Reconcile, ReconcileAttempt, WorkerIdentity},
@@ -182,7 +182,9 @@ async fn a_saved_git_403_releases_only_an_attempt_aq_confirms_released() {
         "/v1/worker/profiled/reconcile",
         post(
             move |headers: axum::http::HeaderMap, Json(got): Json<Reconcile>| {
-                let phase = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // The live server refused a released stopped attempt (2026-12-20).
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                let phase = if call <= 1 {
                     CurrentPhase::Stopped {
                         owner: owner.clone(),
                         grant_id,
@@ -211,16 +213,23 @@ async fn a_saved_git_403_releases_only_an_attempt_aq_confirms_released() {
                             .parse()
                             .unwrap(),
                         server_time_ms: 10_000,
-                        attempts: vec![ReconcileEntry::Current {
-                            authority: Box::new(CurrentAuthority {
-                                binding,
-                                versions: Versions {
-                                    record_revision: 3,
-                                    authority_revision: 2,
-                                    grant_revision: 1,
-                                },
-                                phase,
-                            }),
+                        attempts: vec![if call == 0 {
+                            ReconcileEntry::Refused {
+                                attempt_id: attempt,
+                                code: FailureCode::RecoveryRequired,
+                            }
+                        } else {
+                            ReconcileEntry::Current {
+                                authority: Box::new(CurrentAuthority {
+                                    binding,
+                                    versions: Versions {
+                                        record_revision: 3,
+                                        authority_revision: 2,
+                                        grant_revision: 1,
+                                    },
+                                    phase,
+                                }),
+                            }
                         }],
                         next_after: None,
                     }))
@@ -245,6 +254,11 @@ async fn a_saved_git_403_releases_only_an_attempt_aq_confirms_released() {
             recovery::confirmed_release(&client, &request),
         )
     };
+    let refused = recovery::confirmed_release(&client, &request).await;
+    assert!(
+        format!("{:#}", refused.unwrap_err()).contains("RecoveryRequired"),
+        "a refused reconciliation is an error, not a silent no"
+    );
     assert!(matches!(check().await.unwrap(), RecoverOutcome::Held(why) if why.contains("403")));
     assert_eq!(check().await.unwrap(), RecoverOutcome::Released);
     server.abort();

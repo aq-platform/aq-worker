@@ -12,7 +12,7 @@ use aq_admission::{
 };
 use aq_node_git::test_support::{Central, config, git, remote};
 use aq_node_service::{ControlSource, EnrollmentFile, GitChild, GitFactory, ServiceConfig};
-use aq_protocol::{ControlResponse, DesiredState, HandoffNotice};
+use aq_protocol::{ControlResponse, DesiredState};
 use aq_worker::{
     config::WorkerConfig,
     native::{
@@ -252,7 +252,7 @@ impl ControlSource for Control {
         })
     }
 
-    async fn handoff(&self, _: u32, _: &HandoffNotice) -> Result<()> {
+    async fn decline(&self, _: u32, _: &aq_protocol::WorkerDecline) -> Result<()> {
         Ok(())
     }
 }

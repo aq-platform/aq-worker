@@ -8,7 +8,7 @@ use std::{
 };
 
 pub const TARGET: &str = "/aq/git-source";
-pub const NOTE: &str = "\nThis attempt has an offline, read-only Git source at /aq/git-source. The head ref is the original task commit and base is the frozen grant base. Run `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source branch` to see optional refs. requested/... refs are explicitly authorized branches. main is the revision supplied at /aq/main. prepared is the task commit after AQ merged main and can contain unresolved conflict markers. Verify ancestry with `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared` when both exist. Use `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff base head` or use `git -c safe.directory=/aq/git-source clone --no-local /aq/git-source /tmp/verifier` for a verifier checkout. It has no remote, credentials or push authority. It is outside /aq/work and is discarded with the attempt.\n";
+pub const NOTE: &str = "\nThis attempt has an offline, read-only Git source at /aq/git-source. The head ref is the original task commit and base is the frozen grant base. Run `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source branch` to see optional refs. requested/... refs are explicitly authorized or fetched branches. main is current main as AQ last fetched it; until a fetch it is the revision supplied at /aq/main. prepared is the task commit after AQ merged main and can contain unresolved conflict markers. Verify ancestry with `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared` when both exist. Use `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff base head` or use `git -c safe.directory=/aq/git-source clone --no-local /aq/git-source /tmp/verifier` for a verifier checkout. It has no remote, credentials or push authority. It is outside /aq/work and is discarded with the attempt.\n";
 
 fn git(repository: &Path) -> Command {
     let mut command = Command::new("git");
@@ -127,7 +127,7 @@ fn entries(
     Ok(entries)
 }
 
-/// Stage beneath the driver's private directory, which its launch owner removes.
+/// Stage with the attempt's read-only snapshots for ordinary workspace cleanup.
 /// A requested source that cannot fit refuses launch; it is never silently widened
 /// to a shared repository or omitted. Returns the bytes left for source trees.
 pub(crate) fn stage(
@@ -147,6 +147,7 @@ pub(crate) fn stage(
         &tree.grant.branches,
         limit,
     )?;
+    std::fs::create_dir_all(private)?;
     let snapshot = private.join("git-source");
     std::fs::create_dir(&snapshot)?;
     for dir in ["refs", "refs/heads", "objects", "objects/pack"] {
@@ -192,6 +193,90 @@ pub(crate) fn stage(
     // must be able to traverse the bind root. The bind itself is read-only.
     std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(0o755))?;
     Ok((snapshot, remaining))
+}
+
+/// Adds a commit the agent had the node fetch (aq-node-git `fetch_ref`) to the
+/// attempt's staged source as `refs/heads/<alias>`: a pack of the objects it
+/// lacks, then the ref. The sandbox's read-only bind of the directory sees both.
+// shortcut: the added pack is not charged against the sandbox copy bound; charge it if fetches grow large.
+pub fn refresh(primary: &Path, alias: &str, commit: &str) -> Result<()> {
+    let refused = |why: &str| anyhow::Error::from(aq_node_git::FetchRefused(why.into()));
+    let tree = aq_node_git::NodeGit::open(primary)?;
+    let snapshot = primary.with_extension("snapshots").join("git-source");
+    if !snapshot.join("HEAD").is_file() {
+        return Err(refused("this attempt has no /aq/git-source"));
+    }
+    ensure!(
+        commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Git source requires full commit IDs"
+    );
+    let present = git(&snapshot)
+        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+        .stderr(Stdio::null())
+        .status()?
+        .success();
+    if !present {
+        let have = git(&snapshot)
+            .args(["for-each-ref", "--format=^%(objectname)"])
+            .output()?;
+        ensure!(have.status.success(), "read Git source refs");
+        let revisions = format!("{commit}\n{}", String::from_utf8(have.stdout)?);
+        let name = format!("objects/pack/fetch-{}", uuid::Uuid::new_v4());
+        let pack = std::fs::File::create(snapshot.join(format!("{name}.pack")))?;
+        let mut child = git(&tree.repository)
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(Stdio::piped())
+            .stdout(pack)
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start fetched Git pack")?;
+        let written =
+            (child.stdin.take().context("Git pack stdin")?).write_all(revisions.as_bytes());
+        ensure!(
+            child.wait()?.success() && written.is_ok(),
+            "fetched Git pack failed"
+        );
+        let indexed = git(&snapshot)
+            .args(["index-pack", &format!("{name}.pack")])
+            .current_dir(&snapshot)
+            .stdout(Stdio::null())
+            .status()?;
+        ensure!(indexed.success(), "index fetched Git pack failed");
+        let stem = name.trim_start_matches("objects/pack/");
+        for entry in std::fs::read_dir(snapshot.join("objects/pack"))? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(stem) {
+                std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o444))?;
+            }
+        }
+    }
+    // The driver may run with umask 077: new directories must stay traversable.
+    let heads = snapshot.join("refs/heads");
+    let reference = heads.join(alias);
+    let mut dir = heads.clone();
+    for part in Path::new(alias)
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+    {
+        dir.push(part);
+        if !dir.is_dir() {
+            std::fs::create_dir(&dir)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    let temporary = snapshot.join(format!("fetch-{}.ref", uuid::Uuid::new_v4()));
+    std::fs::write(&temporary, format!("{commit}\n"))?;
+    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o444))?;
+    std::fs::rename(&temporary, &reference)?;
+    let resolved = git(&snapshot)
+        .args(["rev-parse", "--verify", &format!("{alias}^{{commit}}")])
+        .output()?;
+    ensure!(
+        resolved.status.success() && resolved.stdout == format!("{commit}\n").as_bytes(),
+        "fetched Git source ref is not the exact commit"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -310,13 +395,100 @@ mod tests {
         );
     }
 
+    /// A fetched main and a fetched task branch reach the staged source in
+    /// place (the sandbox's bind of the directory sees them), with only the
+    /// objects it lacked; a repeat fetch adds no pack.
+    #[test]
+    fn a_fetched_branch_is_added_to_the_staged_source_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, head, base, _) = fixture(dir.path());
+        assert!(
+            refresh(&primary, "main", &head).is_err(),
+            "nothing staged yet"
+        );
+        let tree = aq_node_git::NodeGit::open(&primary).unwrap();
+        let private = primary.with_extension("snapshots");
+        let (source, _) = stage(&primary, tree.attempt, &private, 1 << 20).unwrap();
+        run(&primary, &["checkout", "--detach", &head]);
+        std::fs::write(primary.join("later"), "main moved\n").unwrap();
+        run(&primary, &["add", "later"]);
+        run(&primary, &["commit", "-m", "later main"]);
+        let main = run(&primary, &["rev-parse", "HEAD"]);
+        std::fs::write(primary.join("sibling"), "another task\n").unwrap();
+        run(&primary, &["add", "sibling"]);
+        run(&primary, &["commit", "-m", "sibling"]);
+        let sibling = run(&primary, &["rev-parse", "HEAD"]);
+
+        refresh(&primary, "main", &main).unwrap();
+        refresh(&primary, "requested/aq/sibling", &sibling).unwrap();
+        assert_eq!(run(&source, &["rev-parse", "main"]), main);
+        assert_eq!(
+            run(&source, &["rev-parse", "requested/aq/sibling"]),
+            sibling
+        );
+        assert_eq!(run(&source, &["rev-parse", "base"]), base);
+        assert_eq!(
+            run(&source, &["show", "requested/aq/sibling:sibling"]),
+            "another task"
+        );
+        run(&source, &["fsck", "--connectivity-only", "--no-reflogs"]);
+        let packs = || {
+            std::fs::read_dir(source.join("objects/pack"))
+                .unwrap()
+                .count()
+        };
+        let before = packs();
+        refresh(&primary, "main", &main).unwrap();
+        assert_eq!(packs(), before, "a commit the source has adds no pack");
+        for path in [
+            source.join("refs/heads/requested"),
+            source.join("refs/heads/requested/aq"),
+        ] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        let mode = std::fs::metadata(source.join("refs/heads/main"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o444);
+    }
+
+    #[test]
+    fn git_history_uses_the_mapped_attempt_state() {
+        use crate::{docker_engine::WorkspaceBindPaths, projects::ReadOnlySources};
+        let dir = tempfile::tempdir().unwrap();
+        let (primary, head, _, _) = fixture(dir.path());
+        let tree = aq_node_git::NodeGit::open(&primary).unwrap();
+        let mapping = WorkspaceBindPaths {
+            worker_root: dir.path().to_owned(),
+            daemon_root: "/daemon".into(),
+        };
+        let mut sources = ReadOnlySources::default();
+        let left = sources
+            .stage(&primary, 1 << 20, Some(&mapping), Some(tree.attempt))
+            .unwrap();
+        assert!(left < 1 << 20);
+        let mounts: Vec<_> = sources.mounts().collect();
+        assert_eq!(
+            mounts,
+            [crate::docker_engine::bind(
+                "/daemon/work.snapshots/git-source",
+                TARGET,
+                true
+            )]
+        );
+        let source = primary.with_extension("snapshots").join("git-source");
+        assert_eq!(run(&source, &["rev-parse", "head"]), head);
+        assert!(!primary.join("git-source").exists());
+    }
+
     #[test]
     fn optional_history_does_not_displace_task_files() {
         use crate::{docker_engine::WorkspaceBindPaths, projects::ReadOnlySources};
         let dir = tempfile::tempdir().unwrap();
         let (primary, _, _, _) = fixture(dir.path());
         let mut tree = aq_node_git::NodeGit::open(&primary).unwrap();
-        let driver = dir.path().join("config");
         let mapping = WorkspaceBindPaths {
             worker_root: dir.path().to_owned(),
             daemon_root: dir.path().to_owned(),
@@ -324,7 +496,7 @@ mod tests {
         let mut sources = ReadOnlySources::default();
         assert!(
             sources
-                .stage(&primary, 100, Some(&mapping), Some((tree.attempt, &driver)))
+                .stage(&primary, 100, Some(&mapping), Some(tree.attempt))
                 .is_err()
         );
         tree.grant.optional_history = true;
@@ -335,7 +507,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sources
-                .stage(&primary, 100, Some(&mapping), Some((tree.attempt, &driver)))
+                .stage(&primary, 100, Some(&mapping), Some(tree.attempt))
                 .unwrap(),
             100
         );

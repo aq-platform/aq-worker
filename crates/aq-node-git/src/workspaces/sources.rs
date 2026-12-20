@@ -263,10 +263,38 @@ impl LfsSource {
                 && format!("{:x}", Sha256::digest(bytes)) == self.manifest_sha256,
             "LFS manifest bytes differ from approved inventory"
         );
-        let manifest: LfsManifest =
+        let scoped: ScopedLfsManifest =
             serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid LFS inventory"))?;
+        ensure!(
+            scoped.repository_id == self.repository_id
+                && scoped.binding_generation == self.binding_generation
+                && scoped.checkout_head == self.checkout_head,
+            "LFS manifest scope differs"
+        );
+        let manifest = LfsManifest {
+            entries: scoped.entries,
+        };
         manifest.validate()?;
         Ok(manifest)
+    }
+}
+/// Exact hashed manifest returned by the authenticated workspace route.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedLfsManifest {
+    pub repository_id: Uuid,
+    pub binding_generation: u64,
+    pub checkout_head: String,
+    pub entries: Vec<LfsEntry>,
+}
+impl ScopedLfsManifest {
+    pub fn new(source: &SourceIdentity, manifest: &LfsManifest) -> Self {
+        Self {
+            repository_id: source.repository_id,
+            binding_generation: source.binding_generation,
+            checkout_head: source.checkout_head.clone(),
+            entries: manifest.entries.clone(),
+        }
     }
 }
 impl LfsManifest {
@@ -744,9 +772,15 @@ impl NodeGit {
         attempt: Uuid,
     ) -> Result<()> {
         self.source_head(path, source)?;
-        let tree = NodeGit::open(path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
-        ensure!(tree.attempt == attempt, "trusted checkout attempt differs");
+        let attempted = match NodeGit::open(path) {
+            Ok(tree) => tree.attempt,
+            Err(_) => {
+                super::load_bundle_primary(path)?
+                    .context("trusted source checkout record unavailable")?
+                    .attempt
+            }
+        };
+        ensure!(attempted == attempt, "trusted checkout attempt differs");
         Ok(())
     }
     pub(crate) fn source_working_tree(
@@ -874,7 +908,7 @@ impl NodeGit {
         );
         Ok(cached == expected)
     }
-    fn inspect_source_git(
+    pub(crate) fn inspect_source_git(
         &self,
         path: &Path,
         args: &[&str],
@@ -892,15 +926,27 @@ impl NodeGit {
     }
     fn source_head(&self, path: &Path, source: &SourceIdentity) -> Result<()> {
         source.validate()?;
-        let tree = NodeGit::open(path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
-        ensure!(
-            tree.grant.repository_id == source.repository_id
-                && tree.repository == self.repository(source.repository_id),
-            "trusted checkout differs from approved source"
-        );
-        self.verified_link(&tree.repository, path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout link differs"))?;
+        match NodeGit::open(path) {
+            Ok(tree) => {
+                ensure!(
+                    tree.grant.repository_id == source.repository_id
+                        && tree.repository == self.repository(source.repository_id),
+                    "trusted checkout differs from approved source"
+                );
+                self.verified_link(&tree.repository, path)
+                    .map_err(|_| anyhow::anyhow!("trusted source checkout link differs"))?;
+            }
+            // A primary restored from an authenticated bundle: only its own
+            // verified identity (never a grant) stands in for the record.
+            Err(_) => {
+                let bundle = super::load_bundle_primary(path)?
+                    .context("trusted source checkout record unavailable")?;
+                ensure!(
+                    bundle.source == *source,
+                    "trusted checkout differs from approved source"
+                );
+            }
+        }
         let checkout_head = self.inspect_source_git(path, &["rev-parse", "HEAD"], None)?;
         ensure!(oid(&checkout_head), "invalid trusted checkout revision");
         if checkout_head != source.checkout_head {
@@ -1035,6 +1081,16 @@ impl NodeGit {
             !self.checkout_features(path)?.contains(LFS_FEATURE),
             "unsupported workspace source hydration (lfs_v1)"
         );
+        self.require_authorized_submodules(path, children)
+    }
+    /// Refuse any gitlink other than exactly the authorized direct `children`
+    /// (literal path and OID) of a parent whose HEAD is their `parent_commit`.
+    /// Callers that allow LFS must still validate `lfs_v1` separately.
+    pub(crate) fn require_authorized_submodules(
+        &self,
+        path: &Path,
+        children: &[&SubmoduleSource],
+    ) -> Result<()> {
         let tree = self.inspect_source_git(path, &["ls-tree", "-r", "-z", "HEAD"], None)?;
         let gitlinks: BTreeSet<&str> = tree
             .split('\0')

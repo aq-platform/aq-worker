@@ -104,3 +104,13 @@ Mirror aq-server's endpoint-only OpenCode grant validation. An Ollama launch
 has an empty credential list and a single local-endpoint lease bound to the
 provider record, the length and digest of the public empty JSON store. It
 cannot carry login material. Other providers retain credential matching.
+
+## 0.1.13, agent turns on the stopped and result reports
+
+`stopped::Request` and `transport::ResultReport` gain an optional
+`agent_turns` (u32): the completed model responses the worker counted in the
+launch's harness transcript. Absent means unknown; an absent field is not
+serialized, so every earlier request, report and digest is unchanged. The field
+is `#[schemars(skip)]`: the published schemas, and with them the negotiated
+phase-terminal contract digest, stay as they are. aq-server's
+`crates/aq-admission` must carry the same two fields with the same attributes.

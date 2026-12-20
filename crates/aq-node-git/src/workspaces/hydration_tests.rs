@@ -80,7 +80,7 @@ fn real_client_cold_warm_isolated_copies_and_eviction_preserve_edits() {
             size: payload.len() as u64,
         }],
     };
-    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let bytes = serde_json::to_vec(&ScopedLfsManifest::new(&source, &manifest)).unwrap();
     let descriptor = lfs(&source, &bytes);
     let cold_manifest = descriptor.verify_manifest(&bytes).unwrap();
     let peer = Assets {
@@ -346,12 +346,13 @@ fn real_client_primary_and_read_only_sibling_use_independent_repository_stores()
             size: bytes.len() as u64,
         }],
     };
-    let inventory = serde_json::to_vec(&manifest).unwrap();
+    let inventory = serde_json::to_vec(&ScopedLfsManifest::new(&source, &manifest)).unwrap();
     let mut peer = Peer {
         inventories: Default::default(),
         assets: Default::default(),
     };
     for source in [source.clone(), sibling.source_identity()] {
+        let inventory = serde_json::to_vec(&ScopedLfsManifest::new(&source, &manifest)).unwrap();
         node.prepare_offline_lfs(&node.repository(source.repository_id))
             .unwrap();
         peer.inventories.insert(
@@ -370,7 +371,12 @@ fn real_client_primary_and_read_only_sibling_use_independent_repository_stores()
             },
         );
     }
-    sibling.lfs_v1 = Some(lfs(&sibling.source_identity(), &inventory));
+    let sibling_inventory = serde_json::to_vec(&ScopedLfsManifest::new(
+        &sibling.source_identity(),
+        &manifest,
+    ))
+    .unwrap();
+    sibling.lfs_v1 = Some(lfs(&sibling.source_identity(), &sibling_inventory));
     let plan = Workspaces {
         primary_lfs_v1: Some(lfs(&source, &inventory)),
         workspaces: vec![sibling],

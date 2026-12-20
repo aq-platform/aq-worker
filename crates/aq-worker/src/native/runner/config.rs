@@ -180,6 +180,16 @@ pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl NativeConfig {
+    /// The Codex helper directory a launch of `manifest` copies into its sandbox.
+    pub(super) fn codex_helpers(
+        &self,
+        manifest: &aq_session_protocol::LaunchManifest,
+    ) -> Option<&std::path::Path> {
+        let codex = self.docker_settings()?.codex.as_ref()?;
+        (manifest.harness.harness.as_str() == "codex")
+            .then_some(codex.runtime_bundle.as_deref())
+            .flatten()
+    }
     fn docker_settings(&self) -> Option<&ClaudeDockerSettings> {
         match &self.executor {
             Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) => Some(settings),
@@ -199,7 +209,7 @@ impl NativeConfig {
             .map(drop)
             .map_err(|e| format!("{e:#}"))
     }
-    /// Probe `lfs_v1` and `submodule_v1` from the actual trusted runtime, now.
+    /// Probe `lfs_v1`, `submodule_v1` and `leased_branch_v1` from the actual trusted runtime, now.
     pub fn git_feature_report(&self) -> aq_node_git::features::FeatureReport {
         let node = self.node_git.as_ref().map(|c| {
             aq_node_git::NodeGit::new(
@@ -280,6 +290,32 @@ impl NativeConfig {
             );
         }
         resolved.ok().flatten()
+    }
+
+    /// What this node's sandbox can take, measured now: the host's `max_workspace_bytes` (the
+    /// copy bound staging enforces) and whether a task PostgreSQL can run. That needs a
+    /// `project_environments` build and a qualified sandbox daemon whose user namespace maps the
+    /// runner and database accounts; a single-UID daemon cannot, whatever images it holds.
+    pub(super) async fn sandbox_capacity(&self) -> crate::native::http::SandboxCapacity {
+        use crate::backend::docker_local::{DockerLocalBackend as Docker, UnixSocketTransport};
+        let Some(settings) = self.docker_settings() else {
+            return Default::default();
+        };
+        let docker = &settings.host.docker_local;
+        let postgres = cfg!(feature = "project_environments")
+            && Docker::connect_unix(docker.clone()).await.is_ok()
+            && aq_sandbox_archive::docker_engine::maps_task_postgres_accounts(
+                &UnixSocketTransport::new(docker.socket.clone()),
+                std::time::Duration::from_millis(docker.api_timeout_ms),
+            )
+            .await;
+        if !postgres {
+            tracing::info!("task PostgreSQL not reported: the sandbox daemon cannot run it");
+        }
+        crate::native::http::SandboxCapacity {
+            copy_bound_bytes: Some(settings.host.max_workspace_bytes),
+            postgres,
+        }
     }
 
     /// The slot's aq-git and, when `node_git` is configured, the node's git with its remote.

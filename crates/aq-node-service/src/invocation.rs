@@ -1,7 +1,7 @@
 //! Ruling B (D2), proof (b): the service runs under systemd and its unit's cgroup holds no
-//! process of the previous invocation. systemd starts a unit again only after its cgroup was
-//! emptied (`KillMode=mixed` sends the remaining processes SIGKILL), and the check confirms it:
-//! every process in the cgroup is this process or one of its descendants.
+//! process of the previous invocation. With `KillMode=process` a session host outlives the
+//! service in its cgroup, so the check holds only when none did: every process in the cgroup
+//! is this process or one of its descendants.
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
