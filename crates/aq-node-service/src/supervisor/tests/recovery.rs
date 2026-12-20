@@ -1011,6 +1011,27 @@ async fn every_hold_kind_is_reported_and_a_release_frees_the_slot() {
     stop(handle, tx).await;
 }
 
+fn reported_slot_codes(rig: &Rig) -> impl FnMut() -> Vec<(u32, String)> + '_ {
+    let mut last_report_ms = 0;
+    move || {
+        // Paused Tokio time advances retries without advancing the wall clock that
+        // stamps slot observations. Each report still needs a newer timestamp.
+        let now = wall().max(last_report_ms + 1);
+        let report = rig
+            .history
+            .lock()
+            .unwrap()
+            .snapshot(Uuid::nil(), Uuid::nil(), 1, now)
+            .expect("slot 1 observed");
+        last_report_ms = now;
+        report
+            .unavailable
+            .into_iter()
+            .map(|slot| (slot.slot, slot.code))
+            .collect()
+    }
+}
+
 /// Regression for the f4db7acf / `slot_not_reported_held` ordering bug:
 /// if an attempt ends normally (returning `AttemptStopped`) or recovery returns `Reported`
 /// while the attempt still lacks a confirmed retention receipt, the supervisor must NOT archive
@@ -1038,17 +1059,7 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
     script(&backend, 1, vec![Step::Finished, Step::Hang]);
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
 
-    let unavailable = || {
-        let mut history = rig.history.lock().unwrap();
-        let report = history
-            .snapshot(Uuid::nil(), Uuid::nil(), 1, aq_machine_load::now_ms())
-            .expect("slot 1 observed");
-        report
-            .unavailable
-            .into_iter()
-            .map(|u| (u.slot, u.code))
-            .collect::<Vec<_>>()
-    };
+    let mut unavailable = reported_slot_codes(&rig);
 
     // After Step::Finished returns Ok(AttemptStopped) with unconfirmed retention:
     // current is NOT archived, slot_held is written, and SlotHistory reports it held!
@@ -1073,7 +1084,7 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
         "slot must be reported held (never slot_not_reported_held)"
     );
 
-    // Wait through fault backoff for the first recovery (still unconfirmed -> RetryHeld).
+    // The first recovery returns Reported while retention is still unconfirmed.
     sleep(Duration::from_secs(6)).await;
     assert!(
         rig.layout.current(1).join("journal").exists(),
@@ -1133,24 +1144,12 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
     script(&backend, 1, vec![Step::ErrorAdmitted, Step::Hang]);
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
 
-    let slot_code = || {
-        let mut history = rig.history.lock().unwrap();
-        history
-            .snapshot(Uuid::nil(), Uuid::nil(), 1, aq_machine_load::now_ms())
-            .and_then(|r| {
-                r.unavailable
-                    .into_iter()
-                    .find(|u| u.slot == 1)
-                    .map(|u| u.code)
-            })
-    };
+    let mut unavailable = reported_slot_codes(&rig);
+    let held = [(1, "result_source_retention_failed".to_owned())];
 
     // Immediately after attempt failure: held as result_source_retention_failed.
     sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        slot_code().as_deref(),
-        Some("result_source_retention_failed")
-    );
+    assert_eq!(unavailable(), held);
     assert!(
         rig.layout
             .held_reason(1)
@@ -1159,10 +1158,7 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
 
     // After first recovery Err(()): slot_held MUST NOT be deleted or downgraded to recovery_retry.
     sleep(Duration::from_secs(6)).await;
-    assert_eq!(
-        slot_code().as_deref(),
-        Some("result_source_retention_failed")
-    );
+    assert_eq!(unavailable(), held);
     assert!(
         rig.layout
             .held_reason(1)
@@ -1174,16 +1170,13 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
 
     // After second recovery Err(()): still held as result_source_retention_failed.
     sleep(Duration::from_secs(11)).await;
-    assert_eq!(
-        slot_code().as_deref(),
-        Some("result_source_retention_failed")
-    );
+    assert_eq!(unavailable(), held);
     assert!(rig.layout.current(1).join("journal").exists());
 
     // Third recovery salvages and confirms retention -> cleared and takes new work.
     sleep(Duration::from_secs(12)).await;
     assert_eq!(rig.layout.held_reason(1), None);
-    assert_eq!(slot_code(), None);
+    assert!(unavailable().is_empty());
     assert_eq!(
         *backend.calls.lock().unwrap(),
         ["run:1", "recover:1", "recover:1", "recover:1", "run:1"]
