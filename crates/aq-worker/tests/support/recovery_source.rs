@@ -1213,11 +1213,17 @@ async fn worktree_crash_between_push_and_terminal_retention_receipt_replays_exac
     std::fs::write(slot.worktree.join("work.txt"), "crash before receipt\n").unwrap();
     // Simulate a crash right after push succeeded and BEFORE terminal-retention receipt:
     // commit & push the worktree, record `h.source.pushed`, leave `failure = None` (hard crash).
-    let (head_hex, pushed) = slot
+    let (_, pushed) = slot
         .node
         .finish(slot.worktree.clone(), "AQ attempt".into())
         .await
         .unwrap();
+    let aq_node_git::Pushed::Pushed {
+        commit: head_hex, ..
+    } = pushed.clone()
+    else {
+        panic!("expected pushed commit: {pushed:?}");
+    };
     assert_eq!(slot.git_head().as_deref(), Some(head_hex.as_str()));
     let mut attempt = slot.build_attempt(false);
     attempt.result.as_mut().unwrap().source.head = Some(ObjectId {
@@ -1296,11 +1302,17 @@ async fn worktree_crash_between_terminal_retention_receipt_and_slot_release_sett
 
     let slot = WorktreeSlot::new().await;
     std::fs::write(slot.worktree.join("work.txt"), "crash after receipt\n").unwrap();
-    let (head_hex, pushed) = slot
+    let (_, pushed) = slot
         .node
         .finish(slot.worktree.clone(), "AQ attempt".into())
         .await
         .unwrap();
+    let aq_node_git::Pushed::Pushed {
+        commit: head_hex, ..
+    } = pushed.clone()
+    else {
+        panic!("expected pushed commit: {pushed:?}");
+    };
     let mut attempt = slot.build_attempt(false);
     attempt.result.as_mut().unwrap().source.head = Some(ObjectId {
         algorithm: ObjectAlgorithm::Sha1,
