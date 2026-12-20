@@ -10,7 +10,9 @@ pub(crate) struct LfsTransport {
     pub remote: Remote,
     pub attempt: Uuid,
     pub plan: Workspaces,
-    pub grant: Grant,
+    /// The primary's node grant; `None` for a bundle-restored primary, which
+    /// must stay without one.
+    pub grant: Option<Grant>,
     pub deadline: std::time::Instant,
     pub runtime: tokio::runtime::Handle,
 }
@@ -27,7 +29,7 @@ impl LfsTransport {
                     .grant(self.attempt, self.remaining()?)
                     .await?
                     .as_ref()
-                    == Some(&self.grant),
+                    == self.grant.as_ref(),
                 "LFS primary grant changed or revoked"
             );
             ensure!(
