@@ -100,7 +100,11 @@ fn validate_recorded_revisions(h: &ResultHistory, revision: u64) -> Result<()> {
     }
     Ok(())
 }
-fn validate_terminal_records(h: &ResultHistory, a: &Attempt, revision: u64) -> Result<()> {
+pub(crate) fn validate_terminal_records(
+    h: &ResultHistory,
+    a: &Attempt,
+    revision: u64,
+) -> Result<()> {
     if let Some(stop) = &h.stop {
         let host = a
             .native_host
@@ -122,7 +126,7 @@ fn validate_terminal_records(h: &ResultHistory, a: &Attempt, revision: u64) -> R
     if let Some(report) = &h.report {
         let (stop, _) = terminal_stop(a)?;
         ensure!(
-            same(&report.request.stop, &stop)? && report.recorded_revision < revision,
+            same(&report.request.stop, &stop.evidence)? && report.recorded_revision < revision,
             "result report original typed stop differs"
         );
     }
