@@ -187,6 +187,8 @@ pub struct AgentChannel {
     serve: Option<JoinHandle<()>>,
     rotate: Option<JoinHandle<()>>,
     _lock: std::fs::File,
+    /// Set by [`AgentChannel::detach`]: the directory outlives this channel.
+    keep: bool,
 }
 
 fn now_ms() -> u64 {
@@ -415,6 +417,7 @@ impl AgentChannel {
             serve: Some(serve),
             rotate: Some(rotate),
             _lock: lock,
+            keep: false,
         })
     }
     pub fn directory(&self) -> &Path {
@@ -463,6 +466,19 @@ impl AgentChannel {
     pub fn close(&self) {
         self.shared.close("stopped by the node");
     }
+    /// Stops serving but leaves the socket directory, which the sandbox has mounted, for a
+    /// later node process to open again in place (re-adoption of a running agent). Until
+    /// then the agent's calls fail at connect.
+    pub fn detach(mut self) {
+        // Aborted before the close in Drop, so the serving task never reaches its removal.
+        for task in [self.rotate.take(), self.serve.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
+        }
+        self.keep = true;
+    }
     /// Close, wait for the serving tasks and remove the socket directory.
     pub async fn stop(mut self) -> Result<()> {
         self.close();
@@ -484,7 +500,9 @@ impl Drop for AgentChannel {
         {
             task.abort();
         }
-        let _ = remove(&self.directory);
+        if !self.keep {
+            let _ = remove(&self.directory);
+        }
     }
 }
 
@@ -798,8 +816,9 @@ fn rotation_due(
 /// Removes the stale attempt directories under `root`: those no live channel
 /// holds locked (their node process is gone; today `reconcile-native` stops
 /// those sandboxes). Live channels and foreign entries are left alone.
-/// Sandbox readoption must keep the directories of readopted attempts
-/// instead; [`AgentChannel::open`] already rebinds inside an existing one.
+/// The worker no longer sweeps: a running agent's directory waits there for
+/// re-adoption ([`AgentChannel::detach`]), and [`AgentChannel::open`] rebinds
+/// inside an existing one.
 /// A directory an open is still creating may be removed; the open's claim
 /// notices and creates it again.
 pub fn sweep(root: &Path) -> Result<usize> {

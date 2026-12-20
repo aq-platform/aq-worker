@@ -286,6 +286,13 @@ impl OutputObserver {
         let claim = terminal.claim_output()?;
         Self::attach(terminal, claim)
     }
+    /// Attaches with the claim an earlier observer saved: a new owner process (a restarted
+    /// worker re-adopting the host) resumes the output after the old one is gone. The new
+    /// client's `Attached` marks the bytes lost meanwhile.
+    pub fn resume(terminal: &terminal_io::TerminalHandle) -> Result<Self> {
+        let claim = terminal.saved_output_claim()?;
+        Self::attach(terminal, claim)
+    }
     fn attach(terminal: &terminal_io::TerminalHandle, claim: Uuid) -> Result<Self> {
         let decoder = ControlDecoder::new(&terminal.binding().pane.pane_id)?;
         let (lease, stdout, process) = reader_lease::Client::open(terminal, claim)?;

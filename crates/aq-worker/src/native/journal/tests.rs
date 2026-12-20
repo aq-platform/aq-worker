@@ -465,12 +465,18 @@ mod refresh_physical_scenarios;
 fn salvage_and_restarted_update_gates() {
     let (_dir, root, mut live) = journal_fixture();
     let id = Uuid::new_v4();
-    let e = live.salvage_result(id, None).err().unwrap();
+    let e = live
+        .salvage_result(id, None, aq_admission::transport::ProcessOutcome::Failed)
+        .err()
+        .unwrap();
     assert!(e.to_string().contains("restarted owner only"), "{e:#}");
     drop(live);
     let mut restarted = reopen(&root).unwrap();
     assert!(restarted.recovery_required());
-    let e = restarted.salvage_result(id, None).err().unwrap();
+    let e = restarted
+        .salvage_result(id, None, aq_admission::transport::ProcessOutcome::Failed)
+        .err()
+        .unwrap();
     assert!(
         e.to_string().contains("salvage attempt absent"),
         "past the gate: {e:#}"

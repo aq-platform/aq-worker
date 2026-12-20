@@ -272,9 +272,17 @@ async fn run(args: &Checkout) -> Result<()> {
         }
         let transfer = TransferClient::from_config(&worker, 1)?;
         let client = NativeClient::from_config(&worker)?;
-        result::finish_salvage(journal, attempt, claim, roots, git, &transfer, &client)
-            .await
-            .map(|receipt| receipt.report_id)
+        result::finish_salvage(
+            journal,
+            attempt,
+            (claim, aq_admission::transport::ProcessOutcome::Failed),
+            roots,
+            git,
+            &transfer,
+            &client,
+        )
+        .await
+        .map(|receipt| receipt.report_id)
     }
     .await;
     let stopped = helper.stop().await;

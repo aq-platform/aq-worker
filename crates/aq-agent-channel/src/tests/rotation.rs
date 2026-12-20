@@ -316,3 +316,28 @@ fn a_late_401_for_an_older_version_keeps_the_newer_signal() {
     signal.raise(3);
     assert!(signal.raised_for(3));
 }
+
+/// P18: a detached channel leaves its directory, which the sandbox has mounted, and the next
+/// node process opens the channel again in that same directory.
+#[tokio::test]
+async fn a_detached_channel_keeps_its_directory_for_the_next_open() {
+    use std::os::unix::fs::MetadataExt;
+    let (origin, _) = stub().await;
+    let root = tempfile::tempdir().unwrap();
+    let open = || {
+        AgentChannel::open(
+            config(root.path(), &origin, now() + 60_000),
+            scripted(60_000, u64::MAX),
+        )
+    };
+    let channel = open().await.unwrap();
+    let directory = channel.directory().to_owned();
+    let inode = std::fs::metadata(&directory).unwrap().ino();
+    channel.detach();
+    assert_eq!(std::fs::metadata(&directory).unwrap().ino(), inode);
+    let again = open().await.unwrap();
+    assert_eq!(std::fs::metadata(again.directory()).unwrap().ino(), inode);
+    let (status, _) = call(&again.socket_path(), "POST", "/api/v1/commands/whoami", "").await;
+    assert_eq!(status, 200);
+    again.stop().await.unwrap();
+}

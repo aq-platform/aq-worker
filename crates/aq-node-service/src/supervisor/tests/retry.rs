@@ -205,7 +205,7 @@ fn failures_are_classified_from_their_text() {
     }
 }
 /// P2: an attempt whose preparation failed is declined with its error before the slot backs
-/// off, under its own slot, once; recovery posts no handoff notice for it.
+/// off, under its own slot, once.
 #[tokio::test(start_paused = true)]
 async fn a_launch_failure_is_declined_with_its_error_before_the_back_off() {
     let rig = rig(1);
@@ -225,7 +225,6 @@ async fn a_launch_failure_is_declined_with_its_error_before_the_back_off() {
             WorkerDecline::new(attempt, "preparation", "source fetch refused")
         )]
     );
-    assert!(ctl.handoffs.lock().unwrap().is_empty(), "no handoff notice");
     assert_eq!(
         count(rig.layout.slot_declines(1)),
         0,

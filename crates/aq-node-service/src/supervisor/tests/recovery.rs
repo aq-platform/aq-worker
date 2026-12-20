@@ -5,13 +5,13 @@ fn recorded_handoff_reads_the_marker_of_the_attempt() {
     let rig = rig(1);
     let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
     let (da, _db) = (driver(&rig, 1, a), driver(&rig, 1, b));
-    let (host, state) = (rig.layout.host_root(1), rig.layout.current(1));
-    assert_eq!(recorded_handoff(&host, &state, a), None);
-    assert!(mark_handoff(&rig.layout, &[1], a, HandoffReason::ServiceStop).unwrap());
+    let host = rig.layout.host_root(1);
+    assert_eq!(recorded_handoff(&host, a), None);
+    assert!(mark_handoff(&rig.layout, &[1], a, HandoffReason::OwnerStop).unwrap());
     assert!(da.join("handoff").exists());
     assert_eq!(
-        [a, b, Uuid::from_u128(3)].map(|id| recorded_handoff(&host, &state, id)),
-        [Some(HandoffReason::ServiceStop), None, None]
+        [a, b, Uuid::from_u128(3)].map(|id| recorded_handoff(&host, id)),
+        [Some(HandoffReason::OwnerStop), None, None]
     );
 }
 
@@ -225,39 +225,6 @@ async fn failing_slot_backs_off_and_prunes_empty_dirs() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn shutdown_hands_off_running_attempts_then_waits() {
-    let rig = rig(1);
-    let backend = Arc::new(FakeBackend::default());
-    script(&backend, 1, vec![Step::Hang]);
-    let ctl = control(vec![reply(vec![], None)]);
-    let (handle, tx) = start(&rig, &backend, &ctl);
-    sleep(Duration::from_secs(1)).await;
-    let attempt = Uuid::from_u128(5);
-    let dir = driver(&rig, 1, attempt);
-    let signalled_at = Instant::now();
-    tx.send_replace(true);
-    sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        ctl.handoffs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(slot, n)| (*slot, n.attempt_id, n.reason))
-            .collect::<Vec<_>>(),
-        [(1, attempt, HandoffReason::ServiceStop)]
-    );
-    let marker: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("handoff")).unwrap()).unwrap();
-    assert_eq!(marker["reason"], "service_stop");
-    assert!(
-        backend.released.lock().unwrap().is_none(),
-        "the slot keeps running through the grace period"
-    );
-    handle.await.unwrap().unwrap();
-    assert!(backend.released.lock().unwrap().unwrap() - signalled_at >= Duration::from_secs(10));
-}
-
-#[tokio::test(start_paused = true)]
 async fn revoked_credential_pauses_all_slots() {
     let rig = rig(1);
     let backend = Arc::new(FakeBackend::default());
@@ -336,7 +303,6 @@ async fn all_slots_held_keeps_the_service_running() {
         ctl.polls.lock().unwrap().len() > 700,
         "control keeps polling"
     );
-    assert!(ctl.handoffs.lock().unwrap().is_empty());
     stop(handle, tx).await;
 }
 

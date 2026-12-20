@@ -1071,3 +1071,55 @@ async fn service_provisioning_on_profiled_started_and_no_service_omission() {
     assert!(seen[1].is_none());
     assert_eq!(request.digest().unwrap(), digest);
 }
+
+#[path = "support/dropping_front.rs"]
+mod dropping_front;
+
+/// P19: a result the restarting server never answered is resent with the same operation
+/// until it is acknowledged, and the server records it once.
+#[tokio::test]
+async fn a_result_outlasts_two_dropped_connections_and_is_recorded_once() {
+    let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../vendor/aq-admission-0.1.6/artifacts/result-record.fixture.json"
+    ))
+    .unwrap();
+    let report: aq_admission::transport::ResultReport =
+        serde_json::from_value(fixture["report"].clone()).unwrap();
+    let expected: result_record::Receipt =
+        serde_json::from_value(fixture["receipt"].clone()).unwrap();
+    let operations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = operations.clone();
+    let receipt = expected.clone();
+    let server = Server::new(Router::new().route(
+        "/v1/worker/profiled/results",
+        post(
+            move |headers: HeaderMap, Json(r): Json<aq_admission::transport::ResultReport>| {
+                let (seen, receipt) = (seen.clone(), receipt.clone());
+                async move {
+                    auth(&headers);
+                    receipt.validate_for(&r).unwrap();
+                    seen.lock().unwrap().push(r.operation_id);
+                    Json(receipt)
+                }
+            },
+        ),
+    ))
+    .await;
+    let target = server.config.server_url.trim_start_matches("http://");
+    let front = dropping_front::DroppingFront::new(target.parse().unwrap(), 2).await;
+    let mut config = server.config.clone();
+    config.server_url = front.url();
+    let client = NativeClient::from_config(&config).unwrap();
+    let got = client
+        .report(
+            &report,
+            &expected.expected_outcome,
+            &expected.stopped_receipt,
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(got.disposition, result_record::Disposition::Recorded);
+    assert_eq!(front.connections.load(Ordering::SeqCst), 3);
+    assert_eq!(*operations.lock().unwrap(), [report.operation_id]);
+}

@@ -190,6 +190,45 @@ where
     }
 }
 
+/// P19: the wait before an operation whose server was unreachable is resent, or None when
+/// that wait would end at or past `deadline_ns`. Resending is safe: the request keeps its
+/// operation id, so the server applies it once.
+pub fn unreachable_wait(tries: &mut u32, deadline_ns: u64, now: u64) -> Option<Duration> {
+    let (base, cap) = FETCH_BACKOFF;
+    let wait = crate::backoff::equal_jittered(*tries, base, cap, &mut rand::thread_rng());
+    (now.saturating_add(wait.as_nanos() as u64) < deadline_ns).then(|| {
+        *tries += 1;
+        wait
+    })
+}
+/// P19: sends the same request until it is answered. A transport failure or a 502, 503 or 504
+/// is resent until `deadline_ns` (`u64::MAX`: until the server acknowledges it).
+pub async fn resend_while_unreachable<T, F>(
+    deadline_ns: u64,
+    mut call: impl FnMut() -> F,
+    now: impl Fn() -> Result<u64>,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let mut tries = 0;
+    loop {
+        let e = match call().await {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let unreachable = e.downcast_ref::<TransportFailed>().is_some()
+            || matches!(e.downcast_ref::<HttpStatus>(),
+                Some(HttpStatus(s, _)) if matches!(s.as_u16(), 502..=504));
+        let wait = unreachable
+            .then(|| unreachable_wait(&mut tries, deadline_ns, now().ok()?))
+            .flatten();
+        let Some(wait) = wait else { return Err(e) };
+        tracing::warn!(tries, "{e:#}; the same request is resent in {wait:?}");
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Linux monotonic clock including suspended time.
 pub fn boot_ns() -> Result<u64> {
     let mut time = libc::timespec {

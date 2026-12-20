@@ -169,7 +169,7 @@ pub async fn reconcile_native(
         (worker, config),
         (journal, attempt_id),
         None,
-        roots,
+        (roots, aq_admission::transport::ProcessOutcome::Failed),
     ))
     .await
     .map_err(|e| {
@@ -223,6 +223,17 @@ pub async fn salvage_interrupted(
         crate::native::launch::claude_driver_dir(&host.intent.host_root, host.intent.launch_id);
     let reason = driver::read_handoff_marker(&dir.join(driver::HANDOFF_MARKER));
     let reason = reason.unwrap_or(aq_protocol::HandoffReason::Restart);
+    // P18: an agent that ended by itself after re-adoption handed back its own result: it
+    // keeps the driver's verdict. Every other interrupted attempt is a failed handoff.
+    let own_claim = h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
+        || matches!(
+            crate::native::result::retained_submission(&h.scope),
+            Ok(Some(_))
+        );
+    let outcome = match crate::native::launch::driver_exit_success(&dir.join("exit.json")) {
+        Some(true) if own_claim => aq_admission::transport::ProcessOutcome::Success,
+        _ => aq_admission::transport::ProcessOutcome::Failed,
+    };
     // A normal driver claim already follows copy-back. Older preserved or
     // salvaged claims may have been journaled after an unverified import.
     let needs_staging_evidence = h.salvaged.is_some()
@@ -298,17 +309,17 @@ pub async fn salvage_interrupted(
         (worker, config),
         (journal, attempt),
         claim,
-        roots,
+        (roots, outcome),
     ))
     .await?;
-    tracing::warn!(%attempt, ?reason, "interrupted attempt salvaged as a failed handoff result");
+    tracing::warn!(%attempt, ?reason, ?outcome, "interrupted attempt salvaged and reported");
     Ok(SalvageDisposition::Salvaged)
 }
 async fn finish_stopped(
     (worker, config): (&WorkerConfig, &NativeConfig),
     (journal, id): (Journal, Uuid),
     claim: Option<local::Submission>,
-    roots: SalvageRoots,
+    (roots, outcome): (SalvageRoots, aq_admission::transport::ProcessOutcome),
 ) -> Result<()> {
     let git = config.git_client(worker)?;
     if source_retention_unknown(&journal.state().attempts[&id]) {
@@ -319,7 +330,13 @@ async fn finish_stopped(
     let transfer = crate::transfer_client::TransferClient::from_config(worker, 1)?;
     let client = NativeClient::from_config(worker)?;
     Box::pin(finish_salvage(
-        journal, id, claim, roots, git, &transfer, &client,
+        journal,
+        id,
+        (claim, outcome),
+        roots,
+        git,
+        &transfer,
+        &client,
     ))
     .await
     .map(drop)

@@ -163,6 +163,14 @@ impl ContextPlan {
     }
 }
 impl ResourceLimits {
+    /// The end of a host permit issued at `now_ms`: the worker's absence tolerance, never
+    /// past `deadline_ms` (the grant's); a tolerance of 0 runs to `deadline_ms`.
+    pub fn permit_until(&self, now_ms: u64, deadline_ms: u64) -> u64 {
+        match self.worker_absence_ms.unwrap_or(0) {
+            0 => deadline_ms,
+            absence => now_ms.saturating_add(absence).min(deadline_ms),
+        }
+    }
     fn validate_bounds(&self) -> Result<(), ContractError> {
         ensure(
             ![

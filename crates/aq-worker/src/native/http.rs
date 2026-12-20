@@ -262,6 +262,37 @@ impl NativeClient {
             .header(header::CONTENT_TYPE, "application/json");
         self.route_headers.apply(request, path)
     }
+    /// P18: whether the attempts a restarted service found running are still current
+    /// (`/v2/worker/readopt`, the node's credential). The answer is read by
+    /// `runner::readoption`.
+    pub async fn readopt(
+        &self,
+        request: &aq_admission_sandbox::sandbox::ReadoptionRequest,
+    ) -> Result<aq_admission_sandbox::sandbox::ReadoptionResponse> {
+        use aq_admission_sandbox::sandbox::SandboxDocument;
+        request.validate()?;
+        ensure!(request.current.node_id == self.node, "native node scope");
+        let _slot = self.control_slots.try_acquire()?;
+        let builder = (self.control)
+            .post(format!("{}/v2/worker/readopt", self.base))
+            .header(header::AUTHORIZATION, self.credential.clone())
+            .header(header::CONTENT_TYPE, "application/json");
+        let document = SandboxDocument::ReadoptionRequest(request.clone());
+        let response = send_json(builder, &document, 32_768).await?;
+        let SandboxDocument::ReadoptionResponse(reply) =
+            serde_json::from_slice(&body(response, 65_536).await?)?
+        else {
+            anyhow::bail!("unexpected re-adoption reply");
+        };
+        reply.validate()?;
+        ensure!(
+            reply.operation_id == request.operation_id
+                && reply.previous == request.previous
+                && reply.current == request.current,
+            "re-adoption reply names another request"
+        );
+        Ok(reply)
+    }
     pub async fn register(&self, request: &Register) -> Result<Register> {
         let document = TransportDocument::Register(request.clone());
         // Source feature records are validated separately from the legacy allowlist.
@@ -325,11 +356,17 @@ impl NativeClient {
         result_record::validate_report(request)?;
         self.scope(&request.binding)?;
         let _slot = self.bulk_slots.try_acquire()?;
-        let mut builder = self.profiled_post(&self.bulk, "results");
-        for (name, value) in headers {
-            builder = builder.header(name, value);
-        }
-        let response = send_json(builder, request, result_record::MAX_BYTES).await?;
+        // P19: a result is resent (same operation id) until the server acknowledges it.
+        let send = || {
+            let mut builder = self.profiled_post(&self.bulk, "results");
+            for (name, value) in &headers {
+                builder = builder.header(*name, value.clone());
+            }
+            send_json(builder, request, result_record::MAX_BYTES)
+        };
+        let response =
+            aq_node_service::native_transport::resend_while_unreachable(u64::MAX, send, boot_ns)
+                .await?;
         let receipt = result_record::decode_receipt(
             &body(response, result_record::MAX_BYTES).await?,
             request,

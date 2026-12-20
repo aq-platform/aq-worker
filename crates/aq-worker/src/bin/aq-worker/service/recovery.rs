@@ -48,7 +48,12 @@ impl NativeSlotBackend {
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
         let recovery = &recovery;
         recover_slot(attempts, |attempt| async move {
-            recovery.notify(attempt).await;
+            // P18: a running agent is re-adopted and kept until it ends; recovery then
+            // reports its result. It was not interrupted, so no handoff notice is sent.
+            if !recovery.readopt(attempt).await? {
+                recovery.notify(attempt).await;
+                forget_agent_channel(&recovery.cfg, attempt);
+            }
             recovery.one(attempt).await
         })
         .await
@@ -299,6 +304,18 @@ pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> 
     Ok(Some(why))
 }
 impl Recovery<'_> {
+    async fn readopt(&self, attempt: Uuid) -> Result<bool> {
+        let Some(session) = self.backend.sessions.get(&self.ctx.node_id) else {
+            return Ok(false);
+        };
+        Box::pin(readopt_running(
+            &self.worker,
+            &self.cfg,
+            attempt,
+            session.boot_id,
+        ))
+        .await
+    }
     /// Tells the server why a launched attempt was interrupted. An attempt that never launched
     /// (no host or result recorded) gets no notice: nothing of it was interrupted, and its
     /// launch failure was declined (`aq_node_service::LaunchFailure`).

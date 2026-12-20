@@ -7,7 +7,7 @@ use crate::{
     git::AqGit,
 };
 use anyhow::{Context, Result};
-use aq_protocol::{ControlResponse, HandoffNotice, HandoffReason, WorkerDecline};
+use aq_protocol::{ControlResponse, HandoffReason, WorkerDecline};
 use std::{
     collections::HashSet,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -168,16 +168,13 @@ pub trait SlotBackend: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait ControlSource: Send + Sync + 'static {
     async fn control(&self) -> Result<ControlResponse>;
-    /// Posts the notice for an attempt of `slot`, under that slot's node credential.
-    async fn handoff(&self, slot: u32, notice: &HandoffNotice) -> Result<()>;
     /// Declines an attempt of `slot` that failed before launch, under that slot's credential.
     async fn decline(&self, slot: u32, decline: &WorkerDecline) -> Result<()>;
     /// Spec 0022: the harness bundle report the next control request carries.
     fn report_harnesses(&self, _report: Vec<aq_protocol::HarnessBundleStatus>) {}
 }
-/// The machine's server calls. The control poll uses slot 1's credential (the
-/// server groups the slots by machine key). A handoff notice uses its own slot's: the server
-/// refuses a notice for an attempt the posting node does not own.
+/// The machine's control poll, under slot 1's credential (the server groups the slots by
+/// machine key).
 pub struct MachineLink {
     primary: Arc<ServerLink>,
     enrollments: Vec<PathBuf>,
@@ -204,12 +201,6 @@ impl MachineLink {
 impl ControlSource for MachineLink {
     async fn control(&self) -> Result<ControlResponse> {
         self.primary.control().await
-    }
-    async fn handoff(&self, slot: u32, notice: &HandoffNotice) -> Result<()> {
-        if slot == 1 || self.single_node {
-            return self.primary.handoff(notice).await;
-        }
-        self.slot(slot)?.handoff(notice).await
     }
     async fn decline(&self, slot: u32, decline: &WorkerDecline) -> Result<()> {
         let reply = if slot == 1 || self.single_node {
@@ -251,13 +242,11 @@ pub const CONTROL_INTERVAL: Duration = Duration::from_secs(5);
 pub const BACKOFF_START: Duration = Duration::from_secs(30);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const REVOKED_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a stop waits for the slots to end after it told them to (inside systemd's stop
+/// margin). Running agents are not waited for: their hosts outlive the service.
 const FORCE_WAIT: Duration = Duration::from_secs(20);
-/// Bound on one handoff notice post during the stop (the posts also end with the grace).
-const HANDOFF_POST_WAIT: Duration = Duration::from_secs(4);
-// systemd's TimeoutStopSec is the grace plus STOP_MARGIN: the forced stop must fit in the
-// margin. A post started just before the grace ends is the most the handoff can add.
-const _: () = assert!(FORCE_WAIT.as_secs() + HANDOFF_POST_WAIT.as_secs() < STOP_MARGIN.as_secs());
-pub use handoff::{SERVICE_STOP_MARKER, mark_handoff, recorded_handoff, running_attempts};
+const _: () = assert!(FORCE_WAIT.as_secs() < STOP_MARGIN.as_secs());
+pub use handoff::{mark_handoff, recorded_handoff};
 
 /// Why polling is paused; slots poll only while no flag is set.
 const REVOKED: usize = 0;
@@ -461,27 +450,17 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         }
     }
 
+    /// Stops polling and tells every slot to end at once. A slot whose agent runs leaves its
+    /// host running and its state in `current`; the next start re-adopts it (P18).
     async fn stop_slots(&self, loops: &mut JoinSet<(u32, bool)>) {
         self.stopping.send_replace(true);
         self.pause.set(STOPPING, true);
-        let grace = tokio::time::sleep(Duration::from_millis(self.sup.config.shutdown_grace_ms));
-        tokio::pin!(grace);
-        let mut posted = HashSet::new();
-        let grace_end = grace.deadline();
-        while !loops.is_empty() {
-            // Bounded by the grace, so the stop stays inside systemd's TimeoutStopSec.
-            let _ = tokio::time::timeout_at(grace_end, self.hand_off_running(&mut posted)).await;
-            tokio::select! {
-                () = drain(loops) => {}
-                () = &mut grace => {
-                    self.force.send_replace(true);
-                    if tokio::time::timeout(FORCE_WAIT, drain(loops)).await.is_err() {
-                        tracing::error!("slots did not stop after the forced shutdown");
-                    }
-                    break;
-                }
-                () = tokio::time::sleep(CONTROL_INTERVAL) => {}
-            }
+        self.force.send_replace(true);
+        if tokio::time::timeout(FORCE_WAIT, drain(loops))
+            .await
+            .is_err()
+        {
+            tracing::error!("slots did not stop after the service stop");
         }
     }
 }

@@ -85,6 +85,21 @@ impl OutputTail {
             state: TailState::InitialIncomplete,
         })
     }
+    /// A tail that continues an earlier producer's sequence after `through`, the highest
+    /// sequence the server holds. It waits for its read client's `Attached`, which records
+    /// the bytes lost meanwhile as one missing sequence.
+    pub fn resume_after(
+        terminal: TerminalIdentity,
+        policy: &TerminalPolicy,
+        through: u64,
+    ) -> Result<Self> {
+        let mut tail = Self::new(terminal, policy)?;
+        tail.next = through
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("output sequence exhausted"))?;
+        tail.state = TailState::Discontinuous;
+        Ok(tail)
+    }
     pub fn state(&self) -> TailState {
         self.state
     }
@@ -222,6 +237,27 @@ mod tests {
             },
         )
         .unwrap()
+    }
+    /// P18: a re-adopted terminal continues above the server's sequence, after one missing
+    /// sequence for the bytes written while no client read them.
+    #[test]
+    fn a_resumed_tail_continues_above_the_server_sequence_after_one_gap() {
+        let t = tail();
+        let policy = TerminalPolicy {
+            host: aq_session_protocol::TerminalHost::Tmux,
+            input_enabled: false,
+            max_input_bytes: 1,
+            max_pending_input_bytes: 1,
+            max_frame_bytes: 4,
+            replay_bytes: 8,
+        };
+        let mut tail = OutputTail::resume_after(t.terminal.clone(), &policy, 41).unwrap();
+        assert!(tail.accept(&ControlEvent::Bytes(b"lost".to_vec())).is_err());
+        tail.accept(&ControlEvent::Attached).unwrap();
+        tail.accept(&ControlEvent::Bytes(b"abc".to_vec())).unwrap();
+        let gap = tail.gaps().next().unwrap();
+        assert_eq!((gap.first_missing, gap.last_missing), (42, 42));
+        assert_eq!(tail.frames().next().unwrap().sequence, 43);
     }
     #[test]
     fn exact_eviction_ranges_keep_physical_epoch_and_monotonic_sequence() {
