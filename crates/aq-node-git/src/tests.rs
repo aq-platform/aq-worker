@@ -2091,3 +2091,84 @@ fn retained_branch_is_fetched_verified_and_merged_by_exact_alias() {
             .contains("approved commit")
     );
 }
+
+/// `POST /v1/agent/workspace/fetch`: main moved after the attempt started; a
+/// fetch makes the recorded merge's second parent the fetched main, and another
+/// task branch of the project is fetched and merged by its alias. Only `main`
+/// and `aq/<task>` of the grant's own repository are fetched.
+#[cfg(feature = "environment-try")]
+#[test]
+fn a_fetch_of_main_or_a_task_branch_becomes_the_merge_parent() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let grant = returned_task(&central, "fetcher", false, false);
+    let path = at(state.path(), 92);
+    let wt = node
+        .start(&remote, &grant, Uuid::from_u128(92), &path)
+        .unwrap();
+    let started = wt.main.clone().unwrap();
+    let published = std::cell::RefCell::new(vec![]);
+    let fetch = |reference: &str| {
+        node.fetch_ref(&remote, &path, reference, |alias, commit| {
+            published
+                .borrow_mut()
+                .push((alias.to_owned(), commit.to_owned()));
+            Ok(())
+        })
+    };
+    // Without a merge grant there is no history to fetch into.
+    assert!(fetch("main").unwrap_err().is::<FetchRefused>());
+    let mut wt = wt;
+    wt.grant.allow_merge = true;
+    std::fs::write(
+        path.with_extension("grant.json"),
+        serde_json::to_vec(&wt).unwrap(),
+    )
+    .unwrap();
+    let other_project = format!("{}/main", Uuid::from_u128(7));
+    for reference in [
+        "refs/heads/main",
+        "aq/../main",
+        "aq-try/x",
+        "other",
+        "",
+        other_project.as_str(),
+        "aq/missing",
+    ] {
+        let refused = fetch(reference).unwrap_err();
+        assert!(refused.is::<FetchRefused>(), "{reference}: {refused:#}");
+    }
+    assert!(published.borrow().is_empty());
+
+    let moved = central.commit("refs/heads/main", &started, "c.txt", "later main\n");
+    assert_eq!(fetch("main").unwrap(), moved);
+    let wt = NodeGit::open(&path).unwrap();
+    assert_eq!(wt.merge_target("main"), Some(moved.as_str()));
+    let merged = node
+        .record_snapshot(&wt, "Merge main", Some("main"), None, |tree| {
+            std::fs::write(tree.join("a.txt"), "main\n")?;
+            Ok(std::fs::write(tree.join("c.txt"), "later main\n")?)
+        })
+        .unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P", &merged]),
+        format!("{} {moved}", wt.start)
+    );
+
+    let sibling = central.commit("refs/heads/aq/sibling", &moved, "d.txt", "sibling\n");
+    assert_eq!(fetch("aq/sibling").unwrap(), sibling);
+    let wt = NodeGit::open(&path).unwrap();
+    assert_eq!(
+        wt.merge_target("requested/aq/sibling"),
+        Some(sibling.as_str())
+    );
+    assert_eq!(
+        published.into_inner(),
+        [
+            ("main".to_owned(), moved),
+            ("requested/aq/sibling".to_owned(), sibling)
+        ]
+    );
+    node.end(&wt).unwrap();
+}

@@ -14,6 +14,10 @@ pub const TRY_PATH: &str = "/v1/agent/environments/try";
 /// The route the channel answers itself: `{"message": "..."}` records the live
 /// workspace as a commit and answers `{"commit": "<oid>"}`.
 pub const COMMIT_PATH: &str = "/v1/agent/workspace/commits";
+/// The route the channel answers itself: `{"ref": "main"}` or `{"ref":
+/// "aq/<task-id>"}` has the node fetch that branch of the attempt's project
+/// into `/aq/git-source` and answers `{"ref", "commit"}`.
+pub const FETCH_PATH: &str = "/v1/agent/workspace/fetch";
 /// The most bytes of a recorded commit's message.
 pub const MAX_COMMIT_MESSAGE: usize = 4096;
 
@@ -27,6 +31,9 @@ pub enum CheckpointError {
     Busy,
     /// The trusted node refused to merge this snapshot before recording any commit.
     MergeRefused(String),
+    /// The node refused the fetch (not `main` or `aq/<task>`, no such branch,
+    /// or no Git history to fetch into); nothing was recorded.
+    FetchRefused(String),
 }
 
 /// A workspace checkpoint record, with an optional approved branch alias.
@@ -36,6 +43,17 @@ pub struct CommitRecord {
     pub message: String,
     pub merge: Option<String>,
 }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchRequest {
+    #[serde(rename = "ref")]
+    reference: String,
+}
+
+/// Fetches the named branch for the attempt and answers its commit; it keeps
+/// the guard until all of its work has ended, like a [`Checkpoint`].
+pub type Fetch = Arc<dyn Fn(CheckpointGuard, String) -> CheckpointFuture + Send + Sync>;
 
 pub type CheckpointFuture = Pin<Box<dyn Future<Output = Result<String, CheckpointError>> + Send>>;
 /// Pushes the attempt's live workspace and answers the pushed commit; with a
@@ -101,17 +119,44 @@ pub(crate) async fn record(
     if !object_id(&commit) {
         return Err(Failure::Record(CheckpointError::PushFailed));
     }
-    let body = serde_json::json!({"commit": commit, "effect": "applied"}).to_string();
+    Ok(applied(
+        serde_json::json!({"commit": commit, "effect": "applied"}),
+    ))
+}
+
+/// The channel's own answer to `POST` [`FETCH_PATH`].
+pub(crate) async fn fetch(
+    body: &[u8],
+    credentials: &dyn Credentials,
+) -> Result<Forwarded, Failure> {
+    let Ok(FetchRequest { reference }) = serde_json::from_slice(body) else {
+        return Err(Failure::Framing);
+    };
+    let fetched = credentials
+        .fetch(reference.clone())
+        .ok_or(Failure::Refused(
+            "the node fetches no branches for this attempt",
+        ))?;
+    let commit = fetched.await.map_err(Failure::Fetch)?;
+    if !object_id(&commit) {
+        return Err(Failure::Fetch(CheckpointError::PushFailed));
+    }
+    let body = serde_json::json!({"ref": reference, "commit": commit, "effect": "applied"});
+    Ok(applied(body))
+}
+
+fn applied(body: serde_json::Value) -> Forwarded {
+    let body = body.to_string();
     let head = format!(
         "HTTP/1.1 200 Channel\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    Ok(Forwarded {
+    Forwarded {
         response: [head.into_bytes(), body.into_bytes()].concat(),
         status: 200,
         refused: None,
         not_applied: false,
         version: None,
         foreign_version: false,
-    })
+    }
 }

@@ -350,6 +350,7 @@ fn trusted_checkout(
         conflicts: vec![],
         prepared: None,
         main: None,
+        fetched: Default::default(),
     };
     write_record(&record(&checkout), &tree).unwrap();
     (
@@ -616,6 +617,7 @@ fn sibling_checkout(
             conflicts: vec![],
             prepared: None,
             main: None,
+            fetched: Default::default(),
         },
     )
     .unwrap();

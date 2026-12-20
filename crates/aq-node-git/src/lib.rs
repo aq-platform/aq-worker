@@ -16,9 +16,11 @@
 //! [`NodeGit`] blocks (it runs git); [`Node`] is its async face.
 pub mod client;
 pub mod features;
+mod fetch_ref;
 pub mod gitlinks;
 pub mod lfs;
 pub mod managed;
+pub use fetch_ref::{FetchRefused, fetched_alias};
 #[cfg(feature = "environment-try")]
 mod record_merge;
 #[cfg(feature = "environment-try")]
@@ -253,6 +255,10 @@ pub struct Worktree {
     /// detached at [`main_view`] for the sandbox's copy at `/aq/main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
+    /// Task branches the agent fetched during the attempt, by their
+    /// `requested/aq/<task>` alias (`main` moves [`Worktree::main`] instead).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fetched: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,11 +344,8 @@ impl Worktree {
         }
         match alias {
             "main" => self.main.as_deref().filter(|id| oid(id)),
-            _ => self
-                .grant
-                .branches
-                .get(alias)
-                .map(|pin| pin.head.as_str())
+            _ => (self.fetched.get(alias).map(String::as_str))
+                .or_else(|| self.grant.branches.get(alias).map(|pin| pin.head.as_str()))
                 .filter(|id| oid(id)),
         }
     }
@@ -363,13 +366,18 @@ pub fn main_note(path: &Path) -> Option<String> {
         return None;
     }
     Some(format!(
-        "\nCurrent main of this project, commit {main} as AQ fetched it when this attempt started, is copied to {SANDBOX_MAIN} for checks that compare with main (CI's origin/main). It has no .git, its files are read-only and changes there are discarded: only /aq/work is kept. If {SANDBOX_MAIN} is missing, main did not fit the sandbox copy bound.\n"
+        "\nCurrent main of this project as AQ fetched it when this attempt started, commit {main}, is copied read-only to {SANDBOX_MAIN} for checks that compare with main (CI's origin/main). It has no .git and changes there are discarded: only /aq/work is kept. A later fetch of main does not change {SANDBOX_MAIN}; compare with main in /aq/git-source instead. If {SANDBOX_MAIN} is missing, main did not fit the sandbox copy bound.\n"
     ))
 }
 
 /// How an agent with a channel records a commit ([`NodeGit::record`]); its
 /// route is aq-agent-channel's `COMMIT_PATH`.
-pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test committed before its fix), have AQ record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit once it is recorded. AQ pushes recorded commits to the task branch as they are made, usually within seconds; the final hand-back always pushes. When your turn ends AQ commits the final /aq/work on top of the commits you recorded. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\n";
+pub const COMMIT_NOTE: &str = "To keep an intermediate state of /aq/work in the delivered Git history (for example a failing test before its fix), record it as a commit: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"message\":\"Add failing test for ...\"}' http://aq/v1/agent/workspace/commits\nThe answer names the commit. AQ pushes each recorded commit to the task branch, and when your turn ends it commits the final /aq/work on top. Recording an unchanged tree again answers the same commit. A .git directory in /aq/work is not kept, so commits made with git there are lost.\nBefore you hand back, run the project's checks in this sandbox and read any failing output. Report criteria only delivery can meet (merged, CI on the exact revision, deployed) as pending.\n";
+
+/// How an agent that may record merges fetches current main or a task branch
+/// of its project (aq-agent-channel's `FETCH_PATH`, [`NodeGit::fetch_ref`]) and
+/// records the merge.
+pub const MERGE_NOTE: &str = "Merge current main before you hand back, and again whenever it moves:\n1. Record your edits first.\n2. Fetch main: curl -sS --unix-socket /aq/channel/aq.sock -H 'Content-Type: application/json' -d '{\"ref\":\"main\"}' http://aq/v1/agent/workspace/fetch\nThe answer names the commit, and /aq/git-source then has it as main.\n3. Merge it in a temporary checkout of /aq/git-source, resolve conflicts, and copy the complete resolved tree to /aq/work without .git.\n4. Record it at the commits endpoint with {\"message\":\"Merge main\",\"merge\":\"main\"} before further edits. AQ checks the merged tree and records both parents.\nAnother task's branch of this project is fetched with {\"ref\":\"aq/<task-id>\"} and merged as requested/aq/<task-id>.\n";
 
 /// [`COMMIT_NOTE`] when the node records commits for the attempt's worktree at `path`.
 pub fn commit_note(path: &Path) -> Option<String> {
@@ -379,7 +387,7 @@ pub fn commit_note(path: &Path) -> Option<String> {
     let mut note = COMMIT_NOTE.to_owned();
     if let Ok(tree) = NodeGit::open(path) {
         if tree.merge_target("main").is_some() {
-            note.push_str("To record a merge, first record any edits separately. Prepare the merge in a temporary checkout of the supplied Git history, resolve conflicts, and copy the complete resolved tree to /aq/work without .git. Use the same commits endpoint with {\"message\":\"Merge main\",\"merge\":\"main\"} before making further edits. AQ verifies the merged tree and records both parents.\n");
+            note.push_str(MERGE_NOTE);
         }
         if tree.grant.allow_merge && !tree.grant.branches.is_empty() {
             note.push_str("For a requested branch, use its exact requested/... name from /aq/git-source as the merge field. Only granted names are available.\n");
@@ -787,6 +795,24 @@ impl Node {
         Ok(commit)
     }
 
+    /// [`NodeGit::fetch_ref`] for the attempt's worktree at `path`. `held`
+    /// (the caller's guard) is dropped only when the work has ended.
+    #[cfg(feature = "environment-try")]
+    pub async fn fetch(
+        &self,
+        path: PathBuf,
+        reference: String,
+        publish: impl FnOnce(&str, &str) -> Result<()> + Send + 'static,
+        held: impl Send + 'static,
+    ) -> Result<String> {
+        let (git, remote) = (self.git.clone(), self.remote.clone());
+        blocking(move || {
+            let _held = held;
+            git.fetch_ref(&remote, &path, &reference, publish)
+        })
+        .await
+    }
+
     /// Pushes the HEAD of the attempt's worktree at `path` to its task ref in
     /// the background ([`NodeGit::push_head`]), after any push already running
     /// there. A failure is logged and kept for `service status`; the next
@@ -1052,6 +1078,7 @@ impl NodeGit {
             synced,
             conflicts,
             main,
+            fetched: Default::default(),
         };
         std::fs::write(record(path), serde_json::to_vec(&worktree)?)?;
         Ok(worktree)
