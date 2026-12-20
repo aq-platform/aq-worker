@@ -343,6 +343,10 @@ impl Launch<'_> {
                     boot_id,
                     attempt_id: i.binding.attempt_id,
                 };
+                if let SnapshotSource::Worktree(node) = &source {
+                    let workspace = scope.inputs.workspace().workspace().path.clone();
+                    channel.set_fetcher(branch_fetch(node.clone(), workspace));
+                }
                 let checkpoint = try_checkpoint(
                     profile,
                     source,

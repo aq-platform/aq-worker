@@ -113,6 +113,8 @@ struct Shared {
     #[cfg(feature = "environment-try")]
     checkpoint: RwLock<Option<(crate::Checkpoint, bool)>>,
     #[cfg(feature = "environment-try")]
+    fetch: RwLock<Option<crate::Fetch>>,
+    #[cfg(feature = "environment-try")]
     checkpointing: Arc<tokio::sync::Mutex<()>>,
 }
 impl Credentials for Shared {
@@ -160,6 +162,22 @@ impl Credentials for Shared {
             let late = Err(crate::CheckpointError::PushFailed);
             let pushed = push(crate::CheckpointGuard(guard), record);
             tokio::time::timeout(REQUEST_TIMEOUT, pushed)
+                .await
+                .unwrap_or(late)
+        }))
+    }
+    /// Shares the checkpoint's one-at-a-time guard: a fetch never runs beside
+    /// a snapshot or record of the same attempt.
+    #[cfg(feature = "environment-try")]
+    fn fetch(&self, reference: String) -> Option<crate::CheckpointFuture> {
+        let fetch = self.fetch.read().ok()?.clone()?;
+        let Ok(guard) = self.checkpointing.clone().try_lock_owned() else {
+            return Some(Box::pin(async { Err(crate::CheckpointError::Busy) }));
+        };
+        Some(Box::pin(async move {
+            let late = Err(crate::CheckpointError::PushFailed);
+            let fetched = fetch(crate::CheckpointGuard(guard), reference);
+            tokio::time::timeout(REQUEST_TIMEOUT, fetched)
                 .await
                 .unwrap_or(late)
         }))
@@ -390,6 +408,8 @@ impl AgentChannel {
             #[cfg(feature = "environment-try")]
             checkpoint: RwLock::new(None),
             #[cfg(feature = "environment-try")]
+            fetch: RwLock::new(None),
+            #[cfg(feature = "environment-try")]
             checkpointing: Arc::default(),
         });
         let serving = shared.clone();
@@ -455,6 +475,13 @@ impl AgentChannel {
     #[cfg(feature = "environment-try")]
     pub fn set_recorder(&self, checkpoint: crate::Checkpoint) {
         self.set_snapshot(checkpoint, true);
+    }
+    /// Installs the agent's branch fetch ([`crate::FETCH_PATH`]).
+    #[cfg(feature = "environment-try")]
+    pub fn set_fetcher(&self, fetch: crate::Fetch) {
+        if let Ok(mut held) = self.shared.fetch.write() {
+            *held = Some(fetch);
+        }
     }
     #[cfg(feature = "environment-try")]
     fn set_snapshot(&self, checkpoint: crate::Checkpoint, record_only: bool) {
@@ -579,6 +606,24 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
         | Failure::Checkpoint(crate::CheckpointError::MergeRefused(reason)) => {
             (422, "merge_refused", reason.as_str(), "not_applied")
         }
+        #[cfg(feature = "environment-try")]
+        Failure::Fetch(crate::CheckpointError::FetchRefused(reason)) => {
+            (422, "fetch_refused", reason.as_str(), "not_applied")
+        }
+        #[cfg(feature = "environment-try")]
+        Failure::Fetch(crate::CheckpointError::Busy) => (
+            502,
+            "fetch_failed",
+            "a try, commit or fetch is already in progress for this attempt; nothing was fetched",
+            "not_applied",
+        ),
+        #[cfg(feature = "environment-try")]
+        Failure::Fetch(_) => (
+            502,
+            "fetch_failed",
+            "the node could not fetch the branch; retry",
+            "not_applied",
+        ),
         Failure::Framing => (
             400,
             "channel_refused",
@@ -593,7 +638,9 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
             "not_applied",
         ),
         #[cfg(feature = "environment-try")]
-        Failure::Checkpoint(crate::CheckpointError::PushFailed) => (
+        Failure::Checkpoint(
+            crate::CheckpointError::PushFailed | crate::CheckpointError::FetchRefused(_),
+        ) => (
             502,
             "checkpoint_push_failed",
             "the node could not push the workspace for this try; nothing was sent to aq-server",
@@ -614,7 +661,9 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
             "not_applied",
         ),
         #[cfg(feature = "environment-try")]
-        Failure::Record(crate::CheckpointError::PushFailed) => (
+        Failure::Record(
+            crate::CheckpointError::PushFailed | crate::CheckpointError::FetchRefused(_),
+        ) => (
             502,
             "commit_failed",
             "the node could not confirm the workspace commit; retry the same snapshot",

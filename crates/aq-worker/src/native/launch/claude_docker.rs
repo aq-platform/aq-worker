@@ -411,6 +411,32 @@ fn try_checkpoint(
         })
     })
 }
+/// `POST /v1/agent/workspace/fetch`: the node fetches `main` or `aq/<task>`
+/// of the attempt's project (aq-node-git) and adds it to the attempt's
+/// `/aq/git-source`.
+#[cfg(feature = "project_environments")]
+fn branch_fetch(node: Arc<aq_node_git::Node>, workspace: PathBuf) -> aq_agent_channel::Fetch {
+    use aq_agent_channel::CheckpointError::{FetchRefused, PushFailed};
+    Arc::new(move |guard, reference| {
+        let (node, workspace) = (node.clone(), workspace.clone());
+        Box::pin(async move {
+            let primary = workspace.clone();
+            let publish = move |alias: &str, commit: &str| {
+                aq_sandbox_archive::git_source::refresh(&primary, alias, commit)
+            };
+            let fetched = node.fetch(workspace, reference, publish, guard).await;
+            fetched.map_err(
+                |error| match error.downcast_ref::<aq_node_git::FetchRefused>() {
+                    Some(reason) => FetchRefused(reason.to_string()),
+                    None => {
+                        tracing::warn!(error = %format!("{error:#}"), "branch fetch failed");
+                        PushFailed
+                    }
+                },
+            )
+        })
+    })
+}
 #[cfg(feature = "project_environments")]
 mod managed;
 #[cfg(feature = "project_environments")]

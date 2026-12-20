@@ -439,7 +439,7 @@ const FETCH: [&str; 5] = [
 ];
 
 /// Why a fetch failed, without the remote's secrets.
-fn fetched_ok(out: &Output, via: Via) -> Result<()> {
+pub(crate) fn fetched_ok(out: &Output, via: Via) -> Result<()> {
     if !out.ok {
         let said = settled(&format!("{}{}", out.stdout, out.stderr));
         bail!(
@@ -609,7 +609,7 @@ impl NodeGit {
     /// blob-less when `via` names a promisor remote, stopped at once when
     /// `interrupt` holds.
     #[allow(clippy::too_many_arguments)]
-    fn fetch_with<'a>(
+    pub(crate) fn fetch_with<'a>(
         &self,
         repo: &Path,
         via: Via,
