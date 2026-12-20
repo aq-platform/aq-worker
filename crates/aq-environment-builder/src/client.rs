@@ -1,5 +1,5 @@
 //! Node-credential HTTP client for `/v1/worker/environments` and its
-//! `claim`, `complete` and `ready` routes.
+//! `claim`, `complete`, `ready` and `qualify` routes.
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
@@ -202,6 +202,31 @@ impl Client {
                 .map_err(|_| Refused::Other("unreadable admitted environments".into())),
             (status, _) => Err(Refused::Other(format!(
                 "environments: server returned {status}"
+            ))),
+        }
+    }
+
+    /// `GET /v1/worker/environments/qualify`: this node's open qualification jobs.
+    pub(crate) async fn qualifications(&self) -> Result<Vec<Value>, Refused> {
+        let url = format!("{}/v1/worker/environments/qualify", self.base);
+        match self.send(self.http.get(url), self.reply_cap).await? {
+            (StatusCode::OK, mut reply) => serde_json::from_value(reply["jobs"].take())
+                .map_err(|_| Refused::Other("unreadable qualification jobs".into())),
+            (status, _) => Err(Refused::Other(format!(
+                "qualifications: server returned {status}"
+            ))),
+        }
+    }
+
+    /// `POST /v1/worker/environments/qualify/complete`. A replay gets the recorded answer;
+    /// 409: the job was replaced (new boot, build or commands) or answered otherwise.
+    pub(crate) async fn qualified(&self, body: &Value) -> Result<(), Refused> {
+        let body = serde_json::to_vec(body).map_err(|e| Refused::Other(e.to_string()))?;
+        match (self.post("/v1/worker/environments/qualify/complete", body)).await? {
+            (StatusCode::OK, reply) if reply["recorded"] == Value::Bool(true) => Ok(()),
+            (StatusCode::CONFLICT, _) => Err(Refused::Conflict),
+            (status, _) => Err(Refused::Other(format!(
+                "qualification complete: server returned {status}"
             ))),
         }
     }

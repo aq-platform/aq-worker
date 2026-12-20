@@ -26,14 +26,23 @@ built with the `project_environments` feature. The lifecycle:
    (`crates/aq-environment-builder/src/node.rs`). A node never advertises an
    environment by name. Do not add `postgres17-canary@2` to `node.json`
    `templates` or `template_allowlist` to make it appear.
-3. The server places the task on a node that holds that digest. The worker
+3. When the project sets `project.<id>.sandbox_check`, the server places
+   its tasks only on a node that passed those commands at its current boot
+   and worker build. The node lists its open jobs at
+   `GET /v1/worker/environments/qualify`, runs them in a sandbox set up as
+   the attempt's (same template, resources, network mode, PostgreSQL and
+   build cache; `crates/aq-worker/src/sandbox_driver/qualify.rs`) and posts
+   pass or fail with the last 4 KiB of output to
+   `POST /v1/worker/environments/qualify/complete`. No operator list of
+   node boots is kept.
+4. The server places the task on a node that holds that digest. The worker
    creates the sandbox with a private tmpfs at `/run/aq-postgres`. Its 2 GiB
    limit accommodates concurrent test database clones and write-ahead logs.
    Pages consume sandbox memory as written. The worker runs the
    fixed setup (`crates/aq-sandbox-archive/src/task-postgres.sh`) as the
    template's unprivileged `agent` account, and the runner gate waits for its
    `SELECT 1` before the harness starts with `DATABASE_URL`.
-4. The cluster lives only in that sandbox's tmpfs and loopback. It is removed
+5. The cluster lives only in that sandbox's tmpfs and loopback. It is removed
    with the sandbox, including on handoff. No shared or production data is
    involved.
 
