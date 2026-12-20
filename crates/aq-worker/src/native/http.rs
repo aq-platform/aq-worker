@@ -412,9 +412,11 @@ impl NativeClient {
             })?;
         let status = response.status();
         if status != reqwest::StatusCode::OK {
-            return Err(anyhow::Error::new(HttpStatus(status)).context(format!(
-                "native endpoint returned {status} (terminal retention)"
-            )));
+            return Err(
+                anyhow::Error::new(HttpStatus(status, None)).context(format!(
+                    "native endpoint returned {status} (terminal retention)"
+                )),
+            );
         }
         ensure!(
             response

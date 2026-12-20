@@ -313,7 +313,7 @@ impl Identity {
     }
 
     fn build(
-        offered: &aq_admission::startup::OfferedAttempt,
+        offered: &aq_admission::ProfiledOffer,
         h: &NativeHostHistory,
         stop: &aq_admission::stopped::Receipt,
         m: &aq_worker_protocol::TransferManifest,

@@ -153,7 +153,10 @@ impl ResultHistory {
             )?;
         }
         if let Some(r) = &h.terminal_retention_receipt {
-            r.validate()?;
+            ensure!(
+                !r.id.as_str().is_empty() && r.version.as_str() == "1",
+                "invalid result terminal retention receipt reference"
+            );
             ensure!(
                 h.pushed.is_some(),
                 "result terminal retention receipt without pushed source"

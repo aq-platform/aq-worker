@@ -1036,7 +1036,7 @@ impl WorktreeSlot {
             source: source_binding.clone(),
             artifact_id,
             manifest_digest: "c".repeat(64),
-            bundle_digest: "d".repeat(64),
+            bundle_digest: Some("d".repeat(64)),
             manifest_bytes: 128,
             bundle_bytes: 256,
         };
