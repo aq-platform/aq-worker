@@ -273,7 +273,10 @@ pub async fn salvage_interrupted(
             driver::projects::apply(&siblings)?;
             Ok(entries)
         };
-        let proof = host.stopped.as_ref().map(|s| &s.observation.stop_reason);
+        let stop = (host.stopped.as_ref()).map(|s| {
+            crate::native::launch::host_stop_text(&dir, s.observation.stop_reason.as_deref())
+        });
+        let proof = stop.as_ref();
         if h.claim.is_some() {
             None
         } else {

@@ -180,6 +180,16 @@ pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl NativeConfig {
+    /// The Codex helper directory a launch of `manifest` copies into its sandbox.
+    pub(super) fn codex_helpers(
+        &self,
+        manifest: &aq_session_protocol::LaunchManifest,
+    ) -> Option<&std::path::Path> {
+        let codex = self.docker_settings()?.codex.as_ref()?;
+        (manifest.harness.harness.as_str() == "codex")
+            .then_some(codex.runtime_bundle.as_deref())
+            .flatten()
+    }
     fn docker_settings(&self) -> Option<&ClaudeDockerSettings> {
         match &self.executor {
             Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) => Some(settings),

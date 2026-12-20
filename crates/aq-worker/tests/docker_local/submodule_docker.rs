@@ -609,3 +609,35 @@ echo built-m6
     });
     println!("{evidence}");
 }
+
+/// P50 against a real daemon: under the sandbox's memory limit, a child of the harness that
+/// allocates past it is killed, and the harness lives on to read its failure.
+#[test]
+fn real_docker_oom_kills_the_harness_child_not_the_harness() {
+    if !daemon_available() {
+        return;
+    }
+    // The harness (the runner's direct child) starts a build that waits until the guard
+    // raised its score, then allocates without bound; the harness reports how it ended.
+    let runner = r#"bash -c '
+bash -c "for i in \$(seq 600); do read a < /proc/self/oom_score_adj; [ \"\$a\" = 1000 ] && break; sleep 0.1; done; tail /dev/zero"
+echo "harness alive, build exit $?"'
+rc=$?
+exit "$rc""#;
+    let script = aq_sandbox_archive::oom::protect(runner);
+    let out = docker(&[
+        "run",
+        "--rm",
+        "--pull=never",
+        "--memory=64m",
+        "--memory-swap=64m",
+        "--user=1000:1000",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        IMAGE,
+        "/bin/bash",
+        "-c",
+        &script,
+    ]);
+    assert!(out.contains("harness alive, build exit 137"), "{out}");
+}

@@ -414,6 +414,17 @@ fn reserved_archive() -> (
     (temp, layout, binding, limits, archived)
 }
 
+/// P2: recovery posts no handoff notice for an attempt that never launched (its launch
+/// failure was declined); a reserved attempt has no host or result.
+#[test]
+fn a_reserved_attempt_counts_as_never_launched() {
+    let (_temp, layout, binding, limits) = reserved_current();
+    let journal =
+        Journal::open(&layout.current(3).join("journal"), binding.node_id, limits).unwrap();
+    let attempt = &journal.state().attempts[&binding.attempt_id];
+    assert!(!crate::service::recovery::launched(attempt));
+}
+
 #[tokio::test]
 async fn archived_lookup_ignores_locked_reused_current_and_preserves_its_hold() {
     use std::os::unix::fs::DirBuilderExt;

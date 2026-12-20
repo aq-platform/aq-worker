@@ -255,6 +255,10 @@ impl ControlSource for Control {
     async fn handoff(&self, _: u32, _: &HandoffNotice) -> Result<()> {
         Ok(())
     }
+
+    async fn decline(&self, _: u32, _: &aq_protocol::WorkerDecline) -> Result<()> {
+        Ok(())
+    }
 }
 
 struct Helper(Cut, Arc<Notify>, Option<aq_node_service::AqGitConfig>);

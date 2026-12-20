@@ -217,6 +217,9 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
             .unwrap()
             .contains("/run/aq-postgres/status")
     );
+    // P50: the runner is guarded, so an out-of-memory kill takes what the harness started.
+    let runner = container.body["Cmd"].as_array().unwrap().last().unwrap();
+    assert!(runner.as_str().unwrap().contains("oom_score_adj"), "{runner}");
     let args = std::str::from_utf8(&container.layer["/aq/in/args"].data).unwrap();
     assert!(args.contains("shell_environment_policy.set.PGHOST="));
     assert!(args.contains("shell_environment_policy.set.DATABASE_URL="));
