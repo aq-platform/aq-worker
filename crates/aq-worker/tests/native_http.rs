@@ -736,6 +736,78 @@ fn node_headers_go_per_slot_on_poll_and_register_and_the_template_on_each_invent
     }
 }
 
+/// Each inventory reports what the node's sandbox can take, as measured on the host: no
+/// PostgreSQL is advertised when the daemon cannot run it, and the copy bound is the host's.
+#[test]
+fn each_inventory_reports_the_sandbox_copy_bound_and_task_postgres_as_measured() {
+    use aq_worker::native::http::{
+        SANDBOX_COPY_BOUND_HEADER, SandboxCapacity, TASK_POSTGRES_HEADER,
+    };
+    let config = WorkerConfig {
+        server_url: "https://aq.example".into(),
+        node_id: identity().node_id,
+        credential: "synthetic".into(),
+        cf_client_id: None,
+        cf_client_secret: None,
+    };
+    let node = NativeClient::from_config(&config)
+        .unwrap()
+        .for_node_slot(1, 1);
+    let headers = |client: &NativeClient, route: &str| {
+        let request = reqwest::Client::new().post("https://aq.example");
+        let request = client.route_headers().apply(request, route);
+        request.build().unwrap().headers().clone()
+    };
+    let bound = 256 << 20;
+    for (capacity, copy_bound, postgres) in [
+        // A single-UID laptop: its bound, and no PostgreSQL whatever images it holds.
+        (
+            SandboxCapacity {
+                copy_bound_bytes: Some(bound),
+                postgres: false,
+            },
+            Some("268435456"),
+            "0",
+        ),
+        (
+            SandboxCapacity {
+                copy_bound_bytes: Some(bound),
+                postgres: true,
+            },
+            Some("268435456"),
+            "1",
+        ),
+        // No sandbox executor: no bound to report, and no PostgreSQL.
+        (SandboxCapacity::default(), None, "0"),
+    ] {
+        let reporting = node.clone().with_sandbox_capacity(&capacity);
+        let sent = headers(&reporting, "inventory-v2");
+        assert_eq!(sent[TASK_POSTGRES_HEADER], postgres, "{capacity:?}");
+        assert_eq!(
+            sent.get(SANDBOX_COPY_BOUND_HEADER)
+                .map(|v| v.to_str().unwrap()),
+            copy_bound,
+            "{capacity:?}"
+        );
+        // Measured again on the next registration: the later report replaces the earlier one.
+        let again = reporting
+            .clone()
+            .with_sandbox_capacity(&SandboxCapacity::default());
+        let resent = headers(&again, "inventory-v2");
+        assert_eq!(resent[TASK_POSTGRES_HEADER], "0");
+        assert!(resent.get(SANDBOX_COPY_BOUND_HEADER).is_none());
+        for route in [
+            "poll",
+            "register",
+            "material-presence",
+            "started",
+            "stopped",
+        ] {
+            assert_eq!(headers(&reporting, route), headers(&node, route), "{route}");
+        }
+    }
+}
+
 #[test]
 fn native_transport_ignores_ambient_proxy_configuration() {
     // Child process isolates environment changes from parallel HTTP tests.

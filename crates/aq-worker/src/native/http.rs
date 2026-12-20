@@ -52,8 +52,8 @@ pub struct NativeClient {
     workspace_expansion: bool,
 }
 pub use aq_node_service::native_transport::{
-    FETCH_BACKOFF, FETCH_SPAN, FETCH_TRIES, HttpStatus, RouteHeaders, SANDBOX_TEMPLATE_HEADER,
-    TransportFailed, fetch_retry_wait,
+    FETCH_BACKOFF, FETCH_SPAN, FETCH_TRIES, HttpStatus, RouteHeaders, SANDBOX_COPY_BOUND_HEADER,
+    SANDBOX_TEMPLATE_HEADER, TASK_POSTGRES_HEADER, TransportFailed, fetch_retry_wait,
 };
 pub(crate) use aq_node_service::native_transport::{refused, retry_same};
 pub async fn fetch_retried<T, F>(deadline_ns: u64, call: impl FnMut() -> F) -> Result<T>
@@ -65,6 +65,14 @@ where
 
 #[cfg(feature = "test-support")]
 pub use fetch_retried as fetch_retried_for_test;
+/// What one node's sandbox can take, as measured on the host (see `with_sandbox_capacity`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SandboxCapacity {
+    /// The bound staging enforces on an attempt's sources; `None` without a sandbox executor.
+    pub copy_bound_bytes: Option<u64>,
+    /// Whether a task PostgreSQL can run in this node's sandbox.
+    pub postgres: bool,
+}
 /// No Debug/Serialize: private body bytes must not become logs or journal JSON.
 pub struct PrivateMaterial {
     pub(super) delivery: MaterialDelivery,
@@ -236,6 +244,17 @@ impl NativeClient {
         let value = resolved.and_then(|digest| header::HeaderValue::from_str(digest.as_str()).ok());
         self.route_headers =
             (self.route_headers).on("inventory-v2", SANDBOX_TEMPLATE_HEADER, value);
+        self
+    }
+    /// Reports what this node's sandbox can take with each inventory: its copy bound (`None`
+    /// reports none) and whether it runs a task PostgreSQL. Placement must not send a larger
+    /// source, or a PostgreSQL task, to a node that cannot take it.
+    pub fn with_sandbox_capacity(mut self, capacity: &SandboxCapacity) -> Self {
+        let bound = capacity.copy_bound_bytes.map(header::HeaderValue::from);
+        let postgres = header::HeaderValue::from_static(if capacity.postgres { "1" } else { "0" });
+        self.route_headers = (self.route_headers)
+            .on("inventory-v2", SANDBOX_COPY_BOUND_HEADER, bound)
+            .on("inventory-v2", TASK_POSTGRES_HEADER, Some(postgres));
         self
     }
     /// The headers this client adds per profiled route (slot, launch template).
