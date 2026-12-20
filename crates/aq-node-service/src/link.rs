@@ -241,40 +241,6 @@ impl ServerLink {
         )
         .await
     }
-    /// Read recovery receipt inventory under the original node's enrollment.
-    pub async fn receipt_inventory(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        // One attempt, with two bounded 64 KiB ACKs (Started and Stopped) in base64.
-        self.bounded_json(
-            "/v1/worker/profiled-v2/receipt-inventory",
-            bytes,
-            192 * 1024,
-            "receipt inventory",
-        )
-        .await
-    }
-    /// Probe the worker listener without registering or changing the node's boot.
-    pub async fn receipt_inventory_supported(&self) -> Result<bool> {
-        #[derive(serde::Deserialize)]
-        struct ProbeReply {
-            nonce: String,
-            #[serde(default)]
-            capabilities: Vec<String>,
-        }
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let bytes = serde_json::to_vec(&aq_protocol::ProbeRequest {
-            nonce: nonce.clone(),
-        })?;
-        let reply: ProbeReply = serde_json::from_slice(
-            &self
-                .bounded_json("/v1/worker/probe", bytes, 8192, "worker probe")
-                .await?,
-        )?;
-        ensure!(reply.nonce == nonce, "worker probe nonce mismatch");
-        Ok(reply
-            .capabilities
-            .iter()
-            .any(|v| v == "receipt_inventory_v2"))
-    }
     async fn bounded_json(
         &self,
         path: &str,
