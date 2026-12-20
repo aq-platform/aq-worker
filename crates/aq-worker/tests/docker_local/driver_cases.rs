@@ -759,3 +759,122 @@ async fn cli_error_diagnostics_preserve_copy_back_refusal_for_login_leaks() {
         assert!(!run.dir.path().join("private/codex.jsonl").exists());
     }
 }
+
+#[tokio::test]
+async fn sandbox_driver_captures_work_past_large_leftover_files_and_kills_stray_process() {
+    use aq_worker::backend::docker_local::DockerMethod;
+    let body = "y".repeat(4500);
+    let final_message = format!("{body}\nChanges: src/real.rs; Checks: none; Limits: none");
+    let stopper = "/v1.44/containers/aq-00000000000000000000000000000001-00000000000000000000000000000003/stop";
+    let ticker = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticks = ticker.clone();
+    let heartbeat = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let big_leftover = vec![b'z'; 32 * 1024];
+    let run = run_driver_with_docker(
+        &final_message,
+        &[
+            ("/aq/work/src/real.rs", b"kept change\n".to_vec()),
+            ("/aq/work/leftover-clone/.git/objects/pack.bin", big_leftover.clone()),
+            ("/aq/work/target/debug/deps/libhuge.rlib", big_leftover.clone()),
+            ("/aq/work/heap.dump", big_leftover),
+        ],
+        (b"", b""),
+        |config, docker| {
+            config.max_workspace_bytes = 16 * 1024;
+            let work = &config.workspace;
+            std::fs::create_dir_all(work.join("src")).unwrap();
+            std::fs::write(work.join("src/mod.rs"), b"pub fn kept() {}\n").unwrap();
+            std::fs::write(work.join(".gitignore"), b"*.dump\n").unwrap();
+            let git = |args: &[&str]| {
+                assert!(
+                    std::process::Command::new("git")
+                        .args(["-C"])
+                        .arg(work)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            git(&["init", "-q"]);
+            git(&["config", "user.name", "AQ"]);
+            git(&["config", "user.email", "aq@example.com"]);
+            git(&["add", "."]);
+            git(&["commit", "-qm", "init"]);
+            docker.script(Rule {
+                method: DockerMethod::Post,
+                path_prefix: stopper.to_owned(),
+                effect: Effect::LieOkWithoutApply,
+            });
+        },
+    )
+    .await;
+    heartbeat.abort();
+    assert_eq!(run.code, 0, "leftover artifacts must not fail capture");
+    assert!(ticker.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    assert!(
+        run.docker
+            .requests()
+            .iter()
+            .any(|(m, p)| *m == DockerMethod::Post && p.ends_with("/kill?signal=SIGKILL")),
+        "stray process ignoring SIGTERM must escalate to SIGKILL"
+    );
+    let container = run.docker.container(&run.docker.container_names()[0]).unwrap();
+    assert_eq!(container.status, "exited");
+    let work = run.dir.path().join("work");
+    assert_eq!(
+        std::fs::read_to_string(work.join("src/real.rs")).unwrap(),
+        "kept change\n"
+    );
+    assert!(!work.join("leftover-clone/.git").exists());
+    assert!(!work.join("target/debug/deps/libhuge.rlib").exists());
+    assert!(!work.join("heap.dump").exists());
+    let transcript = std::fs::read(run.dir.path().join("private/codex.jsonl")).unwrap();
+    assert_eq!(
+        aq_handoff_note::final_text(&transcript).as_deref(),
+        Some(final_message.as_str())
+    );
+}
+
+#[tokio::test]
+async fn sandbox_driver_preserves_final_message_and_sandbox_when_copy_back_fails() {
+    use aq_worker::backend::docker_local::DockerMethod;
+    let final_message = "k".repeat(4500);
+    let stopper = "/v1.44/containers/aq-00000000000000000000000000000001-00000000000000000000000000000003/stop";
+    let run = run_driver_with_docker(
+        &final_message,
+        &[("/aq/work/oversized_unignored.bin", vec![b'q'; 32 * 1024])],
+        (b"", b""),
+        |config, docker| {
+            config.max_workspace_bytes = 16 * 1024;
+            docker.script(Rule {
+                method: DockerMethod::Post,
+                path_prefix: stopper.to_owned(),
+                effect: Effect::LieOkWithoutApply,
+            });
+        },
+    )
+    .await;
+    assert_eq!(run.code, 3, "copy-back refusal preserves sandbox with claim");
+    assert!(
+        run.docker
+            .requests()
+            .iter()
+            .any(|(m, p)| *m == DockerMethod::Post && p.ends_with("/kill?signal=SIGKILL"))
+    );
+    let container = run.docker.container(&run.docker.container_names()[0]).unwrap();
+    assert_eq!(container.status, "exited");
+    assert!(run.dir.path().join("private/preserved").exists());
+    let saved = std::fs::read_to_string(run.dir.path().join("private/final-message.txt")).unwrap();
+    assert_eq!(saved, final_message);
+    let transcript = std::fs::read(run.dir.path().join("private/codex.jsonl")).unwrap();
+    assert_eq!(
+        aq_handoff_note::final_text(&transcript).as_deref(),
+        Some(final_message.as_str())
+    );
+}

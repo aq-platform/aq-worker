@@ -10,6 +10,8 @@ pub use sources::{
     SubmodulePinUpdatePayload, SubmoduleSource, VerifiedWorkspaceSources, WorkspaceSourceRequest,
 };
 #[cfg(test)]
+mod bundle_tests;
+#[cfg(test)]
 mod tests;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -177,6 +179,47 @@ fn plan_path(primary: &Path) -> PathBuf {
     primary.with_extension("workspaces.json")
 }
 
+/// The verified identity of a primary restored from an authenticated retained
+/// bundle (no node worktree, no grant record). Held beside the primary on the
+/// trusted node only. It names the exact read-only source the children join;
+/// it never carries or implies write authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundlePrimary {
+    pub attempt: Uuid,
+    pub source: SourceIdentity,
+}
+
+fn bundle_primary_path(primary: &Path) -> PathBuf {
+    primary.with_extension("bundle-source.json")
+}
+
+/// The bundle primary's record, if the primary was restored from a bundle.
+pub fn load_bundle_primary(primary: &Path) -> Result<Option<BundlePrimary>> {
+    let bytes = match std::fs::read(bundle_primary_path(primary)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(bytes.len() <= 4_096, "bundle primary record too large");
+    let record: BundlePrimary = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("invalid bundle primary record"))?;
+    record.source.validate()?;
+    Ok(Some(record))
+}
+
+/// The primary's repository as the trusted node knows it: its node worktree
+/// record, else its verified bundle source. Never the plan's declaration.
+pub fn primary_repository(primary: &Path) -> Option<Uuid> {
+    match NodeGit::open(primary) {
+        Ok(tree) => Some(tree.grant.repository_id),
+        Err(_) => load_bundle_primary(primary)
+            .ok()
+            .flatten()
+            .map(|b| b.source.repository_id),
+    }
+}
+
 pub fn checkout_path(primary: &Path, project: Uuid) -> PathBuf {
     primary.with_extension("projects").join(project.to_string())
 }
@@ -228,6 +271,72 @@ impl Node {
         self.start_sibling_plan(attempt, primary, plan, false, deadline)
             .await
     }
+    /// Records the verified identity of a primary restored from an
+    /// authenticated bundle (`source`: the launch's repository, binding
+    /// generation and exact commit), after checking the actual checkout is at
+    /// that commit. A record from an earlier boot must be identical.
+    pub async fn record_bundle_primary(
+        &self,
+        attempt: Uuid,
+        primary: &Path,
+        source: SourceIdentity,
+    ) -> Result<()> {
+        let (git, primary) = (self.git.clone(), primary.to_owned());
+        blocking(move || {
+            source.validate()?;
+            ensure!(
+                !record(&primary).exists(),
+                "bundle primary cannot also be a node worktree"
+            );
+            let head = git
+                .inspect_source_git(&primary, &["rev-parse", "HEAD"], None)
+                .map_err(|_| anyhow::anyhow!("bundle primary checkout is not a Git checkout"))?;
+            if head != source.checkout_head {
+                return Err(SourceRevisionChanged {
+                    approved: source,
+                    checkout_head: head,
+                }
+                .into());
+            }
+            let wanted = BundlePrimary { attempt, source };
+            match load_bundle_primary(&primary)? {
+                Some(saved) => ensure!(
+                    saved == wanted,
+                    "bundle primary identity differs from the recorded source"
+                ),
+                None => write_record(&bundle_primary_path(&primary), &wanted)?,
+            }
+            Ok(())
+        })
+        .await
+    }
+    /// [`Node::start_siblings`] for a primary restored from an authenticated
+    /// bundle: its children are joined to `source`, the identity the launch
+    /// and bundle receipt verified, never to a grant the bundle cannot supply.
+    pub async fn start_bundle_siblings(
+        &self,
+        attempt: Uuid,
+        primary: &Path,
+        source: SourceIdentity,
+        remaining: Duration,
+        required: bool,
+    ) -> Result<()> {
+        let deadline = Instant::now() + remaining;
+        let plan = self.workspace_grant(attempt, remaining).await?;
+        ensure!(
+            required == plan.has_resources(),
+            "workspace_required_mismatch: supplemental workspace response differs from sealed offer",
+        );
+        // Only children join the primary's identity; any other plan keeps the
+        // ordinary bundle-home behaviour (services, history, plain siblings).
+        if plan.has_children() {
+            self.record_bundle_primary(attempt, primary, source.clone())
+                .await?;
+            plan.validate_for_primary(&source)?;
+        }
+        self.start_sibling_plan(attempt, primary, plan, false, deadline)
+            .await
+    }
     pub(crate) async fn start_sibling_plan(
         &self,
         attempt: Uuid,
@@ -244,6 +353,13 @@ impl Node {
         }
         // The primary may be a parent: only its authorized direct children
         // (exact path and gitlink OID) may appear as gitlinks in its tree.
+        let bundle = load_bundle_primary(primary)?;
+        if let Some(bundle) = &bundle {
+            ensure!(
+                bundle.attempt == attempt && !record(primary).exists(),
+                "bundle primary record differs from current attempt"
+            );
+        }
         let primary_repository = if !lfs && record(primary).is_file() {
             let (git, primary, plan) = (self.git.clone(), primary.to_owned(), plan.clone());
             Some(
@@ -254,6 +370,26 @@ impl Node {
                 })
                 .await?,
             )
+        } else if let Some(bundle) = &bundle {
+            // A bundle primary: its actual HEAD, literal gitlinks, .gitmodules
+            // blob and paths must be exactly the authorized children of the
+            // verified source. LFS sources are validated by their own gate.
+            let (git, path, plan) = (self.git.clone(), primary.to_owned(), plan.clone());
+            let source = bundle.source.clone();
+            blocking(move || {
+                let head = git.inspect_source_git(&path, &["rev-parse", "HEAD"], None)?;
+                ensure!(
+                    head == source.checkout_head,
+                    "bundle primary checkout differs from its verified commit"
+                );
+                let children = plan.children_of(source.repository_id);
+                match lfs {
+                    true => git.require_authorized_submodules(&path, &children),
+                    false => git.require_authorized_checkout(&path, &children),
+                }
+            })
+            .await?;
+            Some(bundle.source.repository_id)
         } else {
             None
         };
@@ -288,13 +424,33 @@ impl Node {
                     continue;
                 }
                 let path = checkout_path(&primary, entry.project_id);
-                let tree = git.start(&remote, &entry.git, attempt, &path)?;
+                // A read-only child is exactly its gitlink commit: a cold store
+                // restores it from the authorized exact bundle.
+                let tree = match (entry.access, &entry.submodule_v1) {
+                    (Access::Read, Some(_)) => {
+                        git.start_exact(&remote, &entry.git, attempt, &path)?
+                    }
+                    _ => git.start(&remote, &entry.git, attempt, &path)?,
+                };
                 ensure!(
                     tree.start == entry.checkout_head,
                     "sibling worktree revision differs"
                 );
             }
-            if !lfs {
+            if lfs {
+                for entry in &plan.workspaces {
+                    if let Some(child) = &entry.submodule_v1 {
+                        ensure!(
+                            plan.workspaces
+                                .iter()
+                                .any(|p| p.git.repository_id == child.parent_repository_id)
+                                || primary_repository.is_none()
+                                || primary_repository == Some(child.parent_repository_id),
+                            "submodule parent not authorized"
+                        );
+                    }
+                }
+            } else {
                 // Each child is its own exact checkout at the gitlink OID, joined
                 // only to a writable sibling or the primary that records it. Its own
                 // LFS rules or gitlinks (nesting) are unsupported.
@@ -502,6 +658,7 @@ impl Node {
         }
         for path in [
             plan_path(primary),
+            bundle_primary_path(primary),
             pin_update::journal_path(primary),
             primary.with_extension("workspace-results.json"),
             primary.with_extension("workspace-result-operation.json"),

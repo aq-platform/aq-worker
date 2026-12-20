@@ -223,13 +223,13 @@ impl Remote {
         Ok(plan)
     }
 
-    pub(crate) async fn workspace_bundle(
+    pub(crate) async fn try_workspace_bundle(
         &self,
         attempt: Uuid,
         endpoint: &str,
         bundle: std::fs::File,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         use sha2::{Digest, Sha256};
         use tokio::io::AsyncWriteExt;
 
@@ -258,6 +258,9 @@ impl Remote {
                     .send()
                     .await
                     .map_err(|_| anyhow::anyhow!("workspace bundle request failed"))?;
+                if offset == 0 && reply.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(false);
+                }
                 ensure!(
                     reply.status().is_success(),
                     "workspace bundle refused ({})",
@@ -318,7 +321,7 @@ impl Remote {
                         "workspace bundle bytes differ from manifest"
                     );
                     file.flush().await?;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         };

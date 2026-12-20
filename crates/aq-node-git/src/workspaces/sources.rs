@@ -772,9 +772,15 @@ impl NodeGit {
         attempt: Uuid,
     ) -> Result<()> {
         self.source_head(path, source)?;
-        let tree = NodeGit::open(path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
-        ensure!(tree.attempt == attempt, "trusted checkout attempt differs");
+        let attempted = match NodeGit::open(path) {
+            Ok(tree) => tree.attempt,
+            Err(_) => {
+                super::load_bundle_primary(path)?
+                    .context("trusted source checkout record unavailable")?
+                    .attempt
+            }
+        };
+        ensure!(attempted == attempt, "trusted checkout attempt differs");
         Ok(())
     }
     pub(crate) fn source_working_tree(
@@ -902,7 +908,7 @@ impl NodeGit {
         );
         Ok(cached == expected)
     }
-    fn inspect_source_git(
+    pub(crate) fn inspect_source_git(
         &self,
         path: &Path,
         args: &[&str],
@@ -920,15 +926,27 @@ impl NodeGit {
     }
     fn source_head(&self, path: &Path, source: &SourceIdentity) -> Result<()> {
         source.validate()?;
-        let tree = NodeGit::open(path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
-        ensure!(
-            tree.grant.repository_id == source.repository_id
-                && tree.repository == self.repository(source.repository_id),
-            "trusted checkout differs from approved source"
-        );
-        self.verified_link(&tree.repository, path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout link differs"))?;
+        match NodeGit::open(path) {
+            Ok(tree) => {
+                ensure!(
+                    tree.grant.repository_id == source.repository_id
+                        && tree.repository == self.repository(source.repository_id),
+                    "trusted checkout differs from approved source"
+                );
+                self.verified_link(&tree.repository, path)
+                    .map_err(|_| anyhow::anyhow!("trusted source checkout link differs"))?;
+            }
+            // A primary restored from an authenticated bundle: only its own
+            // verified identity (never a grant) stands in for the record.
+            Err(_) => {
+                let bundle = super::load_bundle_primary(path)?
+                    .context("trusted source checkout record unavailable")?;
+                ensure!(
+                    bundle.source == *source,
+                    "trusted checkout differs from approved source"
+                );
+            }
+        }
         let checkout_head = self.inspect_source_git(path, &["rev-parse", "HEAD"], None)?;
         ensure!(oid(&checkout_head), "invalid trusted checkout revision");
         if checkout_head != source.checkout_head {

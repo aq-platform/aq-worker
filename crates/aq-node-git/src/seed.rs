@@ -600,6 +600,13 @@ impl NodeGit {
                     return Err(e);
                 }
             }
+            if !fetched && !self.fetched(repo)? {
+                let _ = std::fs::remove_file(&path);
+                let reason = "repository has no advertised branches";
+                seed.progress = format!("stopped: {reason}");
+                publish(&self.repositories, &seed);
+                anyhow::bail!("{reason}");
+            }
             unmoved = shallow.is_some() && std::fs::read(repo.join("shallow")).ok() == shallow;
             seed.stored_bytes = stored(repo);
         }

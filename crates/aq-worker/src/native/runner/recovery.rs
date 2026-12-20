@@ -66,6 +66,18 @@ pub fn claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec<Uuid>> 
         (a.result.as_ref().and_then(|h| h.claim.as_ref())).is_some_and(|c| !preserved(&c.bytes))
     })
 }
+/// Like [`claimed_attempts`], but only includes attempts whose result report was recorded
+/// without an unresolved failure so `release_claimed` after a failed attempt keeps the sandbox
+/// intact for recovery rather than turning a failed report/retention into `sandbox_absent`.
+pub fn settled_claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec<Uuid>> {
+    attempts_where(config, node, |a| {
+        a.result.as_ref().is_some_and(|h| {
+            h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
+                && h.failure.is_none()
+                && h.receipt.is_some()
+        })
+    })
+}
 fn attempts_where(
     config: &NativeConfig,
     node: Uuid,
@@ -234,12 +246,7 @@ pub async fn salvage_interrupted(
         Some(true) if own_claim => aq_admission::transport::ProcessOutcome::Success,
         _ => aq_admission::transport::ProcessOutcome::Failed,
     };
-    // A normal driver claim already follows copy-back. Older preserved or
-    // salvaged claims may have been journaled after an unverified import.
-    let needs_staging_evidence = h.salvaged.is_some()
-        || h.claim
-            .as_ref()
-            .is_some_and(|claim| preserved(&claim.bytes));
+    let needs_staging_evidence = needs_staging_evidence(&h);
     let claim = if h.claim.is_some() && !needs_staging_evidence {
         None
     } else {
@@ -352,6 +359,15 @@ fn settled(reconciled: ReconcileDisposition) -> Option<SalvageDisposition> {
     }
 }
 /// The attempt's stopped sandboxes (reconcile_native stopped any still running).
+/// A normal driver claim already follows copy-back. A preserved claim, or one a salvage
+/// imported from the sandbox (recorded at the salvage revision), may have been journaled
+/// after an unverified import. A driver claim recorded before the salvage marker was not:
+/// re-running recovery after a failed report must not need the removed sandbox.
+fn needs_staging_evidence(h: &crate::native::result::history::ResultHistory) -> bool {
+    h.claim.as_ref().is_some_and(|claim| {
+        preserved(&claim.bytes) || h.salvaged.is_some_and(|s| claim.recorded_revision >= s)
+    })
+}
 async fn stopped_sandboxes(
     backend: &mut impl crate::backend::PlacementBackend,
     node: Uuid,

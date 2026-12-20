@@ -42,6 +42,26 @@ pub(crate) fn omissible(root: &Path, entries: &[TreeEntry]) -> BTreeSet<String> 
     })
 }
 
+/// Relative paths in a captured container archive (`(path, is_dir)`) that `root`'s Git
+/// ignores and does not track. Empty when `root` has no local Git metadata or Git fails.
+pub fn ignored_capture_paths(root: &Path, paths: &[(String, bool)]) -> BTreeSet<String> {
+    if paths.is_empty() {
+        return BTreeSet::new();
+    }
+    let candidates: Vec<Candidate<'_>> = paths
+        .iter()
+        .filter(|(path, _)| path != ".git" && !path.starts_with(".git/"))
+        .map(|(path, is_dir)| Candidate {
+            path: path.as_str(),
+            link: *is_dir,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    ignored_untracked(root, &candidates).unwrap_or_default()
+}
+
 /// Plain paths (not `.git`) the link checks refuse: a link leaving the workspace, or an entry
 /// below a path the archive makes a link. A malformed path is never a candidate.
 fn refused_links(entries: &[TreeEntry]) -> Vec<Candidate<'_>> {

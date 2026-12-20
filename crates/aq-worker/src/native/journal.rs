@@ -32,6 +32,8 @@ mod source;
 #[cfg(test)]
 pub(crate) use result::salvage_history;
 pub(crate) use result::terminal_stop as result_terminal_stop;
+#[cfg(test)]
+pub(crate) use result::validate_terminal_records;
 mod storage;
 use super::http::{boot_ns, control::Preparation};
 use anyhow::{Context, Result, ensure};

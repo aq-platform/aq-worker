@@ -237,7 +237,8 @@ impl Supervisors<'_> {
         ));
         #[cfg(feature = "provider_records")]
         let bundles = self.backend.bundles[&worker.node_id].clone();
-        let heartbeat = tokio::spawn(node_heartbeat(worker, node_stop, node_rx));
+        let heartbeat = tokio::spawn(node_heartbeat(worker.clone(), node_stop, node_rx.clone()));
+        let presence = tokio::spawn(super::node_presence(worker, self.backend.clone(), node_rx));
         let sup = Supervisor::new(
             self.config.clone(),
             view,
@@ -255,6 +256,7 @@ impl Supervisors<'_> {
             let result = sup.run(supervisor_rx).await;
             forwarding.abort();
             heartbeat.abort();
+            presence.abort();
             reporting.abort();
             losses.abort();
             conversations.abort();

@@ -20,6 +20,57 @@ use std::io::Read;
 #[path = "../../../tests/source/managed_recording.rs"]
 mod managed_recording;
 impl InputPipeline {
+    /// Retains any committed or pushed worktree branch head in the durable result journal.
+    /// Returns `Ok(true)` if the branch head is already pushed to the remote task ref.
+    pub async fn retain_branch_head_if_pushed(&self, id: Uuid) -> Result<bool> {
+        let node = self
+            .results
+            .custody(id)?
+            .and_then(|c| c.scope.inputs.workspace().git().node.clone());
+        self.retain_branch_head_with_node(id, node).await
+    }
+
+    pub(crate) async fn retain_branch_head_with_node(
+        &self,
+        id: Uuid,
+        node: Option<Arc<aq_node_git::Node>>,
+    ) -> Result<bool> {
+        let (worktree, already_pushed) = self
+            .storage(move |owner| {
+                let a = owner.journal.state().result_attempt(id)?;
+                let worktree = a.source.as_ref().and_then(|s| s.worktree.clone());
+                let pushed = a.result.as_ref().is_some_and(|h| h.source.pushed.is_some());
+                Ok((worktree, pushed))
+            })
+            .await?;
+        if already_pushed {
+            return Ok(true);
+        }
+        let (Some(node), Some(path)) = (node, worktree) else {
+            return Ok(false);
+        };
+        let branch = node.inspect_branch_head(path, id).await?;
+        if !branch.committed && branch.pushed.is_none() {
+            return Ok(false);
+        }
+        let is_pushed = branch.pushed.is_some();
+        self.storage(move |owner| {
+            let digest = owner.journal.state().result_history(id)?.digest()?;
+            owner.journal.update_result(id, &digest, move |h, _| {
+                if h.source.head.is_none() {
+                    h.source.head = Some(branch.head);
+                }
+                if h.source.pushed.is_none() {
+                    h.source.pushed = branch.pushed;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .await?;
+        Ok(is_pushed)
+    }
+
     /// Retains source through the stopped owner, with a bounded upload and durable intents.
     pub async fn retain_result_source(
         &self,
