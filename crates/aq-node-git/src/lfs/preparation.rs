@@ -37,8 +37,6 @@ impl Node {
                 .await?;
             return Ok(None);
         }
-        plan.validate_for_project(project_id, &source)?;
-        plan.require_hydration_supported()?;
         let grant = self
             .grant(attempt, remaining)
             .await?
@@ -48,6 +46,77 @@ impl Node {
                 && grant.lease.as_ref().unwrap_or(&grant.base) == &source.checkout_head,
             "LFS primary grant identity differs"
         );
+        self.hydrate_prepared_sources(
+            (attempt, project_id, primary, source),
+            plan,
+            Some(grant),
+            deadline,
+            reserve,
+        )
+        .await
+    }
+
+    /// [`Node::prepare_workspace_sources`] for a primary restored from an
+    /// authenticated retained bundle: `source` is the identity the launch and
+    /// bundle receipt verified. The node holds no primary grant for it, and
+    /// none may appear while children are hydrated; no write authority is
+    /// derived from the bundle. Plain plans use [`Node::start_bundle_siblings`].
+    pub async fn prepare_bundle_workspace_sources(
+        &self,
+        request: LfsPreparation,
+        reserve: impl FnOnce(&LfsUsage) -> Result<()> + Send + 'static,
+    ) -> Result<Option<HydratedLfsSources>> {
+        let LfsPreparation {
+            attempt,
+            project_id,
+            primary,
+            source,
+            remaining,
+            required,
+        } = request;
+        let deadline = std::time::Instant::now()
+            .checked_add(remaining)
+            .context("LFS deadline overflow")?;
+        let plan = self.workspace_grant(attempt, remaining).await?;
+        ensure!(
+            required == plan.has_resources(),
+            "workspace_required_mismatch: source plan differs"
+        );
+        if !plan.required_features().contains("lfs_v1") {
+            self.start_bundle_siblings(attempt, &primary, source, remaining, required)
+                .await?;
+            return Ok(None);
+        }
+        ensure!(
+            plan.primary_lfs_v1.is_none(),
+            "unsupported workspace source hydration (lfs_v1): bundle-restored primary"
+        );
+        ensure!(
+            self.grant(attempt, remaining).await?.is_none(),
+            "bundle primary has an unexpected node Git grant"
+        );
+        self.record_bundle_primary(attempt, &primary, source.clone())
+            .await?;
+        self.hydrate_prepared_sources(
+            (attempt, project_id, primary, source),
+            plan,
+            None,
+            deadline,
+            reserve,
+        )
+        .await
+    }
+
+    async fn hydrate_prepared_sources(
+        &self,
+        (attempt, project_id, primary, source): (Uuid, Uuid, PathBuf, SourceIdentity),
+        plan: crate::workspaces::Workspaces,
+        grant: Option<Grant>,
+        deadline: std::time::Instant,
+        reserve: impl FnOnce(&LfsUsage) -> Result<()> + Send + 'static,
+    ) -> Result<Option<HydratedLfsSources>> {
+        plan.validate_for_project(project_id, &source)?;
+        plan.require_hydration_supported()?;
         self.start_sibling_plan(attempt, &primary, plan.clone(), true, deadline)
             .await?;
         let transport = crate::transport::lfs::LfsTransport {

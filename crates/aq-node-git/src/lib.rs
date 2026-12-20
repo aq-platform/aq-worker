@@ -979,6 +979,75 @@ impl NodeGit {
         repo: &Path,
         commit: &str,
     ) -> Result<()> {
+        ensure!(
+            self.try_import_workspace_bundle(remote, endpoint, attempt, repo, commit)?,
+            "exact workspace bundle for {commit} is not available from the authorized source"
+        );
+        Ok(())
+    }
+
+    /// A read-only exact checkout (a submodule child) on a store that holds no
+    /// complete seed: the authorized exact bundle alone supplies the commit, so
+    /// no advertised branch or upstream is needed. The bundle request is made
+    /// on every such start, also when the commit is cached, so a revoked grant
+    /// refuses a warm reuse too. `None`: no bundle is offered (404) or the
+    /// store is seeded; the caller synchronizes as usual.
+    fn sync_exact(
+        &self,
+        remote: &Remote,
+        grant: &Grant,
+        attempt: Uuid,
+        repo: &Path,
+    ) -> Result<Option<Synced>> {
+        if grant.lease.is_some()
+            || !grant.branches.is_empty()
+            || grant.update_from_main
+            || !workspaces::scoped_endpoint(&grant.endpoint, grant.repository_id)
+            || self.seeded(repo)?
+        {
+            return Ok(None);
+        }
+        let cold = !repo.join("HEAD").exists();
+        if cold {
+            std::fs::create_dir_all(repo)?;
+            self.ok(repo, &["init", "--bare", "--quiet"], None)?;
+        }
+        let imported =
+            self.try_import_workspace_bundle(remote, &grant.endpoint, attempt, repo, &grant.base);
+        match imported {
+            Ok(true) => {}
+            Ok(false) if cold => {
+                // Leave no empty store behind: ordinary seeding starts clean.
+                std::fs::remove_dir_all(repo)?;
+                return Ok(None);
+            }
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                if cold {
+                    let _ = std::fs::remove_dir_all(repo);
+                }
+                return Err(error);
+            }
+        }
+        self.prepare_offline_lfs(repo)?;
+        let object = format!("{}^{{commit}}", grant.base);
+        self.ok(repo, &["cat-file", "-e", &object], None)
+            .context("the exact workspace bundle did not supply the approved commit")?;
+        Ok(Some(if cold {
+            Synced::Cloned
+        } else {
+            Synced::Fetched
+        }))
+    }
+
+    fn try_import_workspace_bundle(
+        &self,
+        remote: &Remote,
+        endpoint: &str,
+        attempt: Uuid,
+        repo: &Path,
+        commit: &str,
+    ) -> Result<bool> {
         // Called from Node::start_siblings's blocking task with the cache lock
         // held. The temporary file is removed after success or a partial read.
         let bundle = tempfile::NamedTempFile::new_in(&self.repositories)?;
@@ -986,19 +1055,23 @@ impl NodeGit {
             .path()
             .to_str()
             .context("workspace bundle path UTF-8")?;
-        tokio::runtime::Handle::try_current()?.block_on(remote.workspace_bundle(
-            attempt,
-            endpoint,
-            bundle.reopen()?,
-            self.limits.command_timeout,
-        ))?;
+        let found =
+            tokio::runtime::Handle::try_current()?.block_on(remote.try_workspace_bundle(
+                attempt,
+                endpoint,
+                bundle.reopen()?,
+                self.limits.command_timeout,
+            ))?;
+        if !found {
+            return Ok(false);
+        }
         let heads = self.ok(repo, &["bundle", "list-heads", path], None)?;
         ensure!(
             !heads.contains('\n') && heads.split_once(' ').map(|(oid, _)| oid) == Some(commit),
             "workspace bundle differs from the approved commit"
         );
         self.ok(repo, &["bundle", "unbundle", path], None)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Syncs the project's repository and adds the attempt's worktree at
@@ -1022,6 +1095,30 @@ impl NodeGit {
         path: &Path,
         author: Option<(&str, &str)>,
     ) -> Result<Worktree> {
+        self.start_with(remote, grant, attempt, path, author, false)
+    }
+
+    /// [`NodeGit::start`] for a read-only exact child: a store without a
+    /// complete seed is restored from the authorized exact bundle.
+    pub(crate) fn start_exact(
+        &self,
+        remote: &Remote,
+        grant: &Grant,
+        attempt: Uuid,
+        path: &Path,
+    ) -> Result<Worktree> {
+        self.start_with(remote, grant, attempt, path, None, true)
+    }
+
+    fn start_with(
+        &self,
+        remote: &Remote,
+        grant: &Grant,
+        attempt: Uuid,
+        path: &Path,
+        author: Option<(&str, &str)>,
+        exact: bool,
+    ) -> Result<Worktree> {
         grant.validate()?;
         ensure!(path.is_absolute(), "worktree path must be absolute");
         let repo = self.repository(grant.repository_id);
@@ -1031,7 +1128,14 @@ impl NodeGit {
             .map(String::as_str)
             .collect();
         let scope = (grant.endpoint.as_str(), Scope::Attempt(attempt));
-        let synced = self.sync(remote, scope, &commits, &repo)?;
+        let exact = match exact {
+            true => self.sync_exact(remote, grant, attempt, &repo)?,
+            false => None,
+        };
+        let synced = match exact {
+            Some(synced) => synced,
+            None => self.sync(remote, scope, &commits, &repo)?,
+        };
         for pin in grant.branches.values() {
             self.fetch_retained(&repo, remote, attempt, &grant.endpoint, pin)?;
         }
