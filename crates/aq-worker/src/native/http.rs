@@ -397,6 +397,37 @@ impl NativeClient {
         );
         Ok(receipt)
     }
+    /// Sends the exact stored terminal-retention confirmation request under the node credential.
+    pub async fn confirm_terminal_retention(&self, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        const MAX_BYTES: usize = 8192;
+        ensure!(bytes.len() <= MAX_BYTES, "terminal retention request size");
+        let _slot = self.control_slots.try_acquire()?;
+        let response = self
+            .profiled_post(&self.control, "terminal-retention")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("native endpoint transport failed: {}", e.without_url())
+            })?;
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            return Err(
+                anyhow::Error::new(HttpStatus(status, None)).context(format!(
+                    "native endpoint returned {status} (terminal retention)"
+                )),
+            );
+        }
+        ensure!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(';').next() == Some("application/json")),
+            "terminal retention response must be JSON"
+        );
+        Ok(body(response, MAX_BYTES).await?.to_vec())
+    }
     pub async fn artifact(
         &self,
         request: &ArtifactFetch,

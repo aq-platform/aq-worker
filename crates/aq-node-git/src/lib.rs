@@ -1191,7 +1191,13 @@ impl NodeGit {
         let from = grant.lease.clone().unwrap_or_else(|| grant.base.clone());
         // A worktree an earlier boot left behind for this attempt is replaced.
         self.remove_worktree(&repo, path)?;
-        std::fs::create_dir_all(path.parent().context("worktree parent")?)?;
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().context("worktree parent")?)?;
+        }
         let target = path.to_str().context("worktree path UTF-8")?;
         // The predecessor can still have a worktree when the next attempt
         // starts after a handoff. Each worktree owns its HEAD independently.
@@ -1199,6 +1205,20 @@ impl NodeGit {
         let via = self.via(&repo, remote, scope.1, scope.0)?;
         let add = ["worktree", "add", "--quiet", "--detach", target, &from];
         self.ok(&repo, &add, Some(via))?;
+        // Strip group/world write bits on the freshly created worktree directory so a
+        // permissive process umask (e.g. 0002) never trips `result source directory owner/mode`.
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let meta = std::fs::symlink_metadata(path)?;
+            ensure!(
+                meta.is_dir() && meta.uid() == unsafe { libc::geteuid() },
+                "fresh worktree directory owner changed"
+            );
+            let mode = meta.permissions().mode() & 0o7777;
+            if mode & 0o022 != 0 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o022))?;
+            }
+        }
         let conflicts = match (&grant.lease, grant.update_from_main) {
             (Some(_), true) => self.merge_main(path, grant, author, via)?,
             _ => vec![],

@@ -77,7 +77,7 @@ impl InputPipeline {
         stopped: &DurableStoppedResult,
         client: &TransferClient,
     ) -> Result<()> {
-        retain(&Live(self, stopped), client).await
+        retain(&Live(self, stopped), client, &self.client).await
     }
     /// Removes a worktree attempt's worktree once its report is recorded.
     pub async fn end_result_source(&self, stopped: &DurableStoppedResult) {
@@ -92,7 +92,8 @@ pub(super) async fn cleanup<O: StoppedOwner>(o: &O) {
     if let Err(error) = node.end_siblings(&h.scope.workspace.path).await {
         tracing::warn!(attempt_id=%id, %error, "sibling worktrees not removed");
     }
-    if h.source.pushed.is_some()
+    if h.source.has_confirmed_retention()
+        && h.receipt.is_some()
         && let Err(error) = node.end(h.scope.workspace.path).await
     {
         tracing::warn!(attempt_id=%id, %error, "attempt worktree not removed");
@@ -183,8 +184,14 @@ async fn update(
     o.journal(move |j| j.update_result(id, &digest, |h, _| change(h)))
         .await
 }
-pub(super) async fn retain(o: &impl StoppedOwner, transfer: &TransferClient) -> Result<()> {
-    if !push(o).await? {
+pub(super) async fn retain(
+    o: &impl StoppedOwner,
+    transfer: &TransferClient,
+    client: &NativeClient,
+) -> Result<()> {
+    if push(o).await? {
+        confirm_terminal_retention(o, client).await?;
+    } else {
         {
             let _lane = o.source_lane()?;
             git_effect(o, "checkpoint").await?;
@@ -192,6 +199,41 @@ pub(super) async fn retain(o: &impl StoppedOwner, transfer: &TransferClient) -> 
         }
         complete_upload(o, transfer).await?;
     }
+    Ok(())
+}
+/// After the worktree commit has been pushed to central `aq-git`, obtain and durably
+/// journal the server terminal-retention receipt before reporting the result or releasing
+/// the slot. Uses the crash-safe request/receipt outbox (`terminal_retention::Operation`).
+async fn confirm_terminal_retention<O: StoppedOwner>(o: &O, client: &NativeClient) -> Result<()> {
+    o.verify()?;
+    let id = o.attempt_id();
+    let (state_dir, node_id, expected_digest, already, attempt) = o
+        .journal(move |j| {
+            let state_dir = j.state_dir().to_path_buf();
+            let node_id = j.state().identity.node_id;
+            let a = j.state().result_attempt(id)?;
+            let h = a.result.as_ref().context("result history absent")?;
+            let already = h.source.terminal_retention_receipt.is_some();
+            let digest = h.digest()?;
+            Ok((state_dir, node_id, digest, already, Box::new(a.clone())))
+        })
+        .await?;
+    if already {
+        return Ok(());
+    }
+    let identity = super::terminal_retention::Identity::for_pushed_attempt(&attempt, node_id)?;
+    let held = super::terminal_retention::open_state_dir(&state_dir)?;
+    let operation = super::terminal_retention::Operation::open(&state_dir, &held, identity)?;
+    let receipt = operation
+        .acknowledge_with(|bytes| client.confirm_terminal_retention(bytes))
+        .await?;
+    o.verify()?;
+    let retention = receipt.retention;
+    update(o, expected_digest, move |h| {
+        h.source.terminal_retention_receipt = Some(retention);
+        Ok(())
+    })
+    .await?;
     Ok(())
 }
 pub(super) async fn complete_upload(

@@ -300,18 +300,13 @@ impl RunningHost {
         };
         let source = pipeline.retain_result_source(&result, transfer).await;
         if source.is_err() {
-            let pushed = pipeline
-                .retain_branch_head_if_pushed(id)
-                .await
-                .unwrap_or(false);
-            if !pushed {
-                let _ = pipeline
-                    .result_needs_reconciliation(
-                        id,
-                        aq_agent_result_local::RecoveryCode::SourceRetentionUnknown,
-                    )
-                    .await;
-            }
+            let _ = pipeline.retain_branch_head_if_pushed(id).await;
+            let _ = pipeline
+                .result_needs_reconciliation(
+                    id,
+                    aq_agent_result_local::RecoveryCode::SourceRetentionUnknown,
+                )
+                .await;
         }
         source?;
         let report = pipeline.record_result_report(&result).await;

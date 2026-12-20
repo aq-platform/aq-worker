@@ -55,6 +55,8 @@ struct FakeBackend {
     room: Option<watch::Receiver<bool>>,
     /// While set, the sandbox runtime does not answer.
     runtime_down: std::sync::atomic::AtomicBool,
+    /// Attempts whose retention receipt is not yet confirmed per slot.
+    unconfirmed: Mutex<HashMap<u32, VecDeque<Option<Uuid>>>>,
 }
 impl FakeBackend {
     async fn report_until_ready(
@@ -216,6 +218,17 @@ impl SlotBackend for FakeBackend {
         } else {
             vec![Uuid::nil()]
         })
+    }
+    fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        let mut map = self.unconfirmed.lock().unwrap();
+        let Some(queue) = map.get_mut(&ctx.slot) else {
+            return Ok(None);
+        };
+        if queue.len() > 1 {
+            Ok(queue.pop_front().flatten())
+        } else {
+            Ok(queue.front().copied().flatten())
+        }
     }
 }
 struct FakeControl {

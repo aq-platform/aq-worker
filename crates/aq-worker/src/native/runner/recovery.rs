@@ -50,6 +50,19 @@ pub fn source_retention_unknown(a: &Attempt) -> bool {
     })
 }
 
+/// A stopped worktree attempt whose source was pushed to `aq-git` but whose durable
+/// terminal-retention receipt or result report did not finish before a crash or stop.
+pub fn needs_pushed_retention_or_report(a: &Attempt) -> bool {
+    a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+        && a.result.as_ref().is_some_and(|h| {
+            h.report.is_none()
+                && h.receipt.is_none()
+                && h.stop.is_some()
+                && h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
+                && h.source.pushed.is_some()
+        })
+}
+
 /// The state-dir lock, so a running node never shares the scope with recovery.
 pub fn lock_recovery_scope(config: &NativeConfig) -> Result<std::fs::File> {
     aq_node_service::session::lock_state_root(&config.state_dir)
@@ -66,17 +79,32 @@ pub fn claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec<Uuid>> 
         (a.result.as_ref().and_then(|h| h.claim.as_ref())).is_some_and(|c| !preserved(&c.bytes))
     })
 }
-/// Like [`claimed_attempts`], but only includes attempts whose result report was recorded
-/// without an unresolved failure so `release_claimed` after a failed attempt keeps the sandbox
-/// intact for recovery rather than turning a failed report/retention into `sandbox_absent`.
+/// Like [`claimed_attempts`], but only includes attempts whose source retention is
+/// durably confirmed and whose result receipt is recorded so `release_claimed` after a
+/// failed live capture/push/receipt/report keeps the sandbox intact for recovery rather
+/// than turning a failed attempt into `sandbox_absent`.
 pub fn settled_claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec<Uuid>> {
     attempts_where(config, node, |a| {
         a.result.as_ref().is_some_and(|h| {
             h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
-                && h.failure.is_none()
+                && h.source.has_confirmed_retention()
                 && h.receipt.is_some()
         })
     })
+}
+/// Returns the first stopped attempt in `config.state_dir`'s journal whose result scope
+/// lacks a confirmed server source-retention receipt or recorded result receipt. Returns
+/// `Ok(None)` when no journal exists, an attempt is still running (e.g. detached for
+/// re-adoption), or every stopped attempt with a result scope is durably retained and reported.
+pub fn unconfirmed_retention_attempt(config: &NativeConfig, node: Uuid) -> Result<Option<Uuid>> {
+    Ok(attempts_where(config, node, |a| {
+        a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
+            && a.result
+                .as_ref()
+                .is_some_and(|h| !h.source.has_confirmed_retention() || h.receipt.is_none())
+    })?
+    .into_iter()
+    .next())
 }
 fn attempts_where(
     config: &NativeConfig,
@@ -171,7 +199,9 @@ pub async fn reconcile_native(
         receipt.retain(&mut journal, attempt_id)
     })
     .await?;
-    if replayed != ReconcileDisposition::StopReported || !source_retention_unknown(&attempt) {
+    if replayed != ReconcileDisposition::StopReported
+        || !(source_retention_unknown(&attempt) || needs_pushed_retention_or_report(&attempt))
+    {
         return Ok(replayed);
     }
     let roots = salvage_roots(journal.state().result_history(attempt_id)?)
@@ -329,7 +359,13 @@ async fn finish_stopped(
     (roots, outcome): (SalvageRoots, aq_admission::transport::ProcessOutcome),
 ) -> Result<()> {
     let git = config.git_client(worker)?;
-    if source_retention_unknown(&journal.state().attempts[&id]) {
+    let recorded = &journal.state().attempts[&id];
+    if source_retention_unknown(recorded)
+        && recorded
+            .source
+            .as_ref()
+            .is_none_or(|s| s.worktree.is_none())
+    {
         let h = journal.state().result_history(id)?;
         git.register_result(h.scope.source.clone(), h.source.checkpoint.clone())
             .await?;

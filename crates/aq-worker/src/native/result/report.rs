@@ -71,6 +71,10 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         .as_ref()
         .context("explicit result claim required")?
         .submission()?;
+    ensure!(
+        h.source.has_confirmed_retention(),
+        "confirmed source retention receipt required before result report"
+    );
     let receipts = h.source.receipt_ids()?;
     let stop = h.stop.as_ref().context("actual result stop required")?;
     let (stopped, _) = crate::native::journal::result_terminal_stop(a)?;
