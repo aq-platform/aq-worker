@@ -268,7 +268,12 @@ pub(super) async fn source_retries(
         save(passes, &format!("{}{cause}", kind.tag()))?;
         (passes, kind, cause, Some(e))
     };
-    if kind == SourceFailure::Refused && released.await.unwrap_or(false) {
+    if kind == SourceFailure::Refused
+        && released.await.unwrap_or_else(|e| {
+            tracing::warn!(%attempt, "source release check failed: {e:#}");
+            false
+        })
+    {
         return Ok(RecoverOutcome::Released);
     }
     if passes < limit
@@ -551,6 +556,9 @@ impl Recovery<'_> {
 
 pub(super) async fn confirmed_release(client: &NativeClient, request: &Reconcile) -> Result<bool> {
     let page = client.reconcile(request).await?;
+    if let [ReconcileEntry::Refused { code, .. }] = page.attempts.as_slice() {
+        bail!("the server refused to reconcile the attempt: {code:?}");
+    }
     Ok(
         matches!(page.attempts.as_slice(), [ReconcileEntry::Current { authority }]
         if matches!(authority.phase, CurrentPhase::Released { .. })),
