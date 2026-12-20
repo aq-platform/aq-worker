@@ -117,22 +117,24 @@ workspace plan). Pending checkpoint objects are durably pinned under
 interrupted journals; `objects::evict` unions durable pending pins with caller
 pins and fails closed on corrupt pin records.
 
-For checkpoint-bound writes on `/v1/worker/profiled/source/{attempt}/lfs/`:
-- `write-missing` accepts `CandidateWrite` (`attempt`, `source`,
-  `checkpoint_operation`, `candidate_base`, `candidate_head`, `objects`) and
-  returns `WriteMissingReply` (`request`, `missing`, optional `offsets` map of
-  verified staged bytes per missing digest, and optional covering `receipt` if
-  the peer already finalized the range).
-- `write-object` streams raw bytes from the reconciled offset with header
-  `aq-lfs-write: {"request": <binding>, "object": {"sha256", "size"}, "offset": <u64>, "complete": <bool>}`
-  and returns `DigestSize` only on the final chunk.
-- `write-complete` validates full range coverage (including intermediate
-  objects) and returns the verified `CandidateWrite` covering receipt.
+Checkpoint writes use the authenticated
+`/v1/git/grants/{attempt}/workspaces/lfs/{repository}` prefix. First stage the
+exact frozen Git range with `PUT /checkpoint/bundle` (Range, transfer ID, size
+and SHA-256 in the query; raw bundle body), then `POST /checkpoint` with JSON
+`{operation_id, binding_generation, base, head}` to negotiate `{missing}`.
+Upload each missing object with `PUT /checkpoint/{sha256}` (Range and size in
+the query; raw streamed bytes), repeating negotiation until complete coverage
+is durably verified. Only then persist the covering receipt and push the task
+ref. The scoped read manifest binds repository, binding and granted commit,
+and is revalidated even on an object cache hit.
 
-Before sending any chunk or finalization, the worker persists
-`<worktree>.lfs-journal.json` and reconciles via `write-missing` so restart
-transfers only missing bytes and acknowledges once, persisting
-`<worktree>.lfs-result.json` only after full range validation.
+The existing `<worktree>.lfs-journal.json` retains the exact original source and
+checkpoint; `<worktree>.lfs-transfer.bundle` retains byte-identical staging
+replays. Per-repository transfer IDs distinguish siblings sharing a checkpoint.
+Writable sibling results include top-level `checkpoint_operation_id`. Each
+sibling freezes its head before staging, preserving later edits on retry.
+See [the shared wire contract](../tools/packaging/git-lfs-source-exchange.md)
+for routes, headers, payloads and executable fixtures.
 
 ## Read-only submodule children (M4)
 

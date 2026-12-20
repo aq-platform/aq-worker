@@ -6,8 +6,8 @@ pub use sources::{
     LFS_FEATURE, LfsEntry, LfsManifest, LfsSource, ManifestRequest, ManifestTransport,
     PinSourceReceipt, PinUpdateAuthorization, PinUpdateEnvelope, PinUpdateJournal, PinUpdatePhase,
     SUBMODULE_FEATURE, SUBMODULE_PIN_UPDATE_FEATURE, SUBMODULE_PIN_UPDATE_OPERATION,
-    SourceAuthorization, SourceIdentity, SourceRevisionChanged, SubmodulePinUpdatePayload,
-    SubmoduleSource, VerifiedWorkspaceSources, WorkspaceSourceRequest,
+    ScopedLfsManifest, SourceAuthorization, SourceIdentity, SourceRevisionChanged,
+    SubmodulePinUpdatePayload, SubmoduleSource, VerifiedWorkspaceSources, WorkspaceSourceRequest,
 };
 #[cfg(test)]
 mod bundle_tests;
@@ -514,6 +514,16 @@ impl Node {
         }
         let (git, remote, primary) = (self.git.clone(), self.remote.clone(), primary.to_owned());
         let outputs = blocking(move || {
+            let identity_path = primary.with_extension("workspace-result-operation.json");
+            if identity_path.is_file() {
+                let saved: Option<Uuid> = serde_json::from_slice(&std::fs::read(&identity_path)?)?;
+                ensure!(
+                    saved == checkpoint_operation,
+                    "stored workspace result checkpoint differs"
+                );
+            } else {
+                write_record(&identity_path, &checkpoint_operation)?;
+            }
             let path = primary.with_extension("workspace-results.json");
             if path.is_file() {
                 let saved: Vec<Output> = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -542,13 +552,32 @@ impl Node {
                         && tree.repository == git.repository(entry.git.repository_id),
                     "sibling checkout authority differs"
                 );
-                let pins = gitlinks::protected_source(&primary, entry.git.repository_id)?;
-                let commit = git.commit_protected(
-                    &tree.path,
-                    &pins,
-                    &message,
-                    author.as_ref().map(GitAuthor::identity),
-                )?;
+                // Freeze each repository independently before staging or pushing. A
+                // restarted sibling must not absorb edits made after a failed upload.
+                let frozen_path = tree.path.with_extension("workspace-checkpoint.json");
+                let source = entry.source_identity();
+                let commit = if frozen_path.is_file() {
+                    let saved: (Option<Uuid>, SourceIdentity, String) =
+                        serde_json::from_slice(&std::fs::read(&frozen_path)?)?;
+                    ensure!(
+                        saved.0 == checkpoint_operation && saved.1 == source && oid(&saved.2),
+                        "stored sibling checkpoint identity differs"
+                    );
+                    saved.2
+                } else {
+                    let pins = gitlinks::protected_source(&primary, entry.git.repository_id)?;
+                    let commit = git
+                        .commit_protected(
+                            &tree.path,
+                            &pins,
+                            &message,
+                            author.as_ref().map(GitAuthor::identity),
+                        )?
+                        .trim()
+                        .to_owned();
+                    write_record(&frozen_path, &(checkpoint_operation, &source, &commit))?;
+                    commit
+                };
                 git.retain_lfs_range(
                     &remote,
                     &tree,
@@ -591,7 +620,12 @@ impl Node {
         })
         .await?;
         self.remote
-            .workspace_result(attempt, &outputs, self.git.limits.command_timeout)
+            .workspace_result(
+                attempt,
+                &outputs,
+                checkpoint_operation,
+                self.git.limits.command_timeout,
+            )
             .await
     }
 
@@ -627,6 +661,7 @@ impl Node {
             bundle_primary_path(primary),
             pin_update::journal_path(primary),
             primary.with_extension("workspace-results.json"),
+            primary.with_extension("workspace-result-operation.json"),
         ] {
             if path.is_file() {
                 std::fs::remove_file(path)?;

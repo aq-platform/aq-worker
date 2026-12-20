@@ -10,14 +10,6 @@ use crate::workspaces::{
     Access, LfsEntry, LfsManifest, LfsSource, Project, SourceIdentity, Workspaces, checkout_path,
     project_endpoint,
 };
-use axum::{
-    Json, Router,
-    extract::Path as UrlPath,
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -226,7 +218,7 @@ if __name__ == "__main__":
 
 /// Uses the real pinned Git LFS runtime when `AQ_TEST_GIT_RUNTIME` is set (CI),
 /// and falls back to the deterministic offline fixture alongside real Git.
-fn test_git_with_lfs(dir: &Path) -> PathBuf {
+pub(super) fn test_git_with_lfs(dir: &Path) -> PathBuf {
     if let Ok(runtime) = std::env::var("AQ_TEST_GIT_RUNTIME") {
         return Path::new(&runtime).join("bin/git");
     }
@@ -264,241 +256,7 @@ fn pointer_text(bytes: &[u8]) -> String {
     )
 }
 
-#[derive(Default)]
-struct PeerState {
-    plans: BTreeMap<Uuid, Workspaces>,
-    manifests: BTreeMap<(Uuid, String), Vec<u8>>,
-    stored: BTreeMap<String, Vec<u8>>,
-    staged: BTreeMap<String, Vec<u8>>,
-    receipts: BTreeMap<Uuid, CandidateWrite>,
-    uploaded_bytes: BTreeMap<String, u64>,
-    write_missing_calls: usize,
-    write_complete_calls: usize,
-    write_object_calls: usize,
-    drop_after_chunks: Option<usize>,
-    drop_complete_once: bool,
-    omit_digest_in_receipt: Option<String>,
-    refuse_missing_on_complete: bool,
-    forbid_write_for_repo: BTreeSet<Uuid>,
-    observed_writes: Vec<Uuid>,
-}
-
-fn peer_router(state: Arc<Mutex<PeerState>>) -> Router {
-    let plan_state = Arc::clone(&state);
-    Router::new()
-        .route(
-            "/v1/git/grants/{id}/workspaces",
-            get(move |UrlPath(id): UrlPath<Uuid>, headers: HeaderMap| {
-                let state = Arc::clone(&plan_state);
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer node-secret");
-                    let plan = state
-                        .lock()
-                        .unwrap()
-                        .plans
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_default();
-                    Json(plan)
-                }
-            }),
-        )
-        .route(
-            "/v1/git/workspaces/{id}/results",
-            post(
-                move |headers: HeaderMap, _body: axum::body::Bytes| async move {
-                    assert_eq!(headers["authorization"], "Bearer node-secret");
-                    StatusCode::OK
-                },
-            ),
-        )
-        .route(
-            "/v1/worker/profiled/source/{id}/lfs/{member}",
-            post(
-                move |UrlPath((attempt, member)): UrlPath<(Uuid, String)>,
-                      headers: HeaderMap,
-                      body: axum::body::Bytes| {
-                    let state = Arc::clone(&state);
-                    async move {
-                        assert_eq!(headers["authorization"], "Bearer node-secret");
-                        assert_eq!(headers["aq-source-api-version"], "1");
-                        let value: Value = if member == "write-object" {
-                            serde_json::from_str(headers["aq-lfs-write"].to_str().unwrap()).unwrap()
-                        } else {
-                            serde_json::from_slice(&body).unwrap()
-                        };
-                        let mut guard = state.lock().unwrap();
-                        let (content_type, response_bytes) = match member.as_str() {
-                            "manifest" => {
-                                let repo: Uuid = serde_json::from_value(
-                                    value["source"]["repository_id"].clone(),
-                                )
-                                .unwrap();
-                                let head = value["source"]["checkout_head"]
-                                    .as_str()
-                                    .unwrap()
-                                    .to_owned();
-                                let Some(bytes) = guard.manifests.get(&(repo, head)).cloned()
-                                else {
-                                    return StatusCode::NOT_FOUND.into_response();
-                                };
-                                ("application/octet-stream", bytes)
-                            }
-                            "authorize" => {
-                                assert_eq!(value["missing"], serde_json::json!([]));
-                                let reply = serde_json::json!({
-                                    "attempt": value["attempt"],
-                                    "source": value["source"],
-                                    "sha256": value["objects"][0]["sha256"],
-                                    "size": value["objects"][0]["size"],
-                                });
-                                ("application/json", serde_json::to_vec(&reply).unwrap())
-                            }
-                            "object" => {
-                                let digest = value["missing"][0]["sha256"].as_str().unwrap();
-                                let Some(bytes) = guard.stored.get(digest).cloned() else {
-                                    return StatusCode::NOT_FOUND.into_response();
-                                };
-                                ("application/octet-stream", bytes)
-                            }
-                            "write-missing" => {
-                                guard.write_missing_calls += 1;
-                                let req: CandidateWrite = serde_json::from_value(value).unwrap();
-                                assert_eq!(req.attempt, attempt);
-                                guard.observed_writes.push(req.source.repository_id);
-                                if guard
-                                    .forbid_write_for_repo
-                                    .contains(&req.source.repository_id)
-                                {
-                                    return StatusCode::FORBIDDEN.into_response();
-                                }
-                                let mut missing = Vec::new();
-                                let mut offsets = BTreeMap::new();
-                                for obj in &req.objects {
-                                    if !guard.stored.contains_key(&obj.sha256) {
-                                        missing.push(obj.clone());
-                                        if let Some(buf) = guard.staged.get(&obj.sha256)
-                                            && !buf.is_empty()
-                                        {
-                                            offsets.insert(obj.sha256.clone(), buf.len() as u64);
-                                        }
-                                    }
-                                }
-                                let receipt = if missing.is_empty() {
-                                    guard
-                                        .receipts
-                                        .get(&req.checkpoint_operation)
-                                        .filter(|r| *r == &req)
-                                        .cloned()
-                                } else {
-                                    None
-                                };
-                                let reply = WriteMissingReply {
-                                    request: req,
-                                    missing,
-                                    offsets,
-                                    receipt,
-                                };
-                                ("application/json", serde_json::to_vec(&reply).unwrap())
-                            }
-                            "write-object" => {
-                                guard.write_object_calls += 1;
-                                let repo: Uuid = serde_json::from_value(
-                                    value["request"]["source"]["repository_id"].clone(),
-                                )
-                                .unwrap();
-                                guard.observed_writes.push(repo);
-                                if guard.forbid_write_for_repo.contains(&repo) {
-                                    return StatusCode::FORBIDDEN.into_response();
-                                }
-                                let object: DigestSize =
-                                    serde_json::from_value(value["object"].clone()).unwrap();
-                                let offset = value["offset"].as_u64().unwrap() as usize;
-                                let complete = value["complete"].as_bool().unwrap();
-                                {
-                                    let buf =
-                                        guard.staged.entry(object.sha256.clone()).or_default();
-                                    if offset == 0 {
-                                        buf.clear();
-                                    }
-                                    assert_eq!(buf.len(), offset);
-                                    buf.extend_from_slice(&body);
-                                }
-                                *guard
-                                    .uploaded_bytes
-                                    .entry(object.sha256.clone())
-                                    .or_default() += body.len() as u64;
-                                if let Some(limit) = guard.drop_after_chunks
-                                    && guard.write_object_calls == limit
-                                {
-                                    // Ambiguous failure AFTER server staged the chunk!
-                                    guard.drop_after_chunks = None;
-                                    return StatusCode::BAD_GATEWAY.into_response();
-                                }
-                                let reply = if complete {
-                                    let buf = guard.staged.remove(&object.sha256).unwrap();
-                                    assert_eq!(buf.len() as u64, object.size);
-                                    assert_eq!(sha256_hex(&buf), object.sha256);
-                                    guard.stored.insert(object.sha256.clone(), buf);
-                                    serde_json::to_vec(&object).unwrap()
-                                } else {
-                                    Vec::new()
-                                };
-                                ("application/octet-stream", reply)
-                            }
-                            "write-complete" => {
-                                guard.write_complete_calls += 1;
-                                let mut req: CandidateWrite =
-                                    serde_json::from_value(value).unwrap();
-                                assert_eq!(req.attempt, attempt);
-                                if guard
-                                    .forbid_write_for_repo
-                                    .contains(&req.source.repository_id)
-                                {
-                                    return StatusCode::FORBIDDEN.into_response();
-                                }
-                                if let Some(omit) = guard.omit_digest_in_receipt.clone() {
-                                    req.objects.retain(|o| o.sha256 != omit);
-                                    return Response::builder()
-                                        .header("aq-source-api-version", "1")
-                                        .header("cache-control", "no-store")
-                                        .header("content-type", "application/json")
-                                        .body(axum::body::Body::from(
-                                            serde_json::to_vec(&req).unwrap(),
-                                        ))
-                                        .unwrap();
-                                }
-                                let all_present = req
-                                    .objects
-                                    .iter()
-                                    .all(|o| guard.stored.contains_key(&o.sha256));
-                                if !all_present {
-                                    if guard.refuse_missing_on_complete {
-                                        return StatusCode::CONFLICT.into_response();
-                                    }
-                                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
-                                }
-                                guard.receipts.insert(req.checkpoint_operation, req.clone());
-                                if guard.drop_complete_once {
-                                    // Ambiguous response AFTER peer persisted covering receipt!
-                                    guard.drop_complete_once = false;
-                                    return StatusCode::BAD_GATEWAY.into_response();
-                                }
-                                ("application/json", serde_json::to_vec(&req).unwrap())
-                            }
-                            _ => return StatusCode::NOT_FOUND.into_response(),
-                        };
-                        Response::builder()
-                            .header("aq-source-api-version", "1")
-                            .header("cache-control", "no-store")
-                            .header("content-type", content_type)
-                            .body(axum::body::Body::from(response_bytes))
-                            .unwrap()
-                    }
-                },
-            ),
-        )
-}
+use super::test_exchange::{PeerState, peer_router};
 
 fn seed_lfs_repo(central: &Central, v1: &[u8]) -> (String, LfsManifest) {
     let seed = central.dir.path().join("seed");
@@ -791,7 +549,20 @@ fn staging_covers_code_only_new_edit_rename_delete_changed_attributes_revert_and
             "design/bad.bin",
         ],
     );
-    git(&wt_path, &["commit", "-qm", "raw uncleaned"]);
+    git(
+        &wt_path,
+        &[
+            "-c",
+            "filter.lfs.required=false",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "commit",
+            "-qm",
+            "raw uncleaned",
+        ],
+    );
     let bad_raw = git(&wt_path, &["rev-parse", "HEAD"]);
     assert!(ng.inspect_commit_lfs(&wt_path, &bad_raw).is_err());
 
@@ -814,7 +585,20 @@ fn staging_covers_code_only_new_edit_rename_delete_changed_attributes_revert_and
             "design/bad.bin",
         ],
     );
-    git(&wt_path, &["commit", "-qm", "malformed pointer"]);
+    git(
+        &wt_path,
+        &[
+            "-c",
+            "filter.lfs.required=false",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "commit",
+            "-qm",
+            "malformed pointer",
+        ],
+    );
     let bad_ptr = git(&wt_path, &["rev-parse", "HEAD"]);
     assert!(ng.inspect_commit_lfs(&wt_path, &bad_ptr).is_err());
 
@@ -838,7 +622,20 @@ fn staging_covers_code_only_new_edit_rename_delete_changed_attributes_revert_and
             "design/bad.bin",
         ],
     );
-    git(&wt_path, &["commit", "-qm", "missing cache object"]);
+    git(
+        &wt_path,
+        &[
+            "-c",
+            "filter.lfs.required=false",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "commit",
+            "-qm",
+            "missing cache object",
+        ],
+    );
     let missing_obj = git(&wt_path, &["rev-parse", "HEAD"]);
     assert!(
         ng.collect_lfs_range(&wt_path, &wt.repository, &c_attr_rm, &missing_obj)
@@ -859,11 +656,12 @@ fn staging_covers_code_only_new_edit_rename_delete_changed_attributes_revert_and
 /// a recoverable receipt; resume after restart transfers only missing bytes and
 /// acknowledges once.
 #[test]
-fn simulated_receiver_missing_intermediate_object_and_resumable_upload_acknowledges_once() {
+fn receiver_missing_intermediate_object_and_checkpoint_replay_acknowledges_once() {
     let tools = tempfile::tempdir().unwrap();
     let git_bin = test_git_with_lfs(tools.path());
     let peer = Arc::new(Mutex::new(PeerState::default()));
     let central = Central::start_with(peer_router(Arc::clone(&peer)));
+    peer.lock().unwrap().repository = Some(central.remote());
     let v1 = brand_logo_v1();
     let v2 = brand_logo_v2();
     let v1_digest = sha256_hex(&v1);
@@ -877,12 +675,13 @@ fn simulated_receiver_missing_intermediate_object_and_resumable_upload_acknowled
         .lock()
         .unwrap()
         .insert(attempt, grant.clone());
-    let manifest_bytes = serde_json::to_vec(&base_manifest).unwrap();
     let source = SourceIdentity {
         repository_id: grant.repository_id,
         binding_generation: 1,
         checkout_head: grant.base.clone(),
     };
+
+    let manifest_bytes = scoped_bytes(&source, &base_manifest);
     {
         let mut g = peer.lock().unwrap();
         g.stored.insert(v1_digest.clone(), v1.clone());
@@ -949,6 +748,34 @@ fn simulated_receiver_missing_intermediate_object_and_resumable_upload_acknowled
         let operation = Uuid::from_u128(8801);
         let frozen_slot = Arc::new(Mutex::new(None::<aq_worker_protocol::ObjectId>));
 
+        // Successful PUTs cannot mask negotiation that makes no progress.
+        peer.lock().unwrap().stuck_missing = true;
+        let slot = Arc::clone(&frozen_slot);
+        let error = node
+            .finish_result_with_checkpoint(
+                primary.clone(),
+                attempt,
+                None,
+                None,
+                Some(LfsCheckpoint {
+                    operation,
+                    binding_generation: 1,
+                }),
+                async move |head| {
+                    *slot.lock().unwrap() = Some(head);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("made no progress"),
+            "{error:#}"
+        );
+        assert!(!primary.with_extension("lfs-result.json").exists());
+        assert!(central.head(&grant.task_ref).is_none());
+        peer.lock().unwrap().stuck_missing = false;
+
         // 1. Peer omits intermediate object v2 from receipt -> client refuses, no receipt saved!
         peer.lock().unwrap().omit_digest_in_receipt = Some(v2_digest.clone());
         let slot = Arc::clone(&frozen_slot);
@@ -982,21 +809,21 @@ fn simulated_receiver_missing_intermediate_object_and_resumable_upload_acknowled
             let mut g = peer.lock().unwrap();
             g.omit_digest_in_receipt = None;
             g.stored.remove(&v2_digest);
-            g.staged.clear();
+
             g.receipts.clear();
             g.uploaded_bytes.clear();
             g.write_object_calls = 0;
             g.write_complete_calls = 0;
             g.write_missing_calls = 0;
-            // Drop connection ambiguously AFTER staging chunk 4 (262,144 bytes).
-            g.drop_after_chunks = Some(4);
-            // Also drop the write-complete response once AFTER persisting receipt.
+            // Drop the response ambiguously AFTER accepting the complete object.
+            g.drop_after_chunks = Some(1);
+            // Also drop negotiation once AFTER persisting coverage.
             g.drop_complete_once = true;
         }
-        // Reset local journal for fresh resumable-upload measurement.
+        // Reset the local journal for fresh whole-object replay measurement.
         std::fs::remove_file(primary.with_extension("lfs-journal.json")).unwrap();
 
-        // Pass 1: interrupted mid-object after chunk 4 (ambiguous 502 after peer stored chunk 4).
+        // Pass 1: ambiguous 502 after the peer accepted the complete object.
         drop(node);
         let (_, restarted1) = make_node(root.path(), &git_bin, &central);
         let err1 = restarted1
@@ -1021,12 +848,12 @@ fn simulated_receiver_missing_intermediate_object_and_resumable_upload_acknowled
         .unwrap();
         assert!(journal.pending_chunk.is_some());
         assert_eq!(
-            peer.lock().unwrap().staged.get(&v2_digest).unwrap().len(),
-            4 * 65536
+            peer.lock().unwrap().stored.get(&v2_digest).unwrap().len(),
+            v2.len()
         );
 
-        // Pass 2 (after restart): reconciles peer offset 262,144 -> transfers ONLY remaining bytes,
-        // then hits ambiguous 502 on write-complete AFTER peer recorded the covering receipt!
+        // Pass 2: stage replay and negotiation transfer no objects, then hit
+        // ambiguous 502 after the peer recorded durable coverage.
         drop(restarted1);
         let (_, restarted2) = make_node(root.path(), &git_bin, &central);
         let err2 = restarted2
@@ -1049,11 +876,10 @@ fn simulated_receiver_missing_intermediate_object_and_resumable_upload_acknowled
             &std::fs::read(primary.with_extension("lfs-journal.json")).unwrap(),
         )
         .unwrap();
-        assert!(journal2.finalizing);
+        assert!(journal2.pending_chunk.is_some());
         assert_eq!(peer.lock().unwrap().write_complete_calls, 1);
 
-        // Pass 3 (after restart): reconciles via write-missing -> receives covering receipt,
-        // sends ZERO additional bytes and does NOT call write-complete a second time!
+        // Pass 3: stage replay and negotiation confirm coverage without resending objects.
         drop(restarted2);
         let (_, restarted3) = make_node(root.path(), &git_bin, &central);
         let pushed = restarted3
@@ -1103,6 +929,7 @@ fn cancellation_retention_disk_cleanup_protection_and_read_only_refusal() {
     let git_bin = test_git_with_lfs(tools.path());
     let peer = Arc::new(Mutex::new(PeerState::default()));
     let central = Central::start_with(peer_router(Arc::clone(&peer)));
+    peer.lock().unwrap().repository = Some(central.remote());
     let v1 = brand_logo_v1();
     let v2 = brand_logo_v2();
     let v1_digest = sha256_hex(&v1);
@@ -1118,17 +945,19 @@ fn cancellation_retention_disk_cleanup_protection_and_read_only_refusal() {
         .lock()
         .unwrap()
         .insert(attempt, grant.clone());
-    let manifest_bytes = serde_json::to_vec(&base_manifest).unwrap();
     let primary_source = SourceIdentity {
         repository_id: grant.repository_id,
         binding_generation: 1,
         checkout_head: base.clone(),
     };
+
+    let manifest_bytes = scoped_bytes(&primary_source, &base_manifest);
     let ro_source = SourceIdentity {
         repository_id: ro_repo,
         binding_generation: 1,
         checkout_head: base.clone(),
     };
+    let ro_bytes = scoped_bytes(&ro_source, &base_manifest);
     let ro_sibling = Project {
         project_id: ro_project,
         project_revision: 1,
@@ -1139,8 +968,8 @@ fn cancellation_retention_disk_cleanup_protection_and_read_only_refusal() {
             repository_id: ro_repo,
             binding_generation: 1,
             checkout_head: base.clone(),
-            manifest_sha256: sha256_hex(&manifest_bytes),
-            manifest_size: manifest_bytes.len() as u64,
+            manifest_sha256: sha256_hex(&ro_bytes),
+            manifest_size: ro_bytes.len() as u64,
         }),
         submodule_v1: None,
         git: Grant {
@@ -1161,7 +990,7 @@ fn cancellation_retention_disk_cleanup_protection_and_read_only_refusal() {
         g.manifests
             .insert((grant.repository_id, base.clone()), manifest_bytes.clone());
         g.manifests
-            .insert((ro_repo, base.clone()), manifest_bytes.clone());
+            .insert((ro_repo, base.clone()), ro_bytes.clone());
         g.forbid_write_for_repo.insert(ro_repo);
         g.plans.insert(
             attempt,
@@ -1331,6 +1160,7 @@ fn push_conflict_keeps_the_commit_and_its_pending_lfs_pin() {
     let git_bin = test_git_with_lfs(tools.path());
     let peer = Arc::new(Mutex::new(PeerState::default()));
     let central = Central::start_with(peer_router(Arc::clone(&peer)));
+    peer.lock().unwrap().repository = Some(central.remote());
     let v1 = brand_logo_v1();
     let v2 = brand_logo_v2();
     let v1_digest = sha256_hex(&v1);
@@ -1344,12 +1174,13 @@ fn push_conflict_keeps_the_commit_and_its_pending_lfs_pin() {
         .lock()
         .unwrap()
         .insert(attempt, grant.clone());
-    let manifest_bytes = serde_json::to_vec(&base_manifest).unwrap();
     let source = SourceIdentity {
         repository_id: grant.repository_id,
         binding_generation: 1,
         checkout_head: base.clone(),
     };
+
+    let manifest_bytes = scoped_bytes(&source, &base_manifest);
     {
         let mut g = peer.lock().unwrap();
         g.stored.insert(v1_digest.clone(), v1.clone());
@@ -1456,6 +1287,7 @@ fn real_client_lfs_checkpoint_and_offline_restore() {
 fn run_two_node_offline_restore(git_bin: &Path) {
     let peer = Arc::new(Mutex::new(PeerState::default()));
     let central = Central::start_with(peer_router(Arc::clone(&peer)));
+    peer.lock().unwrap().repository = Some(central.remote());
     let v1 = brand_logo_v1();
     let v2 = brand_logo_v2();
     let v1_digest = sha256_hex(&v1);
@@ -1469,12 +1301,13 @@ fn run_two_node_offline_restore(git_bin: &Path) {
         .lock()
         .unwrap()
         .insert(attempt1, grant1.clone());
-    let base_manifest_bytes = serde_json::to_vec(&base_manifest).unwrap();
     let source1 = SourceIdentity {
         repository_id: grant1.repository_id,
         binding_generation: 1,
         checkout_head: base.clone(),
     };
+
+    let base_manifest_bytes = scoped_bytes(&source1, &base_manifest);
     {
         let mut g = peer.lock().unwrap();
         g.stored.insert(v1_digest.clone(), v1.clone());
@@ -1578,12 +1411,13 @@ fn run_two_node_offline_restore(git_bin: &Path) {
             .lock()
             .unwrap()
             .insert(attempt, grant.clone());
-        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
         let source = SourceIdentity {
             repository_id: grant.repository_id,
             binding_generation: 1,
             checkout_head: commit.clone(),
         };
+
+        let manifest_bytes = scoped_bytes(&source, &manifest);
         {
             let mut g = peer.lock().unwrap();
             g.manifests.insert(
@@ -1671,32 +1505,74 @@ fn executable_peer_wire_examples_for_read_and_write_exchange() {
             size,
         }],
     };
+    let range = write_request.range();
+    let json = serde_json::to_value(&range).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"operation_id":checkpoint_operation,"binding_generation":4,"base":"1".repeat(40),"head":"2".repeat(40)})
+    );
     let missing_reply = WriteMissingReply {
-        request: write_request.clone(),
         missing: vec![DigestSize {
-            sha256: digest.clone(),
+            sha256: digest,
             size,
         }],
-        offsets: BTreeMap::from([(digest, 65536)]),
-        receipt: None,
     };
-    let missing_json = serde_json::to_value(&missing_reply).unwrap();
+    let json = serde_json::to_value(&missing_reply).unwrap();
+    assert_eq!(json.as_object().unwrap().len(), 1);
     assert_eq!(
-        serde_json::from_value::<WriteMissingReply>(missing_json).unwrap(),
+        serde_json::from_value::<WriteMissingReply>(json).unwrap(),
         missing_reply
     );
-
-    let completed_reply = WriteMissingReply {
-        request: write_request.clone(),
-        missing: Vec::new(),
-        offsets: BTreeMap::new(),
-        receipt: Some(write_request),
-    };
-    let completed_json = serde_json::to_value(&completed_reply).unwrap();
-    assert_eq!(
-        serde_json::from_value::<WriteMissingReply>(completed_json).unwrap(),
-        completed_reply
+    assert!(
+        serde_json::from_value::<WriteMissingReply>(serde_json::json!({"missing":[],"offsets":{}}))
+            .is_err()
     );
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tools/packaging/fixtures/workspace-lfs.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["range"], serde_json::to_value(&range).unwrap());
+    assert_eq!(
+        fixture["source"],
+        serde_json::to_value(&write_request.source).unwrap()
+    );
+    assert_eq!(
+        fixture["missing_response"],
+        serde_json::to_value(&missing_reply).unwrap()
+    );
+    assert_eq!(
+        fixture["object"],
+        serde_json::to_value(&write_request.objects[0]).unwrap()
+    );
+    assert_eq!(
+        fixture["complete_response"],
+        serde_json::json!({"missing":[]})
+    );
+    let descriptor: LfsSource =
+        serde_json::from_value(fixture["manifest_descriptor"].clone()).unwrap();
+    let verified = descriptor
+        .verify_manifest(fixture["manifest_bytes"].as_str().unwrap().as_bytes())
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(crate::workspaces::ScopedLfsManifest::new(
+            &write_request.source,
+            &verified
+        ))
+        .unwrap(),
+        fixture["manifest"]
+    );
+    assert_eq!(
+        fixture["prefix"],
+        serde_json::json!(format!(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repository_id}"
+        ))
+    );
+    let id = write_request.transfer_id();
+    assert_eq!(fixture["transfer_id"], serde_json::json!(id));
+    let mut sibling = write_request.clone();
+    sibling.source.repository_id = Uuid::from_u128(0x2003);
+    assert_ne!(id, sibling.transfer_id());
+    assert_eq!(id, write_request.transfer_id());
 }
 
 /// Native managed recording (`POST /v1/agent/workspace/commits`) stages LFS
@@ -1767,6 +1643,7 @@ fn pin_update_checkpoint_record_and_result_preserve_lfs_objects_and_keep_a() {
     let git_bin = test_git_with_lfs(tools.path());
     let peer = Arc::new(Mutex::new(PeerState::default()));
     let central = Central::start_with(peer_router(Arc::clone(&peer)));
+    peer.lock().unwrap().repository = Some(central.remote());
     let v1 = brand_logo_v1();
     let v2 = brand_logo_v2();
     let v1_digest = sha256_hex(&v1);
@@ -1789,12 +1666,13 @@ fn pin_update_checkpoint_record_and_result_preserve_lfs_objects_and_keep_a() {
         .unwrap()
         .insert(attempt, grant.clone());
 
-    let manifest_bytes = serde_json::to_vec(&lfs_manifest).unwrap();
     let primary_source = SourceIdentity {
         repository_id: parent_repo,
         binding_generation: 1,
         checkout_head: fixture.parent_a.clone(),
     };
+
+    let manifest_bytes = scoped_bytes(&primary_source, &lfs_manifest);
     let envelope = fixture.envelope(
         (Uuid::from_u128(8791), attempt),
         (parent_repo, 1),
@@ -1974,6 +1852,223 @@ fn pin_update_checkpoint_record_and_result_preserve_lfs_objects_and_keep_a() {
     );
     let peer_state = peer.lock().unwrap();
     assert_eq!(peer_state.stored.get(&v2_digest), Some(&v2));
-    assert!(peer_state.receipts.contains_key(&operation));
+    assert!(peer_state.receipts.contains_key(&(parent_repo, operation)));
     assert!(central.child_pushes().is_empty());
+}
+
+fn scoped_bytes(source: &SourceIdentity, manifest: &LfsManifest) -> Vec<u8> {
+    serde_json::to_vec(&crate::workspaces::ScopedLfsManifest::new(source, manifest)).unwrap()
+}
+
+#[test]
+fn sibling_ranges_share_checkpoint_but_replay_independent_transfers_and_results() {
+    use std::sync::atomic::Ordering;
+    let tools = tempfile::tempdir().unwrap();
+    let git_bin = test_git_with_lfs(tools.path());
+    let peer = Arc::new(Mutex::new(PeerState::default()));
+    let central = Central::start_with(peer_router(peer.clone()));
+    peer.lock().unwrap().repository = Some(central.remote());
+    let v1 = brand_logo_v1();
+    let v2 = brand_logo_v2();
+    let (base, manifest) = seed_lfs_repo(&central, &v1);
+    let attempt = Uuid::from_u128(9050);
+    let operation = Uuid::from_u128(9051);
+    let grant = central.grant("siblings-primary", None);
+    central
+        .grants
+        .lock()
+        .unwrap()
+        .insert(attempt, grant.clone());
+    let primary_source = SourceIdentity {
+        repository_id: grant.repository_id,
+        binding_generation: 1,
+        checkout_head: base.clone(),
+    };
+    let descriptor = |source: &SourceIdentity| {
+        let bytes = scoped_bytes(source, &manifest);
+        peer.lock().unwrap().manifests.insert(
+            (source.repository_id, source.checkout_head.clone()),
+            bytes.clone(),
+        );
+        LfsSource {
+            repository_id: source.repository_id,
+            binding_generation: source.binding_generation,
+            checkout_head: source.checkout_head.clone(),
+            manifest_sha256: sha256_hex(&bytes),
+            manifest_size: bytes.len() as u64,
+        }
+    };
+    let mut plan = Workspaces {
+        primary_lfs_v1: Some(descriptor(&primary_source)),
+        ..Default::default()
+    };
+    for (id, access, name) in [
+        (9060, Access::Write, "sibling-a"),
+        (9061, Access::Write, "sibling-b"),
+        (9062, Access::Read, "sibling-ro"),
+    ] {
+        let id = Uuid::from_u128(id);
+        let source = SourceIdentity {
+            repository_id: id,
+            binding_generation: 2,
+            checkout_head: base.clone(),
+        };
+        let mut git = central.grant(name, None);
+        git.repository_id = id;
+        git.endpoint = project_endpoint(id, id);
+        plan.workspaces.push(Project {
+            project_id: id,
+            project_revision: 1,
+            binding_generation: 2,
+            access,
+            checkout_head: base.clone(),
+            lfs_v1: Some(descriptor(&source)),
+            submodule_v1: None,
+            git,
+        });
+    }
+    {
+        let mut g = peer.lock().unwrap();
+        g.plans.insert(attempt, plan.clone());
+        g.stored.insert(sha256_hex(&v1), v1.clone());
+        g.forbid_write_for_repo.insert(Uuid::from_u128(9062));
+    }
+    let root = tempfile::tempdir().unwrap();
+    let restart = || {
+        let mut cfg = config(root.path());
+        cfg.git = git_bin.clone();
+        cfg.push_attempts = 1;
+        cfg.node(remote(&central))
+    };
+    let node = restart();
+    let primary = root.path().join("primary");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        node.start(attempt, primary.clone(), grant).await.unwrap();
+        let hydrated = node
+            .prepare_workspace_sources(
+                LfsPreparation {
+                    attempt,
+                    project_id: Uuid::from_u128(77),
+                    primary: primary.clone(),
+                    source: primary_source,
+                    remaining: Duration::from_secs(60),
+                    required: true,
+                },
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        drop(hydrated);
+        for project in &plan.workspaces {
+            std::fs::write(
+                checkout_path(&primary, project.project_id).join("design/brand logo.bin"),
+                &v2,
+            )
+            .unwrap();
+        }
+        // Failure before stage acceptance still leaves a recoverable frozen head.
+        peer.lock()
+            .unwrap()
+            .forbid_write_for_repo
+            .insert(Uuid::from_u128(9060));
+        assert!(
+            node.finish_siblings_with_checkpoint(attempt, &primary, None, Some(operation))
+                .await
+                .is_err()
+        );
+        let first = checkout_path(&primary, Uuid::from_u128(9060));
+        let frozen = git(&first, &["rev-parse", "HEAD"]);
+        assert!(peer.lock().unwrap().bundles.is_empty());
+        peer.lock()
+            .unwrap()
+            .forbid_write_for_repo
+            .remove(&Uuid::from_u128(9060));
+        peer.lock().unwrap().drop_stage_once = true;
+        drop(node);
+        let node = restart();
+        assert!(
+            node.finish_siblings_with_checkpoint(attempt, &primary, None, Some(operation))
+                .await
+                .is_err()
+        );
+        assert_eq!(peer.lock().unwrap().bundles.len(), 1);
+        // Replaying after stage, then after ambiguous object acceptance, sends bytes once.
+        std::fs::write(first.join("late.txt"), "preserve late edit").unwrap();
+        peer.lock().unwrap().drop_after_chunks = Some(1);
+        drop(node);
+        let node = restart();
+        assert!(
+            node.finish_siblings_with_checkpoint(attempt, &primary, None, Some(operation))
+                .await
+                .is_err()
+        );
+        peer.lock().unwrap().drop_complete_once = true;
+        drop(node);
+        let node = restart();
+        assert!(
+            node.finish_siblings_with_checkpoint(attempt, &primary, None, Some(operation))
+                .await
+                .is_err()
+        );
+        // Lost push response is reconciled by the protected task-ref check on restart.
+        central.drop_push.store(true, Ordering::SeqCst);
+        drop(node);
+        let node = restart();
+        assert!(
+            node.finish_siblings_with_checkpoint(attempt, &primary, None, Some(operation))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            central.head("refs/heads/aq/sibling-a"),
+            Some(frozen.clone())
+        );
+        drop(node);
+        let node = restart();
+        node.finish_siblings_with_checkpoint(attempt, &primary, None, Some(operation))
+            .await
+            .unwrap();
+        node.finish_siblings_with_checkpoint(attempt, &primary, None, Some(operation))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(first.join("late.txt")).unwrap(),
+            b"preserve late edit"
+        );
+        assert!(
+            node.finish_siblings_with_checkpoint(
+                attempt,
+                &primary,
+                None,
+                Some(Uuid::from_u128(9999))
+            )
+            .await
+            .is_err()
+        );
+        let g = peer.lock().unwrap();
+        assert_eq!(g.bundles.len(), 2);
+        assert_eq!(g.receipts.len(), 2);
+        let ids = g
+            .bundles
+            .values()
+            .map(|(_, _, r)| {
+                assert_eq!(r.checkpoint_operation, operation);
+                r.transfer_id()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(g.uploaded_bytes[&sha256_hex(&v2)], v2.len() as u64);
+        assert!(!g.observed_writes.contains(&Uuid::from_u128(9062)));
+        assert_eq!(g.results.len(), 2);
+        for result in &g.results {
+            assert_eq!(
+                result["checkpoint_operation_id"],
+                serde_json::json!(operation)
+            );
+            assert_eq!(result["workspaces"].as_array().unwrap().len(), 2);
+        }
+        assert_eq!(g.results[0], g.results[1]);
+    });
 }
