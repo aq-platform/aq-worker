@@ -106,7 +106,6 @@ fn field(header: &[u8]) -> String {
     String::from_utf8_lossy(&header[..end]).into_owned()
 }
 
-<<<<<<< HEAD
 pub(super) struct TreeReader<'a, F = fn(&str) -> bool> {
     pub(super) entries: Vec<TreeEntry>,
     pub(super) long_name: Option<String>,
@@ -116,17 +115,6 @@ pub(super) struct TreeReader<'a, F = fn(&str) -> bool> {
     pub(super) expected_directory: Option<&'a str>,
     pub(super) saw_directory: bool,
     pub(super) skip: F,
-=======
-struct TreeReader<'a, F = fn(&str) -> bool> {
-    entries: Vec<TreeEntry>,
-    long_name: Option<String>,
-    remaining: u64,
-    /// Container archives carry a directory prefix; volume exports are root-relative.
-    container_root: bool,
-    expected_directory: Option<&'a str>,
-    saw_directory: bool,
-    skip: F,
->>>>>>> refs/remotes/central/main
 }
 
 impl<F: FnMut(&str) -> bool> TreeReader<'_, F> {
