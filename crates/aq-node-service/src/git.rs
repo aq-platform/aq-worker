@@ -227,7 +227,6 @@ impl AqGit {
             .spawn()
             .with_context(|| format!("start {}", config.binary.display()))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut last_error: Option<anyhow::Error> = None;
         loop {
             if let Some(status) = child.try_wait()? {
                 bail!(
@@ -235,22 +234,19 @@ impl AqGit {
                     socket.display()
                 );
             }
-            match socket_ready(socket, &git_dir) {
+            let err: anyhow::Error = match socket_ready(socket, &git_dir) {
                 Ok(()) => match UnixStream::connect(socket).await {
                     Ok(_) => break,
-                    Err(e) => last_error = Some(e.into()),
+                    Err(e) => e.into(),
                 },
-                Err(e) => last_error = Some(e),
-            }
+                Err(e) => e,
+            };
             if tokio::time::Instant::now() > deadline {
                 let _ = child.kill().await;
-                match last_error {
-                    Some(e) => bail!(
-                        "worker-side aq-git did not become ready on {}: {e:#}",
-                        socket.display()
-                    ),
-                    None => bail!("worker-side aq-git did not listen"),
-                }
+                bail!(
+                    "worker-side aq-git did not become ready on {}: {err:#}",
+                    socket.display()
+                );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
