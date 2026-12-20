@@ -31,13 +31,10 @@ impl<T: DockerTransport> Drive<'_, T> {
         AF: std::future::Future<Output = Result<(S, Pane)>>,
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
     {
-        let workspace = collect_tree(&self.config.workspace, self.workspace_budget)?;
+        let original =
+            projects::LaunchTrees::collect(&self.config.workspace, self.workspace_budget)?;
         let login = self.login;
-        let projects = projects::upload_trees(
-            &self.config.workspace,
-            projects::after_tree(self.workspace_budget, &workspace)?,
-        )?;
-        self.stage(prompt, &workspace, &projects).await?;
+        self.stage(prompt, &original).await?;
         // The sandbox's terminal on this pane, from here until the sandbox stops.
         let id = &self.sandbox.backend_id;
         let attach = format!(
@@ -78,14 +75,11 @@ impl<T: DockerTransport> Drive<'_, T> {
                 .await?;
             latest = agy_login::Login::parse(&Zeroizing::new(bytes))?.secrets();
         }
-        let tokens = login
-            .redact
-            .iter()
-            .chain(&latest)
-            .map(|t| t.as_slice())
-            .collect();
-        let secrets = Secrets::of_tokens(tokens, workspace.iter().flat_map(tree_bytes));
-        self.copy_back(ended, &secrets, pane_leak).await
+        let redactions = [login.redact.as_slice(), &latest].concat();
+        let tokens = redactions.iter().map(|t| t.as_slice()).collect();
+        let secrets = Secrets::of_tokens(tokens, original.home.iter().flat_map(tree_bytes));
+        self.copy_back(ended, &secrets, pane_leak, &redactions, &original)
+            .await
     }
     pub(super) async fn preserve(
         &mut self,
@@ -128,12 +122,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         submit_claim(self.config, claim);
         Ok(3)
     }
-    async fn stage(
-        &mut self,
-        prompt: &[u8],
-        workspace: &[TreeEntry],
-        projects: &[projects::ProjectTree],
-    ) -> Result<()> {
+    async fn stage(&mut self, prompt: &[u8], original: &projects::LaunchTrees) -> Result<()> {
         self.backend
             .put_archive(
                 self.sandbox,
@@ -146,19 +135,26 @@ impl<T: DockerTransport> Drive<'_, T> {
             .docker_local
             .template_image(&self.config.template);
         let daemon = (self.config.docker_local.socket.as_path(), image);
-        let archive = aq_sandbox_archive::build_cache::work_archive(self.cache, workspace, daemon)
-            .await
-            .context("prepare sandbox workspace archive")?;
+        let archive = aq_sandbox_archive::build_cache::work_archive(
+            self.cache,
+            &original.upload_home(),
+            daemon,
+        )
+        .await
+        .context("prepare sandbox workspace archive")?;
         self.backend
             .put_archive(self.sandbox, archive)
             .await
             .context("sandbox workspace upload")?;
-        for tree in projects {
+        for tree in &original.siblings {
             let target = &tree.target;
             self.backend
                 .put_archive(
                     self.sandbox,
-                    tree_archive(target.trim_start_matches('/'), &tree.entries)?,
+                    tree_archive(
+                        target.trim_start_matches('/'),
+                        &original.upload_sibling(tree),
+                    )?,
                 )
                 .await
                 .context("sandbox related project upload")?;
@@ -208,6 +204,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         // A resize also makes a TUI that started before the attach paint again.
         let mut size = pane::window_size();
         let mut handoff_reason = None;
+        let mut gate_recorded = false;
         let (exit, stream) = loop {
             if let Some(size) = size.take() {
                 let _ = backend.resize(sandbox, size).await;
@@ -221,6 +218,27 @@ impl<T: DockerTransport> Drive<'_, T> {
             let mount = (config.docker_local.transcript.as_ref()).zip(config.transcript_bound);
             let over = || mount.and_then(|((directory, _), bound)| bound.exceeded(directory));
             let over = || over().or_else(|| self.cache.and_then(|c| c.exceeded()));
+            // Check the exit first so a marker published immediately before exit is visible.
+            let exit = backend.runner_exit(sandbox).await.ok();
+            if config.postgres && !gate_recorded {
+                let status = backend.read_file(sandbox, postgres::GATE_STATUS).await.ok();
+                if status.is_some() || exit.is_some() {
+                    let version = backend
+                        .read_file(sandbox, postgres::VERSION)
+                        .await
+                        .unwrap_or_default();
+                    let outcome = postgres::GateOutcome::observed(
+                        status.as_deref().unwrap_or_default(),
+                        &version,
+                    );
+                    let dir = config
+                        .token_file
+                        .parent()
+                        .context("driver gate receipt directory")?;
+                    outcome.retain(dir)?;
+                    gate_recorded = true;
+                }
+            }
             if let Some(reason) = read_handoff_marker(self.handoff)
                 .map(Into::into)
                 .or_else(over)
@@ -230,16 +248,12 @@ impl<T: DockerTransport> Drive<'_, T> {
                 let _ = backend.stop(sandbox).await;
                 break (RunnerExit::Signalled, Vec::new());
             }
-            // The harness's stop hook: the turn ended and this is its final message.
-            // The interactive harness does not exit by itself, so the turn's end is
-            // the attempt's end.
-            let turn = backend.read_file(sandbox, STOP_MARKER).await;
-            if let Some(stream) = turn.ok().as_deref().and_then(stop_stream) {
+            let turn = backend.read_file(sandbox, STOP_MARKER).await.ok();
+            if let Some(stream) = checked_stop_stream(turn.as_deref(), config.harness)? {
                 let _ = backend.stop(sandbox).await;
-                break (RunnerExit::Exited(0), stream);
+                break (exit.unwrap_or(RunnerExit::Exited(0)), stream);
             }
-            // The harness left by itself (owner exit, crash): no final message.
-            if let Ok(exit) = backend.runner_exit(sandbox).await {
+            if let Some(exit) = exit {
                 break (exit, Vec::new());
             }
             if now_ms() >= config.hard_deadline_ms {
@@ -257,6 +271,8 @@ impl<T: DockerTransport> Drive<'_, T> {
         ended: Ended,
         secrets: &Secrets<'_>,
         pane_leak: bool,
+        redact: &[Zeroizing<Vec<u8>>],
+        original: &projects::LaunchTrees,
     ) -> Result<Drove> {
         let container_id = self
             .backend
@@ -277,20 +293,25 @@ impl<T: DockerTransport> Drive<'_, T> {
             RunnerExit::Exited(code) => Some(code),
             RunnerExit::Signalled => None,
         };
-        let archive = self
+        let stderr = self
             .backend
-            .get_archive(
-                self.sandbox,
-                "/aq/work",
-                usize::try_from(self.workspace_budget)?.saturating_mul(2),
-            )
+            .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
+            .await
+            .unwrap_or_default();
+        // Read-only mounts consume staging space but never come back.
+        let max = config.max_workspace_bytes;
+        let entries = self
+            .backend
+            .stopped_work_tree(self.sandbox, max)
             .await
             .context("workspace copy-back")?;
-        let entries = read_tree(&archive, self.workspace_budget)?;
+        // A read-only child mounted below /aq/work comes back with the work
+        // volume; it never enters the parent checkout.
+        let entries = projects::without_children(&config.workspace, None, entries)?;
         let (backend, sandbox) = (&*self.backend, self.sandbox);
         let siblings = projects::returned_trees(
             &config.workspace,
-            projects::after_tree(self.workspace_budget, &entries)?,
+            projects::after_tree(max, &entries)?,
             |project, limit| async move {
                 Ok(backend
                     .stopped_project_tree(sandbox, project, limit)
@@ -310,24 +331,20 @@ impl<T: DockerTransport> Drive<'_, T> {
                     .find_map(|tree| token_leak(&tree.entries, &[], secrets))
             })
             .or(pane_leak.then_some("a login secret appeared in the sandbox terminal output"));
-        if leak.is_some() {
-            // Nothing the sandbox produced is copied back.
-            return Ok(Drove {
-                rc,
-                changed: Vec::new(),
-                stream: Vec::new(),
-                leak,
-                handoff: None,
-            });
-        }
-        let mut changed = sync_tree(&config.workspace, &entries)?;
-        changed.extend(projects::apply(&siblings)?);
+        // Inspect the original stream for leaks before replacing it with a redacted error.
+        let stream = aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redact)
+            .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });
+        let changed = if leak.is_none() {
+            original.copy_back(&config.workspace, &entries, &siblings)?
+        } else {
+            Vec::new()
+        };
         Ok(Drove {
             rc,
             changed,
             stream,
-            leak: None,
-            handoff: handoff_reason,
+            leak,
+            handoff: handoff_reason.filter(|_| leak.is_none()),
         })
     }
 }

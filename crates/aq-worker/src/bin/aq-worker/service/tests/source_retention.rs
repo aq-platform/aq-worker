@@ -429,3 +429,41 @@ async fn an_interrupted_salvage_hold_is_reported_and_rechecked_without_using_the
         .unwrap();
     assert_eq!(again, RecoverOutcome::Salvaged);
 }
+
+#[tokio::test]
+async fn lfs_checkpoint_transfer_errors_classify_transient_vs_refused_for_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let transient = Uuid::from_u128(0x701);
+    for _ in 0..SOURCE_RETRY_BOUND {
+        let _ = source_retries(dir.path(), transient, async {
+            Err(anyhow::anyhow!(
+                "LFS candidate transfer refused (502 Bad Gateway)"
+            ))
+        })
+        .await;
+    }
+    let outcome = source_retries(dir.path(), transient, async {
+        Err(anyhow::anyhow!("LFS candidate reply interrupted"))
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, RecoverOutcome::RetryHeld(_)),
+        "transient LFS failures must stay retryable: {outcome:?}"
+    );
+    let refused = Uuid::from_u128(0x702);
+    let released = recovery::source_retries(
+        dir.path(),
+        refused,
+        SOURCE_RETRY_BOUND,
+        async {
+            Err(anyhow::anyhow!(
+                "LFS candidate transfer refused (403 Forbidden)"
+            ))
+        },
+        async { Ok(true) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(released, RecoverOutcome::Released);
+}

@@ -7,7 +7,7 @@
 //! to [`SOCKET`] in the attempt's owner-only transcript mount. On the node,
 //! [`NodeRelay`] accepts on that socket and connects only to the configured
 //! endpoint. No host port is published and the sandbox gains no other route.
-use crate::{OpenCodeRoute, docker_local::OPENCODE_HOME};
+use crate::{OpenCodeRoute, docker_local::OPENCODE_HOME, magnitude};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -66,6 +66,30 @@ impl From<OllamaEndpoint> for SocketAddrV4 {
     }
 }
 
+/// Both endpoints share the existing local, credential-free transport.
+#[derive(Clone, Copy, Debug)]
+pub struct Endpoints {
+    pub ollama: OllamaEndpoint,
+    pub magnitude: Option<magnitude::Endpoint>,
+}
+
+/// A driver receives exactly one destination. Keep legacy Ollama addresses
+/// byte-compatible and bind Magnitude to the attempt's model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Target {
+    Ollama(OllamaEndpoint),
+    Magnitude {
+        endpoint: magnitude::Endpoint,
+        model: String,
+    },
+}
+impl From<OllamaEndpoint> for Target {
+    fn from(value: OllamaEndpoint) -> Self {
+        Self::Ollama(value)
+    }
+}
+
 /// The transcript mount target of an OpenCode attempt.
 pub fn transcript_dir() -> String {
     format!("{OPENCODE_HOME}/events")
@@ -100,7 +124,21 @@ pub struct NodeRelay(JoinHandle<()>);
 
 impl NodeRelay {
     /// `transcript` is the driver's transcript mount (node directory, target).
-    pub fn start(transcript: Option<&(PathBuf, String)>, endpoint: OllamaEndpoint) -> Result<Self> {
+    pub fn start(
+        transcript: Option<&(PathBuf, String)>,
+        target: impl Into<Target>,
+    ) -> Result<Self> {
+        #[derive(Clone)]
+        enum Destination {
+            Ollama(SocketAddrV4),
+            Magnitude(std::sync::Arc<magnitude::relay::Relay>),
+        }
+        let endpoint = match target.into() {
+            Target::Ollama(addr) => Destination::Ollama(addr.0),
+            Target::Magnitude { endpoint, model } => {
+                Destination::Magnitude(magnitude::relay::Relay::new(endpoint, model)?)
+            }
+        };
         let (directory, target) = transcript.context("OpenCode transcript mount absent")?;
         ensure!(
             *target == transcript_dir(),
@@ -113,9 +151,14 @@ impl NodeRelay {
                 tokio::select! {
                     peer = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                         let Ok((mut client, _)) = peer else { break };
+                        let endpoint = endpoint.clone();
                         connections.spawn(async move {
-                            let mut upstream = TcpStream::connect(endpoint.0).await?;
-                            copy_bidirectional(&mut client, &mut upstream).await
+                            match endpoint {
+                                Destination::Ollama(addr) => if let Ok(mut upstream) = TcpStream::connect(addr).await {
+                                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                                },
+                                Destination::Magnitude(relay) => relay.serve(client).await,
+                            }
                         });
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}

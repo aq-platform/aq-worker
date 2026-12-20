@@ -11,7 +11,7 @@ pub use claude_docker::{
     OpenCodeDockerSettings, destroy_claimed_sandboxes, launch_pins, release_claimed_sandboxes,
     release_preserved_sandbox, write_back_login,
 };
-pub use codex::{CodexExecutor, CodexSettings, ExecutorConfig};
+pub use codex::{CodexExecutor, CodexSettings, Detached, ExecutorConfig};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use codex::{DriveOptions, PreStop, RunningHost};
 mod heartbeat;
@@ -19,6 +19,8 @@ mod prepare;
 #[cfg(test)]
 pub(crate) use prepare::Preparation as TestPreparation;
 mod profile;
+mod readoption;
+pub use readoption::{forget_agent_channel, readopt_running};
 mod recovery;
 #[cfg(test)]
 pub(crate) use recovery::StoppedArchive as TestStoppedArchive;
@@ -137,7 +139,8 @@ async fn node_inventory(
     if let Some(sequence) = pipeline.inventory.current(super::http::boot_ns()?, need_ns) {
         return Ok(sequence);
     }
-    let inventory = producer.begin_inventory(ttl_ms)?;
+    let models = aq_node_service::ollama_inventory::Inventory::discover(producer.ollama).await;
+    let inventory = producer.begin_with_models(ttl_ms, models)?;
     let deadline = producer.publish_inventory(&inventory).await?.deadline_ns();
     ensure!(
         super::http::boot_ns()? < deadline,

@@ -1,12 +1,14 @@
 use aq_observation_admission::{self as a, Operation, Request};
-use aq_observation_store::{AuthenticatedOwnerPeer, HttpOwnerConfig, HttpOwnerPeer};
+use aq_observation_store::{
+    AuthenticatedOwnerPeer, CursorGap, HttpOwnerConfig, HttpOwnerPeer, node::NodePeer,
+};
 use std::{
     io::{Read, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -57,16 +59,29 @@ fn reply() -> Vec<u8> {
     )
     .unwrap()
 }
-fn serve(response: Vec<u8>) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<Vec<u8>>) {
+/// Serves every connection made before `join`. The client call has returned by
+/// then, so a retry it made is already queued and counted.
+struct Served {
+    done: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Vec<u8>>,
+}
+impl Served {
+    fn join(self) -> std::thread::Result<Vec<u8>> {
+        self.done.store(true, Ordering::SeqCst);
+        self.thread.join()
+    }
+}
+fn serve(response: Vec<u8>) -> (String, Arc<AtomicUsize>, Served) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let origin = format!("http://{}", l.local_addr().unwrap());
     let count = Arc::new(AtomicUsize::new(0));
     let c = count.clone();
-    let h = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    let thread = std::thread::spawn(move || {
         let mut captured = vec![];
-        while std::time::Instant::now() < deadline {
+        loop {
             match l.accept() {
                 Ok((mut s, _)) => {
                     c.fetch_add(1, Ordering::SeqCst);
@@ -74,14 +89,16 @@ fn serve(response: Vec<u8>) -> (String, Arc<AtomicUsize>, std::thread::JoinHandl
                     s.write_all(&response).ok();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
+                    if finished.load(Ordering::SeqCst) {
+                        return captured;
+                    }
+                    std::thread::yield_now();
                 }
                 Err(e) => panic!("{e}"),
             }
         }
-        captured
     });
-    (origin, count, h)
+    (origin, count, Served { done, thread })
 }
 fn response(code: &str, headers: &str, body: &[u8]) -> Vec<u8> {
     let mut b = format!(
@@ -113,6 +130,67 @@ fn exact_http_route_auth_and_bounded_valid_reply() {
             .contains("authorization: bearer aqn_synthetic_owner_token_0123456789")
     );
     assert!(raw.to_ascii_lowercase().contains("cache-control: no-store"));
+}
+#[test]
+fn cursor_gap_uses_authenticated_report_route_and_requires_204() {
+    let gap = CursorGap {
+        node_id: Uuid::from_u128(5),
+        owner_id: Uuid::from_u128(400),
+        store_id: Uuid::from_u128(402),
+        admitted_boot_id: Uuid::from_u128(6),
+        server_owner_revision: 2,
+        worker_owner_revision: 2,
+        server_through: 1,
+        worker_acknowledged_through: 3,
+        retained: None,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let bearer = format!("fixture-{}", Uuid::new_v4());
+    let expected_auth = format!("authorization: Bearer {bearer}");
+    let server = std::thread::spawn(move || {
+        for code in ["204 No Content", "409 Conflict"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = String::from_utf8(read_request(&mut stream)).unwrap();
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(
+                headers
+                    .starts_with("POST /v1/worker/observations/transport/cursor-gap HTTP/1.1\r\n")
+            );
+            assert!(headers.lines().any(|line| line == expected_auth));
+            assert!(
+                headers
+                    .lines()
+                    .any(|line| line == "content-type: application/json")
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({
+                    "node_id": Uuid::from_u128(5),
+                    "owner_id": Uuid::from_u128(400),
+                    "store_id": Uuid::from_u128(402),
+                    "admitted_boot_id": Uuid::from_u128(6),
+                    "server_owner_revision": 2,
+                    "worker_owner_revision": 2,
+                    "server_through": 1,
+                    "worker_acknowledged_through": 3,
+                    "retained": null
+                })
+            );
+            stream.write_all(&response(code, "", &[])).unwrap();
+        }
+    });
+    let mut peer =
+        HttpOwnerPeer::for_node(&origin, gap.node_id, &bearer, &[], Duration::from_secs(1))
+            .unwrap();
+    NodePeer::report_cursor_gap(&mut peer, &gap).unwrap();
+    assert_eq!(
+        NodePeer::report_cursor_gap(&mut peer, &gap)
+            .unwrap_err()
+            .to_string(),
+        "cursor gap report HTTP status 409"
+    );
+    server.join().unwrap();
 }
 #[test]
 fn dropped_reply_never_retries_and_errors_do_not_expose_credentials() {

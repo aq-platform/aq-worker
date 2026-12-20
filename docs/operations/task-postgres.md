@@ -26,12 +26,23 @@ built with the `project_environments` feature. The lifecycle:
    (`crates/aq-environment-builder/src/node.rs`). A node never advertises an
    environment by name. Do not add `postgres17-canary@2` to `node.json`
    `templates` or `template_allowlist` to make it appear.
-3. The server places the task on a node that holds that digest. The worker
-   creates the sandbox with a private tmpfs at `/run/aq-postgres`. It runs the
+3. When the project sets `project.<id>.sandbox_check`, the server places
+   its tasks only on a node that passed those commands at its current boot
+   and worker build. The node lists its open jobs at
+   `GET /v1/worker/environments/qualify`, runs them in a sandbox set up as
+   the attempt's (same template, resources, network mode, PostgreSQL and
+   build cache; `crates/aq-worker/src/sandbox_driver/qualify.rs`) and posts
+   pass or fail with the last 4 KiB of output to
+   `POST /v1/worker/environments/qualify/complete`. No operator list of
+   node boots is kept.
+4. The server places the task on a node that holds that digest. The worker
+   creates the sandbox with a private tmpfs at `/run/aq-postgres`. Its 2 GiB
+   limit accommodates concurrent test database clones and write-ahead logs.
+   Pages consume sandbox memory as written. The worker runs the
    fixed setup (`crates/aq-sandbox-archive/src/task-postgres.sh`) as the
    template's unprivileged `agent` account, and the runner gate waits for its
    `SELECT 1` before the harness starts with `DATABASE_URL`.
-4. The cluster lives only in that sandbox's tmpfs and loopback. It is removed
+5. The cluster lives only in that sandbox's tmpfs and loopback. It is removed
    with the sandbox, including on handoff. No shared or production data is
    involved.
 
@@ -47,6 +58,10 @@ database account are unavailable") within milliseconds. Before this change it
 waited 60 s and reported a generic startup failure (96).
 
 ## Operator steps (production; the host operator owns each one)
+
+For the AQ Server project default that requests both PostgreSQL and Git
+history, also qualify the same node and boot for
+[native Git Home and the DockerLocal bind mapping](sandbox-git-source.md#qualify-the-worker-profile).
 
 Run these on the chosen host as the worker's Linux user. The steps change no
 project or node fence, no file permission and no template pin.
@@ -72,20 +87,22 @@ project or node fence, no file permission and no template pin.
    build. Otherwise publish a bundle built with that feature
    (`.github/workflows/worker-image.yml` sets it for the image).
 3. **Fresh credentials.** The earlier multi-UID canary's node identity is
-   retired, so do not reuse it. Enroll the node with a new single-use code from
-   **Add or update machine**, through `aq-install.sh`, or through
-   `aq-worker service enroll` with `--reconfigure`. Allowing the node for the
-   project is the server's existing node/project fence. Change it only through
-   the server's own setting. Keep the new worker drained through the server's
-   existing control until preflight succeeds; enrollment can make a machine
-   eligible automatically on projects with `allow_enrolled_nodes = true`.
+   retired, so do not reuse it. For a new node, enroll with a single-use code
+   from **Add or update machine**, through `aq-install.sh`, or through
+   `aq-worker service enroll` with `--reconfigure`. For the already enrolled
+   desktop, qualify its existing node identity and registered boot. Allowing
+   the node for the project is the server's existing node/project fence.
+   Change it only through the server's own setting. Keep the worker drained
+   through the server's existing control until preflight succeeds; enrollment
+   can make a machine eligible automatically on projects with
+   `allow_enrolled_nodes = true`.
 4. **Fresh inventory evidence.** After one presence interval, record:
-   - UTC observation time, fresh node ID, boot ID, worker source revision and
+   - UTC observation time, registered node ID, boot ID, worker source revision and
      the node/project eligibility decision (record identities, never credentials);
    - the server's current admitted definition for `postgres17-canary@2`, its
      definition artifact digest, and its OCI repository/digest;
-   - the server's ready set for that same new node and boot, which must contain
-     that OCI digest (the last `POST /v1/worker/environments/ready`);
+   - the server's ready set for that same registered node and boot. It must
+     contain that OCI digest (the last `POST /v1/worker/environments/ready`);
    - `aq-sandbox-podman.sh podman image inspect --format '{{json .RepoDigests}}' "$IMG"`,
      which must include that repository/digest;
    - the service journal, which must have no `admitted template not pulled` line
@@ -115,7 +132,7 @@ project or node fence, no file permission and no template pin.
    trap 'exit 130' INT
    trap 'exit 143' TERM
    C=$("${P[@]}" run -d --cap-drop ALL --security-opt no-new-privileges --network none \
-         --tmpfs /run/aq-postgres:rw,nosuid,nodev,noexec,mode=1777,size=256m \
+         --tmpfs /run/aq-postgres:rw,nosuid,nodev,noexec,mode=1777,size=2g \
          --entrypoint sleep "$IMG" infinity)
    "${P[@]}" inspect --format '{{.Image}} {{json .Mounts}}' "$C"
    "${P[@]}" exec "$C" cat /proc/self/uid_map              # 10001 and 10002 covered
@@ -188,29 +205,53 @@ PostgreSQL fallback is attempted. DockerLocal retains its unprivileged setup,
 private tmpfs and runner gate (capability failure 95, startup failure 96).
 
 The node journal logs `workspace service provisioning` with `attempt_id`, the
-sealed `workspace_required`, frozen `services`, selected `backend`, and the
-`postgres_gate` flag, `postgres` outcome and `refusal` detail. Backend names
-are `native_host`, `synthetic` and `docker_local`. The same decision is retained at
-`native_host.intent.provisioning` in the worker's durable attempt journal.
+sealed `workspace_required`, frozen `read_only_git` and `services`, selected
+`backend`, `postgres_gate` flag, `postgres` outcome and `refusal` detail.
+Backend names are `native_host`, `synthetic` and `docker_local`. The worker
+retains the decision at `native_host.intent.provisioning` in its durable
+attempt journal.
 `not_required` means the plan named no service; `refused` includes the typed
 reason; `pending_gate` means DockerLocal must still prove SQL readiness before
 executing the harness. Host Started alone is not database readiness. The runner's
 `task PostgreSQL ready` output establishes that the gate succeeded.
 
-The pinned Started and launch-closure wire contracts have no extensible metadata
-field. Adding one also changes the schema digests used by the Frozen/Refresh
-contract pins, so an in-place extension would invalidate their negotiation.
-Server-visible refusal and provisioning evidence belong to the coordinated
-server contract change (aq-server `bd9a1c5e`) and worker follow-up `bd802fa2`.
-For this task, the supervisor approved structured journal evidence; no new fields
-are emitted on the wire and contract schema digests and Frozen/Refresh pins stay
-unchanged. A local launch refusal reaches the existing executor failure path.
+The frozen Started and launch-closure DTOs and their contract digests stay
+unchanged. The coordinated server contract (aq-server `bd9a1c5e`) accepts
+provisioning evidence alongside those DTOs, as described below. A local launch
+refusal reaches the existing executor failure and granted-closure paths.
 
 The retained local shape is `{workspace_required, services, backend,
-postgres_gate, postgres: {outcome, refusal?}}`, where `outcome` is `not_required`,
+read_only_git?, postgres_gate, postgres: {outcome, refusal?}}`.
+An absent `read_only_git` means `false`. The `outcome` is `not_required`,
 `pending_gate` or `refused`. A refusal is
 `{reason: "required_service_unavailable", service: {service: "postgres"}, backend}`.
-The proposed future wire entry `{service, status, reason?, detail?, version?}`
+The additive wire entry `{service, status, reason?, detail?, version?}`
 needs surrounding `workspace_required` and `backend` context to distinguish a
 missing sealed requirement from an unsupported launch path. `pending_gate`
 must not be translated to `provided` before runner readiness evidence exists.
+
+### Server provisioning receipts (bd9a1c5e / fc84cd07)
+
+The bd9a1c5e server change (PR #679, merge 05b0869d) is deployed in
+ee480b65. Worker emission builds on fc84cd07's frozen-plan decision. The
+contract pinned by supervisor comment 09669046 is
+[worker-service-provisioning/v1](https://github.com/aq-platform/aq-server/blob/ee480b65b1221bd24c708286ee071a7c6782af4c/protocol/worker-service-provisioning/v1/README.md).
+The test golden is its schema example, reproduced in that comment.
+
+Started and granted launch-closure carry optional top-level
+`service_provisioning` with `workspace_required`, `backend` and `services`.
+For profiled-v2 it is a sibling of `original`. The deployed server removes
+this member before frozen DTO decoding and digest verification, preserving
+receipt and replay identity with the frozen protocol versions.
+No service and `workspace_required=false` omits the member (absent means none).
+A required workspace without services sends an empty services array.
+
+A refused service reports `status=unavailable` and
+`reason=required_service_unavailable`, including on the granted closure.
+Docker driver Running alone does not establish service readiness. The fixed
+pre-harness gate marks its successful observation; the driver retains that
+result outside the sandbox in `postgres-gate.json`. Only this observation
+reports `provided`, with the PostgreSQL version when available. Missing or
+failed gate evidence reports unavailable. Recovery reads the same retained
+result. Placement, offer sealing, database UID and single-UID refusal rules
+are unchanged.

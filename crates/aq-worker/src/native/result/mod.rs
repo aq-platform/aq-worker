@@ -108,6 +108,10 @@ impl VerifiedResultChannel {
             &c.pins,
         )
     }
+    /// Exact retained Definition, checked against the installed result pins.
+    pub(super) fn recipe(&self) -> &ArtifactRef {
+        &self.custody.pins.recipe
+    }
     pub fn root(&self) -> &Path {
         self.custody.storage.root()
     }

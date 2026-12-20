@@ -27,7 +27,7 @@ mod local_intent;
 pub mod node;
 pub use http_owner::{HttpOwnerConfig, HttpOwnerPeer};
 mod owner;
-pub use local_intent::{AuthenticatedOwnerPeer, LocalIntent, LocalStage};
+pub use local_intent::{AuthenticatedOwnerPeer, CursorGap, LocalIntent, LocalStage, RetainedRange};
 mod reader;
 mod release;
 mod reparse;
@@ -200,7 +200,7 @@ pub struct Snapshot {
 pub struct Store {
     db: Database,
     identity: std::sync::Arc<IdentityGuard>,
-    _owner: File,
+    _owner: backend::OwnerLock,
     _directory: File,
     root: PathBuf,
     limits: Limits,
@@ -293,7 +293,7 @@ impl Store {
         managed_open: bool,
     ) -> Result<Self> {
         limits.validate()?;
-        let (directory, owner) = backend::private_root(root, create)?;
+        let (directory, owner) = backend::private_root_locked(root, create)?;
         if create {
             backend::write_format(&directory)?;
         }

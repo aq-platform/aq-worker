@@ -171,9 +171,7 @@ pub(crate) fn salvage_history(
     h.salvaged = Some(revision);
     h.validate()
 }
-pub(crate) fn terminal_stop(
-    a: &Attempt,
-) -> Result<(aq_admission::transport::WorkerStopEvidence, ArtifactRef)> {
+pub(crate) fn terminal_stop(a: &Attempt) -> Result<(&aq_admission::stopped::Request, ArtifactRef)> {
     let h = a.native_host.as_ref().context("result host absent")?;
     match (
         &a.phase_execution,
@@ -188,7 +186,7 @@ pub(crate) fn terminal_stop(
                 .context("result stopped request absent")?;
             let r = s.receipt.as_ref().context("result stopped ACK absent")?;
             r.validate_for(&s.request)?;
-            Ok((s.request.original.evidence.clone(), r.original.artifact()?))
+            Ok((&s.request.original, r.original.artifact()?))
         }
         (None, Some(_), None, Some(t)) => {
             let s = t
@@ -200,7 +198,7 @@ pub(crate) fn terminal_stop(
                 .as_ref()
                 .context("result refresh stopped ACK absent")?;
             r.validate_for(&s.request)?;
-            Ok((s.request.original.evidence.clone(), r.original.artifact()?))
+            Ok((&s.request.original, r.original.artifact()?))
         }
         _ => anyhow::bail!("missing or mixed result terminal profile"),
     }
@@ -264,10 +262,12 @@ impl Journal {
 }
 impl Journal {
     /// Restart salvage (W4) for a restarted owner only; see `salvage_history`.
+    /// `outcome` is the stop's when salvage records it (a stop recorded live keeps its own).
     pub(crate) fn salvage_result(
         &mut self,
         id: Uuid,
         claim: Option<aq_agent_result_local::Submission>,
+        outcome: aq_admission::transport::ProcessOutcome,
     ) -> Result<ResultHistory> {
         self.storage.check_owner()?;
         ensure!(
@@ -280,7 +280,11 @@ impl Journal {
             .get_mut(&id)
             .context("salvage attempt absent")?;
         let mut h = a.result.take().context("salvage result scope absent")?;
+        let anchored_here = h.stop.is_none() && h.salvaged.is_none();
         salvage_history(a, &mut h, claim, self.state.revision)?;
+        if anchored_here && let Some(stop) = &mut h.stop {
+            stop.outcome = outcome;
+        }
         a.result = Some(h.clone());
         self.persist(next)?;
         Ok(h)

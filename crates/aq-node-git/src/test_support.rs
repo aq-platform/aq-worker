@@ -127,6 +127,15 @@ impl Central {
     }
     /// Also serves `extra` (a caller's double of other server routes) on the same origin.
     pub fn start_with(extra: Router) -> Self {
+        Self::start_routed(extra, false)
+    }
+
+    /// One bare repository per sibling ID. Unknown siblings have no repository to serve.
+    pub fn start_with_separate_siblings(extra: Router) -> Self {
+        Self::start_routed(extra, true)
+    }
+
+    fn start_routed(extra: Router, separate_siblings: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let remote = dir.path().join("remote.git");
         git(
@@ -170,6 +179,7 @@ impl Central {
         let (hold, fetches) = (Arc::default(), Arc::default());
         let router = smart_http(
             dir.path().to_owned(),
+            separate_siblings,
             Arc::clone(&seen),
             Arc::clone(&drop_push),
             Arc::clone(&refuse),
@@ -225,6 +235,9 @@ impl Central {
             task_ref: format!("refs/heads/aq/{task}"),
             lease,
             update_from_main: false,
+            allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
         }
     }
     /// Writes `file` on top of `parent` and moves `r` there.
@@ -253,12 +266,48 @@ impl Central {
         let seen = self.seen.lock().unwrap();
         seen.iter().filter(|l| l.contains(needle)).count()
     }
+
+    /// Install a `pre-receive` hook on central's bare repositories matching the
+    /// production Git service rule: reject every new source commit (including
+    /// transient changes later reverted) that changes a mode `160000` gitlink
+    /// or `.gitmodules`.
+    pub fn reject_gitlink_and_modules_changes(&self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let git_bin = git_executable().replace('\'', "'\"'\"'");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             git_bin='{git_bin}'\n\
+             while read -r _old new _ref; do\n\
+               case \"$new\" in\n\
+                 0000000000000000000000000000000000000000) continue ;;\n\
+               esac\n\
+               for commit in $(\"$git_bin\" rev-list \"$new\" --not --all); do\n\
+                 if \"$git_bin\" diff-tree --no-commit-id -r -m --root \"$commit\" | grep -Eq '(^:(160000|[0-7]+ 160000) |\t\"?(\\.gitmodules|.*/\\.gitmodules)\"?$)'; then\n\
+                   echo \"rejected: new source commit $commit changes a gitlink or .gitmodules\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+               done\n\
+             done\n"
+        );
+        for entry in std::fs::read_dir(self.dir.path()).unwrap() {
+            let repo = entry.unwrap().path();
+            if repo.is_dir() && repo.extension().is_some_and(|e| e == "git") {
+                let hooks = repo.join("hooks");
+                std::fs::create_dir_all(&hooks).unwrap();
+                let hook = hooks.join("pre-receive");
+                std::fs::write(&hook, &script).unwrap();
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
 }
 
 type Holds = (Arc<Mutex<Option<Arc<Hold>>>>, Arc<Mutex<Vec<String>>>);
 
 fn smart_http(
     root: PathBuf,
+    separate_siblings: bool,
     seen: Arc<Mutex<Vec<String>>>,
     drop_push: Arc<AtomicBool>,
     refuse: Arc<AtomicBool>,
@@ -271,11 +320,16 @@ fn smart_http(
                         h: HeaderMap,
                         body: Bytes| async move {
         let rest = fields["rest"].as_str();
+        let request_path = if separate_siblings && fields.contains_key("project") {
+            uri.path()
+        } else {
+            rest
+        };
         // The header aq-server spec 0017 names; a literal so the double needs no feature.
         let job = header_text(&h, "aq-environment-job");
         let seed = header_text(&h, transport::SEED_HEADER);
         seen.lock().unwrap().push(format!(
-            "{method} {rest}{} {} {}{}{}",
+            "{method} {request_path}{} {} {}{}{}",
             uri.query().map(|q| format!("?{q}")).unwrap_or_default(),
             header_text(&h, "authorization"),
             header_text(&h, transport::ATTEMPT_HEADER),
@@ -290,6 +344,18 @@ fn smart_http(
                 format!("seed={seed}")
             }
         ));
+        let repository = if separate_siblings && fields.contains_key("project") {
+            let Ok(id) = Uuid::parse_str(&fields["repository"]) else {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            };
+            let name = format!("{id}.git");
+            if !root.join(&name).is_dir() || rest == "git-receive-pack" {
+                return axum::http::StatusCode::FORBIDDEN.into_response();
+            }
+            name
+        } else {
+            "remote.git".to_owned()
+        };
         if refuse.load(Ordering::SeqCst)
             || (rest == "git-receive-pack" && refuse_push.load(Ordering::SeqCst))
         {
@@ -313,7 +379,7 @@ fn smart_http(
                 .into(),
             );
         }
-        let output = git_http_backend(&root, &method, rest, &uri, &h, body);
+        let output = git_http_backend(&root.join(repository), &method, rest, &uri, &h, body);
         let (response, body) = cgi_response(&output);
         let held = hold.lock().unwrap().clone().filter(|hold| {
             !request.is_empty()
@@ -367,7 +433,7 @@ fn header_text(headers: &HeaderMap, name: &str) -> String {
 }
 
 fn git_http_backend(
-    root: &Path,
+    repository: &Path,
     method: &axum::http::Method,
     rest: &str,
     uri: &axum::http::Uri,
@@ -376,10 +442,16 @@ fn git_http_backend(
 ) -> Vec<u8> {
     let mut child = Command::new(git_executable())
         .arg("http-backend")
-        .env("GIT_PROJECT_ROOT", root)
+        .env("GIT_PROJECT_ROOT", repository.parent().unwrap())
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("PATH_INFO", format!("/remote.git/{rest}"))
+        .env(
+            "PATH_INFO",
+            format!(
+                "/{}/{rest}",
+                repository.file_name().unwrap().to_str().unwrap()
+            ),
+        )
         .env("REQUEST_METHOD", method.as_str())
         .env("QUERY_STRING", uri.query().unwrap_or_default())
         .env("CONTENT_TYPE", header_text(headers, "content-type"))
@@ -415,6 +487,368 @@ fn cgi_response(output: &[u8]) -> (axum::http::response::Builder, Vec<u8>) {
     }
     let body = output[cut + 4..].to_vec();
     (response, body)
+}
+
+/// Disposable parent/child histories in one central double (M4). Child A is
+/// the only valid original checkout: child main has advanced to B with other
+/// bytes. Parent `main` records `deps/shared` as a mode 160000 gitlink to A and
+/// declares it in a committed `.gitmodules`; `refs/heads/parent-b` pins B.
+pub struct SubmoduleFixture {
+    pub child_a: String,
+    pub child_b: String,
+    pub parent_a: String,
+    pub parent_b: String,
+    pub modules_blob: String,
+}
+
+pub const CHILD_A_BYTES: &[u8] = b"child revision A\n";
+pub const CHILD_B_BYTES: &[u8] = b"child revision B, advanced main\n";
+pub const CHILD_TASK_TIP_BYTES: &[u8] = b"unverified child task tip T\n";
+pub const CHILD_C_BYTES: &[u8] = b"child delivered squash C\n";
+pub const CHILD_D_BYTES: &[u8] = b"child conflicting newer pin D\n";
+pub const SECOND_PIN_BYTES: &[u8] = b"second child pin unchanged\n";
+
+/// Disposable histories for M6 child-first pin updates:
+/// - `child_a` is the original pinned commit A;
+/// - `child_b` is child main advanced to B before preparing P;
+/// - `child_task_tip` is an unverified child task tip T (never delivered);
+/// - `child_c` is the protected delivered squash C on child main (parent B, distinct from T);
+/// - `child_d` is a conflicting newer pin D;
+/// - `second_pin` is a second registered child at `deps/other` that must stay byte-identical;
+/// - `parent_a` (`refs/heads/main`) pins `deps/shared -> A` and `deps/other -> second_pin`;
+/// - `parent_d` (`refs/heads/parent-d`) pins `deps/shared -> D` and `deps/other -> second_pin`.
+pub struct PinUpdateFixture {
+    pub child_a: String,
+    pub child_b: String,
+    pub child_task_tip: String,
+    pub child_c: String,
+    pub child_d: String,
+    pub second_pin: String,
+    pub parent_a: String,
+    pub parent_d: String,
+    pub modules_blob: String,
+}
+
+impl Central {
+    pub fn submodule_pin_update_fixture(&self) -> PinUpdateFixture {
+        let seed = self.dir.path().join("seed");
+        let quiet = |args: &[&str]| git(&seed, args);
+        quiet(&[
+            "fetch",
+            "--quiet",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        // First child: A -> B (main), A -> T (unverified task tip), B -> C (delivered squash), B -> D (conflicting pin).
+        quiet(&["checkout", "--quiet", "--orphan", "fixture-m6-child"]);
+        quiet(&["rm", "-rfq", "--ignore-unmatch", "."]);
+        let commit_child = |bytes: &[u8], message: &str| {
+            std::fs::write(seed.join("shared.txt"), bytes).unwrap();
+            quiet(&["add", "shared.txt"]);
+            quiet(&["commit", "--quiet", "-m", message]);
+            quiet(&["rev-parse", "HEAD"])
+        };
+        let child_a = commit_child(CHILD_A_BYTES, "child A");
+        let child_b = commit_child(CHILD_B_BYTES, "child B");
+        // Unverified task tip T branched from A (must never be accepted as delivered).
+        quiet(&["checkout", "--quiet", "-B", "fixture-m6-task-tip", &child_a]);
+        let child_task_tip = commit_child(CHILD_TASK_TIP_BYTES, "child task tip T");
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/aq/child-task",
+        ]);
+        // Delivered squash C on top of B (distinct commit from T and B).
+        quiet(&["checkout", "--quiet", "-B", "fixture-m6-child", &child_b]);
+        let child_c = commit_child(CHILD_C_BYTES, "child delivered squash C");
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/child-main",
+        ]);
+        // Conflicting newer pin D on top of B.
+        quiet(&["checkout", "--quiet", "-B", "fixture-m6-conflict", &child_b]);
+        let child_d = commit_child(CHILD_D_BYTES, "child conflicting newer pin D");
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/child-conflict",
+        ]);
+
+        // Second independent child at deps/other (must remain byte-identical).
+        quiet(&["checkout", "--quiet", "--orphan", "fixture-m6-second"]);
+        quiet(&["rm", "-rfq", "--ignore-unmatch", "."]);
+        std::fs::write(seed.join("other.txt"), SECOND_PIN_BYTES).unwrap();
+        quiet(&["add", "other.txt"]);
+        quiet(&["commit", "--quiet", "-m", "second child pin"]);
+        let second_pin = quiet(&["rev-parse", "HEAD"]);
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/second-main",
+        ]);
+
+        let modules_text = concat!(
+            "[submodule \"shared\"]\n",
+            "\tpath = deps/shared\n",
+            "\turl = https://example.invalid/never-followed-shared.git\n",
+            "[submodule \"other\"]\n",
+            "\tpath = deps/other\n",
+            "\turl = https://example.invalid/never-followed-other.git\n",
+        );
+        let parent = |from: &str, shared_oid: &str, branch: &str| {
+            quiet(&["checkout", "--quiet", "--force", "--detach", from]);
+            std::fs::write(seed.join(".gitmodules"), modules_text).unwrap();
+            quiet(&["add", ".gitmodules"]);
+            let info_shared = format!("160000,{shared_oid},deps/shared");
+            let info_other = format!("160000,{second_pin},deps/other");
+            quiet(&["update-index", "--add", "--cacheinfo", &info_shared]);
+            quiet(&["update-index", "--add", "--cacheinfo", &info_other]);
+            quiet(&["commit", "--quiet", "-m", "parent pins two children"]);
+            quiet(&[
+                "push",
+                "--quiet",
+                "--force",
+                "origin",
+                &format!("HEAD:{branch}"),
+            ]);
+            quiet(&["rev-parse", "HEAD"])
+        };
+        let parent_a = parent("origin/main", &child_a, "refs/heads/main");
+        let parent_d = parent(&parent_a, &child_d, "refs/heads/parent-d");
+        let modules_blob = quiet(&["rev-parse", &format!("{parent_a}:.gitmodules")]);
+        PinUpdateFixture {
+            child_a,
+            child_b,
+            child_task_tip,
+            child_c,
+            child_d,
+            second_pin,
+            parent_a,
+            parent_d,
+            modules_blob,
+        }
+    }
+
+    /// True if any smart-HTTP request pushed (`git-receive-pack`) to `/v1/git/workspaces/`.
+    pub fn child_pushes(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.contains("/v1/git/workspaces/") && req.contains("receive-pack"))
+            .cloned()
+            .collect()
+    }
+}
+
+impl PinUpdateFixture {
+    /// Read-only child grant for `deps/shared`, distinguishing old pin `A` (`gitlink_oid`)
+    /// from the delivered commit `C` (`checkout_head` / `git.base`).
+    pub fn updated_child(
+        &self,
+        (project, repository, binding_generation): (Uuid, Uuid, u64),
+        (parent_repository, parent_commit): (Uuid, &str),
+        (old_oid, delivered_oid): (&str, &str),
+    ) -> crate::workspaces::Project {
+        crate::workspaces::Project {
+            project_id: project,
+            project_revision: 1,
+            binding_generation,
+            access: crate::workspaces::Access::Read,
+            checkout_head: delivered_oid.into(),
+            lfs_v1: None,
+            submodule_v1: Some(crate::workspaces::SubmoduleSource {
+                parent_repository_id: parent_repository,
+                parent_commit: parent_commit.into(),
+                modules_blob_oid: self.modules_blob.clone(),
+                path: "deps/shared".into(),
+                gitlink_oid: old_oid.into(),
+            }),
+            git: Grant {
+                endpoint: crate::workspaces::project_endpoint(project, repository),
+                repository_id: repository,
+                base: delivered_oid.into(),
+                task_ref: "refs/heads/aq/child-read".into(),
+                lease: None,
+                update_from_main: false,
+                allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
+            },
+        }
+    }
+
+    /// Ordinary unchanged read-only second child at `deps/other`.
+    pub fn second_child(
+        &self,
+        project: Uuid,
+        repository: Uuid,
+        parent_repository: Uuid,
+        parent_commit: &str,
+    ) -> crate::workspaces::Project {
+        crate::workspaces::Project {
+            project_id: project,
+            project_revision: 1,
+            binding_generation: 1,
+            access: crate::workspaces::Access::Read,
+            checkout_head: self.second_pin.clone(),
+            lfs_v1: None,
+            submodule_v1: Some(crate::workspaces::SubmoduleSource {
+                parent_repository_id: parent_repository,
+                parent_commit: parent_commit.into(),
+                modules_blob_oid: self.modules_blob.clone(),
+                path: "deps/other".into(),
+                gitlink_oid: self.second_pin.clone(),
+            }),
+            git: Grant {
+                endpoint: crate::workspaces::project_endpoint(project, repository),
+                repository_id: repository,
+                base: self.second_pin.clone(),
+                task_ref: "refs/heads/aq/second-read".into(),
+                lease: None,
+                update_from_main: false,
+                allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
+            },
+        }
+    }
+
+    /// Server-authorized pin update operation envelope for `deps/shared` (`old_oid -> delivered_oid`).
+    pub fn envelope(
+        &self,
+        (operation_id, attempt_id): (Uuid, Uuid),
+        (parent_repository_id, parent_binding_generation): (Uuid, u64),
+        (child_repository_id, child_binding_generation): (Uuid, u64),
+        delivery_receipt_id: Uuid,
+    ) -> crate::workspaces::PinUpdateEnvelope {
+        crate::workspaces::PinUpdateEnvelope {
+            schema_version: 1,
+            operation: crate::workspaces::SUBMODULE_PIN_UPDATE_OPERATION.into(),
+            operation_id,
+            attempt_id,
+            parent_binding_generation,
+            payload: crate::workspaces::SubmodulePinUpdatePayload {
+                parent_repository_id,
+                parent_commit: self.parent_a.clone(),
+                modules_blob_oid: self.modules_blob.clone(),
+                path: "deps/shared".into(),
+                old_oid: self.child_a.clone(),
+                child_repository_id,
+                child_binding_generation,
+                delivered_oid: self.child_c.clone(),
+                delivery_receipt_id,
+            },
+        }
+    }
+}
+
+impl Central {
+    pub fn submodule_fixture(&self) -> SubmoduleFixture {
+        let seed = self.dir.path().join("seed");
+        let quiet = |args: &[&str]| git(&seed, args);
+        quiet(&[
+            "fetch",
+            "--quiet",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]);
+        quiet(&["checkout", "--quiet", "--orphan", "fixture-child"]);
+        quiet(&["rm", "-rfq", "--ignore-unmatch", "."]);
+        let commit = |bytes: &[u8], message: &str| {
+            std::fs::write(seed.join("shared.txt"), bytes).unwrap();
+            quiet(&["add", "shared.txt"]);
+            quiet(&["commit", "--quiet", "-m", message]);
+            quiet(&["rev-parse", "HEAD"])
+        };
+        let child_a = commit(CHILD_A_BYTES, "child A");
+        let child_b = commit(CHILD_B_BYTES, "child B");
+        quiet(&[
+            "push",
+            "--quiet",
+            "--force",
+            "origin",
+            "HEAD:refs/heads/child-main",
+        ]);
+        let parent = |gitlink: &str, branch: &str| {
+            quiet(&["checkout", "--quiet", "--force", "--detach", "origin/main"]);
+            std::fs::write(
+                seed.join(".gitmodules"),
+                "[submodule \"shared\"]\n\tpath = deps/shared\n\turl = https://example.invalid/never-followed.git\n",
+            )
+            .unwrap();
+            quiet(&["add", ".gitmodules"]);
+            let info = format!("160000,{gitlink},deps/shared");
+            quiet(&["update-index", "--add", "--cacheinfo", &info]);
+            quiet(&["commit", "--quiet", "-m", "parent pins child"]);
+            quiet(&[
+                "push",
+                "--quiet",
+                "--force",
+                "origin",
+                &format!("HEAD:{branch}"),
+            ]);
+            quiet(&["rev-parse", "HEAD"])
+        };
+        let parent_b = parent(&child_b, "refs/heads/parent-b");
+        let parent_a = parent(&child_a, "refs/heads/main");
+        let modules_blob = quiet(&["rev-parse", "HEAD:.gitmodules"]);
+        SubmoduleFixture {
+            child_a,
+            child_b,
+            parent_a,
+            parent_b,
+            modules_blob,
+        }
+    }
+}
+
+impl SubmoduleFixture {
+    /// The read-only child of a parent on `parent_repository` at `parent_commit`.
+    pub fn child(
+        &self,
+        project: Uuid,
+        repository: Uuid,
+        parent_repository: Uuid,
+        parent_commit: &str,
+        gitlink: &str,
+    ) -> crate::workspaces::Project {
+        crate::workspaces::Project {
+            project_id: project,
+            project_revision: 1,
+            binding_generation: 1,
+            access: crate::workspaces::Access::Read,
+            checkout_head: gitlink.into(),
+            lfs_v1: None,
+            submodule_v1: Some(crate::workspaces::SubmoduleSource {
+                parent_repository_id: parent_repository,
+                parent_commit: parent_commit.into(),
+                modules_blob_oid: self.modules_blob.clone(),
+                path: "deps/shared".into(),
+                gitlink_oid: gitlink.into(),
+            }),
+            git: Grant {
+                endpoint: crate::workspaces::project_endpoint(project, repository),
+                repository_id: repository,
+                base: gitlink.into(),
+                task_ref: "refs/heads/aq/child-read".into(),
+                lease: None,
+                update_from_main: false,
+                allow_merge: false,
+                optional_history: false,
+                branches: Default::default(),
+            },
+        }
+    }
 }
 
 pub fn config(root: &Path) -> Config {

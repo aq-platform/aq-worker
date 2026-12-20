@@ -7,12 +7,12 @@ shared by mappers and admission policies. Model minimums and release feeds also 
 records and harness, route and observation lookups. Gemini has no executor and is deliberately absent.
 
 `python3 scripts/package-admission.py` publishes a deterministic companion
-archive and hash manifest under `protocol/releases/aq-harness-catalog-0.1.2.*`.
+archive and hash manifest under `protocol/releases/aq-harness-catalog-0.1.3.*`.
 Keep published versions immutable; future catalog changes need a new package
 version, matching admission dependency and publication-script entry.
 
-To vendor into aq-server, run `python3 scripts/vendor-harness-catalog.py --output /tmp/aq-server-vendor/aq-harness-catalog-0.1.2`, then install the resulting complete crate into
-`vendor/aq-harness-catalog-0.1.2`, then use a version-pinned path dependency (or
+To vendor into aq-server, run `python3 scripts/vendor-harness-catalog.py --output /tmp/aq-server-vendor/aq-harness-catalog-0.1.3`, then install the resulting complete crate into
+`vendor/aq-harness-catalog-0.1.3`, then use a version-pinned path dependency (or
 crates.io patch), as for aq-admission. Keep the JSON in the vendored copy: it is
 embedded by `include_str!`. No workspace-inherited manifest fields or worker
 crates are needed. Server catalog/compiled-recipe checks belong in aq-server.
@@ -56,3 +56,11 @@ The active legacy admission vendor's catalog dependency is advanced to 0.1.2
 so workspace consumers share the new catalog. Other model lists are provider
 selected. Observation sources use aq-observation's serialized Format and exact
 parser artifact reference; update these pins when those parser sources change.
+
+Catalog 0.1.3 and admission 0.3.7 add an explicit Antigravity bundle
+recipe at version 3. Only the exact native_terminal_recipe reference selects
+the interactive CLI, on either Google credential route. It uses the existing
+owner-controlled tmux channel. The finite execution policy still disables
+terminal input. Versions 1 and 2 keep their original headless behavior.
+Installing the new worker alone does not select the new recipe. The deployment
+must also install its adapter and advertise the matching qualification.

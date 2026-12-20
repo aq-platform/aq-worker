@@ -76,7 +76,7 @@ impl AntigravityExit {
     }
 }
 
-/// Per-session facts: the `init.model` every call is attributed to, the
+/// Per-session facts: the `init.model` a call is attributed to unless its step names another, the
 /// current turn's `user_input` step and the per-step usage sums that
 /// cross-check the cumulative `result.usage`.
 #[derive(Default, Serialize, Deserialize)]
@@ -241,12 +241,18 @@ fn response(
         }
     }
     if let Some(reported) = step.get("usage").filter(|v| !v.is_null() && done) {
-        drafts.extend(usage_drafts(state, call, reported)?);
+        drafts.extend(usage_drafts(state, call, reported, step["model"].as_str())?);
     }
     Ok(drafts)
 }
 
-fn usage_drafts(state: &mut Normalizer, call: &str, reported: &Value) -> Result<Vec<Draft>> {
+/// `model`: the model a step reports when it is not the session's (`init.model`).
+fn usage_drafts(
+    state: &mut Normalizer,
+    call: &str,
+    reported: &Value,
+    model: Option<&str>,
+) -> Result<Vec<Draft>> {
     ensure!(reported.is_object(), "usage object absent");
     let counters = Counters {
         input: count(reported.get("input_tokens"))?,
@@ -259,7 +265,7 @@ fn usage_drafts(state: &mut Normalizer, call: &str, reported: &Value) -> Result<
     let mut session: Session = load(state, SESSION)?.unwrap_or_default();
     let mut call_usage = usage(
         &state.source,
-        session.model.as_deref(),
+        model.or(session.model.as_deref()),
         &format!("agy-step:{call}"),
         CounterBasis::PerCall,
         counters,

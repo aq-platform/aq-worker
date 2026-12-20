@@ -1,0 +1,284 @@
+{
+ "description": "Recorded aq-server native registration peer (aq-server main c54e3390, profiled_execution::api::register and git_grant::workspaces::extensions::validate_registration). The server validates lfs_v1/submodule_v1 outside the legacy required-capability allowlist and echoes the accepted document unchanged; a refused registration answers 400 'invalid native registration document'.",
+ "accepted": [
+  {
+   "case": "both_features",
+   "request": {
+    "kind": "register",
+    "body": {
+     "schema_version": 1,
+     "operation_id": "5e3c1a2b-0d4f-4e6a-9b8c-7d6e5f4a3b21",
+     "identity": {
+      "node_id": "7b0c5d1e-2f43-4a6b-8c9d-0e1f2a3b4c5d",
+      "boot_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
+     },
+     "runtime": {
+      "id": "aq.native-runtime",
+      "version": "1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "capabilities": [
+      {
+       "id": "aq.profiled-launch",
+       "version": 1
+      },
+      {
+       "id": "aq.terminal",
+       "version": 1
+      },
+      {
+       "id": "lfs_v1",
+       "version": 1
+      },
+      {
+       "id": "submodule_v1",
+       "version": 1
+      }
+     ],
+     "features": [
+      "artifact_transfer_v1",
+      "server_material_v1",
+      "durable_host_journal_v1",
+      "host_stop_evidence_v1"
+     ]
+    }
+   }
+  },
+  {
+   "case": "lfs_only",
+   "request": {
+    "kind": "register",
+    "body": {
+     "schema_version": 1,
+     "operation_id": "5e3c1a2b-0d4f-4e6a-9b8c-7d6e5f4a3b22",
+     "identity": {
+      "node_id": "7b0c5d1e-2f43-4a6b-8c9d-0e1f2a3b4c5d",
+      "boot_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
+     },
+     "runtime": {
+      "id": "aq.native-runtime",
+      "version": "1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "capabilities": [
+      {
+       "id": "aq.profiled-launch",
+       "version": 1
+      },
+      {
+       "id": "aq.terminal",
+       "version": 1
+      },
+      {
+       "id": "lfs_v1",
+       "version": 1
+      }
+     ],
+     "features": [
+      "artifact_transfer_v1",
+      "server_material_v1",
+      "durable_host_journal_v1",
+      "host_stop_evidence_v1"
+     ]
+    }
+   }
+  },
+  {
+   "case": "submodule_only",
+   "request": {
+    "kind": "register",
+    "body": {
+     "schema_version": 1,
+     "operation_id": "5e3c1a2b-0d4f-4e6a-9b8c-7d6e5f4a3b23",
+     "identity": {
+      "node_id": "7b0c5d1e-2f43-4a6b-8c9d-0e1f2a3b4c5d",
+      "boot_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
+     },
+     "runtime": {
+      "id": "aq.native-runtime",
+      "version": "1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "capabilities": [
+      {
+       "id": "aq.profiled-launch",
+       "version": 1
+      },
+      {
+       "id": "aq.terminal",
+       "version": 1
+      },
+      {
+       "id": "submodule_v1",
+       "version": 1
+      }
+     ],
+     "features": [
+      "artifact_transfer_v1",
+      "server_material_v1",
+      "durable_host_journal_v1",
+      "host_stop_evidence_v1"
+     ]
+    }
+   }
+  },
+  {
+   "case": "ordinary",
+   "request": {
+    "kind": "register",
+    "body": {
+     "schema_version": 1,
+     "operation_id": "5e3c1a2b-0d4f-4e6a-9b8c-7d6e5f4a3b24",
+     "identity": {
+      "node_id": "7b0c5d1e-2f43-4a6b-8c9d-0e1f2a3b4c5d",
+      "boot_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
+     },
+     "runtime": {
+      "id": "aq.native-runtime",
+      "version": "1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "capabilities": [
+      {
+       "id": "aq.profiled-launch",
+       "version": 1
+      },
+      {
+       "id": "aq.terminal",
+       "version": 1
+      }
+     ],
+     "features": [
+      "artifact_transfer_v1",
+      "server_material_v1",
+      "durable_host_journal_v1",
+      "host_stop_evidence_v1"
+     ]
+    }
+   }
+  }
+ ],
+ "refused": [
+  {
+   "case": "unknown_core_capability",
+   "request": {
+    "kind": "register",
+    "body": {
+     "schema_version": 1,
+     "operation_id": "5e3c1a2b-0d4f-4e6a-9b8c-7d6e5f4a3b25",
+     "identity": {
+      "node_id": "7b0c5d1e-2f43-4a6b-8c9d-0e1f2a3b4c5d",
+      "boot_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
+     },
+     "runtime": {
+      "id": "aq.native-runtime",
+      "version": "1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "capabilities": [
+      {
+       "id": "aq.profiled-launch",
+       "version": 1
+      },
+      {
+       "id": "aq.terminal",
+       "version": 1
+      },
+      {
+       "id": "aq.unknown",
+       "version": 1
+      }
+     ],
+     "features": [
+      "artifact_transfer_v1",
+      "server_material_v1",
+      "durable_host_journal_v1",
+      "host_stop_evidence_v1"
+     ]
+    }
+   }
+  },
+  {
+   "case": "duplicate_source_capability",
+   "request": {
+    "kind": "register",
+    "body": {
+     "schema_version": 1,
+     "operation_id": "5e3c1a2b-0d4f-4e6a-9b8c-7d6e5f4a3b26",
+     "identity": {
+      "node_id": "7b0c5d1e-2f43-4a6b-8c9d-0e1f2a3b4c5d",
+      "boot_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
+     },
+     "runtime": {
+      "id": "aq.native-runtime",
+      "version": "1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "capabilities": [
+      {
+       "id": "aq.profiled-launch",
+       "version": 1
+      },
+      {
+       "id": "aq.terminal",
+       "version": 1
+      },
+      {
+       "id": "lfs_v1",
+       "version": 1
+      },
+      {
+       "id": "lfs_v1",
+       "version": 1
+      }
+     ],
+     "features": [
+      "artifact_transfer_v1",
+      "server_material_v1",
+      "durable_host_journal_v1",
+      "host_stop_evidence_v1"
+     ]
+    }
+   }
+  },
+  {
+   "case": "zero_version",
+   "request": {
+    "kind": "register",
+    "body": {
+     "schema_version": 1,
+     "operation_id": "5e3c1a2b-0d4f-4e6a-9b8c-7d6e5f4a3b27",
+     "identity": {
+      "node_id": "7b0c5d1e-2f43-4a6b-8c9d-0e1f2a3b4c5d",
+      "boot_id": "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5"
+     },
+     "runtime": {
+      "id": "aq.native-runtime",
+      "version": "1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "capabilities": [
+      {
+       "id": "aq.profiled-launch",
+       "version": 1
+      },
+      {
+       "id": "aq.terminal",
+       "version": 1
+      },
+      {
+       "id": "submodule_v1",
+       "version": 0
+      }
+     ],
+     "features": [
+      "artifact_transfer_v1",
+      "server_material_v1",
+      "durable_host_journal_v1",
+      "host_stop_evidence_v1"
+     ]
+    }
+   }
+  }
+ ]
+}

@@ -1,6 +1,8 @@
 //! Native CLI refusals expose useful causes before their conservative disposition.
 #[path = "native_cli/docker_local_executor.rs"]
 mod docker_local_executor;
+#[path = "native_cli/git_features.rs"]
+mod git_features;
 #[path = "native_cli/opencode_adapter.rs"]
 mod opencode_adapter;
 #[path = "native_cli/result_profile.rs"]

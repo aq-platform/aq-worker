@@ -1,5 +1,7 @@
 # AQ sandbox artifacts (linux/amd64)
 
+For the separately tagged, opt-in slim runtime, see [staged slim validation](../../docs/operations/slim-sandbox.md). The default and its legacy compatibility path remain unchanged.
+
 `aq-sandbox-os` contains Debian bookworm, Git 2.56.0, tmux 3.4 (built from the
 pinned upstream source with the committed VS16 padding patch, at
 `/usr/local/bin/tmux`), bubblewrap,

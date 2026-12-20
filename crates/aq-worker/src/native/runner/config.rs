@@ -180,15 +180,65 @@ pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl NativeConfig {
+    /// The Codex helper directory a launch of `manifest` copies into its sandbox.
+    pub(super) fn codex_helpers(
+        &self,
+        manifest: &aq_session_protocol::LaunchManifest,
+    ) -> Option<&std::path::Path> {
+        let codex = self.docker_settings()?.codex.as_ref()?;
+        (manifest.harness.harness.as_str() == "codex")
+            .then_some(codex.runtime_bundle.as_deref())
+            .flatten()
+    }
+    fn docker_settings(&self) -> Option<&ClaudeDockerSettings> {
+        match &self.executor {
+            Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) => Some(settings),
+            _ => None,
+        }
+    }
+    /// Read-only sibling snapshots are bound from the slot's Git root into the sandbox.
+    fn read_only_mounts(&self) -> std::result::Result<(), String> {
+        let settings = self
+            .docker_settings()
+            .ok_or("the native executor is not docker-local")?;
+        let paths = settings.host.docker_local.project_bind_paths().ok_or(
+            "no worker-to-daemon path mapping (workspace_bind_paths or AQ_WORKER_DAEMON_STATE_ROOT)",
+        )?;
+        paths
+            .on_daemon(&self.git_root)
+            .map(drop)
+            .map_err(|e| format!("{e:#}"))
+    }
+    /// Probe `lfs_v1`, `submodule_v1` and `leased_branch_v1` from the actual trusted runtime, now.
+    pub fn git_feature_report(&self) -> aq_node_git::features::FeatureReport {
+        let node = self.node_git.as_ref().map(|c| {
+            aq_node_git::NodeGit::new(
+                c.git.clone(),
+                c.repositories.clone(),
+                (c.author_name.clone(), c.author_email.clone()),
+                c.limits(),
+            )
+        });
+        aq_node_git::features::FeatureProbe {
+            node: node.as_ref(),
+            read_only_mounts: self.read_only_mounts(),
+        }
+        .run()
+    }
+    /// The capabilities one registration advertises: the configured ones without
+    /// any source-feature claim, plus exactly the features proven by a fresh probe.
+    pub fn registered_capabilities(&self) -> Result<Vec<Capability>> {
+        let report = self.git_feature_report();
+        crate::native::git_features::record(&report);
+        crate::native::git_features::advertised(&self.capabilities, &report)
+    }
     pub(super) async fn check_checkpoint_worker(
         &self,
         manifest: &aq_session_protocol::LaunchManifest,
     ) -> Result<()> {
         use crate::backend::docker_local::DockerLocalBackend as Docker;
         use crate::native::launch::claude_docker::own_driver;
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
+        let Some(settings) = self.docker_settings() else {
             return Ok(());
         };
         let host = &settings.host;
@@ -207,21 +257,19 @@ impl NativeConfig {
     }
 
     /// Why the node cannot admit a sandbox now, if it cannot. A disk shortfall first
-    /// reclaims stale build-cache keys and checks again.
+    /// reclaims idle build outputs on the affected filesystem and checks again.
     pub(super) async fn check_backend_admission(&self) -> Result<(), AdmissionDeferral> {
         // A node that cannot complete requests to the server cannot launch what it is offered.
         aq_node_service::transport_health::deferral().map_or(Ok(()), Err)?;
-        use aq_sandbox_archive::{build_cache::BuildCacheConfig, docker_engine::admit_reclaiming};
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
+        use aq_sandbox_archive::docker_engine::admit_reclaiming;
+        let Some(settings) = self.docker_settings() else {
             return Ok(());
         };
         let journal = fs2::available_space(self.state_dir.join("journal"));
         let minimum = crate::config::MINIMUM_FREE_JOURNAL_BYTES;
         AdmissionDeferral::check_free(journal, minimum, "native_journal")?;
-        let reclaim = || BuildCacheConfig::reclaim_off_runtime(settings.host.build_cache.clone());
-        let docker = &settings.host.docker_local;
+        let (docker, cache) = (&settings.host.docker_local, &settings.host.build_cache);
+        let reclaim = || docker.daemon.reclaim_build_cache(cache.clone());
         Ok(admit_reclaiming(|| docker.check_admission(), reclaim).await?)
     }
 
@@ -229,11 +277,7 @@ impl NativeConfig {
     /// `None` without a docker-local template, or while that image is not present there.
     pub(super) async fn resolved_launch_template(&self) -> Option<crate::backend::TemplateDigest> {
         use crate::backend::docker_local::DockerLocalBackend as Docker;
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
-            return None;
-        };
+        let settings = self.docker_settings()?;
         let (docker, template) = (&settings.host.docker_local, &settings.host.template);
         let backend = Docker::connect_unix(docker.clone());
         let resolved = async { backend.await?.resolve_template(template).await }.await;
@@ -269,10 +313,10 @@ impl NativeConfig {
         let config: Self =
             serde_json::from_slice(&bytes).context("invalid native configuration")?;
         config.validate()?;
-        config.validate_template_harnesses(loader, &bytes)?;
+        config.validate_template_harnesses(loader)?;
         Ok(config)
     }
-    fn validate_template_harnesses(&self, loader: Loader<'_>, bytes: &[u8]) -> Result<()> {
+    fn validate_template_harnesses(&self, loader: Loader<'_>) -> Result<()> {
         let Some(allowlist) = &self.template_allowlist else {
             ensure!(
                 self.template_harness_qualifications.is_empty(),
@@ -280,11 +324,9 @@ impl NativeConfig {
             );
             return Ok(());
         };
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
-            anyhow::bail!("a native template allowlist requires the docker-local executor");
-        };
+        let settings = self
+            .docker_settings()
+            .context("a native template allowlist requires the docker-local executor")?;
         let host = &settings.host;
         let ad = loader.launch_template(
             allowlist,
@@ -294,59 +336,38 @@ impl NativeConfig {
                 .iter()
                 .map(|t| t.digest.as_str()),
         )?;
-        // The closed executor schema and its preflight own validation of the actual pins.
-        let wire: serde_json::Value = serde_json::from_slice(bytes)?;
-        let settings = &wire["executor"]["settings"];
-        let qualifications = &self.template_harness_qualifications;
-        // OpenCode on Ollama only with a named Ollama endpoint.
-        let ollama = allowlist.opencode && settings["opencode"]["ollama"].is_string();
-        let advertised = [
-            ("opencode", allowlist.opencode),
-            ("antigravity", allowlist.antigravity),
-            (aq_opencode_mapper::ollama::QUALIFICATION, ollama),
-        ];
-        for (harness, enabled) in advertised {
-            ensure!(
-                qualifications.contains_key(harness) == enabled
-                    && (!enabled
-                        || harness == aq_opencode_mapper::ollama::QUALIFICATION
-                        || (settings[harness].is_object()
-                            && ad.harnesses.iter().any(|h| h.harness == harness))),
-                "allowlisted {harness} requires matching executor settings and qualification"
-            );
-        }
-        ensure!(
-            qualifications.len() == advertised.iter().filter(|(_, on)| *on).count(),
-            "unknown template harness qualification"
-        );
-        let mut seen = BTreeSet::new();
-        for qualification in self
-            .harness_qualifications
-            .iter()
-            .chain(self.template_harness_qualifications.values())
-        {
-            qualification.id.validate()?;
-            qualification.version.validate()?;
-            ensure!(
-                seen.insert((&qualification.id, &qualification.version)),
-                "duplicate inventory qualification"
-            );
-        }
-        ensure!(seen.len() <= 16, "too many inventory qualifications");
-        Ok(())
+        allowlist.validate_qualifications(
+            &ad,
+            &[
+                ("opencode", settings.opencode.is_some()),
+                ("antigravity", settings.antigravity.is_some()),
+            ],
+            settings.opencode.as_ref().and_then(|o| o.endpoints()),
+            &self.harness_qualifications,
+            &self.template_harness_qualifications,
+        )
     }
 
-    /// Scoped inventory gains the opt-in qualifications only after executor preflight
-    /// and resolution of the selected image on the daemon.
-    pub fn inventory_qualifications(&self, resolved: Option<&TemplateDigest>) -> Vec<ArtifactRef> {
-        let mut qualifications = self.harness_qualifications.clone();
-        if let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-            && resolved == Some(&settings.host.template)
-        {
-            qualifications.extend(self.template_harness_qualifications.values().cloned());
-        }
-        qualifications
+    /// Keep model transport and CLI identity separate. Existing provider-record
+    /// nodes hold the bundle qualification in the base list.
+    pub fn inventory_profile(
+        &self,
+        resolved: Option<&TemplateDigest>,
+    ) -> (
+        Vec<ArtifactRef>,
+        Option<aq_opencode_mapper::ollama::Endpoints>,
+    ) {
+        let settings = self.docker_settings();
+        let endpoint = settings
+            .and_then(|s| s.opencode.as_ref())
+            .filter(|_| self.template_allowlist.as_ref().is_none_or(|a| a.opencode))
+            .and_then(|o| o.endpoints());
+        aq_node_service::ollama_inventory::profile(
+            &self.harness_qualifications,
+            &self.template_harness_qualifications,
+            settings.is_some_and(|s| resolved == Some(&s.host.template)),
+            endpoint,
+        )
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(

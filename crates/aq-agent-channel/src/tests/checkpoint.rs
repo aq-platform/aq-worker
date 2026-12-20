@@ -55,7 +55,7 @@ fn fake(outcome: Result<&'static str, CheckpointError>) -> (crate::Checkpoint, A
     let counted = calls.clone();
     let checkpoint: crate::Checkpoint = Arc::new(move |_guard, _| {
         counted.fetch_add(1, Ordering::SeqCst);
-        let outcome = outcome.map(str::to_owned);
+        let outcome = outcome.clone().map(str::to_owned);
         Box::pin(async move { outcome })
     });
     (checkpoint, calls)
@@ -152,6 +152,17 @@ async fn a_managed_recording_cannot_attest_an_environment_try() {
     let socket = channel.socket_path();
     let (checkpoint, calls) = fake(Ok(PUSHED));
     channel.set_recorder(checkpoint);
+    assert_eq!(
+        send(
+            &socket,
+            "POST",
+            crate::COMMIT_PATH,
+            r#"{"message":"no authority","merge":"main"}"#
+        )
+        .await
+        .0,
+        403
+    );
     let (status, answer) = send(&socket, "POST", crate::COMMIT_PATH, r#"{"message":"red"}"#).await;
     assert_eq!(status, 200);
     assert_eq!(json(answer.as_bytes())["commit"], PUSHED);
@@ -382,7 +393,13 @@ fn a_recorded_failing_test_is_published_as_the_parent_of_the_passing_result() {
                     }
                     Ok(())
                 };
-                let recorded = node.checkpoint(path, record, None, fill, guard);
+                let recorded = node.checkpoint(
+                    path,
+                    record.map(|r| (r.message, r.merge)),
+                    None,
+                    fill,
+                    guard,
+                );
                 recorded.await.map_err(|_| CheckpointError::PushFailed)
             })
         }));
@@ -405,10 +422,12 @@ fn a_recorded_failing_test_is_published_as_the_parent_of_the_passing_result() {
             seen.lock().unwrap().is_empty(),
             "aq-server never sees a recorded commit"
         );
+        // The record answers before its push, which runs in the background.
+        node.pushed(&path).await;
         assert_eq!(
-            central.head("refs/heads/aq/r1"),
-            None,
-            "recording publishes nothing"
+            central.head("refs/heads/aq/r1").as_ref(),
+            Some(&recorded),
+            "a recorded commit reaches the task branch during the attempt"
         );
         assert_eq!(git::git(&path, &["rev-parse", "HEAD"]), recorded);
 
@@ -532,4 +551,111 @@ async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
         note.contains(crate::COMMIT_PATH)
             && note.contains(crate::AQ_CHANNEL.trim_start_matches("unix:"))
     );
+}
+
+#[tokio::test]
+async fn merge_requests_use_the_local_recorder_and_report_refused_paths() {
+    let (origin, seen) = recorder().await;
+    let root = tempfile::tempdir().unwrap();
+    let channel = open(&origin, root.path()).await;
+    let socket = channel.socket_path();
+    channel.set_checkpoint(Arc::new(|_, request| {
+        let request = request.unwrap();
+        assert_eq!(request.merge.as_deref(), Some("main"));
+        assert_eq!(request.message, "Merge main");
+        Box::pin(async { Err(CheckpointError::MergeRefused("resolve a.txt".into())) })
+    }));
+    let (status, body) = send(
+        &socket,
+        "POST",
+        crate::COMMIT_PATH,
+        r#"{"message":"Merge main","merge":"main"}"#,
+    )
+    .await;
+    assert_eq!(status, 422);
+    let response = json(body.as_bytes());
+    assert_eq!(response["code"], "merge_refused");
+    assert_eq!(response["message"], "resolve a.txt");
+    assert_eq!(response["effect"], "not_applied");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// `POST /v1/agent/workspace/fetch`: the channel answers it itself through the
+/// node's fetch, which moves the attempt's merge target of `main` to central
+/// aq-git's current main; aq-server never sees it. Refusals keep their reason.
+#[test]
+fn a_fetch_request_moves_main_to_central_main_and_reports_refusals() {
+    use aq_node_git::test_support::{self as git, Central};
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = Arc::new(git::config(state.path()).node(git::remote(&central)));
+    let (attempt, path) = (Uuid::from_u128(9), git::at(state.path(), 9));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut grant = central.grant("f1", None);
+        grant.allow_merge = true;
+        node.start(attempt, path.clone(), grant.clone())
+            .await
+            .unwrap();
+        let moved = central.commit("refs/heads/main", &grant.base, "later", "later\n");
+        let (origin, seen) = recorder().await;
+        let root = tempfile::tempdir().unwrap();
+        let channel = open(&origin, root.path()).await;
+        let socket = channel.socket_path();
+        let fetch = crate::FETCH_PATH;
+        let (status, answer) = send(&socket, "POST", fetch, r#"{"ref":"main"}"#).await;
+        assert_eq!(
+            (status, json(answer.as_bytes())["code"].as_str()),
+            (403, Some("channel_refused"))
+        );
+        let (fetcher, worktree) = (node.clone(), path.clone());
+        channel.set_fetcher(Arc::new(move |guard, reference| {
+            let (node, path) = (fetcher.clone(), worktree.clone());
+            Box::pin(async move {
+                let fetched = node.fetch(path, reference, |_, _| Ok(()), guard).await;
+                fetched.map_err(
+                    |error| match error.downcast_ref::<aq_node_git::FetchRefused>() {
+                        Some(why) => CheckpointError::FetchRefused(why.to_string()),
+                        None => CheckpointError::PushFailed,
+                    },
+                )
+            })
+        }));
+        let (status, answer) = send(&socket, "POST", fetch, r#"{"ref":"main"}"#).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(
+            json(answer.as_bytes()),
+            serde_json::json!({"ref": "main", "commit": moved, "effect": "applied"})
+        );
+        let tree = aq_node_git::NodeGit::open(&path).unwrap();
+        assert_eq!(tree.merge_target("main"), Some(moved.as_str()));
+        let (status, answer) = send(&socket, "POST", fetch, r#"{"ref":"refs/heads/main"}"#).await;
+        let answer = json(answer.as_bytes());
+        assert_eq!(
+            (status, answer["code"].as_str(), answer["effect"].as_str()),
+            (422, Some("fetch_refused"), Some("not_applied"))
+        );
+        for body in [
+            r#"{"ref":"main","extra":1}"#,
+            r#"{"reference":"main"}"#,
+            "[1]",
+        ] {
+            assert_eq!(send(&socket, "POST", fetch, body).await.0, 400, "{body}");
+        }
+        channel.set_fetcher(Arc::new(|_, _| {
+            Box::pin(async { Err(CheckpointError::PushFailed) })
+        }));
+        let (status, answer) = send(&socket, "POST", fetch, r#"{"ref":"main"}"#).await;
+        assert_eq!(
+            (status, json(answer.as_bytes())["code"].as_str()),
+            (502, Some("fetch_failed"))
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was forwarded");
+        channel.stop().await.unwrap();
+        node.end(path).await.unwrap();
+    });
+    let note = aq_node_git::MERGE_NOTE;
+    let socket = crate::AQ_CHANNEL.trim_start_matches("unix:");
+    assert!(note.contains(crate::FETCH_PATH) && note.contains(socket));
+    assert!(aq_node_git::COMMIT_NOTE.contains(crate::COMMIT_PATH));
 }

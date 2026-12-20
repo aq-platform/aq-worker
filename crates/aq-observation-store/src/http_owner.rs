@@ -170,7 +170,7 @@ impl HttpOwnerPeer {
     /// One batch upload. Any error leaves the sealed packet for an identical retry.
     pub fn batch(&self, packet: &Packet) -> Result<admission::BatchReply> {
         let url = self.url.join("/v1/worker/observations/batch")?;
-        let bytes = self.send(
+        let bytes = self.send_json(
             self.client.post(url),
             Some(encode(packet)?),
             MAX_BATCH_BYTES,
@@ -179,12 +179,37 @@ impl HttpOwnerPeer {
         reply.validate_against(packet)?;
         Ok(reply)
     }
-    fn send(
+    pub(super) fn report_cursor_gap(&self, gap: &CursorGap) -> Result<()> {
+        ensure!(gap.node_id == self.node_id, "owner report node mismatch");
+        let url = self
+            .url
+            .join("/v1/worker/observations/transport/cursor-gap")?;
+        let response = self.send(
+            self.client.post(url),
+            Some(encode(gap)?),
+            admission::MAX_BYTES,
+        )?;
+        ensure!(
+            response.status() == reqwest::StatusCode::NO_CONTENT,
+            "cursor gap report HTTP status {}",
+            response.status().as_u16()
+        );
+        Ok(())
+    }
+    fn send_json(
         &self,
         request: reqwest::blocking::RequestBuilder,
         body: Option<Vec<u8>>,
         bound: usize,
     ) -> Result<Vec<u8>> {
+        bounded_response(self.send(request, body, bound)?)
+    }
+    fn send(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        body: Option<Vec<u8>>,
+        bound: usize,
+    ) -> Result<Response> {
         let mut request = request
             .header(header::AUTHORIZATION, self.authorization.clone())
             .header(header::ACCEPT, "application/json")
@@ -199,10 +224,9 @@ impl HttpOwnerPeer {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body);
         }
-        let response = request.send().map_err(|_| {
+        request.send().map_err(|_| {
             anyhow::anyhow!("owner response unknown; retained intent requires explicit recovery")
-        })?;
-        bounded_response(response)
+        })
     }
 }
 impl AuthenticatedOwnerPeer for HttpOwnerPeer {
@@ -212,7 +236,7 @@ impl AuthenticatedOwnerPeer for HttpOwnerPeer {
             "owner request node mismatch"
         );
         request.validate()?;
-        let bytes = self.send(
+        let bytes = self.send_json(
             self.client.post(self.url.clone()),
             Some(encode(request)?),
             admission::MAX_BYTES,
@@ -223,7 +247,7 @@ impl AuthenticatedOwnerPeer for HttpOwnerPeer {
     }
     fn status(&mut self, node_id: Uuid) -> Result<Status> {
         ensure!(node_id == self.node_id, "owner status node mismatch");
-        let bytes = self.send(
+        let bytes = self.send_json(
             self.client.get(self.url.clone()),
             None,
             admission::MAX_BYTES,

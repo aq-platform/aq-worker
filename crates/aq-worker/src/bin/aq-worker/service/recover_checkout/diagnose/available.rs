@@ -1,5 +1,6 @@
 //! Available inventory is not stop proof. Inspect only this slot's sealed history.
 use super::*;
+use crate::service::journal_snapshot;
 use aq_worker::native::journal::State;
 
 #[derive(Serialize)]
@@ -31,8 +32,8 @@ impl Evidence {
     }
 }
 
-// Double-read the sealed revision and verify directory identity. Unlike recovery,
-// this does not take the running owner's lock or open a writable journal.
+// Journal::inspect takes a non-blocking exclusive journal lock. Only a
+// separate, sealed idle check can observe a poll that owns this lock.
 fn snapshot(
     root: &Path,
     query: &DiagnoseHold,
@@ -89,6 +90,7 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
         }
     }
     let mut matched = None;
+    let mut history_clear = true;
     for root in &roots {
         let journal = match snapshot(root, query, limits.clone()) {
             Ok(journal) => journal,
@@ -96,6 +98,18 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
                 // Missing empty polls are normal, unreadable histories are not proof.
                 if root == &current {
                     evidence.reason = Some(gap);
+                } else if evidence.reason == Some("journal_unreadable") {
+                    history_clear &= matches!(
+                        gap,
+                        "journal_format" | "journal_inconsistent" | "journal_checksum"
+                    ) && root.starts_with(layout.archive_dir(query.slot))
+                        && journal_snapshot::unrelated(
+                            &root.join("journal"),
+                            query.node_id,
+                            query.expected_attempt_id,
+                            None,
+                        )
+                        .is_ok();
                 }
                 continue;
             }
@@ -116,6 +130,21 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
         }
     }
     let Some((root, journal)) = matched else {
+        // The previous attempt is absent only when the live poll is verifiably
+        // empty. The daemon must still repeat custody checks under its own
+        // inventory gate and supply independent stop proof.
+        if history_clear
+            && evidence.reason == Some("journal_unreadable")
+            && query.expected_generation.is_some()
+            && let Some(boot) = query.expected_boot_id
+            && journal_snapshot::observe_poll(&current, query.node_id, boot).is_ok()
+            && matches!(
+                terminal_retention::read(&layout.slot_held(query.slot)),
+                Ok(None)
+            )
+        {
+            evidence.reason = Some("journal_attempt_missing");
+        }
         return evidence;
     };
     evidence.boot_id = Some(journal.identity.boot_id);

@@ -12,7 +12,7 @@ pub const CATALOG_JSON: &str = include_str!("../harness-catalog.json");
 /// against the catalog's `binary_sha256` before it reads any credential; a node without the
 /// bundle runs the image's CLI.
 pub const BUNDLE_LAUNCH: &str = "node_bundle_read_only_mount_sha256_checked_else_image_v1";
-/// The version of every recipe that carries [`BUNDLE_LAUNCH`].
+/// The initial bundle recipe version, retained for all four harnesses.
 pub const BUNDLE_RECIPE_VERSION: &str = "2";
 /// Makes an image recipe body (a JSON object) the bundle recipe's body.
 pub fn bundle_recipe_body(body: &mut serde_json::Value) {
@@ -41,6 +41,9 @@ pub struct Harness {
     /// The recipe a node runs with `provider_records` (spec 0022 §3): the image recipe with
     /// [`BUNDLE_LAUNCH`], at [`BUNDLE_RECIPE_VERSION`].
     pub bundle_recipe: ArtifactRef,
+    /// Additional exact opt-in for the native Antigravity terminal on bundle workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_terminal_recipe: Option<ArtifactRef>,
     pub routes: Vec<Route>,
     pub model_constraints: ModelConstraints,
     pub reasoning_levels: Vec<String>,
@@ -295,6 +298,14 @@ mod tests {
             assert_eq!(h.bundle_recipe.id, h.recipe.id);
             assert_eq!(h.bundle_recipe.version, BUNDLE_RECIPE_VERSION);
             assert_ne!(h.bundle_recipe.digest, h.recipe.digest);
+            assert_eq!(h.native_terminal_recipe.is_some(), h.name == "antigravity");
+            if let Some(native) = &h.native_terminal_recipe {
+                assert_eq!(native.id, h.recipe.id);
+                assert_eq!(native.version, "3");
+                assert_digest(&native.digest);
+                assert_ne!(native.digest, h.recipe.digest);
+                assert_ne!(native.digest, h.bundle_recipe.digest);
+            }
             for digest in [
                 &h.bundle.archive_sha256,
                 &h.bundle.binary_sha256,

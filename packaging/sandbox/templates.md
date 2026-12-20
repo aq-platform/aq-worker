@@ -1,5 +1,11 @@
 # Sandbox template builds (schema 1)
 
+For the opt-in [slim runtime](../../docs/operations/slim-sandbox.md), the bundle
+manifest has an empty harness list and `runtime_variant: slim`. Finalized
+allowlist entries and provenance omit `harness_versions`; a provider-records
+node advertises installed bundle versions. Existing default templates retain
+the version fields and legacy opt-in requirements below.
+
 `aq-worker template build <recipe.json> --build-config <vault/builder.json>
 --output <new-directory>` assembles a template with Docker BuildKit, runs the
 fixed finalize check, scans its exported OCI archive, then atomically adds its

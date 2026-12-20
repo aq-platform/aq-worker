@@ -108,6 +108,17 @@
     "negotiation": {
       "$ref": "#/$defs/Negotiation"
     },
+    "ollama_models": {
+      "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string",
+        "x-utf8-byte-limit": 256
+      },
+      "maxItems": 128,
+      "type": "array",
+      "uniqueItems": true
+    },
     "operation_id": {
       "format": "uuid",
       "type": "string"
@@ -145,6 +156,18 @@
       "maximum": 9223372036854775807,
       "minimum": 1,
       "type": "integer"
+    },
+    "template_harness_qualifications": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ArtifactRef"
+      },
+      "maxProperties": 16,
+      "propertyNames": {
+        "maxLength": 128,
+        "minLength": 1,
+        "x-utf8-byte-limit": 128
+      },
+      "type": "object"
     },
     "ttl_ms": {
       "format": "uint64",

@@ -88,6 +88,9 @@ struct State {
     /// Extra files the fixture runner writes when it starts with material
     /// (a harness's own output, for driver tests).
     start_files: Vec<(String, Vec<u8>)>,
+    /// Files the fixture runner writes whenever it starts (a runner without
+    /// material, such as a qualification's).
+    any_start_files: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Clone)]
@@ -124,6 +127,7 @@ impl ScriptedDocker {
                 volume_sizes: BTreeMap::new(),
                 volume_opts: BTreeMap::new(),
                 start_files: Vec::new(),
+                any_start_files: Vec::new(),
             })),
             paused: Arc::new(watch::channel(false).0),
         }
@@ -165,6 +169,11 @@ impl ScriptedDocker {
     pub fn runner(self, runner: Runner) -> Self {
         self.state.lock().unwrap().runner = runner;
         self
+    }
+    /// The fixture runner writes `data` at `path` whenever it starts.
+    #[allow(dead_code)]
+    pub fn on_any_start_write(&self, path: &str, data: Vec<u8>) {
+        (self.state.lock().unwrap().any_start_files).push((path.into(), data));
     }
     /// The fixture runner also writes `data` at `path` when it starts with material.
     pub fn on_start_write(&self, path: &str, data: Vec<u8>) {

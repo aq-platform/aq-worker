@@ -235,8 +235,11 @@ fn stopped_result_push_reuses_the_frozen_commit_after_a_lost_reply() {
     );
 }
 
+/// Another writer's head on the task ref refuses the push with its reason. It
+/// is never forced, and the commit stays on the attempt's HEAD for a later push,
+/// which lands once the ref is back at a head the attempt may write from.
 #[test]
-fn a_task_ref_moved_since_the_offer_is_a_push_conflict_and_never_forced() {
+fn a_task_ref_another_writer_moved_is_refused_never_forced_and_the_commit_kept() {
     let central = Central::start();
     let state = tempfile::tempdir().unwrap();
     let (node, remote) = (node(state.path()), remote(&central));
@@ -244,31 +247,41 @@ fn a_task_ref_moved_since_the_offer_is_a_push_conflict_and_never_forced() {
         &central.remote(),
         &["commit-tree", "main^{tree}", "-p", "main", "-m", "other"],
     );
-    git(
-        &central.remote(),
-        &["update-ref", "refs/heads/aq/c1", &other],
-    );
+    let main = central.head("refs/heads/main");
     // No lease (the offer saw no branch), and a stale lease.
-    let stale = central.head("refs/heads/main");
-    for (n, lease) in [None, stale].into_iter().enumerate() {
-        let grant = central.grant("c1", lease);
+    for (n, lease) in [None, main.clone()].into_iter().enumerate() {
+        git(
+            &central.remote(),
+            &["update-ref", "refs/heads/aq/c1", &other],
+        );
+        let grant = central.grant("c1", lease.clone());
         let path = at(state.path(), 20 + n as u128);
         let wt = node
             .start(&remote, &grant, Uuid::from_u128(20 + n as u128), &path)
             .unwrap();
         std::fs::write(path.join("d.txt"), "four\n").unwrap();
-        assert_eq!(
-            node.finish(&remote, &wt, "conflict").unwrap(),
-            Pushed::Conflict
+        let refused = node.finish(&remote, &wt, "conflict").unwrap_err();
+        assert!(
+            format!("{refused:#}").contains(&format!("is at {other}")),
+            "{refused:#}"
         );
         assert_eq!(central.head("refs/heads/aq/c1"), Some(other.clone()));
+        let kept = git(&path, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&path, &["show", "HEAD:d.txt"]), "four");
+        // The ref is back where the grant leased it: the same commit lands.
+        match &lease {
+            Some(lease) => git(
+                &central.remote(),
+                &["update-ref", "refs/heads/aq/c1", lease],
+            ),
+            None => git(&central.remote(), &["update-ref", "-d", "refs/heads/aq/c1"]),
+        };
+        let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "retry").unwrap() else {
+            panic!("the retried push conflicted")
+        };
+        assert_eq!(commit, kept);
+        assert_eq!(central.head("refs/heads/aq/c1"), Some(kept));
         node.end(&wt).unwrap();
-        // The unpushed edits outlive the worktree, under a local ref only.
-        let kept = unpushed_ref(Uuid::from_u128(20 + n as u128));
-        let repo = node.repository(Uuid::from_u128(7));
-        git(&repo, &["gc", "--quiet", "--prune=now"]);
-        assert_eq!(git(&repo, &["show", &format!("{kept}:d.txt")]), "four");
-        assert_eq!(central.head(&kept), None);
     }
 }
 
@@ -545,7 +558,12 @@ fn the_main_view_checks_out_current_main_beside_the_worktree_and_ends_with_it() 
     let mut wt = node
         .start(&remote, &grant, Uuid::from_u128(39), &path)
         .unwrap();
-    assert_eq!(wt.main, None);
+    let main = central.head("refs/heads/main").unwrap();
+    assert_eq!(wt.main.as_deref(), Some(main.as_str()));
+    git(
+        &wt.repository,
+        &["update-ref", "refs/remotes/central/main", &wt.start],
+    );
     assert_eq!(main_note(&path), None);
     node.add_main_view(&remote, &mut wt).unwrap();
     let main = central.head("refs/heads/main").unwrap();
@@ -602,6 +620,7 @@ fn update_from_main_commits_a_clean_merge_of_the_main_head() {
         )
     );
     let parents = git(&path, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(wt.prepared.as_deref(), parents.split_whitespace().next());
     let (lease, main) = (
         grant.lease.clone().unwrap(),
         central.head("refs/heads/main").unwrap(),
@@ -646,6 +665,7 @@ fn update_from_main_leaves_conflict_markers_committed_and_lists_the_paths() {
         "{text}"
     );
     let parents = git(&path, &["rev-list", "--parents", "-n1", "HEAD"]);
+    assert_eq!(wt.prepared.as_deref(), parents.split_whitespace().next());
     assert_eq!(parents.split(' ').count(), 3, "the merge is committed");
     assert_eq!(git(&path, &["status", "--porcelain"]), "");
     assert!(checkout_note(&path).unwrap().contains("a.txt"));
@@ -860,6 +880,189 @@ fn a_recorded_commit_moves_only_head_and_the_result_descends_from_it() {
     node.end(&wt).unwrap();
 }
 
+/// A record answers once its commit is on HEAD; the push to the task ref runs
+/// in the background. A refused push does not fail the record: its reason is
+/// kept beside the worktree, and the next record pushes the newest HEAD. The
+/// result then descends from the pushed commits.
+#[cfg(feature = "environment-try")]
+#[test]
+fn recorded_commits_are_pushed_in_the_background_and_a_failure_waits_for_the_next_record() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = config(state.path()).node(remote(&central));
+    let (attempt, path) = (Uuid::from_u128(54), at(state.path(), 54));
+    let task_ref = "refs/heads/aq/c4";
+    let failed = path.with_extension(PUSH_FAILED);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        node.start(attempt, path.clone(), central.grant("c4", None))
+            .await
+            .unwrap();
+        let record = |message: &str, files: &'static [(&'static str, &'static str)]| {
+            let fill = move |tree: &Path| -> Result<()> {
+                for (name, text) in files {
+                    std::fs::write(tree.join(name), text)?;
+                }
+                Ok(())
+            };
+            node.checkpoint(path.clone(), Some((message.into(), None)), None, fill, ())
+        };
+        let first = record("Add failing test", &[("t.txt", "test\n")])
+            .await
+            .unwrap();
+        node.pushed(&path).await;
+        assert_eq!(central.head(task_ref).as_ref(), Some(&first));
+        assert!(!failed.exists());
+
+        central.refuse_push.store(true, Ordering::SeqCst);
+        let files: &[(&str, &str)] = &[("t.txt", "test\n"), ("u.txt", "more\n")];
+        let second = record("More", files).await.unwrap();
+        node.pushed(&path).await;
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), second);
+        assert_eq!(central.head(task_ref).as_ref(), Some(&first));
+        let reason = std::fs::read_to_string(&failed).unwrap();
+        assert!(reason.contains("refused (HTTP 403)"), "{reason}");
+
+        central.refuse_push.store(false, Ordering::SeqCst);
+        assert_eq!(record("More", files).await.unwrap(), second);
+        node.pushed(&path).await;
+        assert_eq!(central.head(task_ref).as_ref(), Some(&second));
+        assert!(!failed.exists());
+
+        for (name, text) in [
+            ("t.txt", "test\n"),
+            ("u.txt", "more\n"),
+            ("a.txt", "fixed\n"),
+        ] {
+            std::fs::write(path.join(name), text).unwrap();
+        }
+        let (_, Pushed::Pushed { commit, .. }) = node
+            .finish(path.clone(), "AQ attempt".into())
+            .await
+            .unwrap()
+        else {
+            panic!("the result push conflicted")
+        };
+        let parent = git(&central.remote(), &["rev-parse", &format!("{commit}^")]);
+        assert_eq!(parent, second);
+        node.end(path.clone()).await.unwrap();
+    });
+}
+
+/// A request while a push runs asks for one more run only: the newest HEAD is
+/// pushed once after the running push, never queued behind older ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_push_request_replaces_pending_ones() {
+    let pusher = Arc::new(Pusher::new());
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let (go_tx, go) = std::sync::mpsc::channel::<()>();
+    let go = Arc::new(std::sync::Mutex::new(go));
+    let job = {
+        let runs = runs.clone();
+        move || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            started_tx.send(()).unwrap();
+            go.lock().unwrap().recv().unwrap();
+        }
+    };
+    pusher.request(job.clone());
+    started.recv().await.unwrap();
+    for _ in 0..3 {
+        pusher.request(job.clone());
+    }
+    go_tx.send(()).unwrap();
+    started.recv().await.unwrap();
+    go_tx.send(()).unwrap();
+    pusher.idle().await;
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+/// One writer per task ref: a second attempt holding the same grant's lease
+/// cannot push over the first attempt's recorded commit.
+#[cfg(feature = "environment-try")]
+#[test]
+fn a_second_writer_cannot_push_over_a_recorded_commit() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = node(&state.path().join("repositories"));
+    let remote = remote(&central);
+    let grant = central.grant("c3", None);
+    let (first, second) = (at(state.path(), 52), at(state.path(), 53));
+    let one = node
+        .start(&remote, &grant, Uuid::from_u128(52), &first)
+        .unwrap();
+    let two = node
+        .start(&remote, &grant, Uuid::from_u128(53), &second)
+        .unwrap();
+    let write = |text: &'static str| {
+        move |tree: &Path| -> Result<()> { Ok(std::fs::write(tree.join("w.txt"), text)?) }
+    };
+    let recorded = node.record(&one, "one", None, write("one\n")).unwrap();
+    node.push_head(&remote, &first).unwrap();
+    node.record(&two, "two", None, write("two\n")).unwrap();
+    let refused = node.push_head(&remote, &second).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("another writer"),
+        "{refused:#}"
+    );
+    std::fs::write(second.join("w.txt"), "two\n").unwrap();
+    assert!(node.finish(&remote, &two, "two").is_err());
+    assert_eq!(central.head("refs/heads/aq/c3"), Some(recorded));
+    node.end(&one).unwrap();
+    node.end(&two).unwrap();
+    assert!(!second.with_extension(PUSH_FAILED).exists());
+}
+
+/// aq-git refuses a mid-run push without an LFS receipt: the attempt makes no
+/// further mid-run push, and the result push still runs.
+#[cfg(feature = "environment-try")]
+#[test]
+fn an_lfs_refusal_stops_mid_run_pushes_for_the_attempt() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = node(&state.path().join("repositories"));
+    let remote = remote(&central);
+    let path = at(state.path(), 55);
+    let wt = node
+        .start(
+            &remote,
+            &central.grant("c5", None),
+            Uuid::from_u128(55),
+            &path,
+        )
+        .unwrap();
+    let hook = central.remote().join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\necho 'aq-git: push rejected: {LFS_PUSH_REFUSED}' >&2\nexit 1\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let live = |tree: &Path| -> Result<()> { Ok(std::fs::write(tree.join("l.txt"), "lfs\n")?) };
+    node.record(&wt, "lfs", None, live).unwrap();
+    node.push_head(&remote, &path).unwrap();
+    assert!(path.with_extension(PUSH_LFS).exists());
+    assert!(!path.with_extension(PUSH_FAILED).exists());
+    let pushes = central.requests("POST git-receive-pack");
+    node.push_head(&remote, &path).unwrap();
+    assert_eq!(
+        central.requests("POST git-receive-pack"),
+        pushes,
+        "no further mid-run push"
+    );
+    std::fs::remove_file(&hook).unwrap();
+    std::fs::write(path.join("l.txt"), "lfs\n").unwrap();
+    let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "AQ attempt").unwrap() else {
+        panic!("the result push conflicted")
+    };
+    assert_eq!(central.head("refs/heads/aq/c5"), Some(commit));
+    node.end(&wt).unwrap();
+    assert!(!path.with_extension(PUSH_LFS).exists());
+}
+
 #[test]
 fn test_git_prefers_the_pinned_sandbox_git_then_the_native_runtime() {
     let all = |_: &Path| true;
@@ -933,6 +1136,8 @@ fn sibling_grants_checkout_exact_revisions_and_replay_only_writable_outputs() {
         grant.repository_id = id;
         grant.endpoint = project_endpoint(id, id);
         Project {
+            lfs_v1: None,
+            submodule_v1: None,
             project_id: id,
             project_revision: 5,
             binding_generation: 2,
@@ -1024,6 +1229,21 @@ fn old_git_wildcard_400_is_absence_but_other_400s_are_refused() {
 }
 
 #[test]
+fn read_only_git_is_an_optional_resource_in_the_frozen_attempt_plan() {
+    use workspaces::Workspaces;
+    let legacy = serde_json::json!({"workspaces": [], "services": []});
+    let plan: Workspaces = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!plan.read_only_git);
+    assert!(!plan.has_resources());
+    assert_eq!(serde_json::to_value(plan).unwrap(), legacy);
+
+    let requested = serde_json::json!({"workspaces": [], "read_only_git": true});
+    let git: Workspaces = serde_json::from_value(requested).unwrap();
+    assert!(git.has_resources());
+    assert!(git.read_only_git && git.services.is_empty());
+}
+
+#[test]
 fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
     use axum::{Json, Router, routing::get};
     use std::sync::{Arc, Mutex};
@@ -1057,6 +1277,18 @@ fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
                 .await
                 .unwrap();
 
+            // A history-only grant owns the same snapshot lifetime as a sibling.
+            plan.lock().unwrap().read_only_git = true;
+            node.start_siblings(attempt, &primary, timeout, true)
+                .await
+                .unwrap();
+            let snapshots = primary.with_extension("snapshots");
+            std::fs::create_dir_all(snapshots.join("git-source")).unwrap();
+            node.end_siblings(&primary).await.unwrap();
+            assert!(!snapshots.exists());
+            assert!(primary.join("original").is_file());
+            plan.lock().unwrap().read_only_git = false;
+
             plan.lock().unwrap().services.push(Service::Postgres);
             assert!(
                 node.start_siblings(attempt, &primary, timeout, false)
@@ -1079,6 +1311,8 @@ fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
             let checkout_head = git.base.clone();
             *plan.lock().unwrap() = Workspaces {
                 workspaces: vec![Project {
+                    lfs_v1: None,
+                    submodule_v1: None,
                     project_id: project,
                     project_revision: 1,
                     binding_generation: 1,
@@ -1086,7 +1320,7 @@ fn a_bundle_home_supports_sealed_projects_and_service_only_grants() {
                     checkout_head: checkout_head.clone(),
                     git,
                 }],
-                services: vec![],
+                ..Workspaces::default()
             };
             assert!(node.grant(attempt, timeout).await.unwrap().is_none());
             node.start_siblings(attempt, &primary, timeout, true)
@@ -1467,4 +1701,474 @@ fn slots_that_need_a_repository_while_it_seeds_share_the_one_seed() {
     assert_eq!(fetches, ["depth"]);
     assert_eq!(hold.held.load(Ordering::SeqCst), 1);
     assert!(seeding(&repositories).is_empty());
+}
+
+#[test]
+fn returned_main_lfs_rule_or_gitlink_refuses_plain_grant_and_preserves_merged_candidate() {
+    for submodule in [false, true] {
+        let central = Central::start();
+        let state = tempfile::tempdir().unwrap();
+        let grant = returned_task(&central, "new-requirements", false, true);
+        let main = central.head("refs/heads/main").unwrap();
+        if submodule {
+            let seed = central.dir.path().join("seed");
+            git(&seed, &["checkout", "--detach", &main]);
+            std::fs::write(
+                seed.join(".gitmodules"),
+                "[submodule \"shared\"]\n path = deps/shared\n url = ./child\n",
+            )
+            .unwrap();
+            git(&seed, &["add", ".gitmodules"]);
+            git(
+                &seed,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{main},deps/shared"),
+                ],
+            );
+            git(&seed, &["commit", "-m", "gitlink"]);
+            git(&seed, &["push", "origin", "HEAD:refs/heads/main"]);
+        } else {
+            central.commit(
+                "refs/heads/main",
+                &main,
+                ".gitattributes",
+                "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+            );
+        }
+        let node = config(state.path()).node(remote(&central));
+        let attempt = Uuid::from_u128(900);
+        let path = at(state.path(), 900);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                node.start(attempt, path.clone(), grant.clone())
+                    .await
+                    .unwrap();
+                let candidate = git(&path, &["rev-parse", "HEAD"]);
+                assert_ne!(candidate, grant.lease.clone().unwrap());
+                let error = node
+                    .start_siblings(attempt, &path, Duration::from_secs(10), false)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("unsupported workspace source hydration")
+                );
+                assert_eq!(git(&path, &["rev-parse", "HEAD"]), candidate);
+                assert_eq!(std::fs::read(path.join("b.txt")).unwrap(), b"branch\n");
+                assert!(NodeGit::open(&path).is_ok());
+            });
+    }
+}
+
+/// M4: a read-only submodule child is its own exact checkout at the gitlink
+/// OID (never child main), refused for any mismatch before the plan is sealed,
+/// and two attempts on different revisions of one child tear down independently.
+#[test]
+fn submodule_child_checks_out_exact_gitlink_and_refuses_mismatches() {
+    use axum::{Json, Router, extract::Path as UrlPath, routing::get};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use workspaces::{Workspaces, checkout_path};
+
+    let plans: Arc<Mutex<HashMap<Uuid, Workspaces>>> = Arc::default();
+    let served = plans.clone();
+    let central = Central::start_with(Router::new().route(
+        "/v1/git/grants/{attempt}/workspaces",
+        get(move |UrlPath(attempt): UrlPath<Uuid>| async move {
+            Json(
+                served
+                    .lock()
+                    .unwrap()
+                    .get(&attempt)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        }),
+    ));
+    let fixture = central.submodule_fixture();
+    assert_eq!(
+        central.head("refs/heads/child-main").as_ref(),
+        Some(&fixture.child_b),
+        "child main advanced past the pinned revision"
+    );
+    let state = tempfile::tempdir().unwrap();
+    let node = config(state.path()).node(remote(&central));
+    let (parent_repository, child_project, child_repository) =
+        (Uuid::from_u128(7), Uuid::from_u128(31), Uuid::from_u128(32));
+    let child = |commit: &str, gitlink: &str| {
+        fixture.child(
+            child_project,
+            child_repository,
+            parent_repository,
+            commit,
+            gitlink,
+        )
+    };
+    let timeout = Duration::from_secs(20);
+    let (first, second) = (Uuid::from_u128(301), Uuid::from_u128(302));
+    let (primary_a, primary_b) = (at(state.path(), 301), at(state.path(), 302));
+    let mut parent_b = central.grant("parent-b", None);
+    parent_b.base = fixture.parent_b.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        node.start(first, primary_a.clone(), central.grant("parent-a", None))
+            .await
+            .unwrap();
+        node.start(second, primary_b.clone(), parent_b)
+            .await
+            .unwrap();
+        assert_eq!(git(&primary_a, &["rev-parse", "HEAD"]), fixture.parent_a);
+        // The trusted parent keeps an empty placeholder; nothing is initialized.
+        let placeholder = primary_a.join("deps/shared");
+        assert!(placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none());
+
+        let plan = |project| Workspaces {
+            workspaces: vec![project],
+            ..Workspaces::default()
+        };
+        let mut stranger = child(&fixture.parent_a, &fixture.child_a);
+        stranger.submodule_v1.as_mut().unwrap().parent_repository_id = Uuid::from_u128(99);
+        let mut moved = child(&fixture.parent_a, &fixture.child_a);
+        moved.submodule_v1.as_mut().unwrap().path = "deps/other".into();
+        let mut plain = child(&fixture.parent_a, &fixture.child_a);
+        plain.submodule_v1 = None;
+        let cases = [
+            // Wrong OID: child main (B) is not the recorded gitlink.
+            (
+                child(&fixture.parent_a, &fixture.child_b),
+                "submodule gitlinks differ",
+            ),
+            (
+                child(&fixture.parent_b, &fixture.child_a),
+                "parent commit differs",
+            ),
+            (stranger, "unauthorized gitlink"),
+            (moved, "submodule gitlinks differ"),
+            // An ordinary read-only sibling cannot stand in for the gitlink.
+            (
+                plain,
+                "unsupported workspace source hydration (submodule_v1)",
+            ),
+        ];
+        for (project, expected) in cases {
+            plans.lock().unwrap().insert(first, plan(project));
+            let error = node
+                .start_siblings(first, &primary_a, timeout, true)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(!primary_a.with_extension("workspaces.json").exists());
+            assert!(!checkout_path(&primary_a, child_project).exists());
+        }
+
+        plans
+            .lock()
+            .unwrap()
+            .insert(first, plan(child(&fixture.parent_a, &fixture.child_a)));
+        plans
+            .lock()
+            .unwrap()
+            .insert(second, plan(child(&fixture.parent_b, &fixture.child_b)));
+        node.start_siblings(first, &primary_a, timeout, true)
+            .await
+            .unwrap();
+        node.start_siblings(second, &primary_b, timeout, true)
+            .await
+            .unwrap();
+        let (child_a, child_b) = (
+            checkout_path(&primary_a, child_project),
+            checkout_path(&primary_b, child_project),
+        );
+        assert_eq!(git(&child_a, &["rev-parse", "HEAD"]), fixture.child_a);
+        assert_eq!(git(&child_b, &["rev-parse", "HEAD"]), fixture.child_b);
+        assert_eq!(
+            std::fs::read(child_a.join("shared.txt")).unwrap(),
+            CHILD_A_BYTES
+        );
+        assert_eq!(
+            std::fs::read(child_b.join("shared.txt")).unwrap(),
+            CHILD_B_BYTES
+        );
+        // A separate repository cache per child repository, never the parent's.
+        assert_ne!(
+            NodeGit::open(&child_a).unwrap().repository,
+            NodeGit::open(&primary_a).unwrap().repository
+        );
+        // A restart replays the sealed plan without changing either checkout.
+        node.start_siblings(first, &primary_a, timeout, true)
+            .await
+            .unwrap();
+        assert!(
+            git(
+                &primary_a,
+                &["status", "--porcelain", "--ignore-submodules=none"]
+            )
+            .is_empty()
+        );
+
+        node.end_siblings(&primary_a).await.unwrap();
+        assert!(!child_a.exists());
+        assert_eq!(git(&child_b, &["rev-parse", "HEAD"]), fixture.child_b);
+        assert!(git(&child_b, &["status", "--porcelain"]).is_empty());
+        assert_eq!(
+            std::fs::read(child_b.join("shared.txt")).unwrap(),
+            CHILD_B_BYTES
+        );
+        node.end_siblings(&primary_b).await.unwrap();
+        assert!(!child_b.exists());
+    });
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn recorded_merge_is_pinned_and_preserves_both_parents() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let grant = returned_task(&central, "merge", false, false);
+    let path = at(state.path(), 90);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(90), &path)
+        .unwrap();
+    node.add_main_view(&remote, &mut wt).unwrap();
+    let main = wt.main.clone().unwrap();
+    let original = wt.start.clone();
+    let request = |wt: &Worktree, alias: &str, text: &str| {
+        node.record_snapshot(wt, "merge", Some(alias), None, |tree| {
+            Ok(std::fs::write(tree.join("a.txt"), text)?)
+        })
+    };
+    assert!(
+        !serde_json::to_value(&grant)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("allow_merge")
+    );
+    assert!(
+        request(&wt, "main", "main\n")
+            .unwrap_err()
+            .is::<MergeRefused>()
+    );
+    assert!(!commit_note(&path).unwrap().contains("Merge main"));
+    wt.grant.allow_merge = true;
+    for alias in ["refs/heads/main", "--help", "HEAD", "other", &main] {
+        assert!(
+            request(&wt, alias, "main\n")
+                .unwrap_err()
+                .is::<MergeRefused>()
+        );
+    }
+    let mut sibling = wt.clone();
+    sibling.grant.endpoint = format!(
+        "/v1/git/workspaces/{}/{}",
+        Uuid::from_u128(2),
+        grant.repository_id
+    );
+    assert!(
+        request(&sibling, "main", "main\n")
+            .unwrap_err()
+            .is::<MergeRefused>()
+    );
+    assert!(
+        request(&wt, "main", "stale\n")
+            .unwrap_err()
+            .to_string()
+            .contains("a.txt")
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), original);
+    // A newer main after preparation cannot change the requested parent.
+    central.commit("refs/heads/main", &main, "later", "later\n");
+    let merged = request(&wt, "main", "main\n").unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{original} {main}")
+    );
+    assert_eq!(request(&wt, "main", "main\n").unwrap(), merged);
+    assert_eq!(central.head(&grant.task_ref), Some(original));
+    // The background push of a recorded merge puts it on the task branch.
+    node.push_head(&remote, &path).unwrap();
+    assert_eq!(central.head(&grant.task_ref), Some(merged.clone()));
+    std::fs::write(path.join("a.txt"), "main\n").unwrap();
+    std::fs::write(path.join("b.txt"), "after merge\n").unwrap();
+    let Pushed::Pushed { commit, .. } = node.finish(&remote, &wt, "finish").unwrap() else {
+        panic!("unexpected conflict")
+    };
+    assert_eq!(central.head(&grant.task_ref), Some(commit));
+    assert_eq!(git(&path, &["rev-parse", "HEAD^"]), merged);
+    node.end(&wt).unwrap();
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let mut grant = returned_task(&central, "resolve", true, false);
+    grant.allow_merge = true;
+    let path = at(state.path(), 91);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(91), &path)
+        .unwrap();
+    node.add_main_view(&remote, &mut wt).unwrap();
+    assert!(commit_note(&path).unwrap().contains("Merge main"));
+    let err = node
+        .record_snapshot(&wt, "Merge", Some("main"), None, |tree| {
+            Ok(std::fs::write(
+                tree.join("a.txt"),
+                "<<<<<<< HEAD\nbranch\n=======\nmain\n>>>>>>> main\n",
+            )?)
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("a.txt"), "{err:#}");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), wt.start);
+    let commit = node
+        .record_snapshot(&wt, "Keep our resolution", Some("main"), None, |_| Ok(()))
+        .unwrap();
+    assert_ne!(commit, wt.start);
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{} {}", wt.start, wt.main.as_ref().unwrap())
+    );
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD^{tree}"]),
+        git(&path, &["rev-parse", "HEAD^^{tree}"])
+    );
+    node.end(&wt).unwrap();
+}
+
+#[cfg(feature = "environment-try")]
+#[test]
+fn retained_branch_is_fetched_verified_and_merged_by_exact_alias() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let mut grant = central.grant("explicit", None);
+    let handle = Uuid::new_v4();
+    let reference = format!("refs/aq-git/retained/{handle}");
+    let tip = central.commit(&reference, &grant.base, "feature.txt", "feature\n");
+    let alias = "requested/feature/topic";
+    grant.branches.insert(
+        alias.into(),
+        BranchPin {
+            head: tip.clone(),
+            retention_handle: handle,
+        },
+    );
+    let path = at(state.path(), 97);
+    let mut wt = node
+        .start(&remote, &grant, Uuid::from_u128(97), &path)
+        .unwrap();
+    assert!(wt.merge_target(alias).is_none());
+    wt.grant.allow_merge = true;
+    assert!(wt.merge_target("feature/topic").is_none());
+    assert_eq!(wt.merge_target(alias), Some(tip.as_str()));
+    node.record_snapshot(&wt, "integrate", Some(alias), None, |snapshot| {
+        std::fs::write(snapshot.join("feature.txt"), "feature\n")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P"]),
+        format!("{} {tip}", wt.start)
+    );
+    grant.branches.get_mut(alias).unwrap().head = grant.base.clone();
+    assert!(
+        node.start(&remote, &grant, Uuid::from_u128(98), &at(state.path(), 98))
+            .unwrap_err()
+            .to_string()
+            .contains("approved commit")
+    );
+}
+
+/// `POST /v1/agent/workspace/fetch`: main moved after the attempt started; a
+/// fetch makes the recorded merge's second parent the fetched main, and another
+/// task branch of the project is fetched and merged by its alias. Only `main`
+/// and `aq/<task>` of the grant's own repository are fetched.
+#[cfg(feature = "environment-try")]
+#[test]
+fn a_fetch_of_main_or_a_task_branch_becomes_the_merge_parent() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let (node, remote) = (node(state.path()), remote(&central));
+    let grant = returned_task(&central, "fetcher", false, false);
+    let path = at(state.path(), 92);
+    let wt = node
+        .start(&remote, &grant, Uuid::from_u128(92), &path)
+        .unwrap();
+    let started = wt.main.clone().unwrap();
+    let published = std::cell::RefCell::new(vec![]);
+    let fetch = |reference: &str| {
+        node.fetch_ref(&remote, &path, reference, |alias, commit| {
+            published
+                .borrow_mut()
+                .push((alias.to_owned(), commit.to_owned()));
+            Ok(())
+        })
+    };
+    // Without a merge grant there is no history to fetch into.
+    assert!(fetch("main").unwrap_err().is::<FetchRefused>());
+    let mut wt = wt;
+    wt.grant.allow_merge = true;
+    std::fs::write(
+        path.with_extension("grant.json"),
+        serde_json::to_vec(&wt).unwrap(),
+    )
+    .unwrap();
+    let other_project = format!("{}/main", Uuid::from_u128(7));
+    for reference in [
+        "refs/heads/main",
+        "aq/../main",
+        "aq-try/x",
+        "other",
+        "",
+        other_project.as_str(),
+        "aq/missing",
+    ] {
+        let refused = fetch(reference).unwrap_err();
+        assert!(refused.is::<FetchRefused>(), "{reference}: {refused:#}");
+    }
+    assert!(published.borrow().is_empty());
+
+    let moved = central.commit("refs/heads/main", &started, "c.txt", "later main\n");
+    assert_eq!(fetch("main").unwrap(), moved);
+    let wt = NodeGit::open(&path).unwrap();
+    assert_eq!(wt.merge_target("main"), Some(moved.as_str()));
+    let merged = node
+        .record_snapshot(&wt, "Merge main", Some("main"), None, |tree| {
+            std::fs::write(tree.join("a.txt"), "main\n")?;
+            Ok(std::fs::write(tree.join("c.txt"), "later main\n")?)
+        })
+        .unwrap();
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%P", &merged]),
+        format!("{} {moved}", wt.start)
+    );
+
+    let sibling = central.commit("refs/heads/aq/sibling", &moved, "d.txt", "sibling\n");
+    assert_eq!(fetch("aq/sibling").unwrap(), sibling);
+    let wt = NodeGit::open(&path).unwrap();
+    assert_eq!(
+        wt.merge_target("requested/aq/sibling"),
+        Some(sibling.as_str())
+    );
+    assert_eq!(
+        published.into_inner(),
+        [
+            ("main".to_owned(), moved),
+            ("requested/aq/sibling".to_owned(), sibling)
+        ]
+    );
+    node.end(&wt).unwrap();
 }

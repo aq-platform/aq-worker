@@ -55,6 +55,22 @@ parsed without that rewrite (a hand-written one) is refused with a message that 
 remove them. Object format: the offer's binding does not carry one, so the worker registers
 repositories as `sha1`.
 
+### Sandbox disk headroom
+
+When sandbox storage falls below the node's configured free space, the worker
+looks for rebuildable project caches on the affected filesystem before declining
+work. Within each configured project it removes idle task slots in order of last
+use, then sealed generations with no remaining overlays, oldest first. Even the
+last toolchain key can lose its cached outputs under disk pressure. A future build
+can repopulate them. Normal cleanup when opening a slot still uses the configured
+key, size and age limits.
+
+One sweep can run per cache root. It skips busy projects and locked slots, keeps
+unfinished generations and preserves a project when overlay markers are unclear.
+It checks free space before each removal and rechecks sandbox admission after
+reclaiming space. Other filesystems, workspaces and journal evidence are outside
+the sweep. If headroom remains insufficient the worker continues to defer work.
+
 ### After a failed attempt
 
 A slot whose attempt failed is settled at once and comes up again. It reports to the
@@ -213,37 +229,24 @@ before the node commits, pushes or uploads anything, so it only says the work
 - any other attempt names a central retention receipt in `source_receipt_ids`
   (a `source_transfers` row).
 
-A report with `source_receipt_ids=[]` and no pushed head is a push conflict
-(`AQ-Push-Conflict: true`, the task ref moved since the grant). The successor
-does not have that work. Since this fix the node keeps the commit under
-`refs/aq/unpushed/<attempt-id>` in its own repository for the project. Read
-it without touching the predecessor's report, the task ref or the successor:
+A node-git attempt pushes each commit it records to the task ref in the
+background as it is made, and its result commit when it stops, so central
+aq-git holds its work before the report. A failed background push does not
+fail the record: `service status` shows it as "recorded commits of attempt
+... not pushed yet", and the next record or the result push retries it. In a
+project whose files use Git LFS, aq-git refuses pushes made before the result
+(no LFS receipt yet); after the first such refusal the attempt leaves
+everything to the result push. When the result push fails (the server refused it, or
+another writer moved the task ref), the commit stays on the attempt's
+worktree HEAD and the report waits. Each recovery pass retries the push with
+the same commit until it lands, or until the server refuses the attempt as
+closed (HTTP 403). `service status` shows the reason on the slot.
 
-```sh
-# The slot journal (archived after the attempt) says what the push did.
-grep -rl --include=journal.json ATTEMPT ~/.local/state/agent-q/service/PROFILE
-jq '.state.attempts["ATTEMPT"].result | {pushed: .source.pushed, receipt: .source.receipt,
-    repository: .scope.source.repository_id, base: .scope.source.base.hex}' JOURNAL
-# The node repository: node_git.repositories of the native template
-# (an installed service: <its config>/state/node-git), then <repository>.git.
-REPO=.../node-git/REPOSITORY.git
-git -C "$REPO" show --stat refs/aq/unpushed/ATTEMPT
-git -C "$REPO" bundle create /tmp/ATTEMPT.bundle refs/aq/unpushed/ATTEMPT ^BASE
-```
-
-An attempt that conflicted on a worker built before this fix has no such ref:
-its worktree was removed after the report and its commit is unreachable until
-git prunes it (two weeks by default). Find it by its message, `AQ attempt
-<attempt-id>`, and pin it before anything else:
-
-```sh
-git -C "$REPO" fsck --unreachable --no-reflogs | awk '$2 == "commit" {print $3}' |
-  xargs -r -n1 git -C "$REPO" log -1 --format='%H %s' | grep 'AQ attempt ATTEMPT'
-git -C "$REPO" update-ref refs/aq/unpushed/ATTEMPT OID   # then show/bundle as above
-```
-
-No output means git already pruned it, and the work can no longer be
-recovered from this node.
+A report with `source_receipt_ids=[]` and `AQ-Push-Conflict: true` came from
+an older worker, which kept the commit under `refs/aq/unpushed/<attempt-id>`
+in the node repository for the project (`node_git.repositories` of the native
+template, then `<repository>.git`). Read it with
+`git -C <repository>.git show --stat refs/aq/unpushed/ATTEMPT`.
 
 ## Restart behaviour
 
@@ -349,26 +352,6 @@ custody, and server disposition for that exact generation. Preserve the source,
 journal, result and grant records. Confirm recovery using a later Started
 receipt with a distinct attempt on the same node and slot. Check subsequent
 Started receipts on sibling slots for continued work.
-
-### Dispatch receipt recovery
-
-Release the receipt-recovery receiver only after the server can dispatch
-`receipt_recovery_v1` by receiver feature. A recovery job uses the same
-operation, node, original boot, slot, attempt and generation fields as a
-held-slot diagnosis. The receiver resolves the enrolled machine key and node
-ordinal locally. It invokes `service recover-receipts` using the pinned
-executable. A slot reassigned to another attempt yields `slot_occupied`.
-
-The `receipt_recovery` acknowledgment carries the same receiver identity as the
-claim. It reports typed status, any inventory refusal, replayed receipt kinds,
-and the inventory's release and handoff facts. `recovered` and
-`already_complete` require verified receipts, compute
-release and delivery handoff. The receiver persists the report by operation
-ID before sending the acknowledgment. Redelivery returns that report for the
-same scope, including after a service restart. Changing the scope of a
-recorded operation yields `invalid_scope`. If the hold clears before acknowledgment,
-the server can request `receipt_recovery_cached_v1`. The receiver returns its
-saved report or `unavailable` if the report is missing. This request never runs recovery.
 
 ### Stopped output uploads
 
@@ -787,9 +770,7 @@ supported job kinds. Both receivers announce `held_slot_diagnosis_v1` and
 `slot_release_v1`, the server's order to free one held slot: the receiver writes
 `server-released` into the slot's `current` and the worker's next pass archives it.
 Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and
-`service_restart_v1`. Either receiver can also announce `receipt_recovery_v1`
-when the running executable for its enrolled profile reports
-`receipt-inventory-v2` through `service receipt-recovery-contract`.
+`service_restart_v1`.
 
 Server integration is pending in aq-server task
 `c4b1d7e2-9a3f-4e6b-8d15-fb8b7dd90a01`: persist freshness and features separately

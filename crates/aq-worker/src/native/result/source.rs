@@ -70,10 +70,11 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         "supplemental result needs node Git"
     );
     if let Some(node) = o.git().node.clone() {
-        node.finish_siblings(
+        node.finish_siblings_with_checkpoint(
             id,
             &expected.scope.workspace.path,
             expected.scope.git_author.clone(),
+            Some(expected.scope.operations.checkpoint),
         )
         .await?;
         o.verify()?;
@@ -85,13 +86,18 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         return Ok(true);
     }
     let node = o.git().node.clone().context("node git is not configured")?;
-    // A moved task ref is recorded as push_conflict and reported; never forced.
+    // A failed push (a moved task ref included) is an error: the commit stays on the
+    // worktree's HEAD, the report waits, and each recovery pass retries. Never forced.
     let pushed = node
-        .finish_result(
+        .finish_result_with_checkpoint(
             path,
             id,
             expected.scope.git_author.clone(),
             expected.source.head.clone(),
+            Some(aq_node_git::lfs::LfsCheckpoint {
+                operation: expected.scope.operations.checkpoint,
+                binding_generation: expected.scope.source.binding_generation,
+            }),
             async |head| {
                 update(o, expected.digest()?, move |h| {
                     h.source.head = Some(head);

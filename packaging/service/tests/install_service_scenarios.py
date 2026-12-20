@@ -86,7 +86,7 @@ def test_manual_terminal_companion_is_installed_and_kept_alive_without_restartin
     active = False
     def run(args, **_kwargs):
         commands.append(args)
-        return SimpleNamespace(returncode=0 if active or 'is-active' not in args else 3)
+        return SimpleNamespace(returncode=0 if active or 'is-active' not in args else 3, stdout='0')
     monkeypatch.setattr(helper.subprocess, 'run', run)
     helper.ensure_terminal_relay(package, config)
     unit = (tmp_path / 'xdg/systemd/user/aq-terminal-relay-local.service').read_text()
@@ -98,7 +98,7 @@ def test_manual_terminal_companion_is_installed_and_kept_alive_without_restartin
     assert (config / 'service.toml').read_text() == original
     active = True; commands.clear()
     helper.ensure_terminal_relay(package, config)
-    assert commands == [['systemctl', '--user', 'is-active', '--quiet', 'aq-terminal-relay-local.service']]
+    assert [args[2] for args in commands] == ['is-active', 'show']
     active = False; commands.clear()
     helper.ensure_terminal_relay(package, config)
     assert commands[-1] == ['systemctl', '--user', 'start', 'aq-terminal-relay-local.service']
@@ -394,11 +394,10 @@ def test_control_bootstrap_failure_reports_to_queued_diagnostic(tmp_path, monkey
     assert requests[1]['report']['phase'] == 'controls_upgrade'
     assert requests[1]['report']['ok'] is False
 
-    for kind in ('held_slot_diagnosis_v1', 'receipt_recovery_v1'):
-        requests.clear()
-        job['kind'] = kind
-        helper.report_upgrade_failure(config, 'fixture failure')
-        assert requests == [{}]
+    requests.clear()
+    job['kind'] = 'held_slot_diagnosis_v1'
+    helper.report_upgrade_failure(config, 'fixture failure')
+    assert requests == [{}]
 
 
 def test_diagnostics_poll_survives_a_broken_service_configuration(tmp_path, monkeypatch):

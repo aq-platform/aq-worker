@@ -48,7 +48,12 @@ impl NativeSlotBackend {
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
         let recovery = &recovery;
         recover_slot(attempts, |attempt| async move {
-            recovery.notify(attempt).await;
+            // P18: a running agent is re-adopted and kept until it ends; recovery then
+            // reports its result. It was not interrupted, so no handoff notice is sent.
+            if !recovery.readopt(attempt).await? {
+                recovery.notify(attempt).await;
+                forget_agent_channel(&recovery.cfg, attempt);
+            }
             recovery.one(attempt).await
         })
         .await
@@ -126,6 +131,7 @@ impl SourceFailure {
             "native endpoint returned ",
             "The requested URL returned error: ",
             "RPC failed; HTTP ",
+            "LFS candidate transfer refused (",
         ]
         .into_iter()
         .find_map(|prefix| {
@@ -134,6 +140,7 @@ impl SourceFailure {
                 .1
                 .split_whitespace()
                 .next()?
+                .trim_end_matches(')')
                 .parse::<reqwest::StatusCode>()
                 .ok()
         });
@@ -156,6 +163,8 @@ impl SourceFailure {
             "source transport exchange unconfirmed",
             "source response body unconfirmed",
             "transport failed; disposition unknown",
+            "lfs candidate transfer failed",
+            "lfs candidate reply interrupted",
         ]
         .iter()
         .any(|text| cause.contains(text))
@@ -278,6 +287,11 @@ fn bounded_cause(cause: &str) -> String {
         .collect()
 }
 
+/// Whether `a` reached a launch: a host or a result is recorded for it.
+pub(super) fn launched(a: &aq_worker::native::journal::Attempt) -> bool {
+    a.native_host.is_some() || a.result.is_some()
+}
+
 pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> {
     let Some(attempt) = recover_checkout::terminal_retention::journaled_attempt(current)? else {
         return Ok(None);
@@ -290,7 +304,27 @@ pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> 
     Ok(Some(why))
 }
 impl Recovery<'_> {
+    async fn readopt(&self, attempt: Uuid) -> Result<bool> {
+        let Some(session) = self.backend.sessions.get(&self.ctx.node_id) else {
+            return Ok(false);
+        };
+        Box::pin(readopt_running(
+            &self.worker,
+            &self.cfg,
+            attempt,
+            session.boot_id,
+        ))
+        .await
+    }
+    /// Tells the server why a launched attempt was interrupted. An attempt that never launched
+    /// (no host or result recorded) gets no notice: nothing of it was interrupted, and its
+    /// launch failure was declined (`aq_node_service::LaunchFailure`).
     async fn notify(&self, attempt: Uuid) {
+        match self.launched(attempt) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => tracing::warn!(%attempt, "handoff notice: {e:#}"),
+        }
         let notice = HandoffNotice {
             schema_version: 1,
             attempt_id: attempt,
@@ -302,6 +336,15 @@ impl Recovery<'_> {
                 Err(e) => tracing::warn!(%attempt, "handoff notice: {e:#}"),
             }
         }
+    }
+
+    fn launched(&self, attempt: Uuid) -> Result<bool> {
+        let _held = lock_recovery_scope(&self.cfg)?;
+        let root = self.cfg.state_dir.join("journal");
+        let journal = Journal::open(&root, self.worker.node_id, self.cfg.capacity.clone())?;
+        let recorded =
+            (journal.state().attempts.get(&attempt)).context("native recovery attempt absent")?;
+        Ok(launched(recorded))
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
@@ -508,7 +551,12 @@ pub(super) fn disposition(
     // refusal used to take the whole worker out for good. It is archived with the
     // slot's state; a launch that recorded an intent is never released this way.
     if never_launched(&salvaged) {
-        tracing::error!(%attempt, "granted execution was never launched (no launch intent, host or result recorded): its state is archived and the slot released. The worker cannot report this closure yet, so the server keeps the attempt and its task until an operator settles it");
+        tracing::error!(
+            %attempt,
+            "granted execution was never launched (no launch intent, host or result recorded). \
+             Archiving local state and releasing the slot. The server checks for safe claim \
+             release after the launch deadline or grant expiry."
+        );
         return Ok(RecoverOutcome::Clean);
     }
     Ok(match salvaged? {

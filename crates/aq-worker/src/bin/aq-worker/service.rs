@@ -1,10 +1,10 @@
 //! `aq-worker run --service-config` and `aq-worker service ...` (spec 0007 phase 1):
 //! the glue between `aq-node-service` and the native pipeline.
 mod enrollment;
+mod journal_snapshot;
 mod lost_attempt;
 mod machine_reporting;
 mod recover_checkout;
-mod recover_receipts;
 mod recovery;
 mod release_sandbox;
 mod slot_attempt;
@@ -30,8 +30,9 @@ use aq_worker::{
     native::journal::{Journal, RecoveryHold},
     native::runner::{
         ClaudeDockerExecutor, ExecutorConfig, NativeConfig, NativeExecutor, RunDisposition,
-        SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, lock_recovery_scope,
-        retained_attempts, run_node_slot, run_until_attempt, salvage_interrupted,
+        SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, forget_agent_channel,
+        lock_recovery_scope, readopt_running, retained_attempts, run_node_slot, run_until_attempt,
+        salvage_interrupted,
     },
 };
 use clap::{Args, Subcommand};
@@ -71,10 +72,6 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
-    /// Recover missing central terminal receipts from one enrolled slot's sealed history.
-    RecoverReceipts(recover_receipts::RecoverReceipts),
-    #[command(hide = true)]
-    ReceiptRecoveryContract,
     /// Verify this worker's digest and checkpoint command in a pinned sandbox image.
     #[cfg(feature = "provider_records")]
     CheckSandboxWorker {
@@ -124,11 +121,6 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
-        ServiceCmd::RecoverReceipts(request) => request.run().await,
-        ServiceCmd::ReceiptRecoveryContract => {
-            println!("{}", recover_receipts::INVENTORY_CONTRACT);
-            Ok(())
-        }
         #[cfg(feature = "provider_records")]
         ServiceCmd::CheckSandboxWorker { socket, image } => {
             use aq_sandbox_archive::docker_engine::{Api, UnixSocketTransport, validate_socket};
@@ -315,10 +307,15 @@ impl NativeSlotBackend {
         NativeConfig::load(&self.template)
     }
     fn native_config(&self, ctx: &SlotContext) -> Result<NativeConfig> {
-        let mut cfg = configure_slot(self.load_native_config(ctx.node_id)?, ctx)?;
+        let cfg = configure_slot(self.load_native_config(ctx.node_id)?, ctx)?;
+        Ok(self.node_settings(cfg, ctx.node_id))
+    }
+    /// The node's live Settings, held environments and bundles over its template: what a
+    /// slot's admission check and a qualification job (`qualification`) both see.
+    fn node_settings(&self, mut cfg: NativeConfig, node_id: Uuid) -> NativeConfig {
         // The node's Settings, live: a change applies at the slot's next admission check.
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(node)) =
-            (&mut cfg.executor, self.sessions.get(&ctx.node_id))
+            (&mut cfg.executor, self.sessions.get(&node_id))
         {
             let limits = aq_sandbox_archive::LiveLimits(node.limits.clone());
             if let Some(cache) = &mut settings.host.build_cache {
@@ -333,15 +330,15 @@ impl NativeSlotBackend {
             &mut cfg.executor
         {
             settings.host.docker_local.harness_bundles =
-                self.bundles.get(&ctx.node_id).cloned().unwrap_or_default();
+                self.bundles.get(&node_id).cloned().unwrap_or_default();
         }
         #[cfg(feature = "project_environments")]
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(held)) =
-            (&mut cfg.executor, self.environments.get(&ctx.node_id))
+            (&mut cfg.executor, self.environments.get(&node_id))
         {
             settings.host.docker_local.environments = held.clone();
         }
-        Ok(cfg)
+        cfg
     }
 }
 /// Recovery's `launch_closure_pending`: an execution was granted and the journal holds no
@@ -426,10 +423,10 @@ async fn stop_attempt_sandboxes(
     }
     Ok(())
 }
-/// What a restarted node tells the server about an interrupted attempt: the reason the service
-/// recorded before the cut (a deliberate stop stays exempt from budgets), else a plain restart.
+/// What a restarted node tells the server about an interrupted attempt: the reason recorded
+/// before the cut (an owner stop stays exempt from budgets), else a plain restart.
 fn restart_reason(ctx: &SlotContext, attempt: Uuid) -> HandoffReason {
-    recorded_handoff(&ctx.host_root, &ctx.state_dir, attempt).unwrap_or(HandoffReason::Restart)
+    recorded_handoff(&ctx.host_root, attempt).unwrap_or(HandoffReason::Restart)
 }
 
 #[async_trait::async_trait]
@@ -458,6 +455,8 @@ impl SlotBackend for NativeSlotBackend {
                 ClaudeDockerExecutor::configured(&worker)?
                     .preflight(&config)
                     .with_context(|| format!("executor of native template {template}"))?;
+                // Reprobed on every registration, so no source feature outlives its runtime.
+                let capabilities = config.registered_capabilities()?;
                 let client = aq_worker::native::http::NativeClient::from_config(&worker)?
                     .for_node_slot(1, slots);
                 client
@@ -469,7 +468,7 @@ impl SlotBackend for NativeSlotBackend {
                             boot_id: session.boot_id,
                         },
                         runtime: config.runtime.runtime,
-                        capabilities: config.capabilities,
+                        capabilities,
                         features: config.features,
                     })
                     .await?;
@@ -644,6 +643,74 @@ async fn hold_environments(
         tracing::error!(%node, "admitted environments not held: {e:#}");
     }
 }
+/// Self-repair P47: runs the node's qualification jobs (the projects' `sandbox_check`) in
+/// sandboxes set up as its attempts' are, from the same live settings a slot admits with.
+#[cfg(feature = "project_environments")]
+async fn qualify_node(
+    worker: WorkerConfig,
+    config: ServiceConfig,
+    backend: Arc<NativeSlotBackend>,
+    stop: watch::Receiver<bool>,
+) {
+    use aq_environment_builder::qualify;
+    use aq_worker::backend::{Ownership, docker_local::DockerLocalBackend};
+    let node = worker.node_id;
+    let (Ok(native), Some(session)) = (
+        backend.load_native_config(node),
+        backend.sessions.get(&node),
+    ) else {
+        return tracing::error!(%node, "qualification jobs not run: no native config or session");
+    };
+    let boot = session.boot_id;
+    let cf = (worker.cf_client_id.as_deref()).zip(worker.cf_client_secret.as_deref());
+    let remote = || aq_node_git::Remote::new(&worker.server_url, &worker.credential, cf);
+    let git = native.node_git.as_ref().map(|c| c.node(remote()));
+    let server = aq_environment_builder::Server {
+        url: worker.server_url.clone(),
+        credential: worker.credential.clone(),
+        cf_access: worker
+            .cf_client_id
+            .clone()
+            .zip(worker.cf_client_secret.clone()),
+        max_reply_bytes: config.environments.max_reply_bytes,
+    };
+    // As often as an idle node renews its presence (`NodeInventory::poll_need`).
+    let interval = std::time::Duration::from_millis(native.inventory_ttl_ms / 2);
+    let work = config
+        .state_root
+        .join("qualifications")
+        .join(node.to_string());
+    let sandbox = |job: qualify::Job, tree: PathBuf| {
+        let (backend, stop) = (backend.clone(), stop.clone());
+        async move {
+            let cfg = backend.node_settings(backend.load_native_config(node)?, node);
+            let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = cfg.executor
+            else {
+                bail!("this node has no docker-local executor");
+            };
+            use aq_worker::sandbox_driver::qualify::{driver_config, harness};
+            if harness(&job.harness).is_none() {
+                let reason = format!(
+                    "harness {:?} does not run in a docker-local sandbox",
+                    job.harness
+                );
+                return Ok(qualify::refused(reason));
+            }
+            let owner = Ownership {
+                node_id: node,
+                boot_id: boot,
+                attempt_id: job.job_id,
+            };
+            // An environment the node does not hold yet: the job stays open until it is pulled.
+            let (driver, _lease) = driver_config(&settings, owner, &job, tree)?;
+            let connect = DockerLocalBackend::connect_unix;
+            aq_worker::sandbox_driver::qualify::run(&driver, &job.commands, connect, stop).await
+        }
+    };
+    if let Err(e) = qualify::run(&server, git, work, interval, stop.clone(), sandbox).await {
+        tracing::error!(%node, "qualification jobs stopped: {e:#}");
+    }
+}
 /// The node's one heartbeat. Only AQ's own refusal of the credential (revoked or invalid) stops
 /// the node; any other error (an edge 401/403, a 5xx AQ did not mark transient, a protocol
 /// refusal) is logged and the loop is started again after a jittered back-off.
@@ -790,6 +857,9 @@ fn status(profile: &str) -> Result<()> {
                 if let Some(enrolled) = &enrolled {
                     recover_checkout::detach::print_custody(&view, slot, enrolled.node_id);
                 }
+                for (attempt, why) in push_failures(&view.current(slot).join("git/worktrees")) {
+                    println!("    recorded commits of attempt {attempt} not pushed yet: {why}");
+                }
             }
             println!("  {}", usable_line(&view, &slots));
         }
@@ -803,6 +873,26 @@ fn status(profile: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+/// The background pushes of recorded commits that failed (`<worktree>.push-failed`), by
+/// attempt. The next record or the result push retries them.
+fn push_failures(worktrees: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(worktrees) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|e| e == aq_node_git::PUSH_FAILED)
+        })
+        .filter_map(|path| {
+            let attempt = path.file_stem()?.to_string_lossy().into_owned();
+            let why = std::fs::read_to_string(&path).ok()?;
+            Some((attempt, why.trim().chars().take(240).collect()))
+        })
+        .collect()
 }
 /// The service's umask line of `service status`. A umask that leaves group or world write on
 /// the worktrees the worker's Git creates fails every attempt's result source check.

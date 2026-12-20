@@ -6,7 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.6" }
+aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.8" }
 aq-antigravity-mapper = { path = "../aq-antigravity-mapper" }
 aq-agent-channel = { path = "../aq-agent-channel" }
 aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol" }
@@ -16,6 +16,7 @@ aq-harness-catalog = { path = "../aq-harness-catalog" }
 flate2 = { version = "1", optional = true }
 tar = { version = "0.4", default-features = false, optional = true }
 aq-protocol.workspace = true
+aq-session-protocol.workspace = true
 aq-machine-load = { path = "../aq-machine-load" }
 aq-opencode-mapper = { path = "../aq-opencode-mapper" }
 async-trait = "0.1"

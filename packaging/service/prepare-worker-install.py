@@ -357,6 +357,21 @@ def stage_scripts(stage):
 
 def stage_runtime(args, stage):
     stage_scripts(stage)
+    git_runtime = getattr(args, 'git_runtime', None)
+    if git_runtime is None and (args.runtime.parent / 'aq-git-runtime').is_dir():
+        git_runtime = args.runtime.parent / 'aq-git-runtime'
+    if git_runtime is not None:
+        smoke = runpy.run_path(str(ROOT / 'packaging/native-runtime/smoke.py'))
+        record_path = git_runtime / 'git-runtime.json'
+        if not record_path.exists():
+            record_path = Path('/usr/share/agent-q/git-runtime.json')
+        record = json.loads(record_path.read_text())
+        for row in record['programs']:
+            row['path'] = str(git_runtime / 'bin' / row['name'])
+        smoke['verify_git_runtime'](record, git_runtime)
+        pins = json.loads((ROOT / 'packaging/native-runtime/pins.json').read_text())
+        smoke['probe_node_git_binaries'](pins, git_runtime / 'bin/git', git_runtime / 'bin/git-lfs')
+        shutil.copytree(git_runtime, stage / 'git-runtime', symlinks=True)
     with tarfile.open(stage / "podman-linux-amd64.tar.gz", "w:gz", compresslevel=3) as archive:
         archive.add(args.podman, arcname="podman-linux-amd64")
     if args.codex_helpers:
@@ -439,8 +454,8 @@ REPLACEMENT_HARNESSES = ("opencode", "antigravity")
 def replacement_template(args, native):
     """The docker_local template entry for `--template NAME@VERSION`, an entry of the C3b allowlist
     `--template-allowlist` that `aq-worker template build` admitted, published to the loopback
-    source registry as `--template-image`. Refused unless its harness_versions include the
-    OpenCode and Antigravity versions of pins.json and it is not the template `native` names."""
+    source registry as `--template-image`. Legacy entries must pin OpenCode and Antigravity;
+    bundle-only entries omit harness_versions. Refuses the template `native` already names."""
     name, at, version = args.template.partition("@")
     if not (name and at and version):
         raise ValueError("Name the replacement template exactly, as name@version.")
@@ -458,7 +473,7 @@ def replacement_template(args, native):
     catalog = json.loads((ROOT / "crates/aq-harness-catalog/harness-catalog.json").read_text())
     pins = resolve(json.loads(SANDBOX_PINS.read_text()), catalog)["inputs"]
     harnesses = entry.get("harness_versions") or {}
-    for harness in REPLACEMENT_HARNESSES:
+    for harness in (REPLACEMENT_HARNESSES if "harness_versions" in entry else ()):
         if harnesses.get(harness) != pins[harness]["version"]:
             raise ValueError(f"The template {args.template} does not carry {harness} {pins[harness]['version']} "
                              "(build it from a runtime bundle at a main revision that pins it).")
@@ -471,7 +486,7 @@ def replacement_template(args, native):
         raise ValueError(f"The base bundle already names {digest}: build and allowlist a new name@version.")
     return {"image": image, "digest": digest}, {
         "schema_version": 1,
-        "entries": [{key: entry[key] for key in ("name", "version", "image_digest", "harness_versions")}],
+        "entries": [{key: entry[key] for key in ("name", "version", "image_digest", "harness_versions") if key in entry}],
     }
 
 
@@ -553,6 +568,7 @@ if __name__ == "__main__":
     parser.add_argument("--listen", default="127.0.0.1:28443")
     parser.add_argument("--worker-port", type=int, default=28081)
     parser.add_argument("--max-workspace-bytes", type=int)
+    parser.add_argument("--git-runtime", type=Path, help="verified Git runtime directory, including git-runtime.json from the image")
     parser.add_argument("--git-command-timeout-ms", type=int, help="node_git.command_timeout_ms for every machine")
     parser.add_argument("--gateway-url", help="the running install gateway (as http://127.0.0.1:28443): publish only "
                         "once it serves the manifest and blobs of the bundle's template image")

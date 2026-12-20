@@ -143,14 +143,17 @@ fn assert_task_git_environment(environment: &str) {
 
 #[tokio::test]
 async fn sandbox_driver_runs_codex_in_the_docker_local_sandbox() {
+    let message = "Done.\nChanges: fixture-output; Checks: none; Limits: none";
     let run = run_driver(
-        "Done.\nChanges: fixture-output; Checks: none; Limits: none",
-        &[],
+        message,
+        &[(aq_sandbox_archive::cli_error::STDERR_FILE, b"fixture warning\n".to_vec())],
         (b"codex tui\r\n", b""),
         |config| config.apply_git_author(&task_author()).unwrap(),
     )
     .await;
     assert_eq!(run.code, 0, "proven success");
+    let transcript = std::fs::read(run.dir.path().join("private/codex.jsonl")).unwrap();
+    assert_eq!(aq_handoff_note::final_text(&transcript).as_deref(), Some(message));
     let work = run.dir.path().join("work");
     assert_eq!(
         std::fs::read(work.join("fixture-output")).unwrap(),
@@ -171,12 +174,34 @@ async fn sandbox_driver_runs_codex_in_the_docker_local_sandbox() {
 async fn task_postgres_is_started_only_for_the_declared_sandbox() {
     let run = run_driver(
         "Done.\nChanges: fixture-output; Checks: none; Limits: none",
-        &[],
+        &[
+            (aq_sandbox_archive::task_postgres::GATE_STATUS, b"0\n".to_vec()),
+            (aq_sandbox_archive::task_postgres::VERSION, b"PostgreSQL 17.7\n".to_vec()),
+        ],
         (b"codex tui\r\n", b""),
         |config| config.postgres = true,
     )
     .await;
     assert_eq!(run.code, 0);
+    let gate: aq_sandbox_archive::task_postgres::GateOutcome = serde_json::from_slice(
+        &std::fs::read(run.dir.path().join("private/postgres-gate.json")).unwrap(),
+    )
+    .unwrap();
+    let decision = aq_worker::native::launch::services::Provisioning::decide_for_test(
+        true,
+        aq_node_git::workspaces::Workspaces {
+            services: vec![aq_node_git::workspaces::Service::Postgres],
+            ..Default::default()
+        },
+        aq_worker::native::launch::services::Backend::DockerLocal,
+        true,
+    );
+    let evidence = decision.evidence(Some(&gate)).unwrap();
+    assert_eq!(evidence.services[0].status, "provided");
+    assert_eq!(
+        evidence.services[0].version.as_deref(),
+        Some("PostgreSQL 17.7"),
+    );
     let name = run.docker.container_names().remove(0);
     let container = run.docker.container(&name).unwrap();
     let config = &container.body["HostConfig"];
@@ -192,6 +217,9 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
             .unwrap()
             .contains("/run/aq-postgres/status")
     );
+    // P50: the runner is guarded, so an out-of-memory kill takes what the harness started.
+    let runner = container.body["Cmd"].as_array().unwrap().last().unwrap();
+    assert!(runner.as_str().unwrap().contains("oom_score_adj"), "{runner}");
     let args = std::str::from_utf8(&container.layer["/aq/in/args"].data).unwrap();
     assert!(args.contains("shell_environment_policy.set.PGHOST="));
     assert!(args.contains("shell_environment_policy.set.DATABASE_URL="));
@@ -209,6 +237,65 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
         order(&format!("/containers/{name}/exec"))
             < order(&format!("/exec/{}/start", "1".repeat(64)))
     );
+}
+
+#[tokio::test]
+async fn opt_in_git_source_and_postgres_share_a_sandbox_without_exposing_node_git() {
+    use aq_node_git::test_support::git;
+    use aq_worker::native::launch::services::{Backend, Provisioning};
+    let run = run_driver(DONE, &[], (b"", b""), |config| {
+        let work = &config.workspace;
+        let plan = json!({
+            "workspaces": [], "read_only_git": true, "services": [{"service": "postgres"}]
+        });
+        std::fs::write(work.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        let frozen = aq_node_git::workspaces::load(work).unwrap();
+        let decision = Provisioning::decide_for_test(true, frozen, Backend::DockerLocal, true);
+        config.read_only_git = decision.read_only_git;
+        config.postgres = decision.postgres_gate;
+
+        git(work, &["init", "--template=", "--initial-branch=main"]);
+        git(work, &["add", "README.md"]);
+        git(work, &["commit", "-m", "base"]);
+        let base = git(work, &["rev-parse", "HEAD"]);
+        git(work, &["commit", "--allow-empty", "-m", "attempt head"]);
+        let head = git(work, &["rev-parse", "HEAD"]);
+        let record = json!({
+            "attempt": config.owner.attempt_id, "repository": work.join(".git"),
+            "path": work, "grant": {
+                "endpoint": format!("/v1/git/{}", Uuid::from_u128(7)),
+                "repository_id": Uuid::from_u128(7), "base": base,
+                "task_ref": "refs/heads/aq/fixture", "lease": head, "update_from_main": false
+            }, "start": head, "synced": "Fetched"
+        });
+        std::fs::write(work.with_extension("grant.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        let root = work.parent().unwrap().to_path_buf();
+        config.docker_local.workspace_bind_paths = Some(
+            aq_sandbox_archive::docker_engine::WorkspaceBindPaths {
+                worker_root: root.clone(), daemon_root: root,
+            },
+        );
+    }).await;
+    assert_eq!(run.code, 0);
+    let name = run.docker.container_names().remove(0);
+    let container = run.docker.container(&name).unwrap();
+    let host = &container.body["HostConfig"];
+    let source = host["Mounts"].as_array().unwrap().iter()
+        .find(|mount| mount["Target"] == aq_sandbox_archive::git_source::TARGET).unwrap();
+    assert_eq!(source["ReadOnly"], true, "daemon must refuse writes, including receive-pack");
+    let snapshot = run.dir.path().join("work.snapshots/git-source");
+    assert!(!run.dir.path().join("private/git-source").exists());
+    assert_eq!(source["Source"], snapshot.to_str().unwrap());
+    let work = run.dir.path().join("work");
+    assert_eq!(git(&snapshot, &["rev-parse", "head"]), git(&work, &["rev-parse", "HEAD"]));
+    assert_eq!(git(&snapshot, &["rev-parse", "base"]), git(&work, &["rev-parse", "HEAD^"]));
+    assert!(container.layer.keys().all(|path| !path.starts_with("/aq/work/.git")));
+    assert!(!run.dir.path().join("work/git-source").exists());
+    let prompt = std::str::from_utf8(&container.layer["/aq/in/prompt"].data).unwrap();
+    assert!(prompt.contains(aq_sandbox_archive::git_source::NOTE));
+    assert!(prompt.contains(aq_sandbox_archive::task_postgres::NOTE));
+    assert_eq!(host["Tmpfs"]["/run/aq-postgres"], aq_sandbox_archive::task_postgres::TMPFS);
+    assert!(container.body["Cmd"][2].as_str().unwrap().contains("/run/aq-postgres/status"));
 }
 
 fn assert_workspace_evidence(container: &Container, work: &std::path::Path) {
@@ -349,7 +436,7 @@ fn claude_driver_config_has_no_harness_key_and_codex_round_trips() {
 #[tokio::test]
 async fn sandbox_driver_relays_typing_and_masks_a_login_token_on_the_pane() {
     let run = run_codex_driver_on(
-        "Done.\nChanges: none; Checks: none; Limits: none",
+        "Done.\nChanges: fixture-output; Checks: none; Limits: none",
         &[],
         b"ready\r\n",
         b"also update the README\r",
@@ -475,9 +562,16 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
     let write_target = target(write);
     let run = run_driver(
         DONE,
-        &[(&read_target, b"ignore this".to_vec()), (&write_target, b"returned write".to_vec())],
+        &[
+            (&read_target, b"ignore this".to_vec()),
+            (&write_target, b"returned write".to_vec()),
+            ("/aq/work/result.txt", vec![b'x'; 24 * 1024]),
+        ],
         (b"", b""),
         |config| {
+            // The read-only snapshot fits at launch. It is absent from the return
+            // archive, whose new output exceeds the 16 KiB left after staging.
+            config.max_workspace_bytes = 64 * 1024;
             config.postgres = true;
             let root = config.workspace.parent().unwrap().to_path_buf();
             config.docker_local.workspace_bind_paths = Some(
@@ -498,6 +592,9 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
             for project in [read, write] {
                 let worktree = checkout_path(&config.workspace, project);
                 std::fs::create_dir_all(&worktree).unwrap();
+                if project == read {
+                    std::fs::write(worktree.join("reference.txt"), vec![b'r'; 48 * 1024]).unwrap();
+                }
                 std::fs::write(worktree.join("a.txt"), "starting source").unwrap();
                 std::fs::write(worktree.join(".git"), "gitdir: node-private").unwrap();
             }
@@ -514,7 +611,7 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
     );
     assert_eq!(host["PortBindings"], json!({}));
     assert_eq!(host["CapDrop"], json!(["ALL"]));
-    let postgres_gate = aq_sandbox_archive::task_postgres::command("");
+    let postgres_gate = aq_sandbox_archive::task_postgres::command(String::new(), true);
     assert_eq!(container.body["Cmd"][2], postgres_gate[2].as_str());
     let mounts = host["Mounts"].as_array().unwrap();
     assert!(
@@ -527,6 +624,7 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
         b"starting source"
     );
     assert!(!readonly_path(&work, read).join(".git").exists());
+    assert_eq!(std::fs::read(work.join("result.txt")).unwrap(), vec![b'x'; 24 * 1024]);
     assert_eq!(
         std::fs::read(checkout_path(&work, write).join("a.txt")).unwrap(),
         b"returned write"
@@ -580,11 +678,84 @@ async fn frozen_postgres_plan_controls_docker_gate_tmpfs_and_database_url() {
                 .contains("/run/aq-postgres/status"),
             requested
         );
+        assert!(container.body["HostConfig"]["Mounts"].as_array().unwrap().iter()
+            .all(|mount| mount["Target"] != aq_sandbox_archive::git_source::TARGET));
         let tmpfs = &container.body["HostConfig"]["Tmpfs"]["/run/aq-postgres"];
         if requested {
             assert_eq!(tmpfs, aq_sandbox_archive::task_postgres::TMPFS);
         } else {
             assert!(tmpfs.is_null());
         }
+    }
+}
+
+#[tokio::test]
+async fn cli_error_diagnostics_reach_the_driver_result_for_antigravity_and_codex() {
+    use aq_worker::sandbox_driver::DriverHarness;
+    for harness in [DriverHarness::Antigravity, DriverHarness::Codex] {
+        for structured in [false, true] {
+            let message = "invalid model selection: unknown model";
+            let secret = if harness == DriverHarness::Antigravity {
+                "fixture-google-key".to_owned()
+            } else { codex_login().1 };
+            let shaped = ["aqa_", &"Q".repeat(43)].concat();
+            let stderr = format!("{} {message} {secret} {shaped}", "é".repeat(2000));
+            let run = run_driver_with_docker("unused", &[], (b"", b""), |config, docker| {
+                if harness == DriverHarness::Antigravity {
+                    antigravity_driver_config(config);
+                    agy_install_fixture_key(config, "fixture-google-key");
+                }
+                let marker = if structured {
+                    json!({"hook_event_name":"StopFailure","error_message":message}).to_string()
+                } else { "{".to_owned() };
+                docker.on_start_write("/aq/out/stop.json", marker.into_bytes());
+                docker.on_start_write(aq_sandbox_archive::cli_error::STDERR_FILE,
+                    if structured { b"less useful stderr".to_vec() } else { stderr.as_bytes().to_vec() });
+                // An exited CLI with no stop hook must take the stderr path.
+                docker.clone().runner(Runner::ExitsWith(2));
+            }).await;
+            assert_eq!(run.code, 1);
+            let transcript = std::fs::read(run.dir.path().join("private").join(harness.transcript_file())).unwrap();
+            let conclusion = aq_handoff_note::conclusion_of(harness.label(), &transcript, Some(2), &[], false);
+            assert!(conclusion.contains(message), "{conclusion}");
+            assert!(!conclusion.contains("less useful stderr"));
+            assert!(!conclusion.contains("no final message"));
+            assert!(!conclusion.contains(&secret));
+            assert!(!conclusion.contains(&shaped));
+            if !structured {
+                let text = aq_handoff_note::final_text(&transcript).unwrap();
+                assert!(text.len() <= aq_sandbox_archive::cli_error::ERROR_BYTES);
+                assert!(text.ends_with(" [clipped]"));
+                assert!(text.contains("*****"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_error_diagnostics_preserve_copy_back_refusal_for_login_leaks() {
+    let (_, secret) = codex_login();
+    for in_stream in [false, true] {
+        let extra = if in_stream {
+            vec![]
+        } else {
+            vec![("/aq/work/leak.txt", secret.as_bytes().to_vec())]
+        };
+        let run = run_driver_with_docker("unused", &extra, (b"", b""), |_, docker| {
+            let message = if in_stream {
+                format!("invalid model selection: {secret}")
+            } else {
+                "invalid model selection".to_owned()
+            };
+            let marker = json!({"hook_event_name":"StopFailure", "error_message":message});
+            docker.on_start_write("/aq/out/stop.json", marker.to_string().into_bytes());
+            docker.clone().runner(Runner::ExitsWith(2));
+        })
+        .await;
+        assert_eq!(run.code, 1);
+        let work = run.dir.path().join("work");
+        assert!(!work.join("leak.txt").exists());
+        assert!(!work.join("fixture-output").exists());
+        assert!(!run.dir.path().join("private/codex.jsonl").exists());
     }
 }

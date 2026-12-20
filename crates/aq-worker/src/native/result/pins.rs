@@ -36,6 +36,9 @@ impl ResultInstallationPins {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.check(None)
+    }
+    pub(super) fn check(&self, acknowledged_runtime: Option<&ArtifactRef>) -> Result<()> {
         for value in [
             &self.adapter,
             &self.contract,
@@ -58,9 +61,35 @@ impl ResultInstallationPins {
         ensure!(
             self.recipe == aq_codex_mapper::result_local_recipe_artifact()
                 || self.recipe == aq_codex_mapper::interactive_result_local_recipe_artifact()
-                || aq_node_service::template_allowlist::supports_docker_recipe(&self.recipe),
+                || aq_node_service::template_allowlist::supports_docker_recipe(&self.recipe)
+                || acknowledged_runtime.is_some_and(|r| self.historical(r)),
             "result recipe identity"
         );
         Ok(())
+    }
+    // Immutable public references from the retired adapter Definition. This
+    // exception never applies to a launch or a report still awaiting its receipt.
+    fn historical(&self, runtime: &ArtifactRef) -> bool {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Installation {
+            adapter: ArtifactRef,
+            recipe: ArtifactRef,
+            runtime: ArtifactRef,
+            environment: ArtifactRef,
+            client_manifest: ArtifactRef,
+            client_executable: ArtifactRef,
+        }
+        let bytes = include_bytes!("acknowledged-installations.json");
+        serde_json::from_slice::<Vec<Installation>>(bytes).is_ok_and(|pins| {
+            pins.iter().any(|p| {
+                p.recipe == self.recipe
+                    && p.adapter == self.adapter
+                    && &p.runtime == runtime
+                    && p.environment == self.environment
+                    && p.client_manifest == self.client_manifest
+                    && p.client_executable == self.client_executable
+            })
+        })
     }
 }

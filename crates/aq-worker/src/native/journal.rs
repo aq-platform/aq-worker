@@ -283,6 +283,13 @@ impl Reservation {
     }
 }
 impl Attempt {
+    pub(crate) fn reserved_disk_bytes(&self) -> Result<u64> {
+        self.reservation
+            .disk_bytes
+            .checked_add(self.source.as_ref().map_or(0, |s| s.lfs_disk_bytes))
+            .context("LFS disk reservation overflow")
+    }
+
     fn validate_acceptance(&self, state: &State) -> Result<()> {
         let r = &self.reservation;
         if let Some(request) = &self.acceptance {
@@ -391,7 +398,10 @@ impl State {
                 .2
                 .checked_add(resource.cpu_millis)
                 .context("cpu overflow")?;
-            used.3 = used.3.checked_add(r.disk_bytes).context("disk overflow")?;
+            used.3 = used
+                .3
+                .checked_add(attempt.reserved_disk_bytes()?)
+                .context("disk overflow")?;
             self.validate_history(attempt, &mut identities)?;
             download_records += attempt.downloads.len() + attempt.material_downloads.len();
             download_requests += attempt
@@ -555,43 +565,43 @@ impl Journal {
     }
     /// Validate the published snapshot without changing the journal or its pending file.
     pub fn inspect(root: &Path, node_id: Uuid, limits: Limits) -> Result<State> {
-        let (_, state, _) = Self::load(root, node_id, &limits)?;
-        Ok(state)
+        Ok(Self::load(root, node_id, &limits)?.1)
     }
     fn load(root: &Path, node_id: Uuid, limits: &Limits) -> Result<(Storage, State, bool)> {
         limits.validate()?;
         let storage = Storage::open(root, false)?;
         let names = storage.members()?;
-        ensure!(
-            names.iter().any(|n| n == "journal.json"),
-            "native journal missing; capacity unknown"
-        );
+        let published = names.iter().any(|n| n == "journal.json");
+        ensure!(published, "native journal missing; capacity unknown");
         let raw = storage.read(c"journal.json", MAX_BYTES)?;
-        let format = |e: serde_json::Error| RecoveryHold("journal_unreadable: format", e.into());
-        let header: serde_json::Value = serde_json::from_slice(&raw).map_err(format)?;
-        let known = header["state"]["format"].as_u64() == Some(FORMAT as u64);
-        let why = "unsupported native journal format; preserve original evidence";
-        hold_unless(known, "journal_unreadable: format", why)?;
-        // R4: decoding the ~35 KiB attempts takes 1.7 MiB of stack in a dev build (0.45 optimized).
-        let state = off_stack(|| {
-            let snapshot: Snapshot = serde_json::from_slice(&raw).map_err(format)?;
-            let sealed = snapshot.digest == canonical_digest(&snapshot.state)?;
-            let why = "native journal checksum";
-            hold_unless(sealed, "journal_unreadable: checksum", why)?;
-            let valid = snapshot.state.validate(limits);
-            valid.map_err(|e| RecoveryHold("journal_inconsistent", e))?;
-            Ok(snapshot.state)
-        })?;
+        let state = Self::inspect_snapshot(&raw, limits)?;
         let ours = state.identity.node_id == node_id;
         let why = "native journal belongs to another node";
         hold_unless(ours, "journal_unreadable: node", why)?;
         Ok((storage, state, names.iter().any(|n| n == "journal.pending")))
     }
+    /// Validate snapshot bytes only. The caller must verify ownership and node identity.
+    pub fn inspect_snapshot(raw: &[u8], limits: &Limits) -> Result<State> {
+        ensure!(raw.len() <= MAX_BYTES, "journal byte limit");
+        let format = |e: serde_json::Error| RecoveryHold("journal_unreadable: format", e.into());
+        let header: serde_json::Value = serde_json::from_slice(raw).map_err(format)?;
+        let known = header["state"]["format"].as_u64() == Some(FORMAT as u64);
+        let why = "unsupported native journal format; preserve original evidence";
+        hold_unless(known, "journal_unreadable: format", why)?;
+        // R4: decoding the ~35 KiB attempts takes 1.7 MiB of stack in a dev build (0.45 optimized).
+        off_stack(|| {
+            let Snapshot { state, digest } = serde_json::from_slice(raw).map_err(format)?;
+            let sealed = digest == canonical_digest(&state)?;
+            let why = "native journal checksum";
+            hold_unless(sealed, "journal_unreadable: checksum", why)?;
+            let valid = state.validate(limits);
+            valid.map_err(|e| RecoveryHold("journal_inconsistent", e))?;
+            Ok(state)
+        })
+    }
     fn attempt(&self, id: Uuid) -> Result<&Attempt> {
-        self.state
-            .attempts
-            .get(&id)
-            .context("unknown native attempt")
+        let attempts = &self.state.attempts;
+        attempts.get(&id).context("unknown native attempt")
     }
     pub fn state(&self) -> &State {
         &self.state
@@ -606,7 +616,7 @@ impl Journal {
             free.slots -= 1;
             free.memory_bytes -= resource.memory_bytes;
             free.cpu_millis -= resource.cpu_millis;
-            free.disk_bytes -= attempt.reservation.disk_bytes;
+            free.disk_bytes -= attempt.reserved_disk_bytes()?;
         }
         Ok(free)
     }

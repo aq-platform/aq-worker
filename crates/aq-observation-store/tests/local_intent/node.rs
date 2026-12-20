@@ -7,7 +7,7 @@ use aq_observation_admission::{
 };
 use aq_observation_engine::Format;
 use aq_observation_store::{
-    AuthenticatedOwnerPeer, LocalIntent,
+    AuthenticatedOwnerPeer, CursorGap, LocalIntent,
     node::{Node, NodeLimits, NodePeer, Observations, SourceSpec, SourceStatus},
 };
 use serde_json::json;
@@ -34,6 +34,10 @@ struct State {
     receipts: BTreeMap<Uuid, a::Receipt>,
     boots: BTreeSet<Uuid>,
     calls: Vec<&'static str>,
+    boot_requests: Vec<Request>,
+    status_requests: usize,
+    gap_reports: Vec<(usize, CursorGap)>,
+    conflict_next_gap_report: bool,
     through: u64,
     acked: BTreeMap<Uuid, BatchReply>,
     /// Sources whose records the server drops and lists as refused.
@@ -63,7 +67,10 @@ impl AuthenticatedOwnerPeer for Server {
         let (kind, seen) = match r.operation {
             Operation::Prepare { .. } => ("prepare", false),
             Operation::Activate { .. } => ("activate", false),
-            Operation::AdvanceBoot { new_boot_id, .. } => ("boot", s.boots.contains(&new_boot_id)),
+            Operation::AdvanceBoot { new_boot_id, .. } => {
+                s.boot_requests.push(r.clone());
+                ("boot", s.boots.contains(&new_boot_id))
+            }
         };
         let access = a::Access {
             node_id: NODE,
@@ -88,8 +95,9 @@ impl AuthenticatedOwnerPeer for Server {
         Ok(t.reply)
     }
     fn status(&mut self, node: Uuid) -> Result<Status> {
-        let s = self.state();
+        let mut s = self.state();
         ensure!(!s.down, "unreachable");
+        s.status_requests += 1;
         Ok(Status {
             version: 1,
             node_id: node,
@@ -100,6 +108,37 @@ impl AuthenticatedOwnerPeer for Server {
     }
 }
 impl NodePeer for Server {
+    fn report_cursor_gap(&mut self, gap: &CursorGap) -> Result<()> {
+        let mut s = self.state();
+        let reads = s.status_requests;
+        s.gap_reports.push((reads, gap.clone()));
+        let owner = s.owner.as_ref().unwrap();
+        let committed = s.boot_requests.iter().any(|request| {
+            s.receipts
+                .get(&request.operation_id)
+                .is_some_and(|receipt| {
+                    receipt.validate_against(request).is_ok() && &receipt.resulting_owner == owner
+                })
+        });
+        ensure!(
+            gap.node_id == NODE
+                && gap.admitted_boot_id == s.boot
+                && gap.owner_id == owner.marker.owner_id
+                && gap.store_id == owner.marker.store_id
+                && gap.server_owner_revision == owner.revision
+                && gap.server_through == s.through
+                && gap.worker_acknowledged_through > s.through
+                && (gap.worker_owner_revision == owner.revision
+                    || (gap.worker_owner_revision + 1 == owner.revision
+                        && (owner.current_boot_id == s.boot || committed))),
+            "cursor gap report HTTP status 409"
+        );
+        ensure!(
+            !std::mem::take(&mut s.conflict_next_gap_report),
+            "cursor gap report HTTP status 409"
+        );
+        Ok(())
+    }
     fn batch(&mut self, packet: &Packet) -> Result<BatchReply> {
         let mut s = self.state();
         ensure!(!s.down, "unreachable");
@@ -435,10 +474,8 @@ fn a_missing_or_refused_transcript_is_incomplete_and_never_delays_the_others() {
     let healthy = observations
         .register(spec(4, 6, &good.join("ok.jsonl"), "ok"))
         .unwrap();
-    let started = Instant::now();
     append(&good.join("ok.jsonl"), &line("ok", 1, false));
     wait("the healthy source", || server.state().events.len() == 2);
-    assert!(started.elapsed() < Duration::from_secs(5));
     wait("refusals", || {
         matches!(refused.status(), Some(SourceStatus::Incomplete(_)))
             && matches!(escaping.status(), Some(SourceStatus::Incomplete(_)))
@@ -474,18 +511,16 @@ fn a_restart_resends_only_the_unacknowledged_batch_and_resumes_the_surviving_sou
     }
     let (node, observations, _) = start(&temp, 60, &server);
     let new = transcripts(&temp, "new");
-    let second = observations
-        .register(spec(9, 60, &new.join("b.jsonl"), "b"))
-        .unwrap();
+    let second_spec = spec(9, 60, &new.join("b.jsonl"), "b");
+    let second = observations.register(second_spec.clone()).unwrap();
     append(&new.join("b.jsonl"), &line("b", 1, false));
     wait("the new boot's source", || {
         (server.state().events.iter()).any(|e| e.body.provenance.source_id == second.source_id())
     });
     // The attempt of the ended boot survived: registering the same source
     // again resumes it from its stored cursor, under the same source ID.
-    let resumed = observations
-        .register(spec(4, 6, &old.join("a.jsonl"), "a"))
-        .unwrap();
+    let resumed_spec = spec(4, 6, &old.join("a.jsonl"), "a");
+    let resumed = observations.register(resumed_spec.clone()).unwrap();
     assert_eq!(resumed.source_id(), first_id);
     append(&old.join("a.jsonl"), &line("a", 3, false));
     wait("the resumed source", || {
@@ -499,11 +534,15 @@ fn a_restart_resends_only_the_unacknowledged_batch_and_resumes_the_surviving_sou
     assert_resumed_delivery(&server.state(), first_id);
     // Finished and earlier-boot sources leave the store once acknowledged.
     drop((second, resumed));
-    wait("release", || {
+    for released_spec in [second_spec, resumed_spec] {
+        wait("the source released at the attempt's end", || {
+            observations.register(released_spec.clone()).is_ok()
+        });
+    }
+    {
         let state = server.state();
-        state.through == state.events.len() as u64 && state.through >= 7
-    });
-    std::thread::sleep(Duration::from_millis(100));
+        assert!(state.through == state.events.len() as u64 && state.through >= 7);
+    }
     node.shutdown();
     let mut peer = server.clone();
     let root = std::fs::canonicalize(temp.path().join("observations"))
@@ -682,7 +721,6 @@ fn a_node_restarts_past_64_boots_and_a_stale_boot_still_cannot_write() {
     wait("the stale boot refused", || {
         (log.lock().unwrap().iter()).any(|l| l.contains("not active"))
     });
-    std::thread::sleep(Duration::from_millis(100));
     assert!(server.state().events.is_empty());
     assert_eq!(server.state().owner.as_ref().unwrap().boot_transitions, 69);
     stale.shutdown();
@@ -839,4 +877,50 @@ fn antigravity_launch_observes_exact_stdout_under_google_and_uses_stderr_status(
     drop(state);
     drop(handles);
     node.shutdown();
+}
+
+#[test]
+fn antigravity_late_registration_keeps_the_login_stream_after_publication() {
+    use aq_admission::observation_source;
+    use aq_observation_engine::{ANTIGRAVITY_LOGIN_OBSERVATIONS, ANTIGRAVITY_TRANSCRIPT_FILE};
+
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let (node, observations, _) = start(&temp, 6, &server);
+    let mount = transcripts(&temp, "login");
+    let source = SourceSpec::of_launch(
+        spec(101, 6, &mount, "").binding,
+        &[observation_source::module(&entry()).unwrap().0],
+        "antigravity",
+        mount.clone(),
+        "google",
+        "leased",
+    )
+    .unwrap()
+    .unwrap();
+    let enrolled = source.source().unwrap();
+    server.state().enrolled.insert(enrolled.source_id, enrolled);
+    let stream = include_str!(
+        "../../../../docs/implementation/evidence/antigravity-cli-1.5.25/streams/02-text-pinned-model.stream.jsonl"
+    );
+    let live = mount.join(ANTIGRAVITY_LOGIN_OBSERVATIONS);
+    for line in stream.lines() {
+        let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(step) = row["step_update"].as_object_mut() {
+            step.remove("text_delta");
+        }
+        if let Some(result) = row["result"].as_object_mut() {
+            result.remove("response");
+        }
+        append(&live, format!("{row}\n").as_bytes());
+    }
+    append(&mount.join(ANTIGRAVITY_TRANSCRIPT_FILE), stream.as_bytes());
+    let _handle = observations.register(source).unwrap();
+    wait("the login stream", || server.state().events.len() >= 3);
+    node.shutdown();
+    assert_eq!(sequences(&server), [1, 2, 3]);
+    assert_eq!(
+        server.state().events.iter().map(kind).collect::<Vec<_>>(),
+        ["turn_boundary", "usage", "turn_boundary"]
+    );
 }

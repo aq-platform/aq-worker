@@ -901,3 +901,225 @@ mod service_decisions;
 mod service_launch;
 
 use aq_worker::{config, native, source};
+
+#[tokio::test]
+async fn service_provisioning_is_top_level_on_both_started_and_closure_profiles() {
+    use aq_node_git::workspaces::{Service, Workspaces};
+    use aq_worker::native::launch::services::{Backend, Provisioning};
+    let evidence = Provisioning::decide_for_test(
+        true,
+        Workspaces {
+            services: vec![Service::Postgres],
+            ..Default::default()
+        },
+        Backend::DockerLocal,
+        true,
+    )
+    .evidence(None)
+    .unwrap();
+    let golden: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/service-provisioning.json")).unwrap();
+    let frozen: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../vendor/aq-phase-terminal-protocol-0.1.3/artifacts/fixtures.json"
+    ))
+    .unwrap();
+    let refresh: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../vendor/aq-phase-terminal-protocol-0.1.3/artifacts/refresh-v1/fixtures.json"
+    ))
+    .unwrap();
+    let replies = [frozen.clone(), refresh.clone()]
+        .into_iter()
+        .flat_map(|f| {
+            [
+                (f["started_request"].clone(), f["started_receipt"].clone()),
+                (f["stopped_request"].clone(), f["stopped_receipt"].clone()),
+                (
+                    f["closure_requests"][0].clone(),
+                    f["closure_receipts"][0].clone(),
+                ),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    let router = Router::new().route(
+        "/v1/worker/profiled-v2/{kind}",
+        post(
+            move |axum::extract::Path(kind): axum::extract::Path<String>,
+                  Json(mut body): Json<serde_json::Value>| {
+                let capture = capture.clone();
+                let golden = golden.clone();
+                let replies = replies.clone();
+                async move {
+                    let evidence = body.as_object_mut().unwrap().remove("service_provisioning");
+                    let no_service = capture.lock().unwrap().len() >= 6;
+                    if kind == "stopped" || no_service {
+                        assert!(evidence.is_none(), "unexpected evidence on {kind}");
+                    } else {
+                        assert_eq!(evidence.unwrap(), golden["service_provisioning"]);
+                    }
+                    assert!(body["original"].get("service_provisioning").is_none());
+                    let receipt = replies.iter().find(|(q, _)| *q == body).unwrap().1.clone();
+                    capture.lock().unwrap().push((kind, body));
+                    ([("aq-phase-terminal-api-version", "1")], Json(receipt))
+                }
+            },
+        ),
+    );
+    let server = Server::new(router).await;
+    // The published fixtures use node 1.
+    let mut config = server.config.clone();
+    config.node_id = Uuid::from_u128(1);
+    let client = NativeClient::from_config(&config)
+        .unwrap()
+        .with_service_provisioning(Some(evidence));
+    let none =
+        Provisioning::decide_for_test(false, Workspaces::default(), Backend::DockerLocal, true);
+    for client in [
+        client.clone(),
+        client.with_service_provisioning(none.evidence(None)),
+    ] {
+        let q: aq_phase_terminal_protocol::StartedRequest =
+            serde_json::from_value(frozen["started_request"].clone()).unwrap();
+        let digest = q.digest().unwrap();
+        assert!(client.phase_terminal_started(&q).await.is_ok());
+        assert_eq!(q.digest().unwrap(), digest);
+        let q: aq_phase_terminal_protocol::StoppedRequest =
+            serde_json::from_value(frozen["stopped_request"].clone()).unwrap();
+        assert!(client.phase_terminal_stopped(&q).await.is_ok());
+        let q: aq_phase_terminal_protocol::ClosureRequest =
+            serde_json::from_value(frozen["closure_requests"][0].clone()).unwrap();
+        assert!(client.phase_terminal_closure(&q).await.is_ok());
+        let q: aq_phase_terminal_protocol::refresh_v1::StartedRequest =
+            serde_json::from_value(refresh["started_request"].clone()).unwrap();
+        assert!(client.refresh_terminal_started(&q).await.is_ok());
+        let q: aq_phase_terminal_protocol::refresh_v1::StoppedRequest =
+            serde_json::from_value(refresh["stopped_request"].clone()).unwrap();
+        assert!(client.refresh_terminal_stopped(&q).await.is_ok());
+        let q: aq_phase_terminal_protocol::refresh_v1::ClosureRequest =
+            serde_json::from_value(refresh["closure_requests"][0].clone()).unwrap();
+        assert!(client.refresh_terminal_closure(&q).await.is_ok());
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 12);
+    for batch in seen.chunks_exact(6) {
+        assert_eq!(batch[0].1, frozen["started_request"]);
+        assert_eq!(batch[1].1, frozen["stopped_request"]);
+        assert_eq!(batch[2].1, frozen["closure_requests"][0]);
+        assert_eq!(batch[3].1, refresh["started_request"]);
+        assert_eq!(batch[4].1, refresh["stopped_request"]);
+        assert_eq!(batch[5].1, refresh["closure_requests"][0]);
+    }
+}
+
+#[tokio::test]
+async fn service_provisioning_on_profiled_started_and_no_service_omission() {
+    use aq_node_git::workspaces::{Service, Workspaces};
+    use aq_worker::native::launch::services::{Backend, Provisioning};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    let server = Server::new(Router::new().route(
+        "/v1/worker/profiled/started",
+        post(move |Json(mut body): Json<serde_json::Value>| {
+            let capture = capture.clone();
+            async move {
+                capture
+                    .lock()
+                    .unwrap()
+                    .push(body.as_object_mut().unwrap().remove("service_provisioning"));
+                let q: started::Request = serde_json::from_value(body).unwrap();
+                Json(started_receipt(&q))
+            }
+        }),
+    ))
+    .await;
+    let client = server.client();
+    let decision = Provisioning::decide_for_test(
+        true,
+        Workspaces {
+            services: vec![Service::Postgres],
+            ..Default::default()
+        },
+        Backend::DockerLocal,
+        true,
+    );
+    let gate =
+        aq_sandbox_archive::task_postgres::GateOutcome::observed(b"0\n", b"PostgreSQL 17.7\n");
+    let request = started_request();
+    let digest = request.digest().unwrap();
+    client
+        .with_service_provisioning(decision.evidence(Some(&gate)))
+        .started(&request)
+        .await
+        .unwrap();
+    let none =
+        Provisioning::decide_for_test(false, Workspaces::default(), Backend::DockerLocal, true);
+    client
+        .with_service_provisioning(none.evidence(None))
+        .started(&request)
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[0].as_ref().unwrap()["services"][0]["status"],
+        "provided"
+    );
+    assert_eq!(
+        seen[0].as_ref().unwrap()["services"][0]["version"],
+        "PostgreSQL 17.7"
+    );
+    assert!(seen[1].is_none());
+    assert_eq!(request.digest().unwrap(), digest);
+}
+
+#[path = "support/dropping_front.rs"]
+mod dropping_front;
+
+/// P19: a result the restarting server never answered is resent with the same operation
+/// until it is acknowledged, and the server records it once.
+#[tokio::test]
+async fn a_result_outlasts_two_dropped_connections_and_is_recorded_once() {
+    let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../vendor/aq-admission-0.1.6/artifacts/result-record.fixture.json"
+    ))
+    .unwrap();
+    let report: aq_admission::transport::ResultReport =
+        serde_json::from_value(fixture["report"].clone()).unwrap();
+    let expected: result_record::Receipt =
+        serde_json::from_value(fixture["receipt"].clone()).unwrap();
+    let operations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = operations.clone();
+    let receipt = expected.clone();
+    let server = Server::new(Router::new().route(
+        "/v1/worker/profiled/results",
+        post(
+            move |headers: HeaderMap, Json(r): Json<aq_admission::transport::ResultReport>| {
+                let (seen, receipt) = (seen.clone(), receipt.clone());
+                async move {
+                    auth(&headers);
+                    receipt.validate_for(&r).unwrap();
+                    seen.lock().unwrap().push(r.operation_id);
+                    Json(receipt)
+                }
+            },
+        ),
+    ))
+    .await;
+    let target = server.config.server_url.trim_start_matches("http://");
+    let front = dropping_front::DroppingFront::new(target.parse().unwrap(), 2).await;
+    let mut config = server.config.clone();
+    config.server_url = front.url();
+    let client = NativeClient::from_config(&config).unwrap();
+    let got = client
+        .report(
+            &report,
+            &expected.expected_outcome,
+            &expected.stopped_receipt,
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(got.disposition, result_record::Disposition::Recorded);
+    assert_eq!(front.connections.load(Ordering::SeqCst), 3);
+    assert_eq!(*operations.lock().unwrap(), [report.operation_id]);
+}

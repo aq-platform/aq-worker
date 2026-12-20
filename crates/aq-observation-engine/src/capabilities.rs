@@ -7,9 +7,11 @@ pub fn format_inventory() -> Value {
 }
 pub fn capabilities(source: &Source) -> Value {
     let (format, harness, basis) = match source.format {
-        Format::CodexRollout67f0994 => {
-            ("codex-rollout-jsonl-67f0994", "codex", "native_cumulative")
-        }
+        Format::CodexRollout67f0994 => (
+            "codex-rollout-jsonl-67f0994",
+            "codex",
+            "native_message_call",
+        ),
         Format::ClaudeV1Jsonl9a9b8e8 => (
             "claude-jsonl-v1-reference-9a9b8e8",
             "claude",

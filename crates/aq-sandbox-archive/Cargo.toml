@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+project_environments = []
+test-support = []
+
 [dependencies]
 aq-harness-catalog = { path = "../aq-harness-catalog" }
 anyhow.workspace = true
 bytes = "1"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 libc.workspace = true
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -19,6 +25,7 @@ aq-handoff-note = { path = "../aq-handoff-note" }
 aq-protocol.workspace = true
 aq-machine-load = { path = "../aq-machine-load" }
 aq-agent-channel = { path = "../aq-agent-channel" }
+aq-agent-result-local.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

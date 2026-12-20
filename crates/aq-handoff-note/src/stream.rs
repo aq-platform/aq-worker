@@ -29,6 +29,7 @@ pub fn final_text(stream: &[u8]) -> Option<String> {
 /// - when its `Changes:` value names a path, changes were copied back (review
 ///   I-2: a consistency check between the claim and the evidence; a value that
 ///   names no path is no claim, R1-I1).
+/// - a claim of no changes must agree with the copied-back tree.
 ///
 /// An empty change set is not a failure (owner decision 2026-11-13): a task
 /// may be read-only, and its result is the agent's final message.
@@ -63,6 +64,12 @@ fn verify_claim(text: &str, changed: &[String]) -> std::result::Result<(), &'sta
     if names_paths(claim) && changed.is_empty() {
         return Err("the agent reported changes, but none were copied back");
     }
+    let claim = claim.trim_matches(['*', '_', '`', '.', ' ']);
+    if !changed.is_empty()
+        && (claim.eq_ignore_ascii_case("none") || claim.eq_ignore_ascii_case("no changes"))
+    {
+        return Err("the agent reported no changes, but the checkout changed");
+    }
     Ok(())
 }
 
@@ -73,9 +80,9 @@ const CLIPPED_TO_COMMENT: &str =
     " [clipped; the full message is sent to the task comments when the channel accepts it]";
 
 /// One-line, bounded conclusion (review I-1, R1-M2): the agent's `Outcome`
-/// (first, so clipping never removes it), its own `Changes:` claim, the
-/// copied-back files, the exit code, then its final message (without the Changes
-/// and Outcome lines), folded and clipped with an explicit marker. `in_comment`:
+/// (first, so clipping never removes it), the observed changes, the original
+/// claim if it differs, the exit code and the rest of the final message,
+/// folded and clipped with an explicit marker. `in_comment`:
 /// a post of the whole final message to the task comments follows the claim
 /// (R3-M1: it may still be refused, so the marker does not promise it).
 pub fn conclusion(stream: &[u8], rc: Option<i32>, changed: &[String], in_comment: bool) -> String {
@@ -109,8 +116,16 @@ pub fn conclusion_of(
     let copied = copied_files(changed);
     let message = result_message(&text);
     let rc = rc.map_or("unknown".to_string(), |c| c.to_string());
+    // Observed paths lead the report even when the agent omitted or misstated them.
+    // Keep the original claim for diagnosis, after the bounded observed summary.
+    let changes = if changed.is_empty() { claim } else { &copied };
+    let claimed = if changed.is_empty() || claim == copied {
+        String::new()
+    } else {
+        format!("; Agent claimed: {claim}")
+    };
     let line = format!(
-        "Outcome: {outcome}; Changes: {claim}; Copied: {copied}; {harness} exit {rc}; Result: {message}"
+        "Outcome: {outcome}; Changes: {changes}; Copied: {copied}{claimed}; {harness} exit {rc}; Result: {message}"
     );
     bounded_line(&line, in_comment)
 }
@@ -179,6 +194,35 @@ fn bounded_line(line: &str, in_comment: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirty_no_change_claim_is_incomplete_and_observed_changes_lead_the_report() {
+        let changed = ["readme-task.txt".to_string(), "request.json".to_string()];
+        for claim in ["none", "None.", "`none`", "**NONE**", "No changes."] {
+            let stream = result_of(&format!("Outcome: done\nChanges: {claim}; Checks: none"));
+            assert_eq!(
+                proven_success(&stream, Some(0), &changed),
+                Err("the agent reported no changes, but the checkout changed")
+            );
+            for harness in ["OpenCode", "Codex", "Claude", "Antigravity"] {
+                let line = conclusion_of(harness, &stream, Some(0), &changed, false);
+                assert!(
+                    line.starts_with("Outcome: incomplete; Changes: readme-task.txt,request.json;"),
+                    "{line}"
+                );
+                let claim = claimed_changes(&format!("Changes: {claim}"))
+                    .unwrap()
+                    .to_owned();
+                assert!(line.contains(&format!("Agent claimed: {claim}")), "{line}");
+            }
+            assert_eq!(proven_success(&stream, Some(0), &[]), Ok(()));
+        }
+        let stream = result_of("Changes: some-other-file.txt");
+        assert!(
+            conclusion_of("OpenCode", &stream, Some(0), &changed, false)
+                .starts_with("Outcome: done; Changes: readme-task.txt,request.json;")
+        );
+    }
 
     #[test]
     fn result_message_keeps_only_the_last_changes_suffix() {
