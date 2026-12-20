@@ -272,6 +272,15 @@ pub async fn body(mut response: Response, limit: usize) -> Result<zeroize::Zeroi
 /// node's template is not present locally, or the worker predates the header. It travels beside
 /// the pinned `InventoryV2` document, like `aq-node-slots` beside `Register`.
 pub const SANDBOX_TEMPLATE_HEADER: &str = "aq-sandbox-template";
+/// On `POST /v1/worker/profiled/inventory-v2`: the most bytes one attempt's sources (Home, read-only
+/// projects and `/aq/git-source` together) may take in this node's sandbox, as decimal bytes: the
+/// host's `max_workspace_bytes`, the bound staging enforces. A task whose source exceeds it fails
+/// here. Absent = no sandbox executor, or the worker predates the header.
+pub const SANDBOX_COPY_BOUND_HEADER: &str = "aq-sandbox-copy-bound";
+/// On `POST /v1/worker/profiled/inventory-v2`: `1` when this node can run a task PostgreSQL (a
+/// `project_environments` build whose sandbox daemon maps the runner and database accounts), `0`
+/// when it cannot. Absent = the worker predates the header.
+pub const TASK_POSTGRES_HEADER: &str = "aq-task-postgres";
 
 /// Headers a node sends beside the pinned document of a profiled route, each on its own route
 /// only: spec 0015's slot headers on `poll` and `register`, the launch template on inventories.

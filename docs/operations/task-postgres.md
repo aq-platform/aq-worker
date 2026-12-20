@@ -57,6 +57,15 @@ If no UID mapping exists for the database account, it exits 95
 database account are unavailable") within milliseconds. Before this change it
 waited 60 s and reported a generic startup failure (96).
 
+Each inventory report carries `aq-task-postgres: 1` only when the worker has
+measured that the node can run task PostgreSQL. That requires a
+`project_environments` build and a daemon whose Podman user namespace maps both
+accounts. A single-UID node reports `0` even when it holds a PostgreSQL
+environment image. The same report carries `aq-sandbox-copy-bound`, the node's
+`max_workspace_bytes`. The server's router must use both headers to keep these
+tasks off a node that cannot run them. See
+[install-service.md](install-service.md) for the header details.
+
 ## Operator steps (production; the host operator owns each one)
 
 For the AQ Server project default that requests both PostgreSQL and Git
