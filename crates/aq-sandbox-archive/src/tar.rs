@@ -2,7 +2,10 @@
 //! are built in one pre-sized zeroizing buffer, so no reallocation leaves a copy.
 use zeroize::Zeroizing;
 mod reader;
+<<<<<<< HEAD
 pub mod spool;
+=======
+>>>>>>> refs/remotes/central/main
 pub use reader::{
     list_workspace_paths, read_named_tree, read_tree, read_workspace_tree,
     read_workspace_tree_skipping, single_file,

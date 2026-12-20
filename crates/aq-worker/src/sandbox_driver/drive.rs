@@ -333,10 +333,16 @@ impl<T: DockerTransport> Drive<'_, T> {
             .await
             .unwrap_or_default();
         // Read-only mounts consume staging space but never come back.
+<<<<<<< HEAD
         let max = u64::MAX;
+=======
+        let max = config.max_workspace_bytes;
+        let original_paths: Vec<String> =
+            original.home.iter().map(|e| e.path().to_owned()).collect();
+>>>>>>> refs/remotes/central/main
         let entries = self
             .backend
-            .stopped_work_tree(self.sandbox, max)
+            .capture_work_tree(self.sandbox, max, Some(&config.workspace), &original_paths)
             .await
             .context("workspace copy-back")?;
         // A read-only child mounted below /aq/work comes back with the work
@@ -362,6 +368,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         let redactions: Vec<Zeroizing<Vec<u8>>> = redact.to_vec();
         tokio::task::spawn_blocking(move || {
             let token_refs: Vec<&[u8]> = tokens.iter().map(Vec::as_slice).collect();
+<<<<<<< HEAD
             let secrets =
                 aq_sandbox_archive::workspace::secrets_of_trees(token_refs, original.home.iter())?;
             let mut leak =
@@ -374,6 +381,15 @@ impl<T: DockerTransport> Drive<'_, T> {
                 )?);
             }
             leak = leak
+=======
+            let secrets = Secrets::of_tokens(token_refs, original.home.iter().flat_map(tree_bytes));
+            let leak = token_leak(&entries, &stream, &secrets)
+                .or_else(|| {
+                    siblings
+                        .iter()
+                        .find_map(|tree| token_leak(&tree.entries, &[], &secrets))
+                })
+>>>>>>> refs/remotes/central/main
                 .or(pane_leak.then_some("a login secret appeared in the sandbox terminal output"));
             // Inspect the original stream for leaks before replacing it with a redacted error.
             let stream =

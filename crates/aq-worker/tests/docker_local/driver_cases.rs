@@ -864,6 +864,7 @@ async fn sandbox_driver_captures_work_past_large_leftover_files_and_kills_stray_
         &final_message,
         &[
             ("/aq/work/src/real.rs", b"kept change\n".to_vec()),
+<<<<<<< HEAD
             (
                 "/aq/work/leftover-clone/.git/objects/pack.bin",
                 big_leftover.clone(),
@@ -872,6 +873,10 @@ async fn sandbox_driver_captures_work_past_large_leftover_files_and_kills_stray_
                 "/aq/work/target/debug/deps/libhuge.rlib",
                 big_leftover.clone(),
             ),
+=======
+            ("/aq/work/leftover-clone/.git/objects/pack.bin", big_leftover.clone()),
+            ("/aq/work/target/debug/deps/libhuge.rlib", big_leftover.clone()),
+>>>>>>> refs/remotes/central/main
             ("/aq/work/heap.dump", big_leftover),
         ],
         (b"", b""),
@@ -915,16 +920,21 @@ async fn sandbox_driver_captures_work_past_large_leftover_files_and_kills_stray_
             .any(|(m, p)| *m == DockerMethod::Post && p.ends_with("/kill?signal=SIGKILL")),
         "stray process ignoring SIGTERM must escalate to SIGKILL"
     );
+<<<<<<< HEAD
     let container = run
         .docker
         .container(&run.docker.container_names()[0])
         .unwrap();
+=======
+    let container = run.docker.container(&run.docker.container_names()[0]).unwrap();
+>>>>>>> refs/remotes/central/main
     assert_eq!(container.status, "exited");
     let work = run.dir.path().join("work");
     assert_eq!(
         std::fs::read_to_string(work.join("src/real.rs")).unwrap(),
         "kept change\n"
     );
+<<<<<<< HEAD
     assert_eq!(
         std::fs::read(work.join("leftover-clone/.git/objects/pack.bin")).unwrap(),
         vec![b'z'; 32 * 1024]
@@ -937,6 +947,11 @@ async fn sandbox_driver_captures_work_past_large_leftover_files_and_kills_stray_
         std::fs::read(work.join("heap.dump")).unwrap(),
         vec![b'z'; 32 * 1024]
     );
+=======
+    assert!(!work.join("leftover-clone/.git").exists());
+    assert!(!work.join("target/debug/deps/libhuge.rlib").exists());
+    assert!(!work.join("heap.dump").exists());
+>>>>>>> refs/remotes/central/main
     let transcript = std::fs::read(run.dir.path().join("private/codex.jsonl")).unwrap();
     assert_eq!(
         aq_handoff_note::final_text(&transcript).as_deref(),
@@ -951,10 +966,14 @@ async fn sandbox_driver_preserves_final_message_and_sandbox_when_copy_back_fails
     let stopper = "/v1.44/containers/aq-00000000000000000000000000000001-00000000000000000000000000000003/stop";
     let run = run_driver_with_docker(
         &final_message,
+<<<<<<< HEAD
         &[(
             "/aq/work/$AQ_AGENT_RESULT_DIR/submission",
             vec![b'q'; 32 * 1024],
         )],
+=======
+        &[("/aq/work/oversized_unignored.bin", vec![b'q'; 32 * 1024])],
+>>>>>>> refs/remotes/central/main
         (b"", b""),
         |config, docker| {
             config.max_workspace_bytes = 16 * 1024;
@@ -966,20 +985,28 @@ async fn sandbox_driver_preserves_final_message_and_sandbox_when_copy_back_fails
         },
     )
     .await;
+<<<<<<< HEAD
     assert_eq!(
         run.code, 3,
         "copy-back refusal preserves sandbox with claim"
     );
+=======
+    assert_eq!(run.code, 3, "copy-back refusal preserves sandbox with claim");
+>>>>>>> refs/remotes/central/main
     assert!(
         run.docker
             .requests()
             .iter()
             .any(|(m, p)| *m == DockerMethod::Post && p.ends_with("/kill?signal=SIGKILL"))
     );
+<<<<<<< HEAD
     let container = run
         .docker
         .container(&run.docker.container_names()[0])
         .unwrap();
+=======
+    let container = run.docker.container(&run.docker.container_names()[0]).unwrap();
+>>>>>>> refs/remotes/central/main
     assert_eq!(container.status, "exited");
     assert!(run.dir.path().join("private/preserved").exists());
     let saved = std::fs::read_to_string(run.dir.path().join("private/final-message.txt")).unwrap();
