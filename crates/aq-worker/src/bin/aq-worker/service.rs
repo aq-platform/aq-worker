@@ -5,7 +5,6 @@ mod journal_snapshot;
 mod lost_attempt;
 mod machine_reporting;
 mod recover_checkout;
-mod recover_receipts;
 mod recovery;
 mod release_sandbox;
 mod slot_attempt;
@@ -73,13 +72,6 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
-    /// Recover missing central terminal receipts from one enrolled slot's sealed history.
-    RecoverReceipts(recover_receipts::RecoverReceipts),
-    #[command(hide = true)]
-    ReceiptRecoveryContract {
-        #[arg(long)]
-        features: bool,
-    },
     /// Verify this worker's digest and checkpoint command in a pinned sandbox image.
     #[cfg(feature = "provider_records")]
     CheckSandboxWorker {
@@ -129,14 +121,6 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
-        ServiceCmd::RecoverReceipts(request) => request.run().await,
-        ServiceCmd::ReceiptRecoveryContract { features } => {
-            println!("{}", recover_receipts::INVENTORY_CONTRACT);
-            if features {
-                println!("receipt_recovery_ack_v1");
-            }
-            Ok(())
-        }
         #[cfg(feature = "provider_records")]
         ServiceCmd::CheckSandboxWorker { socket, image } => {
             use aq_sandbox_archive::docker_engine::{Api, UnixSocketTransport, validate_socket};

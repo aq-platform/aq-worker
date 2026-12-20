@@ -353,33 +353,6 @@ journal, result and grant records. Confirm recovery using a later Started
 receipt with a distinct attempt on the same node and slot. Check subsequent
 Started receipts on sibling slots for continued work.
 
-### Dispatch receipt recovery
-
-Release the receipt-recovery receiver only after the server can dispatch
-`receipt_recovery_v1` by receiver feature. A recovery job uses the same
-operation, node, original boot, slot, attempt and generation fields as a
-held-slot diagnosis. The receiver resolves the enrolled machine key and node
-ordinal locally. It invokes `service recover-receipts` using the pinned
-executable. A slot reassigned to another attempt yields `slot_occupied`.
-
-The `receipt_recovery` acknowledgment carries the same receiver identity as the
-claim. It reports typed status, any inventory refusal, replayed receipt kinds,
-and the inventory's release and handoff facts. `recovered` and
-`already_complete` require verified receipts, compute
-release and delivery handoff. The receiver persists the report by operation
-ID before sending the acknowledgment. Redelivery returns that report for the
-same scope, including after a service restart. Changing the scope of a
-recorded operation yields `invalid_scope`. If the hold clears before acknowledgment,
-the server can request `receipt_recovery_cached_v1`. The receiver returns its
-saved report or `unavailable` if the report is missing. This request never runs recovery.
-
-Updated receivers advertise `receipt_recovery_ack_v1` alongside the existing
-features only when the pinned worker confirms support with
-`service receipt-recovery-contract --features`. The ordinary contract probe
-still returns only `receipt-inventory-v2`. A server can use the new feature
-to select a receiver capable of checking regenerated acknowledgments against
-[the archived requests and the server's retained Stopped receipt](recover-worker-receipts.md).
-
 ### Stopped output uploads
 
 A stopped journal can have a frozen output checkpoint and upload with a missing
@@ -797,9 +770,7 @@ supported job kinds. Both receivers announce `held_slot_diagnosis_v1` and
 `slot_release_v1`, the server's order to free one held slot: the receiver writes
 `server-released` into the slot's `current` and the worker's next pass archives it.
 Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and
-`service_restart_v1`. Either receiver can also announce `receipt_recovery_v1`
-when the running executable for its enrolled profile reports
-`receipt-inventory-v2` through `service receipt-recovery-contract`.
+`service_restart_v1`.
 
 Server integration is pending in aq-server task
 `c4b1d7e2-9a3f-4e6b-8d15-fb8b7dd90a01`: persist freshness and features separately
