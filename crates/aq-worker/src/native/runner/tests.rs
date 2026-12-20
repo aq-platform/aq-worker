@@ -144,7 +144,7 @@ async fn keep_node_presence_renews_inventory_and_bind_paths_poll_while_all_slots
 
     #[derive(Default)]
     struct Seen {
-        inventories: Vec<u64>,
+        inventories: Vec<(u64, Option<String>, Option<String>)>,
         polls: Vec<(u64, u32, Option<String>)>,
     }
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -152,10 +152,22 @@ async fn keep_node_presence_renews_inventory_and_bind_paths_poll_while_all_slots
     let probe = |axum::Json(q): axum::Json<serde_json::Value>| async move {
         axum::Json(serde_json::json!({"nonce": q["nonce"], "server_time": "2026-11-17T00:00:00Z"}))
     };
-    let inv = |State(state): State<Arc<Mutex<Seen>>>, body: axum::body::Bytes| async move {
+    let inv = |State(state): State<Arc<Mutex<Seen>>>,
+               headers: HeaderMap,
+               body: axum::body::Bytes| async move {
         let req: aq_admission::scoped_presence::InventoryV2 =
             serde_json::from_slice(&body).unwrap();
-        state.lock().unwrap().inventories.push(req.sequence);
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        state.lock().unwrap().inventories.push((
+            req.sequence,
+            header(crate::native::http::SANDBOX_COPY_BOUND_HEADER),
+            header(crate::native::http::TASK_POSTGRES_HEADER),
+        ));
         let digest = req.digest().unwrap();
         let receipt = InventoryReceipt {
             schema_version: 1,
@@ -250,6 +262,15 @@ async fn keep_node_presence_renews_inventory_and_bind_paths_poll_while_all_slots
     assert!(
         seen.inventories.len() >= 2,
         "expected repeated inventory-v2 refreshes while saturated, got {:?}",
+        seen.inventories
+    );
+    // The node-level report carries the node's sandbox capacity like every slot's report; the
+    // offline Docker socket here cannot run a task PostgreSQL, so it is reported as "0".
+    assert!(
+        seen.inventories.iter().all(|(_, bound, postgres)| {
+            bound.as_deref() == Some("268435456") && postgres.as_deref() == Some("0")
+        }),
+        "expected sandbox capacity headers on every node inventory, got {:?}",
         seen.inventories
     );
     assert!(

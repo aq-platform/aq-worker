@@ -203,6 +203,9 @@ pub async fn keep_node_presence(
         .with_git_author_support(config.node_git.is_some())
         .with_workspace_expansion(workspace_expansion)
         .with_sandbox_template(template.as_ref())
+        // As every slot's inventory does (`Admission`): without these the node-level report
+        // would drop its copy bound and task PostgreSQL while all slots are busy.
+        .with_sandbox_capacity(&config.sandbox_capacity().await)
         .for_node_slot(1, node.registered_slots().max(1));
     let identity = aq_admission::transport::WorkerIdentity {
         node_id: worker.node_id,
