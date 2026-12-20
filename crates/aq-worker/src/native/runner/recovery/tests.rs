@@ -731,6 +731,25 @@ fn report_intent_matches_the_acknowledged_stop() {
     crate::native::journal::validate_terminal_records(&h, &a, 5).unwrap();
 }
 
+/// A driver claim kept by a salvage (recorded before the marker) needs no sandbox evidence,
+/// so recovery can re-run after a failed report once the sandbox is gone; a claim the
+/// salvage imported still does.
+#[tokio::test]
+async fn kept_driver_claim_needs_no_staging_evidence_after_salvage() {
+    let (_dir, h, a) = salvage_fixture();
+    let note = claim(&h, &[]).await.unwrap();
+    let mut imported = h.clone();
+    salvage_history(&a, &mut imported, Some(note.clone()), 5).unwrap();
+    assert!(super::needs_staging_evidence(&imported));
+    let mut driver = imported.clone();
+    (driver.salvaged, driver.stop) = (None, None);
+    driver.claim.as_mut().unwrap().recorded_revision = 4;
+    assert!(!super::needs_staging_evidence(&driver));
+    salvage_history(&a, &mut driver, None, 6).unwrap();
+    assert_eq!(driver.salvaged, Some(6));
+    assert!(!super::needs_staging_evidence(&driver));
+}
+
 /// Review M8, the widened gate: a claim the driver already recorded is kept (no second
 /// claim), a Failed stop anchor is added only when none exists, and two claims are refused.
 #[tokio::test]
