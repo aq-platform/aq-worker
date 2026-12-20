@@ -3,6 +3,8 @@
 //! only move bytes and never put request bodies in errors.
 
 mod api;
+mod workspace_transfer;
+pub use workspace_transfer::{WorkspaceRequest, WorkspaceResponse};
 mod checkpoint_worker;
 pub use checkpoint_worker::{CheckpointWorker, CheckpointWorkerError};
 mod info;
@@ -77,6 +79,18 @@ impl TransportError {
 }
 
 pub trait DockerTransport: Send + Sync + 'static {
+    /// Worker-owned workspace transfer; implementations must stream to private storage.
+    fn workspace(
+        &self,
+        _request: WorkspaceRequest,
+    ) -> impl Future<Output = Result<WorkspaceResponse, TransportError>> + Send {
+        async {
+            Err(TransportError::io(
+                "workspace streaming unsupported by transport",
+            ))
+        }
+    }
+
     fn send(
         &self,
         request: DockerRequest,
@@ -147,6 +161,13 @@ impl UnixSocketTransport {
 }
 
 impl DockerTransport for UnixSocketTransport {
+    async fn workspace(
+        &self,
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, TransportError> {
+        self.transfer_workspace(request).await
+    }
+
     async fn send(&self, request: DockerRequest) -> Result<DockerResponse, TransportError> {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await

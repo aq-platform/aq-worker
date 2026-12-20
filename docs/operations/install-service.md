@@ -997,11 +997,13 @@ image its environment's definition names.
 The same inventory report also says what the node's sandbox can take, as the
 worker measured it when the slot started:
 
-- `aq-sandbox-copy-bound: <bytes>` is the host's `max_workspace_bytes`. Staging
-  enforces this bound on Home, read-only projects and `/aq/git-source`
-  together, so a task with a larger source fails on this node with
-  "Git source exceeds the sandbox copy bound". The header is absent when the
-  node has no docker-local executor.
+- Streaming workers report `aq-sandbox-copy-bound: 18446744073709551615`, the
+  existing capacity field's representable maximum. This preserves compatibility
+  with routers where an absent header means no sandbox executor. Older workers
+  report their fixed copy ceiling. `max_workspace_bytes` remains accepted in
+  existing host and driver configuration, including zero, but no longer limits
+  workspace transfers. No configuration increase or migration is needed. Restart
+  upgraded workers so their inventory reflects the streaming capacity. See [workspace transfers](workspace-transfers.md).
 - `aq-task-postgres: 1` means the node can run a task PostgreSQL. That needs a
   `project_environments` build and a qualified sandbox daemon whose Podman user
   namespace (libpod `/info`, `host.idMappings.uidmap`) maps the runner (10001)

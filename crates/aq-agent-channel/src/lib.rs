@@ -96,11 +96,14 @@ fn token_shapes<'a>(
         .windows(prefix.len())
         .enumerate()
         .filter_map(move |(at, w)| {
+            if w != prefix {
+                return None;
+            }
             let tail = bytes[at + prefix.len()..]
                 .iter()
                 .take_while(|b| token(b))
                 .count();
-            (w == prefix && tail >= min_tail).then(|| &bytes[at..at + prefix.len() + tail])
+            (tail >= min_tail).then(|| &bytes[at..at + prefix.len() + tail])
         })
 }
 

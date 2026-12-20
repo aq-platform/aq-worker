@@ -77,7 +77,8 @@ impl<T: DockerTransport> Drive<'_, T> {
         }
         let redactions = [login.redact.as_slice(), &latest].concat();
         let tokens = redactions.iter().map(|t| t.as_slice()).collect();
-        let secrets = Secrets::of_tokens(tokens, original.home.iter().flat_map(tree_bytes));
+        let secrets =
+            aq_sandbox_archive::workspace::secrets_of_trees(tokens, original.home.iter())?;
         self.copy_back(ended, &secrets, pane_leak, &redactions, &original)
             .await
     }
@@ -135,7 +136,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             .docker_local
             .template_image(&self.config.template);
         let daemon = (self.config.docker_local.socket.as_path(), image);
-        let archive = aq_sandbox_archive::build_cache::work_archive(
+        let archive = aq_sandbox_archive::build_cache::work_spool(
             self.cache,
             &original.upload_home(),
             daemon,
@@ -143,17 +144,18 @@ impl<T: DockerTransport> Drive<'_, T> {
         .await
         .context("prepare sandbox workspace archive")?;
         self.backend
-            .put_archive(self.sandbox, archive)
+            .put_workspace(self.sandbox, archive)
             .await
             .context("sandbox workspace upload")?;
         for tree in &original.siblings {
             let target = &tree.target;
             self.backend
-                .put_archive(
+                .put_workspace(
                     self.sandbox,
-                    tree_archive(
+                    aq_sandbox_archive::tar::spool::archive(
                         target.trim_start_matches('/'),
                         &original.upload_sibling(tree),
+                        &|_| 0,
                     )?,
                 )
                 .await
@@ -299,7 +301,7 @@ impl<T: DockerTransport> Drive<'_, T> {
             .await
             .unwrap_or_default();
         // Read-only mounts consume staging space but never come back.
-        let max = config.max_workspace_bytes;
+        let max = u64::MAX;
         let entries = self
             .backend
             .stopped_work_tree(self.sandbox, max)
@@ -324,13 +326,16 @@ impl<T: DockerTransport> Drive<'_, T> {
                 == Some(container_id.as_str()),
             "sandbox container changed during copy-back"
         );
-        let leak = token_leak(&entries, &stream, secrets)
-            .or_else(|| {
-                siblings
-                    .iter()
-                    .find_map(|tree| token_leak(&tree.entries, &[], secrets))
-            })
-            .or(pane_leak.then_some("a login secret appeared in the sandbox terminal output"));
+        let mut leak = aq_sandbox_archive::workspace::try_token_leak(&entries, &stream, secrets)?;
+        for tree in &siblings {
+            leak = leak.or(aq_sandbox_archive::workspace::try_token_leak(
+                &tree.entries,
+                &[],
+                secrets,
+            )?);
+        }
+        leak =
+            leak.or(pane_leak.then_some("a login secret appeared in the sandbox terminal output"));
         // Inspect the original stream for leaks before replacing it with a redacted error.
         let stream = aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redact)
             .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });

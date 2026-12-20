@@ -46,6 +46,7 @@ pub struct ClaudeDockerHostConfig {
     pub template: TemplateDigest,
     /// Claude Code inside the template image.
     pub claude_executable: PathBuf,
+    /// Legacy configuration compatibility; streamed workspace transfers ignore this value.
     pub max_workspace_bytes: u64,
     /// Spec 0006 §5.4: every attempt gets an agent channel or does not
     /// launch. Only an explicit `"disabled"` runs agents with no path back.
@@ -114,8 +115,7 @@ impl ClaudeDockerHostConfig {
                 && self.rows > 0
                 && self.rows <= 120
                 && u32::from(self.columns) * u32::from(self.rows) <= 12000
-                && self.claude_executable.is_absolute()
-                && self.max_workspace_bytes > 0,
+                && self.claude_executable.is_absolute(),
             "closed Claude docker-local host profile"
         );
         Ok(())
@@ -309,10 +309,8 @@ fn try_checkpoint(
         CheckpointError::{PushFailed, Refused},
         CommitRecord,
     };
-    let (docker, max) = (
-        profile.config.docker_local.clone(),
-        source.limit(profile.config.max_workspace_bytes),
-    );
+    let docker = profile.config.docker_local.clone();
+    let source_profile = source.limit(u64::MAX);
     Arc::new(move |guard, record: Option<CommitRecord>| {
         let (docker, source, owner, workspace) = (
             docker.clone(),
@@ -339,23 +337,22 @@ fn try_checkpoint(
                     &sandbox.sandbox,
                     &container_id,
                 )?;
-                let bound = usize::try_from(max)?.saturating_mul(2);
-                let archive = backend
-                    .get_archive(&sandbox.sandbox, dl::WORK_TARGET, bound)
+                let entries = backend
+                    .workspace_tree(&sandbox.sandbox, dl::WORK_TARGET)
                     .await?;
                 ensure!(
                     backend.container_id(&sandbox.sandbox).await?.as_deref()
                         == Some(container_id.as_str()),
                     "sandbox container changed during checkpoint"
                 );
-                anyhow::Ok(dl::tar::read_tree(&archive, max)?)
+                anyhow::Ok(entries)
             };
             let failed = |error: anyhow::Error| {
                 tracing::warn!(attempt_id = %owner.attempt_id, error = %format!("{error:#}"), "workspace snapshot failed");
                 PushFailed
             };
             let entries = read.await.map_err(failed)?;
-            if aq_sandbox_archive::workspace::credential_shaped(&entries) {
+            if aq_sandbox_archive::workspace::try_credential_shaped(&entries).map_err(failed)? {
                 return Err(Refused);
             }
             // A running sandbox's archive returns a read-only child's mounted
@@ -370,6 +367,9 @@ fn try_checkpoint(
                             failed(error)
                         }
                     })?;
+            // Read-only children never consume the independent managed source
+            // allowance on return. The legacy worker copy setting is ignored.
+            aq_sandbox_archive::projects::after_tree(source_profile, &entries).map_err(failed)?;
             match source {
                 SnapshotSource::Worktree(node) => {
                     let fill = move |tree: &Path| {

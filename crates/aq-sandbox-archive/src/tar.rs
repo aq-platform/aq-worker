@@ -2,6 +2,7 @@
 //! are built in one pre-sized zeroizing buffer, so no reallocation leaves a copy.
 use zeroize::Zeroizing;
 mod reader;
+pub mod spool;
 pub use reader::{read_named_tree, read_tree, read_workspace_tree, single_file};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -123,6 +124,12 @@ pub enum TreeEntry {
         mode: u32,
         data: Vec<u8>,
     },
+    /// Worker-owned file content retained in private temporary storage.
+    SpoolFile {
+        path: String,
+        mode: u32,
+        data: spool::Spool,
+    },
     Symlink {
         path: String,
         target: String,
@@ -131,7 +138,10 @@ pub enum TreeEntry {
 impl TreeEntry {
     pub fn path(&self) -> &str {
         match self {
-            Self::Dir { path, .. } | Self::File { path, .. } | Self::Symlink { path, .. } => path,
+            Self::Dir { path, .. }
+            | Self::File { path, .. }
+            | Self::SpoolFile { path, .. }
+            | Self::Symlink { path, .. } => path,
         }
     }
 }
@@ -211,6 +221,16 @@ fn write_tree_entry(
             let start = out.len();
             out.extend_from_slice(data);
             out.resize(start + padded(data.len()), 0);
+        }
+        TreeEntry::SpoolFile { mode, data, .. } => {
+            push_member(
+                out,
+                &name,
+                Member::file(*mode, data.len() as usize, mtime(rel)),
+            );
+            let start = out.len();
+            std::io::copy(&mut data.reader().map_err(|_| bad)?, out).map_err(|_| bad)?;
+            out.resize(start + padded(data.len() as usize), 0);
         }
         TreeEntry::Symlink { target, .. } => {
             if target.len() >= 100 {
@@ -332,6 +352,7 @@ mod tests {
                         data,
                     })
                 }
+                TreeEntry::SpoolFile { .. } => unreachable!(),
                 TreeEntry::Symlink { path, target } => {
                     path.strip_prefix("work/").map(|p| TreeEntry::Symlink {
                         path: p.into(),

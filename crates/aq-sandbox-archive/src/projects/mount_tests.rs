@@ -156,7 +156,7 @@ fn one_and_six_children_mount_read_only_below_their_parents_with_ordinary_siblin
         let expanded = expanded_bytes(&fixture);
         assert_eq!(
             left,
-            (1 << 20) - expanded,
+            u64::MAX - expanded,
             "snapshots are reserved before launch"
         );
         let mounts: Vec<_> = sources.mounts().collect();
@@ -314,10 +314,10 @@ fn unsafe_placeholders_missing_snapshots_space_and_backends_stop_preparation() {
     let fixture = Fixture::new(1);
     std::fs::remove_dir_all(checkout_path(&fixture.primary, Uuid::from_u128(10))).unwrap();
     refuse(&fixture, 1 << 20);
-    // Insufficient space for the expanded snapshots.
+    // The legacy byte ceiling no longer rejects expanded snapshots.
     let fixture = Fixture::new(6);
     let needed = expanded_bytes(&fixture);
-    assert!(refuse(&fixture, needed - 1).contains("bound"));
+    assert!(fixture.stage(needed - 1).is_ok());
     assert!(fixture.stage(needed).is_ok());
     // No worker-to-daemon mapping: no mount backend for read-only sources.
     let fixture = Fixture::new(1);
@@ -472,6 +472,15 @@ fn m5_included(fixture: &Fixture, home: &[TreeEntry]) -> Vec<TreeEntry> {
         let snapshot = readonly_path(&fixture.primary, Uuid::from_u128(i));
         for entry in collect_tree(&snapshot, 1 << 20).unwrap() {
             returned.push(match entry {
+                TreeEntry::SpoolFile {
+                    path: p,
+                    mode,
+                    data,
+                } => TreeEntry::SpoolFile {
+                    path: format!("{path}/{p}"),
+                    mode,
+                    data,
+                },
                 TreeEntry::Dir { path: p, mode } => TreeEntry::Dir {
                     path: format!("{path}/{p}"),
                     mode,

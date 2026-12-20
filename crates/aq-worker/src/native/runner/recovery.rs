@@ -259,7 +259,7 @@ pub async fn salvage_interrupted(
         {
             return Ok(Unsalvageable(reason, None));
         }
-        let max = settings.host.max_workspace_bytes;
+        let max = u64::MAX;
         let backend = &backend;
         let archive = async |s: &SandboxIdentity| {
             let entries = backend.stopped_work_tree(s, max).await?;

@@ -560,17 +560,18 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
     let target = |project| format!("{}/a.txt", sandbox_path(project));
     let read_target = target(read);
     let write_target = target(write);
-    let run = run_driver(
+    for oversized_input in [false, true] {
+        let run = run_driver(
         DONE,
         &[
             (&read_target, b"ignore this".to_vec()),
-            (&write_target, b"returned write".to_vec()),
-            ("/aq/work/result.txt", vec![b'x'; 24 * 1024]),
+            (&write_target, vec![b'w'; 96*1024]),
+            ("/aq/work/result.txt", vec![b'x'; 128 * 1024]),
         ],
         (b"", b""),
         |config| {
-            // The read-only snapshot fits at launch. It is absent from the return
-            // archive, whose new output exceeds the 16 KiB left after staging.
+            // Home and the writable sibling independently grow beyond the legacy
+            // ceiling. Read-only snapshots remain input-only.
             config.max_workspace_bytes = 64 * 1024;
             config.postgres = true;
             let root = config.workspace.parent().unwrap().to_path_buf();
@@ -596,44 +597,55 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
                     std::fs::write(worktree.join("reference.txt"), vec![b'r'; 48 * 1024]).unwrap();
                 }
                 std::fs::write(worktree.join("a.txt"), "starting source").unwrap();
+                if project==write && oversized_input {std::fs::write(worktree.join("launch-large"),vec![b'l';80*1024]).unwrap();}
                 std::fs::write(worktree.join(".git"), "gitdir: node-private").unwrap();
             }
         },
     ).await;
-    assert_eq!(run.code, 0);
-    let work = run.dir.path().join("work");
-    let names = run.docker.container_names();
-    let container = run.docker.container(&names[0]).unwrap();
-    let host = &container.body["HostConfig"];
-    assert_eq!(
-        host["Tmpfs"]["/run/aq-postgres"],
-        aq_sandbox_archive::task_postgres::TMPFS
-    );
-    assert_eq!(host["PortBindings"], json!({}));
-    assert_eq!(host["CapDrop"], json!(["ALL"]));
-    let postgres_gate = aq_sandbox_archive::task_postgres::command(String::new(), true);
-    assert_eq!(container.body["Cmd"][2], postgres_gate[2].as_str());
-    let mounts = host["Mounts"].as_array().unwrap();
-    assert!(
-        mounts
-            .iter()
-            .any(|mount| mount["Target"] == sandbox_path(read) && mount["ReadOnly"] == true)
-    );
-    assert_eq!(
-        std::fs::read(checkout_path(&work, read).join("a.txt")).unwrap(),
-        b"starting source"
-    );
-    assert!(!readonly_path(&work, read).join(".git").exists());
-    assert_eq!(std::fs::read(work.join("result.txt")).unwrap(), vec![b'x'; 24 * 1024]);
-    assert_eq!(
-        std::fs::read(checkout_path(&work, write).join("a.txt")).unwrap(),
-        b"returned write"
-    );
-    assert!(
-        !container
-            .layer
-            .contains_key(&format!("{}/.git", sandbox_path(write)))
-    );
+        assert_eq!(run.code, 0);
+        let work = run.dir.path().join("work");
+        let names = run.docker.container_names();
+        let container = run.docker.container(&names[0]).unwrap();
+        let host = &container.body["HostConfig"];
+        assert_eq!(
+            host["Tmpfs"]["/run/aq-postgres"],
+            aq_sandbox_archive::task_postgres::TMPFS
+        );
+        assert_eq!(host["PortBindings"], json!({}));
+        assert_eq!(host["CapDrop"], json!(["ALL"]));
+        let postgres_gate = aq_sandbox_archive::task_postgres::command(String::new(), true);
+        assert_eq!(container.body["Cmd"][2], postgres_gate[2].as_str());
+        let mounts = host["Mounts"].as_array().unwrap();
+        assert!(
+            mounts
+                .iter()
+                .any(|mount| mount["Target"] == sandbox_path(read) && mount["ReadOnly"] == true)
+        );
+        assert_eq!(
+            std::fs::read(checkout_path(&work, read).join("a.txt")).unwrap(),
+            b"starting source"
+        );
+        assert!(!readonly_path(&work, read).join(".git").exists());
+        if oversized_input {
+            assert_eq!(
+                std::fs::read(checkout_path(&work, write).join("launch-large")).unwrap(),
+                vec![b'l'; 80 * 1024]
+            );
+        }
+        assert_eq!(
+            std::fs::read(work.join("result.txt")).unwrap(),
+            vec![b'x'; 128 * 1024]
+        );
+        assert_eq!(
+            std::fs::read(checkout_path(&work, write).join("a.txt")).unwrap(),
+            vec![b'w'; 96 * 1024]
+        );
+        assert!(
+            !container
+                .layer
+                .contains_key(&format!("{}/.git", sandbox_path(write)))
+        );
+    }
 }
 
 #[cfg(feature = "project_environments")]

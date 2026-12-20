@@ -11,6 +11,7 @@ zeroize = "1"
 aq-agent-channel = { path = "../aq-agent-channel" }
 aq-protocol.workspace = true
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 

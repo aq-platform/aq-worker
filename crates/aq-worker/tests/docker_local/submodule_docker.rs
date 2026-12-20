@@ -74,6 +74,12 @@ fn file(entries: &[aq_sandbox_archive::tar::TreeEntry], path: &str) -> Option<Ve
         aq_sandbox_archive::tar::TreeEntry::File { path: p, data, .. } if p == path => {
             Some(data.clone())
         }
+        aq_sandbox_archive::tar::TreeEntry::SpoolFile { path: p, data, .. } if p == path => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            data.reader().unwrap().read_to_end(&mut bytes).unwrap();
+            Some(bytes)
+        }
         _ => None,
     })
 }
