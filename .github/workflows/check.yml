@@ -187,6 +187,8 @@ jobs:
             -- --ignored --nocapture | tee "$AQ_EVIDENCE_DIR/native-source.log"
           cargo test -p aq-node-git --locked --all-features --lib lfs:: \
             -- --nocapture | tee "$AQ_EVIDENCE_DIR/checkpoint-restart.log"
+          cargo test -p aq-node-git --locked --all-features --lib workspaces::bundle_tests:: \
+            -- --nocapture | tee "$AQ_EVIDENCE_DIR/bundle-sources.log"
       - name: Export qualified image and runtime identity
         shell: bash
         run: |

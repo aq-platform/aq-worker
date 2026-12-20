@@ -519,8 +519,9 @@ fn bundle_primary_without_children_keeps_ordinary_workspace_behavior() {
 #[test]
 fn bundle_primary_hydrates_lfs_child_through_lfs_aware_preparation() {
     use crate::lfs::LfsPreparation;
-    use axum::routing::post;
+    use axum::extract::Query;
     use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
     let Ok(runtime_path) = std::env::var("AQ_TEST_GIT_RUNTIME") else {
         return;
     };
@@ -587,7 +588,12 @@ fn bundle_primary_hydrates_lfs_child_through_lfs_aware_preparation() {
             size: payload.len() as u64,
         }],
     };
-    let inventory = serde_json::to_vec(&manifest).unwrap();
+    let child_source = SourceIdentity {
+        repository_id: CHILD_REPOSITORY,
+        binding_generation: 2,
+        checkout_head: a.clone(),
+    };
+    let inventory = serde_json::to_vec(&ScopedLfsManifest::new(&child_source, &manifest)).unwrap();
     let mut plan = Workspaces {
         workspaces: vec![Project {
             project_id: CHILD_PROJECT,
@@ -623,43 +629,83 @@ fn bundle_primary_hydrates_lfs_child_through_lfs_aware_preparation() {
         }],
         ..Workspaces::default()
     };
+    let attempt = Uuid::from_u128(0xf0);
     let objects = Arc::new(AtomicUsize::new(0));
-    let (data, n) = (payload.clone(), objects.clone());
-    let lfs = Router::new().route(
-        "/v1/worker/profiled/source/{id}/lfs/{member}",
-        post(
-            move |UrlPath((_id, member)): UrlPath<(Uuid, String)>,
-                  headers: HeaderMap,
-                  body: axum::body::Bytes| {
-                let (data, n, inventory) = (data.clone(), n.clone(), inventory.clone());
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer node-secret");
-                    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let (kind, bytes) = match member.as_str() {
-                        "manifest" => {
-                            assert_eq!(value["source"]["repository_id"], CHILD_REPOSITORY.to_string());
-                            ("application/octet-stream", inventory)
-                        }
-                        "authorize" => ("application/json", serde_json::to_vec(&serde_json::json!({
-                            "attempt": value["attempt"], "source": value["source"],
-                            "sha256": value["objects"][0]["sha256"], "size": value["objects"][0]["size"],
-                        })).unwrap()),
-                        "object" => {
-                            n.fetch_add(1, Ordering::SeqCst);
-                            ("application/octet-stream", data)
-                        }
-                        _ => return StatusCode::NOT_FOUND.into_response(),
-                    };
-                    axum::response::Response::builder()
-                        .header("aq-source-api-version", "1")
-                        .header("cache-control", "no-store")
-                        .header("content-type", kind)
-                        .body(axum::body::Body::from(bytes))
-                        .unwrap()
-                }
-            },
-        ),
-    );
+    let manifests = Arc::new(AtomicUsize::new(0));
+    let (data, n, m) = (payload.clone(), objects.clone(), manifests.clone());
+    let manifest_digest = plan.workspaces[0]
+        .lfs_v1
+        .as_ref()
+        .unwrap()
+        .manifest_sha256
+        .clone();
+    let lfs = Router::new()
+        .route(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repo}/{digest}",
+            get(
+                move |UrlPath((id, repo, digest)): UrlPath<(Uuid, Uuid, String)>,
+                      headers: HeaderMap| {
+                    let (inventory, expected, m) =
+                        (inventory.clone(), manifest_digest.clone(), m.clone());
+                    async move {
+                        assert_eq!(id, attempt);
+                        assert_eq!(repo, CHILD_REPOSITORY);
+                        assert_eq!(digest, expected);
+                        assert_eq!(headers["authorization"], "Bearer node-secret");
+                        assert_eq!(headers["aq-source-api-version"], "1");
+                        assert_eq!(headers["accept-encoding"], "identity");
+                        m.fetch_add(1, Ordering::SeqCst);
+                        (
+                            [
+                                ("aq-source-api-version", "1"),
+                                ("cache-control", "no-store"),
+                                ("content-type", "application/json"),
+                            ],
+                            inventory,
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repo}/{digest}/object",
+            get(
+                move |UrlPath((id, repo, object)): UrlPath<(Uuid, Uuid, String)>,
+                      Query(query): Query<BTreeMap<String, String>>,
+                      headers: HeaderMap| {
+                    let (data, n, source, digest) = (
+                        data.clone(),
+                        n.clone(),
+                        child_source.clone(),
+                        digest.clone(),
+                    );
+                    async move {
+                        assert_eq!(id, attempt);
+                        assert_eq!(repo, source.repository_id);
+                        assert_eq!(object, digest);
+                        assert_eq!(query.len(), 3);
+                        assert_eq!(
+                            query["binding_generation"],
+                            source.binding_generation.to_string()
+                        );
+                        assert_eq!(query["checkout_head"], source.checkout_head);
+                        assert_eq!(query["size"], data.len().to_string());
+                        assert_eq!(headers["authorization"], "Bearer node-secret");
+                        assert_eq!(headers["aq-source-api-version"], "1");
+                        assert_eq!(headers["accept-encoding"], "identity");
+                        n.fetch_add(1, Ordering::SeqCst);
+                        (
+                            [
+                                ("aq-source-api-version", "1"),
+                                ("cache-control", "no-store"),
+                                ("content-type", "application/octet-stream"),
+                            ],
+                            data,
+                        )
+                    }
+                },
+            ),
+        );
     let s = server_with(bundle, lfs);
     *s.plan.lock().unwrap() = plan.clone();
     let central = &s.central;
@@ -667,7 +713,6 @@ fn bundle_primary_hydrates_lfs_child_through_lfs_aware_preparation() {
     let mut cfg = config(state.path());
     cfg.git = Path::new(&runtime_path).join("bin/git");
     let node = cfg.node(remote(central));
-    let attempt = Uuid::from_u128(0xf0);
     let source = SourceIdentity {
         repository_id: PARENT_REPOSITORY,
         binding_generation: 3,
@@ -707,6 +752,19 @@ fn bundle_primary_hydrates_lfs_child_through_lfs_aware_preparation() {
         assert_eq!(central.requests("git-upload-pack"), 0, "no upstream fetch");
         assert_eq!(primary_repository(&primary), Some(PARENT_REPOSITORY));
         drop(hydrated);
+        // A warm child revalidates its scoped inventory without another object transfer.
+        let reads = manifests.load(Ordering::SeqCst);
+        let warm = node
+            .prepare_bundle_workspace_sources(request(), |_| Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        warm.revalidate(&primary).unwrap();
+        drop(warm);
+        assert!(manifests.load(Ordering::SeqCst) > reads);
+        assert_eq!(objects.load(Ordering::SeqCst), 1);
+        assert_eq!(s.bundle_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(central.requests("git-upload-pack"), 0, "no upstream fetch");
         // A primary grant appearing for the attempt is not silently accepted.
         central
             .grants

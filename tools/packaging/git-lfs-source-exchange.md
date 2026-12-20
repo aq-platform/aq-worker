@@ -53,21 +53,26 @@ Portable JSON examples for worker/server tests are in
 `tools/packaging/fixtures/workspace-lfs.json`. Deterministic wire examples and
 outgoing request capture live in
 `crates/aq-node-git/src/lfs/test_exchange.rs`, `preparation_tests.rs` and
-`checkpoint_tests.rs`. The peer verifies bundles with Git and independently
-reads committed pointer blobs; it is a contract fixture, not proof of a deployed
-server. Run:
+`checkpoint_tests.rs`. Bundle-restored primary/read-only child coverage is in
+`workspaces/bundle_tests.rs`; its scoped GET fixture checks authentication,
+exact source queries and warm-cache reauthorization without an object re-download.
+The peer verifies bundles with Git and independently reads committed pointer
+blobs; it is a contract fixture, not proof of a deployed server. Run:
 
 ```sh
 export CARGO_TARGET_DIR=/tmp/aq-target
 cargo test -p aq-node-git --locked --all-features --lib lfs:: -- --nocapture
+# Set AQ_TEST_GIT_RUNTIME to the verified runtime root to exercise child hydration.
+cargo test -p aq-node-git --locked --all-features --lib workspaces::bundle_tests:: -- --nocapture
 ```
 
 Locally these use real Git and a deterministic offline filter when official
 Git LFS is unavailable. The existing workspace CI installs the pinned official
 runtime and runs the same cases with `AQ_TEST_GIT_RUNTIME`; the native workspace
-job also runs checkpoint/restart cases with the packaged runtime. Packaged
-Docker cases stay in that job. The real worker/server cross-service check is
-still required for L11; a fixture run does not satisfy it.
+job also runs checkpoint/restart and bundle-restored child hydration cases with
+the packaged runtime. Packaged Docker cases stay in that job. The real
+worker/server cross-service check is still required for L11; a fixture run does
+not satisfy it.
 
 Cache eviction excludes pending, retained and backup pins, skips active leases,
 and preserves unknown objects. Disk admission reserves cache, working-copy and
