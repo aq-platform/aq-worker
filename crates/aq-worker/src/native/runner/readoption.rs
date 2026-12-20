@@ -234,19 +234,18 @@ async fn ask(client: &NativeClient, live: &LiveHost) -> Result<Authority> {
             sandbox_id: live.intent.launch_id,
         }],
     };
-    let (reply, sequences) = client.readopt(&request).await?;
-    authority(&reply.results, &sequences, live.intent.launch_id)
+    let reply = client.readopt(&request).await?;
+    authority(&reply.results, live.intent.launch_id)
 }
 
-fn authority(
-    results: &[ReadoptionResult],
-    sequences: &[Option<u64>],
-    launch: Uuid,
-) -> Result<Authority> {
+fn authority(results: &[ReadoptionResult], launch: Uuid) -> Result<Authority> {
     match results {
-        [ReadoptionResult::Rebound { .. }] => {
-            Ok(Authority::Current(sequences.first().copied().flatten()))
-        }
+        [
+            ReadoptionResult::Rebound {
+                last_output_sequence,
+                ..
+            },
+        ] => Ok(Authority::Current(*last_output_sequence)),
         [ReadoptionResult::Refused { sandbox_id, .. }] if *sandbox_id == launch => {
             Ok(Authority::Closed)
         }
@@ -356,10 +355,10 @@ mod tests {
             code: aq_admission_sandbox::sandbox::ReadoptionRefusal::NoCurrentGrant,
         };
         assert_eq!(
-            authority(&[refused(launch)], &[None], launch).unwrap(),
+            authority(&[refused(launch)], launch).unwrap(),
             Authority::Closed
         );
-        assert!(authority(&[refused(Uuid::from_u128(8))], &[None], launch).is_err());
-        assert!(authority(&[], &[], launch).is_err());
+        assert!(authority(&[refused(Uuid::from_u128(8))], launch).is_err());
+        assert!(authority(&[], launch).is_err());
     }
 }
