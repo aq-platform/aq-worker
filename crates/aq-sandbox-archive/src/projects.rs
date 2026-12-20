@@ -46,16 +46,16 @@ impl ChildMount {
 
 /// Every authorized child of the frozen plan with its verified parent. The
 /// declaration supplies no authority: the parent must be the primary's own
-/// repository (from its trusted record) or a writable sibling of the plan.
+/// repository (from its trusted worktree or bundle source record) or a
+/// writable sibling of the plan.
 pub fn child_mounts(primary: &Path) -> Result<Vec<ChildMount>> {
     let plan = workspaces::load(primary)?;
     if !plan.has_children() {
         return Ok(Vec::new());
     }
-    let repository = aq_node_git::NodeGit::open(primary)
-        .ok()
-        .map(|tree| tree.grant.repository_id);
-    children_of_plan(&plan, repository)
+    // A bundle-restored primary has no node worktree: its verified bundle
+    // source record names the repository instead.
+    children_of_plan(&plan, workspaces::primary_repository(primary))
 }
 
 pub fn children_of_plan(
