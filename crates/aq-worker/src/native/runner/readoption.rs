@@ -87,8 +87,18 @@ pub async fn readopt_running(
             let now_ms = crate::native::http::boot_ns().unwrap_or(0) / 1_000_000;
             let permit =
                 crate::native::launch::local_permit(&live.intent, &live.resources, next, now_ms);
-            if let Err(error) = handle.renew(&permit) {
+            let renewed = handle.renew(&permit);
+            if let Err(error) = &renewed {
                 tracing::warn!(%attempt, "re-adopted host permit renewal refused: {error:#}");
+            }
+            // Only Claude docker hosts have a driver directory; recovery reads it beside a
+            // permit-expiry stop.
+            let dir = crate::native::launch::claude_driver_dir(
+                &live.intent.host_root,
+                live.intent.launch_id,
+            );
+            if dir.is_dir() {
+                crate::native::launch::record_permit_renewal(&dir, next, &renewed);
             }
         },
         || ask(&client, &live),
