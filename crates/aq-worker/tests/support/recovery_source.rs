@@ -828,7 +828,11 @@ async fn capture_failure_retains_pushed_branch_head_and_keeps_sandbox_for_recove
     .unwrap();
     let boot_id = journal.state().identity.boot_id;
     journal.insert_synthetic(10, vec![(id, attempt)]).unwrap();
-    std::fs::create_dir_all(slot.config.state_dir.join("materials")).unwrap();
+    // MaterialStore requires a 0700 root; create_dir_all would follow the
+    // process umask (0755 on CI runners).
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(slot.config.state_dir.join("materials"))
+        .unwrap();
     let materials = crate::native::materials::MaterialStore::open(
         &slot.config.state_dir.join("materials"),
         aq_admission::transport::WorkerIdentity {
