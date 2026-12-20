@@ -323,10 +323,15 @@ impl NativeSlotBackend {
         NativeConfig::load(&self.template)
     }
     fn native_config(&self, ctx: &SlotContext) -> Result<NativeConfig> {
-        let mut cfg = configure_slot(self.load_native_config(ctx.node_id)?, ctx)?;
+        let cfg = configure_slot(self.load_native_config(ctx.node_id)?, ctx)?;
+        Ok(self.node_settings(cfg, ctx.node_id))
+    }
+    /// The node's live Settings, held environments and bundles over its template: what a
+    /// slot's admission check and a qualification job (`qualification`) both see.
+    fn node_settings(&self, mut cfg: NativeConfig, node_id: Uuid) -> NativeConfig {
         // The node's Settings, live: a change applies at the slot's next admission check.
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(node)) =
-            (&mut cfg.executor, self.sessions.get(&ctx.node_id))
+            (&mut cfg.executor, self.sessions.get(&node_id))
         {
             let limits = aq_sandbox_archive::LiveLimits(node.limits.clone());
             if let Some(cache) = &mut settings.host.build_cache {
@@ -341,15 +346,15 @@ impl NativeSlotBackend {
             &mut cfg.executor
         {
             settings.host.docker_local.harness_bundles =
-                self.bundles.get(&ctx.node_id).cloned().unwrap_or_default();
+                self.bundles.get(&node_id).cloned().unwrap_or_default();
         }
         #[cfg(feature = "project_environments")]
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(held)) =
-            (&mut cfg.executor, self.environments.get(&ctx.node_id))
+            (&mut cfg.executor, self.environments.get(&node_id))
         {
             settings.host.docker_local.environments = held.clone();
         }
-        Ok(cfg)
+        cfg
     }
 }
 /// Recovery's `launch_closure_pending`: an execution was granted and the journal holds no
@@ -652,6 +657,74 @@ async fn hold_environments(
     let templates = NodeTemplates(settings.host.docker_local);
     if let Err(e) = aq_environment_builder::node::hold(&server, held, poll, stop, templates).await {
         tracing::error!(%node, "admitted environments not held: {e:#}");
+    }
+}
+/// Self-repair P47: runs the node's qualification jobs (the projects' `sandbox_check`) in
+/// sandboxes set up as its attempts' are, from the same live settings a slot admits with.
+#[cfg(feature = "project_environments")]
+async fn qualify_node(
+    worker: WorkerConfig,
+    config: ServiceConfig,
+    backend: Arc<NativeSlotBackend>,
+    stop: watch::Receiver<bool>,
+) {
+    use aq_environment_builder::qualify;
+    use aq_worker::backend::{Ownership, docker_local::DockerLocalBackend};
+    let node = worker.node_id;
+    let (Ok(native), Some(session)) = (
+        backend.load_native_config(node),
+        backend.sessions.get(&node),
+    ) else {
+        return tracing::error!(%node, "qualification jobs not run: no native config or session");
+    };
+    let boot = session.boot_id;
+    let cf = (worker.cf_client_id.as_deref()).zip(worker.cf_client_secret.as_deref());
+    let remote = || aq_node_git::Remote::new(&worker.server_url, &worker.credential, cf);
+    let git = native.node_git.as_ref().map(|c| c.node(remote()));
+    let server = aq_environment_builder::Server {
+        url: worker.server_url.clone(),
+        credential: worker.credential.clone(),
+        cf_access: worker
+            .cf_client_id
+            .clone()
+            .zip(worker.cf_client_secret.clone()),
+        max_reply_bytes: config.environments.max_reply_bytes,
+    };
+    // As often as an idle node renews its presence (`NodeInventory::poll_need`).
+    let interval = std::time::Duration::from_millis(native.inventory_ttl_ms / 2);
+    let work = config
+        .state_root
+        .join("qualifications")
+        .join(node.to_string());
+    let sandbox = |job: qualify::Job, tree: PathBuf| {
+        let (backend, stop) = (backend.clone(), stop.clone());
+        async move {
+            let cfg = backend.node_settings(backend.load_native_config(node)?, node);
+            let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = cfg.executor
+            else {
+                bail!("this node has no docker-local executor");
+            };
+            use aq_worker::sandbox_driver::qualify::{driver_config, harness};
+            if harness(&job.harness).is_none() {
+                let reason = format!(
+                    "harness {:?} does not run in a docker-local sandbox",
+                    job.harness
+                );
+                return Ok(qualify::refused(reason));
+            }
+            let owner = Ownership {
+                node_id: node,
+                boot_id: boot,
+                attempt_id: job.job_id,
+            };
+            // An environment the node does not hold yet: the job stays open until it is pulled.
+            let (driver, _lease) = driver_config(&settings, owner, &job, tree)?;
+            let connect = DockerLocalBackend::connect_unix;
+            aq_worker::sandbox_driver::qualify::run(&driver, &job.commands, connect, stop).await
+        }
+    };
+    if let Err(e) = qualify::run(&server, git, work, interval, stop.clone(), sandbox).await {
+        tracing::error!(%node, "qualification jobs stopped: {e:#}");
     }
 }
 /// The node's one heartbeat. Only AQ's own refusal of the credential (revoked or invalid) stops
