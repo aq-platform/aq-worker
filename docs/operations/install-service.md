@@ -994,6 +994,25 @@ that digest. It travels beside the pinned `InventoryV2` document, the way
 `aq-node-slots` travels beside `Register`, so the server can compare it with the
 image its environment's definition names.
 
+The same inventory report also says what the node's sandbox can take, as the
+worker measured it when the slot started:
+
+- `aq-sandbox-copy-bound: <bytes>` is the host's `max_workspace_bytes`. Staging
+  enforces this bound on Home, read-only projects and `/aq/git-source`
+  together, so a task with a larger source fails on this node with
+  "Git source exceeds the sandbox copy bound". The header is absent when the
+  node has no docker-local executor.
+- `aq-task-postgres: 1` means the node can run a task PostgreSQL. That needs a
+  `project_environments` build and a qualified sandbox daemon whose Podman user
+  namespace (libpod `/info`, `host.idMappings.uidmap`) maps the runner (10001)
+  and database (10002) accounts. Otherwise the worker sends `0`, for example on
+  a single-UID daemon (`AQ_SANDBOX_SINGLE_UID=1`), whatever environment images
+  the node holds.
+
+Placement must not offer such a task to a node whose report rules it out. That
+check belongs to the server's router. A server that predates these headers
+ignores them.
+
 The selected-worker update command uses `--controls-only`. It replaces the
 existing receiver and restarts its timer without native-template comparison,
 runtime replacement, enrollment, image preparation or sandbox validation. This

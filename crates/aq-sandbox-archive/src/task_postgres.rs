@@ -16,6 +16,10 @@ pub const ENV: [(&str, &str); 5] = [
 ];
 pub const NOTE: &str = "\nTask PostgreSQL is ready before the harness starts, empty, on this sandbox's loopback at 127.0.0.1:5432. Connect with `psql \"$DATABASE_URL\"` (postgres://postgres:test@127.0.0.1:5432/postgres, as in CI) or use the PGHOST, PGPORT, PGUSER and PGDATABASE variables. Its data is local to this attempt and is discarded when the sandbox stops.\n";
 
+/// The template accounts a task PostgreSQL needs mapped in the sandbox: the runner (10001) and
+/// the database account `agent` (10002). Packaging's `Dockerfile.os` creates both.
+pub const ACCOUNTS: [u64; 2] = [10001, 10002];
+
 /// Wrap the harness in the readiness gate only for a provisioned attempt.
 pub fn command(runner: String, required: bool) -> Vec<String> {
     let mut argv = vec!["/bin/bash".into(), "-c".into()];
