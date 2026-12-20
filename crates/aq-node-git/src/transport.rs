@@ -329,6 +329,7 @@ impl Remote {
         &self,
         attempt: Uuid,
         outputs: &[Output],
+        checkpoint_operation: Option<Uuid>,
         timeout: Duration,
     ) -> Result<()> {
         let http = reqwest::Client::builder()
@@ -340,7 +341,10 @@ impl Remote {
                 "{}/v1/git/grants/{attempt}/workspaces/result",
                 self.origin
             ))
-            .json(&serde_json::json!({"workspaces": outputs}));
+            .json(&match checkpoint_operation {
+                Some(id) => serde_json::json!({"checkpoint_operation_id":id,"workspaces": outputs}),
+                None => serde_json::json!({"workspaces": outputs}),
+            });
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }

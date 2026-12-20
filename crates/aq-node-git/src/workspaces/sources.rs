@@ -263,10 +263,38 @@ impl LfsSource {
                 && format!("{:x}", Sha256::digest(bytes)) == self.manifest_sha256,
             "LFS manifest bytes differ from approved inventory"
         );
-        let manifest: LfsManifest =
+        let scoped: ScopedLfsManifest =
             serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid LFS inventory"))?;
+        ensure!(
+            scoped.repository_id == self.repository_id
+                && scoped.binding_generation == self.binding_generation
+                && scoped.checkout_head == self.checkout_head,
+            "LFS manifest scope differs"
+        );
+        let manifest = LfsManifest {
+            entries: scoped.entries,
+        };
         manifest.validate()?;
         Ok(manifest)
+    }
+}
+/// Exact hashed manifest returned by the authenticated workspace route.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedLfsManifest {
+    pub repository_id: Uuid,
+    pub binding_generation: u64,
+    pub checkout_head: String,
+    pub entries: Vec<LfsEntry>,
+}
+impl ScopedLfsManifest {
+    pub fn new(source: &SourceIdentity, manifest: &LfsManifest) -> Self {
+        Self {
+            repository_id: source.repository_id,
+            binding_generation: source.binding_generation,
+            checkout_head: source.checkout_head.clone(),
+            entries: manifest.entries.clone(),
+        }
     }
 }
 impl LfsManifest {

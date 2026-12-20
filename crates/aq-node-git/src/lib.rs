@@ -1545,7 +1545,28 @@ impl NodeGit {
             lfs::objects::unpin_pending(&worktree.repository, worktree.attempt)?;
             let receipt = worktree.path.with_extension("lfs-result.json");
             if receipt.is_file() {
-                std::fs::remove_file(receipt)?;
+                let saved: transport::lfs::CandidateWrite =
+                    serde_json::from_slice(&std::fs::read(&receipt)?)?;
+                self.ok(
+                    &worktree.repository,
+                    &[
+                        "update-ref",
+                        "-d",
+                        &format!("refs/aq-git/transfers/{}", saved.transfer_id()),
+                        &saved.candidate_head,
+                    ],
+                    None,
+                )?;
+            }
+            for extension in [
+                "lfs-result.json",
+                "lfs-transfer.bundle",
+                "workspace-checkpoint.json",
+            ] {
+                let path = worktree.path.with_extension(extension);
+                if path.is_file() {
+                    std::fs::remove_file(path)?;
+                }
             }
         }
         Ok(())

@@ -1,63 +1,75 @@
-# Trusted LFS source exchange
+# Trusted workspace LFS exchange
 
-The node uses the existing worker credential (and configured Access headers) on
-`/v1/worker/profiled/source/{attempt}/lfs/{member}`. These POST members extend
-source API version 1; every reply must have `aq-source-api-version: 1` and
-`cache-control: no-store`. Redirects and proxies are disabled. No upstream LFS
-URL or Git credential is exported to a sandbox. Feature advertisement remains
-unchanged; rollout requires the corresponding central peer implementation.
+The node uses its existing authenticated transport and configured Access headers
+on `/v1/git/grants/{attempt}/workspaces/lfs/{repository}`. No upstream URL,
+Git credential or node authorization header is exported into a task. Proxies
+and redirects are disabled. Requests carry `aq-source-api-version: 1` and
+`accept-encoding: identity`; responses carry `aq-source-api-version: 1` and
+`cache-control: no-store`. Encoded responses are refused.
 
-Executable request/response examples are in
-`crates/aq-node-git/src/lfs/preparation_tests.rs`. Run them with:
+* `GET /{manifest_sha256}` returns the **exact hashed bytes** of
+  `{repository_id, binding_generation, checkout_head, entries}`. Entries contain
+  `{path, mode, blob_oid, sha256, size}`. The worker verifies length, digest,
+  source identity, destinations and committed pointer blobs. `checkout_head`
+  is the granted Git commit string. There is no entries-only manifest API.
+* `GET /{sha256}/object?binding_generation=...&checkout_head=...&size=...`
+  streams `application/octet-stream`. The scoped manifest and current grant are
+  checked even for a cache hit. Incoming bytes are verified for size and digest
+  before atomic installation; interrupted reads never become cached objects.
+
+Writes use the existing checkpoint protocol. Range is exactly
+`{operation_id, binding_generation, base, head}`; `operation_id` is the original
+checkpoint UUID. The journal retains the exact source and frozen range.
+
+1. `PUT /checkpoint/bundle` has Range fields plus `transfer_id`, `size` and
+   `sha256` in its query, and the raw Git bundle in its body. Its only transfer
+   ref is `refs/aq-git/transfers/{transfer_id}`, pointing at the frozen head,
+   with the granted base as a prerequisite. The stable transfer identity derives
+   from the attempt, original checkpoint and exact repository/binding/revision;
+   siblings sharing a checkpoint have different transfer IDs. The worker keeps
+   the bundle outside the checkout for byte-identical replay. Any 2xx acknowledges
+   exact stage/replay only. The server derives trusted manifest identity and
+   ownership; staging grants no permission to publish.
+2. `POST /checkpoint` sends Range JSON and returns `{missing:[{sha256,size}]}`.
+   The server independently enumerates coverage from the staged Git range,
+   including intermediate commits reverted at its tip. The worker refuses
+   duplicate or unsolicited missing objects using its own range inventory.
+3. `PUT /checkpoint/{sha256}` has Range fields plus `size` in its query and
+   raw streamed object bytes in its body. Any 2xx means verified object acceptance.
+   There are no chunk offsets, `aq-lfs-write` headers or completion-echo API.
+4. Repeat `POST /checkpoint` until the missing set is empty, meaning complete
+   coverage was durably verified. A missing set that cannot shrink fails.
+   Only then persist the local covering receipt and use the existing protected
+   task-ref push. Network errors never create a success receipt. After restart,
+   replay staging and negotiate again before transferring missing objects;
+   an object accepted before a lost response is not uploaded again.
+
+Writable sibling result reports include `checkpoint_operation_id` at the top
+level alongside `workspaces`, preserving the original checkpoint identity.
+Read-only siblings never enter the write exchange. Ordinary non-LFS ranges
+skip the LFS network protocol.
+
+Portable JSON examples for worker/server tests are in
+`tools/packaging/fixtures/workspace-lfs.json`. Deterministic wire examples and
+outgoing request capture live in
+`crates/aq-node-git/src/lfs/test_exchange.rs`, `preparation_tests.rs` and
+`checkpoint_tests.rs`. The peer verifies bundles with Git and independently
+reads committed pointer blobs; it is a contract fixture, not proof of a deployed
+server. Run:
 
 ```sh
-AQ_TEST_GIT_RUNTIME=/path/to/verified/runtime cargo test -p aq-node-git --locked --lib lfs::preparation_tests -- --nocapture
+export CARGO_TARGET_DIR=/tmp/aq-target
+cargo test -p aq-node-git --locked --all-features --lib lfs:: -- --nocapture
 ```
 
-The runtime has `bin/git`, `bin/git-lfs` and Git's HTTP helpers. The CI workspace
-test job prepares the pinned official LFS client and runs this fixture.
+Locally these use real Git and a deterministic offline filter when official
+Git LFS is unavailable. The existing workspace CI installs the pinned official
+runtime and runs the same cases with `AQ_TEST_GIT_RUNTIME`; the native workspace
+job also runs checkpoint/restart cases with the packaged runtime. Packaged
+Docker cases stay in that job. The real worker/server cross-service check is
+still required for L11; a fixture run does not satisfy it.
 
-* `manifest`: JSON `{attempt, source}`; source is the complete grant descriptor
-  (repository, binding generation, checkout revision, manifest digest and size).
-  Reply is raw immutable manifest bytes. The receiver bounds the stream, verifies
-  length and SHA-256, then parses paths and compares pointer blobs with Git.
-* `authorize`: JSON `{attempt, source, objects: [{sha256,size}], missing: []}`.
-  Source is the exact repository/binding/revision identity. The peer reauthorizes
-  each digest even for warm cache hits. Reply echoes the exact
-  `{attempt,source,sha256,size}` read receipt.
-* `object`: JSON `{attempt,source,missing:[{sha256,size}]}`. Reply is raw
-  `application/octet-stream`. Only missing digests are requested. The node hashes
-  a temporary file while streaming, checks size and digest, reauthorizes, fsyncs
-  and renames it into the repository's LFS store. No partial file is a cache hit.
-* `write-missing`: JSON `CandidateWrite` with attempt, original source identity,
-  existing `checkpoint_operation`, `candidate_base`, `candidate_head`, and the
-  unique `{sha256,size}` objects referenced across that entire Git range.
-  Reply is `{request: CandidateWrite, missing: [{sha256,size}]}`. Repeated or
-  unsolicited missing objects are refused.
-* `write-object`: raw ranges of at most 65536 bytes. `aq-lfs-write` is JSON
-  `{request: candidate identity without the objects list, object: {sha256,size}, offset, complete}`. Intermediate
-  replies are empty; the final reply is the verified `{sha256,size}`. The peer
-  must coordinate retries by checkpoint, range and digest, reject offset gaps,
-  and never install partial objects. A restarted node starts a missing object at
-  offset zero. Only the central trusted client can contact the upstream.
-* `write-complete`: the original `CandidateWrite`; reply echoes that exact value
-  only after the peer validates the complete candidate range and its objects.
-  Failed or mismatched coverage never produces a local receipt or task-ref push.
-  The existing result journal freezes the candidate before this exchange and
-  records the push after it. Primary and writable siblings share the original
-  checkpoint operation, distinguished by their exact repository identities.
-
-The peer must authenticate every request against current authority, check source
-membership and all identity fields, and verify that the candidate's complete Git
-range has the stated object coverage before replying to `write-complete`.
-The local test peer checks raw object hashes and lengths, echoes the bindings,
-and deliberately corrupts coverage to exercise refusal. Multi-service peer
-validation and container launches remain CI/deployment integration checks.
-
-Cache eviction accepts only owner-proven reconstructible digests and excludes
-pending, retained and backup pins. It skips active repository leases; unknown
-objects and incoming files are preserved. Hydration leases live with the native
-prepared input through placement. Native disk admission adds unique cache bytes,
-per-path working bytes and sandbox expansion to its ordinary Git reservation,
-persisting the charge before any miss is transferred. Restarted journals retain
-that charge without recovering live authority.
+Cache eviction excludes pending, retained and backup pins, skips active leases,
+and preserves unknown objects. Disk admission reserves cache, working-copy and
+sandbox expansion bytes before hydration. Restored journals preserve charges
+and recoverable local work, but do not renew authority.

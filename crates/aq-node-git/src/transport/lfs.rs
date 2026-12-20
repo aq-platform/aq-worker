@@ -40,46 +40,23 @@ impl LfsTransport {
             Ok(())
         })
     }
-    fn request(&self, member: &str, value: &impl serde::Serialize) -> Result<reqwest::Response> {
+    fn request(
+        &self,
+        repository: Uuid,
+        member: &str,
+        query: &impl serde::Serialize,
+    ) -> Result<reqwest::Response> {
         self.runtime.block_on(async {
-            let http = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(self.remaining()?)
-                .build()?;
-            let mut request = http
-                .post(format!(
-                    "{}/v1/worker/profiled/source/{}/lfs/{member}",
-                    self.remote.origin, self.attempt
-                ))
-                .header("aq-source-api-version", "1")
-                .json(value);
-            for (name, value) in &self.remote.headers {
-                request = request.header(name, value);
-            }
-            let response = request
-                .send()
+            self.remote
+                .lfs_call(
+                    (self.attempt, repository),
+                    reqwest::Method::GET,
+                    member,
+                    query,
+                    None,
+                    self.remaining()?,
+                )
                 .await
-                .map_err(|_| anyhow::anyhow!("authenticated LFS source transport failed"))?;
-            ensure!(
-                response.status() == reqwest::StatusCode::OK,
-                "authenticated LFS source refused ({})",
-                response.status()
-            );
-            ensure!(
-                response
-                    .headers()
-                    .get("aq-source-api-version")
-                    .and_then(|v| v.to_str().ok())
-                    == Some("1")
-                    && response
-                        .headers()
-                        .get("cache-control")
-                        .and_then(|v| v.to_str().ok())
-                        == Some("no-store"),
-                "LFS source response version/cache policy"
-            );
-            Ok(response)
         })
     }
 }
@@ -118,9 +95,11 @@ impl ManifestTransport for LfsTransport {
             "LFS manifest attempt differs"
         );
         self.current()?;
+        request.source.validate()?;
         let response = self.request(
-            "manifest",
-            &serde_json::json!({"attempt": request.attempt, "source":request.source}),
+            request.source.repository_id,
+            &request.source.manifest_sha256,
+            &(),
         )?;
         let mut reader = Stream {
             response,
@@ -153,26 +132,39 @@ impl ObjectTransport for LfsTransport {
             "LFS object attempt differs"
         );
         self.current()?;
-        // The peer checks this exact repository, binding, revision, digest and size,
-        // even when no bytes need to cross the network on a warm read.
-        let response = self.request("authorize", &serde_json::json!({"attempt":request.attempt,"source":request.source,"missing":[],"objects":[{"sha256":request.sha256,"size":request.size}]}))?;
-        let mut reader = Stream {
-            response,
-            runtime: self.runtime.clone(),
-            chunk: vec![],
-            offset: 0,
-        };
-        let mut bytes = Vec::new();
-        reader.by_ref().take(8193).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 8192, "LFS authorization reply too large");
-        let verified: ObjectRequest =
-            serde_json::from_slice(&bytes).context("invalid LFS authorization receipt")?;
-        ensure!(verified == *request, "LFS authorization receipt differs");
+        request.source.validate()?;
+        // Re-fetch the granted, scoped inventory even for a warm object cache.
+        let descriptor = self
+            .plan
+            .primary_lfs_v1
+            .iter()
+            .chain(
+                self.plan
+                    .workspaces
+                    .iter()
+                    .filter_map(|p| p.lfs_v1.as_ref()),
+            )
+            .find(|s| s.identity() == request.source)
+            .context("LFS object source is not granted")?;
+        let manifest = descriptor.fetch_manifest(self.attempt, &request.source, self)?;
+        ensure!(
+            manifest
+                .entries
+                .iter()
+                .any(|e| e.sha256 == request.sha256 && e.size == request.size),
+            "LFS object absent from granted inventory"
+        );
         Ok(())
     }
+
     fn open(&self, request: &ObjectRequest) -> Result<Box<dyn Read + '_>> {
         self.authorize(request)?;
-        let response = self.request("object", &serde_json::json!({"attempt":request.attempt,"source":request.source,"missing":[{"sha256":request.sha256,"size":request.size}]}))?;
+        let response = self.request(
+            request.source.repository_id,
+            &format!("{}/object", request.sha256),
+            &serde_json::json!({"binding_generation":request.source.binding_generation,
+                "checkout_head":request.source.checkout_head,"size":request.size}),
+        )?;
         ensure!(
             response
                 .headers()
@@ -242,12 +234,35 @@ pub struct CandidateUploadJournal {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WriteMissingReply {
-    pub request: CandidateWrite,
     pub missing: Vec<DigestSize>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub offsets: std::collections::BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<CandidateWrite>,
+}
+
+/// Shared server range: checkout_head remains the granted Git commit string.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointRange {
+    pub operation_id: Uuid,
+    pub binding_generation: u64,
+    pub base: String,
+    pub head: String,
+}
+impl CandidateWrite {
+    pub fn range(&self) -> CheckpointRange {
+        CheckpointRange {
+            operation_id: self.checkpoint_operation,
+            binding_generation: self.source.binding_generation,
+            base: self.candidate_base.clone(),
+            head: self.candidate_head.clone(),
+        }
+    }
+    pub fn transfer_id(&self) -> Uuid {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(
+            serde_json::to_vec(&(self.attempt, self.checkpoint_operation, &self.source))
+                .expect("source serialization"),
+        );
+        Uuid::from_bytes(digest[..16].try_into().expect("UUID length"))
+    }
 }
 
 fn read_record<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<Option<T>> {
@@ -282,22 +297,109 @@ fn remove_if_present(path: &std::path::Path) -> Result<()> {
     }
 }
 
+impl CandidateUploadJournal {
+    pub(crate) fn prepare(request: &CandidateWrite, path: &std::path::Path) -> Result<Self> {
+        let journal = match read_record::<Self>(path)? {
+            Some(saved) => {
+                ensure!(
+                    saved.request == *request,
+                    "stored LFS upload journal differs from candidate range"
+                );
+                saved
+            }
+            None => Self {
+                request: request.clone(),
+                confirmed_offsets: Default::default(),
+                completed_objects: Default::default(),
+                pending_chunk: None,
+                finalizing: false,
+            },
+        };
+        crate::workspaces::write_record(path, &journal)?;
+        Ok(journal)
+    }
+}
+
 impl Remote {
-    /// Checkpoint-bound raw ranges, on the same authenticated worker source channel.
-    /// Reconciles peer state before sending any chunk or finalization, resumes from
-    /// verified peer offsets after restart, and persists a covering receipt only
-    /// after full range validation.
+    async fn lfs_call(
+        &self,
+        scope: (Uuid, Uuid),
+        method: reqwest::Method,
+        member: &str,
+        query: &impl serde::Serialize,
+        body: Option<reqwest::Body>,
+        timeout: Duration,
+    ) -> Result<reqwest::Response> {
+        let (attempt, repository) = scope;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()?;
+        let mut call = http
+            .request(
+                method,
+                format!(
+                    "{}/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{member}",
+                    self.origin
+                ),
+            )
+            .query(query)
+            .header("aq-source-api-version", "1")
+            .header("accept-encoding", "identity");
+        for (name, value) in &self.headers {
+            call = call.header(name, value);
+        }
+        if let Some(body) = body {
+            call = call
+                .header("content-type", "application/octet-stream")
+                .body(body);
+        }
+        let response = call
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("authenticated LFS transfer failed"))?;
+        ensure!(
+            response.status().is_success(),
+            "authenticated LFS transfer refused ({})",
+            response.status()
+        );
+        ensure!(
+            response
+                .headers()
+                .get("aq-source-api-version")
+                .and_then(|v| v.to_str().ok())
+                == Some("1")
+                && response
+                    .headers()
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("no-store"),
+            "LFS response version/cache policy"
+        );
+        ensure!(
+            response
+                .headers()
+                .get("content-encoding")
+                .is_none_or(|v| v == "identity"),
+            "LFS response encoding"
+        );
+        Ok(response)
+    }
+
+    /// Replay staging and negotiate authoritative coverage before advancing a ref.
     pub(crate) fn retain_lfs_candidate(
         &self,
         request: &CandidateWrite,
         repository: &std::path::Path,
+        bundle: &std::path::Path,
         journal_path: &std::path::Path,
         receipt_path: &std::path::Path,
         timeout: Duration,
     ) -> Result<()> {
         use crate::lfs::objects::{digest_shape, object_path, verified_file};
-        use std::collections::{BTreeMap, BTreeSet};
-        use std::io::{Seek, SeekFrom};
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeMap;
         request.source.validate()?;
         ensure!(
             !request.checkpoint_operation.is_nil()
@@ -305,13 +407,13 @@ impl Remote {
                 && crate::oid(&request.candidate_head),
             "invalid LFS candidate range"
         );
-        let mut expected_objects = BTreeMap::new();
+        let mut expected = BTreeMap::new();
         for object in &request.objects {
             ensure!(
                 digest_shape(&object.sha256)
                     && object.size > 0
-                    && expected_objects
-                        .insert(object.sha256.as_str(), object.size)
+                    && expected
+                        .insert(object.sha256.clone(), object.size)
                         .is_none(),
                 "invalid or duplicate LFS candidate object"
             );
@@ -324,65 +426,60 @@ impl Remote {
             remove_if_present(journal_path)?;
             return Ok(());
         }
-        let mut journal = match read_record::<CandidateUploadJournal>(journal_path)? {
-            Some(saved) => {
-                ensure!(
-                    saved.request == *request,
-                    "stored LFS upload journal differs from candidate range"
-                );
-                saved
-            }
-            None => {
-                let fresh = CandidateUploadJournal {
-                    request: request.clone(),
-                    confirmed_offsets: BTreeMap::new(),
-                    completed_objects: BTreeSet::new(),
-                    pending_chunk: None,
-                    finalizing: false,
-                };
-                crate::workspaces::write_record(journal_path, &fresh)?;
-                fresh
-            }
-        };
+        let mut journal = CandidateUploadJournal::prepare(request, journal_path)?;
         let runtime = tokio::runtime::Handle::try_current()?;
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .build()?;
-        let send = |member: &str,
-                    bytes: Vec<u8>,
-                    metadata: Option<serde_json::Value>|
-         -> Result<Vec<u8>> {
-            runtime.block_on(async {
+        let range = request.range();
+        runtime.block_on(async {
+            let mut file = std::fs::File::open(bundle)?;
+            let size = file.metadata()?.len();
+            let mut hash = Sha256::new();
+            let mut buf = [0; 65536];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            let mut query = serde_json::to_value(&range)?;
+            query["transfer_id"] = serde_json::json!(request.transfer_id());
+            query["size"] = serde_json::json!(size);
+            query["sha256"] = serde_json::json!(format!("{:x}", hash.finalize()));
+            self.lfs_call(
+                (request.attempt, request.source.repository_id),
+                reqwest::Method::PUT,
+                "checkpoint/bundle",
+                &query,
+                Some(reqwest::Body::from(tokio::fs::File::open(bundle).await?)),
+                timeout,
+            )
+            .await?;
+            let mut previous: Option<BTreeMap<String, u64>> = None;
+            loop {
+                // POST uses the shared Range JSON, with no worker-supplied inventory.
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(timeout)
+                    .build()?;
                 let mut call = http
                     .post(format!(
-                        "{}/v1/worker/profiled/source/{}/lfs/{member}",
-                        self.origin, request.attempt
+                        "{}/v1/git/grants/{}/workspaces/lfs/{}/checkpoint",
+                        self.origin, request.attempt, request.source.repository_id
                     ))
                     .header("aq-source-api-version", "1")
-                    .header(
-                        "content-type",
-                        if metadata.is_some() {
-                            "application/octet-stream"
-                        } else {
-                            "application/json"
-                        },
-                    )
-                    .body(bytes);
+                    .header("accept-encoding", "identity")
+                    .json(&range);
                 for (name, value) in &self.headers {
                     call = call.header(name, value);
-                }
-                if let Some(metadata) = metadata {
-                    call = call.header("aq-lfs-write", serde_json::to_string(&metadata)?);
                 }
                 let mut response = call
                     .send()
                     .await
-                    .map_err(|_| anyhow::anyhow!("LFS candidate transfer failed"))?;
+                    .map_err(|_| anyhow::anyhow!("LFS checkpoint negotiation failed"))?;
                 ensure!(
-                    response.status() == reqwest::StatusCode::OK,
-                    "LFS candidate transfer refused ({})",
+                    response.status().is_success(),
+                    "LFS checkpoint refused ({})",
                     response.status()
                 );
                 ensure!(
@@ -395,162 +492,76 @@ impl Remote {
                             .headers()
                             .get("cache-control")
                             .and_then(|v| v.to_str().ok())
-                            == Some("no-store"),
-                    "LFS candidate response policy"
+                            == Some("no-store")
+                        && response
+                            .headers()
+                            .get("content-encoding")
+                            .is_none_or(|v| v == "identity"),
+                    "LFS checkpoint response policy"
                 );
                 let mut bytes = Vec::new();
                 while let Some(chunk) = response
                     .chunk()
                     .await
-                    .map_err(|_| anyhow::anyhow!("LFS candidate reply interrupted"))?
+                    .map_err(|_| anyhow::anyhow!("LFS checkpoint reply interrupted"))?
                 {
                     ensure!(
                         bytes.len().saturating_add(chunk.len()) <= 1_048_576,
-                        "LFS candidate reply too large"
+                        "LFS checkpoint reply too large"
                     );
                     bytes.extend_from_slice(&chunk);
                 }
-                Ok(bytes)
-            })
-        };
-        let mut binding = serde_json::to_value(request)?;
-        binding
-            .as_object_mut()
-            .context("LFS write binding shape")?
-            .remove("objects");
-        let WriteMissingReply {
-            request: reply_request,
-            missing,
-            offsets,
-            receipt,
-        } = serde_json::from_slice(&send("write-missing", serde_json::to_vec(request)?, None)?)
-            .context("invalid LFS missing reply")?;
-        ensure!(reply_request == *request, "LFS candidate range changed");
-        let mut missing_map = BTreeMap::new();
-        for object in &missing {
-            ensure!(
-                expected_objects.get(object.sha256.as_str()) == Some(&object.size)
-                    && missing_map
-                        .insert(object.sha256.as_str(), object.size)
-                        .is_none(),
-                "LFS peer requested an unapproved object"
-            );
-        }
-        for (digest, offset) in &offsets {
-            let size = missing_map
-                .get(digest.as_str())
-                .copied()
-                .context("LFS peer reported offset for non-missing object")?;
-            ensure!(
-                *offset <= size,
-                "LFS peer upload offset exceeds object length"
-            );
-        }
-        if let Some(pending) = journal.pending_chunk.clone() {
-            if !missing_map.contains_key(pending.sha256.as_str()) {
-                journal.confirmed_offsets.remove(&pending.sha256);
-                journal.completed_objects.insert(pending.sha256);
-            } else {
-                let server_offset = offsets.get(&pending.sha256).copied().unwrap_or(0);
-                let pending_end = pending
-                    .offset
-                    .checked_add(pending.length)
-                    .context("LFS chunk offset overflow")?;
-                ensure!(
-                    server_offset <= pending_end,
-                    "LFS peer upload offset conflicts with local pending chunk"
-                );
-                if server_offset > 0 {
-                    journal
-                        .confirmed_offsets
-                        .insert(pending.sha256, server_offset);
-                } else {
-                    journal.confirmed_offsets.remove(&pending.sha256);
+                let reply: WriteMissingReply = serde_json::from_slice(&bytes)
+                    .context("invalid LFS covering receipt / missing reply")?;
+                let mut missing = BTreeMap::new();
+                for object in reply.missing {
+                    ensure!(
+                        expected.get(&object.sha256) == Some(&object.size)
+                            && missing.insert(object.sha256, object.size).is_none(),
+                        "LFS peer requested an unapproved object"
+                    );
                 }
-            }
-            journal.pending_chunk = None;
-            crate::workspaces::write_record(journal_path, &journal)?;
-        }
-        if let Some(covering) = receipt {
-            ensure!(
-                missing.is_empty() && covering == *request,
-                "LFS covering receipt range differs"
-            );
-            crate::workspaces::write_record(receipt_path, &covering)?;
-            remove_if_present(journal_path)?;
-            return Ok(());
-        }
-        let mut reconciled = false;
-        for object in &request.objects {
-            if !missing_map.contains_key(object.sha256.as_str())
-                && journal.completed_objects.insert(object.sha256.clone())
-            {
-                journal.confirmed_offsets.remove(&object.sha256);
-                reconciled = true;
-            }
-        }
-        drop(missing_map);
-        if reconciled {
-            crate::workspaces::write_record(journal_path, &journal)?;
-        }
-        for object in missing {
-            let mut file = verified_file(
-                &object_path(repository, &object.sha256)?,
-                &object.sha256,
-                object.size,
-            )?;
-            let mut offset = offsets.get(&object.sha256).copied().unwrap_or(0);
-            ensure!(
-                offset < object.size,
-                "LFS peer requested already-complete object"
-            );
-            file.seek(SeekFrom::Start(offset))?;
-            loop {
-                let count = (object.size - offset).min(65536) as usize;
-                let mut bytes = vec![0; count];
-                file.read_exact(&mut bytes)?;
-                let next = offset + count as u64;
-                journal.pending_chunk = Some(PendingChunk {
-                    sha256: object.sha256.clone(),
-                    size: object.size,
-                    offset,
-                    length: count as u64,
-                });
-                crate::workspaces::write_record(journal_path, &journal)?;
-                let chunk_reply = send(
-                    "write-object",
-                    bytes,
-                    Some(
-                        serde_json::json!({"request":binding,"object":object,"offset":offset,"complete":next==object.size}),
-                    ),
-                )?;
-                if next == object.size {
-                    let verified: DigestSize = serde_json::from_slice(&chunk_reply)
-                        .context("invalid LFS write receipt")?;
-                    ensure!(verified == object, "LFS write digest or size differs");
-                    journal.pending_chunk = None;
-                    journal.confirmed_offsets.remove(&object.sha256);
-                    journal.completed_objects.insert(object.sha256.clone());
+                if missing.is_empty() {
+                    crate::workspaces::write_record(receipt_path, request)?;
+                    remove_if_present(journal_path)?;
+                    return Ok(());
+                }
+                if let Some(prior) = &previous {
+                    ensure!(
+                        missing.len() < prior.len()
+                            && missing.keys().all(|d| prior.contains_key(d)),
+                        "LFS checkpoint made no progress"
+                    );
+                }
+                for (sha256, size) in &missing {
+                    let mut file = verified_file(&object_path(repository, sha256)?, sha256, *size)?;
+                    std::io::Seek::rewind(&mut file)?;
+                    journal.pending_chunk = Some(PendingChunk {
+                        sha256: sha256.clone(),
+                        size: *size,
+                        offset: 0,
+                        length: *size,
+                    });
                     crate::workspaces::write_record(journal_path, &journal)?;
-                    break;
+                    let mut query = serde_json::to_value(&range)?;
+                    query["size"] = serde_json::json!(size);
+                    self.lfs_call(
+                        (request.attempt, request.source.repository_id),
+                        reqwest::Method::PUT,
+                        &format!("checkpoint/{sha256}"),
+                        &query,
+                        Some(reqwest::Body::from(tokio::fs::File::from_std(file))),
+                        timeout,
+                    )
+                    .await?;
+                    journal.pending_chunk = None;
+                    journal.completed_objects.insert(sha256.clone());
+                    crate::workspaces::write_record(journal_path, &journal)?;
                 }
-                ensure!(chunk_reply.is_empty(), "premature LFS object receipt");
-                journal.pending_chunk = None;
-                journal
-                    .confirmed_offsets
-                    .insert(object.sha256.clone(), next);
+                journal.finalizing = true;
                 crate::workspaces::write_record(journal_path, &journal)?;
-                offset = next;
+                previous = Some(missing);
             }
-        }
-        journal.finalizing = true;
-        crate::workspaces::write_record(journal_path, &journal)?;
-        let covering: CandidateWrite =
-            serde_json::from_slice(&send("write-complete", serde_json::to_vec(request)?, None)?)
-                .context("invalid LFS covering receipt")?;
-        ensure!(covering == *request, "LFS covering receipt range differs");
-        crate::workspaces::write_record(receipt_path, &covering)?;
-        remove_if_present(journal_path)?;
-        Ok(())
+        })
     }
 }
