@@ -9,6 +9,7 @@ pub(super) struct Drive<'a, T: DockerTransport> {
     pub(super) runner_may_have_started: bool,
     pub(super) workspace_budget: u64,
     pub(super) cache: Option<&'a aq_sandbox_archive::build_cache::Opened>,
+    pub(super) ended_stream: Option<Vec<u8>>,
 }
 pub(super) struct Signals {
     pub(super) hup: tokio::signal::unix::Signal,
@@ -67,6 +68,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         };
         let ended = relay.guard(self.wait_for_end(signals)).await?;
         let pane_leak = relay.finish().await;
+        self.ended_stream = Some(ended.stream.clone());
         let mut latest = Vec::new();
         if self.config.harness == DriverHarness::Antigravity && agy_login::is_login(&login.token) {
             let bytes = self
@@ -76,9 +78,8 @@ impl<T: DockerTransport> Drive<'_, T> {
             latest = agy_login::Login::parse(&Zeroizing::new(bytes))?.secrets();
         }
         let redactions = [login.redact.as_slice(), &latest].concat();
-        let tokens = redactions.iter().map(|t| t.as_slice()).collect();
-        let secrets = Secrets::of_tokens(tokens, original.home.iter().flat_map(tree_bytes));
-        self.copy_back(ended, &secrets, pane_leak, &redactions, &original)
+        let tokens: Vec<Vec<u8>> = redactions.iter().map(|t| t.to_vec()).collect();
+        self.copy_back(ended, tokens, pane_leak, &redactions, original)
             .await
     }
     pub(super) async fn preserve(
@@ -86,13 +87,14 @@ impl<T: DockerTransport> Drive<'_, T> {
         error: anyhow::Error,
         config_path: &Path,
     ) -> Result<i32> {
-        // Keep the disk: stop and preserve, never destroy unretained work.
-        let stopped = self.backend.stop(self.sandbox).await;
+        // Keep the disk: stop (killing stray processes) and preserve, never destroy unretained work.
+        let stopped = self.backend.stop_or_kill(self.sandbox).await;
         say!(
             "aq-sandbox-harness: preserved sandbox {} after error: {error:#} (stop confirmed: {})",
             self.sandbox.backend_id,
             stopped.is_confirmed()
         );
+        let retained_final = self.retain_ended_stream(config_path);
         if self.runner_may_have_started {
             save_conversation(self.backend, self.config, self.sandbox, &self.login.token).await;
         } else if let Err(error) = staging::record(
@@ -113,14 +115,44 @@ impl<T: DockerTransport> Drive<'_, T> {
             write_exit(config_path, false);
         }
         // The marker precedes the claim: the node never destroys a preserved sandbox.
-        let Some(claim) = preserved_claim(&error, &self.sandbox.backend_id, config_path) else {
+        let Some(mut claim) = preserved_claim(&error, &self.sandbox.backend_id, config_path) else {
             say!(
                 "aq-sandbox-harness: no claim (incomplete copy-back or no preserved marker); salvage copies the preserved sandbox again"
             );
             return Ok(5);
         };
+        if let Some(final_msg) = retained_final {
+            claim = format!("{claim}\n\nFinal message:\n{final_msg}");
+        }
         submit_claim(self.config, claim);
         Ok(3)
+    }
+    fn retain_ended_stream(&mut self, config_path: &Path) -> Option<String> {
+        let stream = self.ended_stream.take()?;
+        if self
+            .login
+            .redact
+            .iter()
+            .any(|t| aq_handoff_note::holds_secret(&stream, t))
+        {
+            return None;
+        }
+        aq_handoff_note::write_transcript(
+            config_path,
+            self.config.harness.transcript_file(),
+            &stream,
+        );
+        final_message::post_from_stream(
+            self.config.agent_channel,
+            &self.config.docker_local.channel_root,
+            self.config.owner.attempt_id,
+            &stream,
+        );
+        let text = aq_handoff_note::final_text(&stream)?;
+        if let Some(dir) = config_path.parent() {
+            let _ = std::fs::write(dir.join("final-message.txt"), text.as_bytes());
+        }
+        Some(text)
     }
     async fn stage(&mut self, prompt: &[u8], original: &projects::LaunchTrees) -> Result<()> {
         self.backend
@@ -245,15 +277,16 @@ impl<T: DockerTransport> Drive<'_, T> {
             {
                 handoff_reason = Some(reason);
                 // A stopped container still serves get_archive for the copy-back.
-                let _ = backend.stop(sandbox).await;
+                let _ = backend.stop_or_kill(sandbox).await;
                 break (RunnerExit::Signalled, Vec::new());
             }
             let turn = backend.read_file(sandbox, STOP_MARKER).await.ok();
             if let Some(stream) = checked_stop_stream(turn.as_deref(), config.harness)? {
-                let _ = backend.stop(sandbox).await;
+                let _ = backend.stop_or_kill(sandbox).await;
                 break (exit.unwrap_or(RunnerExit::Exited(0)), stream);
             }
             if let Some(exit) = exit {
+                let _ = backend.stop_or_kill(sandbox).await;
                 break (exit, Vec::new());
             }
             if now_ms() >= config.hard_deadline_ms {
@@ -269,10 +302,10 @@ impl<T: DockerTransport> Drive<'_, T> {
     async fn copy_back(
         &mut self,
         ended: Ended,
-        secrets: &Secrets<'_>,
+        tokens: Vec<Vec<u8>>,
         pane_leak: bool,
         redact: &[Zeroizing<Vec<u8>>],
-        original: &projects::LaunchTrees,
+        original: projects::LaunchTrees,
     ) -> Result<Drove> {
         let container_id = self
             .backend
@@ -300,9 +333,11 @@ impl<T: DockerTransport> Drive<'_, T> {
             .unwrap_or_default();
         // Read-only mounts consume staging space but never come back.
         let max = config.max_workspace_bytes;
+        let original_paths: Vec<String> =
+            original.home.iter().map(|e| e.path().to_owned()).collect();
         let entries = self
             .backend
-            .stopped_work_tree(self.sandbox, max)
+            .capture_work_tree(self.sandbox, max, Some(&config.workspace), &original_paths)
             .await
             .context("workspace copy-back")?;
         // A read-only child mounted below /aq/work comes back with the work
@@ -324,27 +359,36 @@ impl<T: DockerTransport> Drive<'_, T> {
                 == Some(container_id.as_str()),
             "sandbox container changed during copy-back"
         );
-        let leak = token_leak(&entries, &stream, secrets)
-            .or_else(|| {
-                siblings
-                    .iter()
-                    .find_map(|tree| token_leak(&tree.entries, &[], secrets))
+        let workspace = config.workspace.clone();
+        let redactions: Vec<Zeroizing<Vec<u8>>> = redact.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let token_refs: Vec<&[u8]> = tokens.iter().map(Vec::as_slice).collect();
+            let secrets = Secrets::of_tokens(token_refs, original.home.iter().flat_map(tree_bytes));
+            let leak = token_leak(&entries, &stream, &secrets)
+                .or_else(|| {
+                    siblings
+                        .iter()
+                        .find_map(|tree| token_leak(&tree.entries, &[], &secrets))
+                })
+                .or(pane_leak.then_some("a login secret appeared in the sandbox terminal output"));
+            // Inspect the original stream for leaks before replacing it with a redacted error.
+            let stream =
+                aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, &redactions)
+                    .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });
+            let changed = if leak.is_none() {
+                original.copy_back(&workspace, &entries, &siblings)?
+            } else {
+                Vec::new()
+            };
+            Ok(Drove {
+                rc,
+                changed,
+                stream,
+                leak,
+                handoff: handoff_reason.filter(|_| leak.is_none()),
             })
-            .or(pane_leak.then_some("a login secret appeared in the sandbox terminal output"));
-        // Inspect the original stream for leaks before replacing it with a redacted error.
-        let stream = aq_sandbox_archive::cli_error::failure_stream(&stream, &stderr, rc, redact)
-            .unwrap_or_else(|| if leak.is_some() { Vec::new() } else { stream });
-        let changed = if leak.is_none() {
-            original.copy_back(&config.workspace, &entries, &siblings)?
-        } else {
-            Vec::new()
-        };
-        Ok(Drove {
-            rc,
-            changed,
-            stream,
-            leak,
-            handoff: handoff_reason.filter(|_| leak.is_none()),
         })
+        .await
+        .context("wait for workspace copy-back")?
     }
 }

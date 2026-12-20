@@ -32,7 +32,7 @@ use aq_worker::{
         ClaudeDockerExecutor, ExecutorConfig, NativeConfig, NativeExecutor, RunDisposition,
         SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, forget_agent_channel,
         lock_recovery_scope, readopt_running, retained_attempts, run_node_slot, run_until_attempt,
-        salvage_interrupted,
+        salvage_interrupted, settled_claimed_attempts,
     },
 };
 use clap::{Args, Subcommand};
@@ -508,7 +508,7 @@ impl SlotBackend for NativeSlotBackend {
     }
     async fn release_claimed(&self, ctx: SlotContext) -> Result<usize> {
         let cfg = self.native_config(&ctx)?;
-        let claimed = destroyable(&ctx.state_dir, claimed_attempts(&cfg, ctx.node_id)?);
+        let claimed = destroyable(&ctx.state_dir, settled_claimed_attempts(&cfg, ctx.node_id)?);
         let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &cfg.executor
         else {
             return Ok(0);
@@ -711,6 +711,36 @@ async fn qualify_node(
         tracing::error!(%node, "qualification jobs stopped: {e:#}");
     }
 }
+/// The node's one heartbeat. Only AQ's own refusal of the credential (revoked or invalid) stops
+async fn node_presence(
+    worker: WorkerConfig,
+    backend: Arc<NativeSlotBackend>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let node = worker.node_id;
+    let Ok(base) = backend.load_native_config(node) else {
+        return;
+    };
+    let Some(session) = backend.sessions.get(&node).cloned() else {
+        return;
+    };
+    let interval = std::time::Duration::from_millis((base.inventory_ttl_ms / 3).clamp(250, 5_000));
+    while !*stop.borrow() {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = stop.changed() => break,
+        }
+        let Ok(raw) = backend.load_native_config(node) else {
+            continue;
+        };
+        let cfg = backend.node_settings(raw, node);
+        if let Err(e) = aq_worker::native::runner::keep_node_presence(&worker, &cfg, &session).await
+        {
+            tracing::warn!(%node, "node presence keepalive failed: {e:#}");
+        }
+    }
+}
+
 /// The node's one heartbeat. Only AQ's own refusal of the credential (revoked or invalid) stops
 /// the node; any other error (an edge 401/403, a 5xx AQ did not mark transient, a protocol
 /// refusal) is logged and the loop is started again after a jittered back-off.

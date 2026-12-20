@@ -302,6 +302,7 @@ fn verify_grant(
 }
 
 mod presence;
+pub(crate) use presence::build_inventory_v2;
 pub use presence::{
     AcknowledgedInventory, InventoryOperation, PresenceOperation, QualifiedPresenceProfile,
     ScopedPresenceProducer,
