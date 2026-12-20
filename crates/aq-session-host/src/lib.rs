@@ -51,11 +51,6 @@ use std::{
 use uuid::Uuid;
 pub mod users;
 pub const HOST_PROFILE: &str = "linux-subreaper-tmux-foreground-v1";
-/// Handshake timing, not an attempt limit: the longest window of one host
-/// permit that is not interactive. Such a permit is reissued before it ends
-/// for as long as the server keeps renewing the lease, so this bounds how
-/// stale a permit may get, never how long the work runs.
-pub const MAX_PERMIT_MS: u64 = 120000;
 const MAX_LOCAL_FILE: u64 = 2 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,14 +63,16 @@ pub struct ExecutionPermit {
 }
 impl ExecutionPermit {
     pub fn validate_at(&self, session: &SessionIdentity, digest: &Digest, now: u64) -> Result<()> {
-        self.validate_at_scoped(session, digest, now, false)
+        self.validate_window(session, digest, now, None)
     }
-    fn validate_at_scoped(
+    /// `max_window_ms` is the worker's absence tolerance (`worker_absence_ms`); None leaves
+    /// the window to the caller's deadline (an interactive lease, or a tolerance of 0).
+    fn validate_window(
         &self,
         session: &SessionIdentity,
         digest: &Digest,
         now: u64,
-        interactive: bool,
+        max_window_ms: Option<u64>,
     ) -> Result<()> {
         self.session.validate()?;
         ensure!(
@@ -85,14 +82,19 @@ impl ExecutionPermit {
         ensure!(
             self.sequence > 0
                 && self.expires_boot_ms > self.issued_boot_ms
-                // The interactive window is the lease the server granted: no cap here.
-                && (interactive || self.expires_boot_ms - self.issued_boot_ms <= MAX_PERMIT_MS)
+                && max_window_ms
+                    .is_none_or(|max| self.expires_boot_ms - self.issued_boot_ms <= max)
                 && now >= self.issued_boot_ms
                 && now < self.expires_boot_ms,
             "expired/invalid execution permit"
         );
         Ok(())
     }
+}
+/// The longest local permit window the host accepts: the worker's absence tolerance, or no
+/// cap (only the grant's deadline) when it is 0.
+fn absence_cap(resources: &aq_session_protocol::ResourceLimits) -> Option<u64> {
+    resources.worker_absence_ms.filter(|ms| *ms > 0)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -408,7 +410,11 @@ impl SealedLaunch {
                 .observed
                 .as_ref()
                 .is_some_and(observed::Spec::interactive);
-        permit.validate_at_scoped(session, digest, now, interactive)
+        // The interactive window is the lease the server granted: no cap here.
+        let cap = (!interactive)
+            .then(|| absence_cap(self.manifest.resources()))
+            .flatten();
+        permit.validate_window(session, digest, now, cap)
     }
     fn wall_deadline(&self) -> Result<u64> {
         if let LaunchDocument::Plan(plan) = &self.manifest {

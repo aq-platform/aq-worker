@@ -386,10 +386,10 @@ impl Node {
                         && tree.repository == git.repository(entry.git.repository_id),
                     "sibling checkout authority differs"
                 );
-                let children = gitlinks::protected(&primary, entry.git.repository_id)?;
-                let commit = git.commit(
+                let pins = gitlinks::protected_source(&primary, entry.git.repository_id)?;
+                let commit = git.commit_protected(
                     &tree.path,
-                    &children,
+                    &pins,
                     &message,
                     author.as_ref().map(GitAuthor::identity),
                 )?;

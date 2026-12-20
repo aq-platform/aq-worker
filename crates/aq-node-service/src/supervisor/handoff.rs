@@ -1,9 +1,5 @@
 use super::*;
 
-/// Written in a slot's `current` when the service stops, so an attempt that had no driver
-/// directory yet (still preparing) is still handed off as a service stop, not a crash.
-pub const SERVICE_STOP_MARKER: &str = "service-stop";
-
 fn write_marker(path: &Path, reason: HandoffReason) -> Result<()> {
     let body = serde_json::json!({"schema_version": 1, "reason": reason}).to_string();
     match std::fs::OpenOptions::new()
@@ -35,19 +31,6 @@ pub fn mark_handoff(
     }
     Ok(false)
 }
-/// The slot and attempt id of each driver running in `slots`: driver.json present, exit.json
-/// absent.
-pub fn running_attempts(layout: &Layout, slots: &[u32]) -> Result<Vec<(u32, Uuid)>> {
-    Ok(slots
-        .iter()
-        .flat_map(|&slot| {
-            let dirs = driver_dirs_in(&layout.host_root(slot));
-            dirs.into_iter()
-                .filter(|(d, _)| !d.join("exit.json").exists())
-                .map(move |(_, id)| (slot, id))
-        })
-        .collect())
-}
 fn driver_dirs(layout: &Layout, slots: &[u32]) -> Vec<(PathBuf, Uuid)> {
     slots
         .iter()
@@ -76,79 +59,13 @@ fn driver_dirs_in(host: &Path) -> Vec<(PathBuf, Uuid)> {
     }
     found
 }
-/// The reason the service recorded for `attempt` before the cut: the handoff marker in its
-/// driver directory under `host_root`, else the slot's service-stop marker in `state_dir`;
-/// None when neither exists.
-pub fn recorded_handoff(
-    host_root: &Path,
-    state_dir: &Path,
-    attempt: Uuid,
-) -> Option<HandoffReason> {
-    let driver = driver_dirs_in(host_root)
+/// The reason recorded for `attempt` before the cut: the handoff marker in its driver
+/// directory under `host_root`; None when there is none.
+pub fn recorded_handoff(host_root: &Path, attempt: Uuid) -> Option<HandoffReason> {
+    driver_dirs_in(host_root)
         .into_iter()
         .find(|(_, id)| *id == attempt)
         .and_then(|(dir, _)| {
             aq_handoff_note::read_handoff_marker(&dir.join(aq_handoff_note::HANDOFF_MARKER))
-        });
-    let slot = state_dir.join(SERVICE_STOP_MARKER);
-    driver.or_else(|| {
-        slot.exists()
-            .then(|| aq_handoff_note::read_handoff_marker(&slot))
-            .flatten()
-    })
-}
-
-impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
-    /// Marks and announces the running attempts. Each notice post is bounded by
-    /// `HANDOFF_POST_WAIT`; the caller bounds the whole call by the grace.
-    pub(super) async fn hand_off_running(&self, posted: &mut HashSet<Uuid>) {
-        let layout = &self.sup.layout;
-        let slots = self.active_slots();
-        write_stop_markers(layout, &slots);
-        let running = mark_running_attempts(layout, &slots);
-        for (slot, id) in running {
-            if posted.insert(id) {
-                self.post_handoff(slot, id).await;
-            }
-        }
-    }
-
-    async fn post_handoff(&self, slot: u32, id: Uuid) {
-        let notice = HandoffNotice {
-            schema_version: 1,
-            attempt_id: id,
-            reason: HandoffReason::ServiceStop,
-        };
-        let post = self.sup.control.handoff(slot, &notice);
-        let sent = tokio::time::timeout(HANDOFF_POST_WAIT, post);
-        match sent.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(%id, "handoff notice: {e:#}"),
-            Err(_) => tracing::warn!(%id, "handoff notice timed out"),
-        }
-    }
-}
-
-fn write_stop_markers(layout: &Layout, slots: &[u32]) {
-    for &slot in slots {
-        let current = layout.current(slot);
-        if let Err(e) = write_marker(
-            &current.join(SERVICE_STOP_MARKER),
-            HandoffReason::ServiceStop,
-        ) {
-            tracing::warn!(slot, "service-stop marker: {e:#}");
-        }
-    }
-    // Every marker first: the driver acts on it, the notice only informs, so a hung
-    // server can never delay another slot's marker.
-}
-
-fn mark_running_attempts(layout: &Layout, slots: &[u32]) -> Vec<(u32, Uuid)> {
-    let running = running_attempts(layout, slots).unwrap_or_default();
-    for &(slot, id) in &running {
-        if let Err(e) = mark_handoff(layout, &[slot], id, HandoffReason::ServiceStop) {
-            tracing::warn!(%id, "handoff marker: {e:#}");
-        }
-    }
-    running
+        })
 }

@@ -52,13 +52,13 @@ fn probe(node: Option<&NodeGit>, mounts: std::result::Result<(), String>) -> Fea
 }
 
 #[test]
-fn both_features_proven_independently_from_the_actual_runtime() {
+fn every_feature_proven_independently_from_the_actual_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let node = runtime(temp.path(), Some(&client("git-lfs/3.8.1 (fixture)")));
     let report = probe(Some(&node), Ok(()));
     assert_eq!(
         report.supported(),
-        BTreeSet::from([LFS_FEATURE, SUBMODULE_FEATURE])
+        BTreeSet::from([LFS_FEATURE, SUBMODULE_FEATURE, LEASED_BRANCH_FEATURE])
     );
     let names: Vec<_> = report.components.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["git", "git-lfs"]);
@@ -76,7 +76,10 @@ fn unsupported_mounts_disable_only_linked_support() {
     let temp = tempfile::tempdir().unwrap();
     let node = runtime(temp.path(), Some(&client("git-lfs/3.8.1 (fixture)")));
     let report = probe(Some(&node), Err("no worker-to-daemon path mapping".into()));
-    assert_eq!(report.supported(), BTreeSet::from([LFS_FEATURE]));
+    assert_eq!(
+        report.supported(),
+        BTreeSet::from([LFS_FEATURE, LEASED_BRANCH_FEATURE])
+    );
     assert!(
         report
             .refusal(SUBMODULE_FEATURE)
@@ -91,7 +94,10 @@ fn broken_or_dishonest_client_disables_only_asset_support() {
     let temp = tempfile::tempdir().unwrap();
     let broken = runtime(temp.path(), Some("#!/bin/sh\nexit 1\n"));
     let report = probe(Some(&broken), Ok(()));
-    assert_eq!(report.supported(), BTreeSet::from([SUBMODULE_FEATURE]));
+    assert_eq!(
+        report.supported(),
+        BTreeSet::from([SUBMODULE_FEATURE, LEASED_BRANCH_FEATURE])
+    );
     assert!(
         report
             .refusal(LFS_FEATURE)
@@ -109,7 +115,10 @@ fn broken_or_dishonest_client_disables_only_asset_support() {
         ),
     );
     let report = probe(Some(&liar), Ok(()));
-    assert_eq!(report.supported(), BTreeSet::from([SUBMODULE_FEATURE]));
+    assert_eq!(
+        report.supported(),
+        BTreeSet::from([SUBMODULE_FEATURE, LEASED_BRANCH_FEATURE])
+    );
     assert!(
         report
             .refusal(LFS_FEATURE)
@@ -129,7 +138,10 @@ fn missing_client_disables_only_asset_support() {
     let temp = tempfile::tempdir().unwrap();
     let node = runtime(temp.path(), None);
     let report = probe(Some(&node), Ok(()));
-    assert_eq!(report.supported(), BTreeSet::from([SUBMODULE_FEATURE]));
+    assert_eq!(
+        report.supported(),
+        BTreeSet::from([SUBMODULE_FEATURE, LEASED_BRANCH_FEATURE])
+    );
     assert!(
         report
             .refusal(LFS_FEATURE)
@@ -139,10 +151,10 @@ fn missing_client_disables_only_asset_support() {
 }
 
 #[test]
-fn no_node_git_supports_neither_feature() {
+fn no_node_git_supports_no_feature() {
     let report = probe(None, Ok(()));
     assert!(report.supported().is_empty());
-    for id in [LFS_FEATURE, SUBMODULE_FEATURE] {
+    for id in [LFS_FEATURE, SUBMODULE_FEATURE, LEASED_BRANCH_FEATURE] {
         assert!(
             report
                 .refusal(id)
@@ -199,7 +211,10 @@ fn no_stale_capability_survives_a_changed_runtime() {
         )),
         Err("mapping removed".into()),
     );
-    assert_eq!(unmounted.supported(), BTreeSet::from([LFS_FEATURE]));
+    assert_eq!(
+        unmounted.supported(),
+        BTreeSet::from([LFS_FEATURE, LEASED_BRANCH_FEATURE])
+    );
     assert_ne!(unmounted.runtime_fingerprint, first.runtime_fingerprint);
 }
 
@@ -237,7 +252,7 @@ fn real_pinned_client_is_proven_by_its_pointer() {
     let report = probe(Some(&node), Ok(()));
     assert_eq!(
         report.supported(),
-        BTreeSet::from([LFS_FEATURE, SUBMODULE_FEATURE]),
+        BTreeSet::from([LFS_FEATURE, SUBMODULE_FEATURE, LEASED_BRANCH_FEATURE]),
         "{report:?}"
     );
     let lfs = report

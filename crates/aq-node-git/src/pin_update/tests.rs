@@ -37,6 +37,49 @@ fn objects(dir: &Path, commit: &str) -> String {
     git(dir, &["rev-list", "--objects", commit])
 }
 
+/// Simulate central `candidate.create(pin_update)` followed by `publish`:
+/// only central publication moves the selected gitlink from `A` to `C`,
+/// producing a candidate OID distinct from the worker's outgoing source commit.
+fn publish_candidate_on_central(
+    central: &Central,
+    source_commit: &str,
+    path: &str,
+    delivered_oid: &str,
+) -> String {
+    let repo = central.remote();
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index");
+    let run_git = |args: &[&str]| {
+        let out = Command::new(git_executable())
+            .arg("-C")
+            .arg(&repo)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "AQ Central")
+            .env("GIT_AUTHOR_EMAIL", "central@aq.invalid")
+            .env("GIT_COMMITTER_NAME", "AQ Central")
+            .env("GIT_COMMITTER_EMAIL", "central@aq.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["read-tree", source_commit]);
+    let info = format!("160000,{delivered_oid},{path}");
+    run_git(&["update-index", "--cacheinfo", &info]);
+    let tree = run_git(&["write-tree"]);
+    run_git(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        source_commit,
+        "-m",
+        "central candidate.create(pin_update)",
+    ])
+}
+
 /// Recorded server/execution-owner authority for pin updates.
 /// Validates current deadline, exact envelope match, and that `delivery_receipt_id`
 /// belongs to a trusted protected delivery receipt for `(child_repository_id,
@@ -116,6 +159,7 @@ impl Harness {
     fn new() -> Self {
         let central = Central::start();
         let fixture = central.submodule_pin_update_fixture();
+        central.reject_gitlink_and_modules_changes();
         let state = tempfile::tempdir().unwrap();
         let node = node(state.path());
         let remote = remote(&central);
@@ -323,6 +367,7 @@ fn authorized_pin_update_envelope_positive_and_untrusted_receipt_fixtures() {
 fn authorized_a_to_c_changes_one_gitlink_preserves_second_pin_and_gitmodules_with_normal_edits_and_squash()
  {
     let h = Harness::new();
+    h.central.reject_gitlink_and_modules_changes();
     // Sanity: A, B, T (unverified task tip), and C (delivered squash) are all distinct commits.
     assert_ne!(h.fixture.child_a, h.fixture.child_b);
     assert_ne!(h.fixture.child_b, h.fixture.child_c);
@@ -414,14 +459,14 @@ fn authorized_a_to_c_changes_one_gitlink_preserves_second_pin_and_gitmodules_wit
     {
         let tried = h
             .node
-            .checkpoint(&h.remote, &wt, "AQ try m6", None, |tree| {
+            .checkpoint(&h.remote, &wt, "AQ try m9a", None, |tree| {
                 apply_edits(tree, "try edit\n");
                 Ok(())
             })
             .unwrap();
         assert_eq!(
             git(&wt.path, &["ls-tree", &tried, "deps/shared"]),
-            format!("160000 commit {}\tdeps/shared", h.fixture.child_c)
+            format!("160000 commit {}\tdeps/shared", h.fixture.child_a)
         );
         assert_eq!(
             git(&wt.path, &["ls-tree", &tried, "deps/other"]),
@@ -431,36 +476,44 @@ fn authorized_a_to_c_changes_one_gitlink_preserves_second_pin_and_gitmodules_wit
             git(&wt.path, &["rev-parse", &format!("{tried}:.gitmodules")]),
             h.fixture.modules_blob
         );
+        assert_eq!(
+            staged_entry(&wt.path, "deps/shared"),
+            format!("160000 {} 0\tdeps/shared", h.fixture.child_c)
+        );
         h.assert_no_child_blobs(&wt.path, &tried);
 
         let recorded = h
             .node
-            .record(&wt, "AQ record m6", None, |tree| {
+            .record(&wt, "AQ record m9a", None, |tree| {
                 apply_edits(tree, "recorded edit\n");
                 Ok(())
             })
             .unwrap();
         assert_eq!(
             git(&wt.path, &["ls-tree", &recorded, "deps/shared"]),
-            format!("160000 commit {}\tdeps/shared", h.fixture.child_c)
+            format!("160000 commit {}\tdeps/shared", h.fixture.child_a)
         );
         assert_eq!(
             git(&wt.path, &["ls-tree", &recorded, "deps/other"]),
             format!("160000 commit {}\tdeps/other", h.fixture.second_pin)
+        );
+        assert_eq!(
+            staged_entry(&wt.path, "deps/shared"),
+            format!("160000 {} 0\tdeps/shared", h.fixture.child_c)
         );
     }
 
     // Final parent delivery via finish.
     apply_edits(&wt.path, "final parent edit\n");
     let Pushed::Pushed { commit, task_ref } =
-        h.node.finish(&h.remote, &wt, "AQ attempt m6").unwrap()
+        h.node.finish(&h.remote, &wt, "AQ attempt m9a").unwrap()
     else {
         panic!("parent not pushed");
     };
     assert_eq!(h.central.head(&task_ref), Some(commit.clone()));
     assert_eq!(
         git(&wt.path, &["ls-tree", &commit, "deps/shared"]),
-        format!("160000 commit {}\tdeps/shared", h.fixture.child_c)
+        format!("160000 commit {}\tdeps/shared", h.fixture.child_a)
     );
     assert_eq!(
         git(&wt.path, &["ls-tree", &commit, "deps/other"]),
@@ -469,6 +522,10 @@ fn authorized_a_to_c_changes_one_gitlink_preserves_second_pin_and_gitmodules_wit
     assert_eq!(
         git(&wt.path, &["rev-parse", &format!("{commit}:.gitmodules")]),
         h.fixture.modules_blob
+    );
+    assert_eq!(
+        staged_entry(&wt.path, "deps/shared"),
+        format!("160000 {} 0\tdeps/shared", h.fixture.child_c)
     );
     let files = git(&wt.path, &["ls-tree", "-r", "--name-only", "-z", &commit]);
     let files: Vec<&str> = files.split('\0').collect();
@@ -498,6 +555,7 @@ fn authorized_a_to_c_changes_one_gitlink_preserves_second_pin_and_gitmodules_wit
 #[test]
 fn wrong_source_path_stale_pin_missing_c_expired_authority_and_sandbox_changes_fail_cleanly() {
     let h = Harness::new();
+    h.central.reject_gitlink_and_modules_changes();
 
     // 1. Wrong source (wrong parent_repository_id, wrong parent_commit, wrong modules_blob_oid).
     {
@@ -690,8 +748,13 @@ fn wrong_source_path_stale_pin_missing_c_expired_authority_and_sandbox_changes_f
         };
         assert_eq!(
             git(&wt.path, &["ls-tree", &commit, "deps/shared"]),
-            format!("160000 commit {}\tdeps/shared", h.fixture.child_c),
-            "sandbox-supplied replacement cannot override authorized C"
+            format!("160000 commit {}\tdeps/shared", h.fixture.child_a),
+            "sandbox-supplied replacement cannot override A in outgoing source commit"
+        );
+        assert_eq!(
+            staged_entry(&wt.path, "deps/shared"),
+            format!("160000 {} 0\tdeps/shared", h.fixture.child_c),
+            "live index keeps authorized C"
         );
         h.assert_no_child_blobs(&wt.path, &commit);
     }
@@ -722,6 +785,7 @@ fn restart_after_index_edit_reuses_transition_and_retry_never_republishes_child(
         ),
     ));
     let fixture = central.submodule_pin_update_fixture();
+    central.reject_gitlink_and_modules_changes();
     let state = tempfile::tempdir().unwrap();
     let attempt = Uuid::from_u128(621);
     let primary = at(state.path(), 621);
@@ -825,13 +889,17 @@ fn restart_after_index_edit_reuses_transition_and_retry_never_republishes_child(
             .unwrap()
     });
     let frozen = frozen.unwrap();
-    let Pushed::Pushed { commit, .. } = &pushed else {
+    let Pushed::Pushed { commit, task_ref } = &pushed else {
         panic!("not pushed");
     };
     assert_eq!(commit, &frozen.hex);
     assert_eq!(
         git(&primary, &["ls-tree", commit, "deps/shared"]),
-        format!("160000 commit {}\tdeps/shared", fixture.child_c)
+        format!("160000 commit {}\tdeps/shared", fixture.child_a)
+    );
+    assert_eq!(
+        staged_entry(&primary, "deps/shared"),
+        format!("160000 {} 0\tdeps/shared", fixture.child_c)
     );
     // Retrying finish_result after another restart reuses frozen commit.
     let third_node = config(state.path()).node(remote(&central));
@@ -846,10 +914,16 @@ fn restart_after_index_edit_reuses_transition_and_retry_never_republishes_child(
         .unwrap();
     assert_eq!(retried, pushed);
 
+    // Central service publishes candidate C from the outgoing source commit (source OID != candidate OID).
+    let published_c =
+        publish_candidate_on_central(&central, commit, "deps/shared", &fixture.child_c);
+    assert_ne!(&published_c, commit);
+    git(&central.remote(), &["update-ref", task_ref, &published_c]);
+
     // Retrying a parent build in a follow-up attempt on the candidate commit (now ordinary work at C).
     let attempt2 = Uuid::from_u128(622);
     let primary2 = at(state.path(), 622);
-    let mut grant2 = central.grant("m6-restart", Some(commit.clone()));
+    let mut grant2 = central.grant("m6-restart", Some(published_c.clone()));
     grant2.base = fixture.parent_a.clone();
     let ordinary_plan = Workspaces {
         workspaces: vec![
@@ -859,14 +933,14 @@ fn restart_after_index_edit_reuses_transition_and_retry_never_republishes_child(
                     Uuid::from_u128(CHILD_REPOSITORY),
                     CHILD_GENERATION,
                 ),
-                (Uuid::from_u128(PARENT_REPOSITORY), commit),
+                (Uuid::from_u128(PARENT_REPOSITORY), &published_c),
                 (&fixture.child_c, &fixture.child_c),
             ),
             fixture.second_child(
                 Uuid::from_u128(SECOND_PROJECT),
                 Uuid::from_u128(SECOND_REPOSITORY),
                 Uuid::from_u128(PARENT_REPOSITORY),
-                commit,
+                &published_c,
             ),
         ],
         submodule_pin_update_v1: None,
@@ -1033,6 +1107,7 @@ fn interrupt_between_fetch_c_and_index_edit_replays_once_and_checks_actual_old_p
 #[test]
 fn conflicting_newer_pin_exposes_both_revisions_in_index_merge_and_push() {
     let h = Harness::new();
+    h.central.reject_gitlink_and_modules_changes();
 
     // 1. Parent HEAD already at conflicting newer pin D while transition expects old_oid A.
     let wt_d = h.start_parent(641, Some(&h.fixture.parent_d));
@@ -1054,8 +1129,9 @@ fn conflicting_newer_pin_exposes_both_revisions_in_index_merge_and_push() {
         format!("160000 {} 0\tdeps/shared", h.fixture.child_d)
     );
 
-    // 2. Candidate branch commits A -> C while parent main independently advances A -> D:
-    //    `update_from_main` surfaces GitlinkMergeConflict with both C (ours) and D (theirs) visible.
+    // 2. Candidate branch commits parent edit keeping A while central publishes A -> C,
+    //    and parent main independently advances A -> D: `update_from_main` surfaces
+    //    GitlinkMergeConflict with both C (ours) and D (theirs) visible.
     let wt_c = h.start_parent(642, None);
     let env_c = h.envelope(642, 7412, TRUSTED_RECEIPT);
     let plan_c = h.plan(env_c.clone());
@@ -1064,13 +1140,21 @@ fn conflicting_newer_pin_exposes_both_revisions_in_index_merge_and_push() {
     h.node
         .apply_pin_update(&h.remote, &wt_c.path, &plan_c, &env_c, &auth_c)
         .unwrap();
+    std::fs::write(wt_c.path.join("a.txt"), "candidate edit before publish\n").unwrap();
     let Pushed::Pushed {
-        commit: parent_c,
+        commit: source_c,
         task_ref,
-    } = h.node.finish(&h.remote, &wt_c, "parent pin C").unwrap()
+    } = h.node.finish(&h.remote, &wt_c, "parent source A").unwrap()
     else {
-        panic!("parent C not pushed");
+        panic!("parent source not pushed");
     };
+    assert_eq!(
+        git(&wt_c.path, &["ls-tree", &source_c, "deps/shared"]),
+        format!("160000 commit {}\tdeps/shared", h.fixture.child_a)
+    );
+    let parent_c =
+        publish_candidate_on_central(&h.central, &source_c, "deps/shared", &h.fixture.child_c);
+    git(&h.central.remote(), &["update-ref", &task_ref, &parent_c]);
 
     // Move central `refs/heads/main` to `parent_d` (conflicting newer pin D).
     git(
@@ -1102,8 +1186,9 @@ fn conflicting_newer_pin_exposes_both_revisions_in_index_merge_and_push() {
         Some(h.fixture.child_d.as_str())
     );
 
-    // 3. Push conflict when task ref already moved to `parent_d`: candidate commit with C
-    //    is preserved at `refs/aq/unpushed/<attempt>` while central task ref holds D.
+    // 3. Push conflict when task ref already moved to `parent_d`: outgoing source
+    //    commit (keeping A + parent edit) is refused and kept on the worktree's HEAD
+    //    while live index keeps C and central task ref holds D.
     git(
         &h.central.remote(),
         &["update-ref", &task_ref, &h.fixture.parent_d],
@@ -1119,18 +1204,20 @@ fn conflicting_newer_pin_exposes_both_revisions_in_index_merge_and_push() {
     h.node
         .apply_pin_update(&h.remote, &wt_push.path, &plan_p, &env_p, &auth_p)
         .unwrap();
-    let pushed = h
-        .node
-        .finish(&h.remote, &wt_push_same_ref, "parent push conflict")
-        .unwrap();
-    assert_eq!(pushed, Pushed::Conflict);
-    let unpushed = git(
-        &wt_push.path,
-        &["rev-parse", &unpushed_ref(wt_push.attempt)],
+    std::fs::write(wt_push.path.join("a.txt"), "conflict edit\n").unwrap();
+    assert!(
+        h.node
+            .finish(&h.remote, &wt_push_same_ref, "parent push conflict")
+            .is_err()
     );
+    let unpushed = git(&wt_push.path, &["rev-parse", "HEAD"]);
     assert_eq!(
         git(&wt_push.path, &["ls-tree", &unpushed, "deps/shared"]),
-        format!("160000 commit {}\tdeps/shared", h.fixture.child_c)
+        format!("160000 commit {}\tdeps/shared", h.fixture.child_a)
+    );
+    assert_eq!(
+        staged_entry(&wt_push.path, "deps/shared"),
+        format!("160000 {} 0\tdeps/shared", h.fixture.child_c)
     );
     let remote_commit = h.central.head(&task_ref).unwrap();
     assert_eq!(
@@ -1144,5 +1231,636 @@ fn conflicting_newer_pin_exposes_both_revisions_in_index_merge_and_push() {
     println!(
         "evidence: m6-conflict base={} ours_c={} theirs_d={} unpushed={unpushed} remote={remote_commit}",
         h.fixture.child_a, h.fixture.child_c, h.fixture.child_d
+    );
+}
+
+#[test]
+fn receiving_fixture_rejects_gitlink_and_modules_changes_including_transient_reverts() {
+    let h = Harness::new();
+    h.central.reject_gitlink_and_modules_changes();
+
+    let wt = h.start_parent(901, None);
+    let url = h.remote.url(&wt.grant.endpoint);
+    let push_via = |target: &str, commit: &str| {
+        let mut cmd = Command::new(git_executable());
+        cmd.arg("-C")
+            .arg(&wt.path)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "push",
+                "--no-verify",
+                "--force",
+                &url,
+                &format!("{commit}:{target}"),
+            ])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        h.remote.apply(&mut cmd, Scope::Attempt(wt.attempt));
+        cmd.output().unwrap()
+    };
+
+    // 1. Direct commit changing gitlink A -> C is rejected by central receiving fixture.
+    let info_c = format!("160000,{},deps/shared", h.fixture.child_c);
+    git(&wt.path, &["update-index", "--cacheinfo", &info_c]);
+    git(&wt.path, &["commit", "--quiet", "-m", "move gitlink to C"]);
+    let moved_c = git(&wt.path, &["rev-parse", "HEAD"]);
+    let rejected = push_via("refs/heads/aq/m9a-direct-move", &moved_c);
+    assert!(
+        !rejected.status.success(),
+        "receiving fixture must reject gitlink move: {}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+
+    // 2. Transient gitlink change A -> C later reverted C -> A is also rejected.
+    let info_a = format!("160000,{},deps/shared", h.fixture.child_a);
+    git(&wt.path, &["update-index", "--cacheinfo", &info_a]);
+    git(
+        &wt.path,
+        &["commit", "--quiet", "-m", "revert gitlink to A"],
+    );
+    let reverted = git(&wt.path, &["rev-parse", "HEAD"]);
+    let rejected_transient = push_via("refs/heads/aq/m9a-transient-pin", &reverted);
+    assert!(
+        !rejected_transient.status.success(),
+        "receiving fixture must reject transient gitlink change: {}",
+        String::from_utf8_lossy(&rejected_transient.stderr)
+    );
+
+    // 3. Transient .gitmodules change later reverted is also rejected.
+    git(
+        &wt.path,
+        &["reset", "--quiet", "--hard", &h.fixture.parent_a],
+    );
+    let original_modules = std::fs::read(wt.path.join(".gitmodules")).unwrap();
+    std::fs::write(
+        wt.path.join(".gitmodules"),
+        "[submodule \"shared\"]\n\tpath = deps/shared\n\turl = https://evil.invalid/x.git\n",
+    )
+    .unwrap();
+    git(&wt.path, &["add", ".gitmodules"]);
+    git(&wt.path, &["commit", "--quiet", "-m", "change gitmodules"]);
+    std::fs::write(wt.path.join(".gitmodules"), &original_modules).unwrap();
+    git(&wt.path, &["add", ".gitmodules"]);
+    git(&wt.path, &["commit", "--quiet", "-m", "revert gitmodules"]);
+    let reverted_modules = git(&wt.path, &["rev-parse", "HEAD"]);
+    let rejected_modules = push_via("refs/heads/aq/m9a-transient-mod", &reverted_modules);
+    assert!(
+        !rejected_modules.status.success(),
+        "receiving fixture must reject transient .gitmodules change: {}",
+        String::from_utf8_lossy(&rejected_modules.stderr)
+    );
+
+    // 4. Ordinary parent code commit keeping A and exact .gitmodules succeeds.
+    git(
+        &wt.path,
+        &["reset", "--quiet", "--hard", &h.fixture.parent_a],
+    );
+    std::fs::write(wt.path.join("a.txt"), "clean code edit\n").unwrap();
+    git(&wt.path, &["add", "a.txt"]);
+    git(&wt.path, &["commit", "--quiet", "-m", "code only"]);
+    let clean = git(&wt.path, &["rev-parse", "HEAD"]);
+    let accepted = push_via("refs/heads/aq/m9a-clean", &clean);
+    assert!(
+        accepted.status.success(),
+        "clean parent code edit must be accepted: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+}
+
+/// Criterion 2: pin-only update (no parent edits) keeps outgoing source equal
+/// to original base `parent_a` without inventing an empty commit, while
+/// keeping `C` in the live index and preserving exact operation receipts.
+#[test]
+fn pin_only_update_keeps_base_source_without_inventing_commit_and_retains_truthful_evidence() {
+    let h = Harness::new();
+    h.central.reject_gitlink_and_modules_changes();
+    let wt = h.start_parent(902, None);
+    let envelope = h.envelope(902, 7902, TRUSTED_RECEIPT);
+    let plan = h.plan(envelope.clone());
+    h.seal_plan(&wt.path, &plan);
+    let authority = RecordedPinAuthority::new(envelope.clone());
+
+    assert_eq!(
+        h.node
+            .apply_pin_update(&h.remote, &wt.path, &plan, &envelope, &authority)
+            .unwrap(),
+        PinUpdateOutcome::Applied
+    );
+    let live_index_before = index_bytes(&wt.path);
+
+    // Copy-back / archive omission removes placeholders with zero parent file edits.
+    let omit_placeholders = |root: &Path| {
+        let _ = std::fs::remove_dir(root.join("deps/shared"));
+        let _ = std::fs::remove_dir(root.join("deps/other"));
+    };
+
+    #[cfg(feature = "environment-try")]
+    {
+        let tried = h
+            .node
+            .checkpoint(&h.remote, &wt, "AQ try pin-only", None, |tree| {
+                omit_placeholders(tree);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(tried, h.fixture.parent_a, "try must not invent a commit");
+        assert_eq!(
+            h.central.head(&crate::try_ref(wt.attempt)),
+            Some(h.fixture.parent_a.clone())
+        );
+
+        let recorded = h
+            .node
+            .record(&wt, "AQ record pin-only", None, |tree| {
+                omit_placeholders(tree);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            recorded, h.fixture.parent_a,
+            "record must not invent a commit"
+        );
+        assert_eq!(git(&wt.path, &["rev-parse", "HEAD"]), h.fixture.parent_a);
+    }
+
+    omit_placeholders(&wt.path);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let async_node = config(h.state.path()).node(remote(&h.central));
+    let mut frozen = None;
+    let pushed = runtime
+        .block_on(
+            async_node.finish_result(wt.path.clone(), wt.attempt, None, None, async |head| {
+                frozen = Some(head);
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let frozen = frozen.unwrap();
+    assert_eq!(
+        frozen.hex, h.fixture.parent_a,
+        "pin-only result must equal original base without inventing a commit"
+    );
+    assert_eq!(
+        pushed,
+        Pushed::Pushed {
+            task_ref: wt.grant.task_ref.clone(),
+            commit: h.fixture.parent_a.clone(),
+        }
+    );
+    assert_eq!(
+        h.central.head(&wt.grant.task_ref),
+        Some(h.fixture.parent_a.clone())
+    );
+    assert_eq!(git(&wt.path, &["rev-parse", "HEAD"]), h.fixture.parent_a);
+    assert_eq!(
+        index_bytes(&wt.path),
+        live_index_before,
+        "pin-only commit path must leave live C index byte-identical"
+    );
+    assert_eq!(
+        staged_entry(&wt.path, "deps/shared"),
+        format!("160000 {} 0\tdeps/shared", h.fixture.child_c)
+    );
+    assert_eq!(
+        staged_entry(&wt.path, "deps/other"),
+        format!("160000 {} 0\tdeps/other", h.fixture.second_pin)
+    );
+    assert_eq!(
+        git(&wt.path, &["rev-parse", ":.gitmodules"]),
+        h.fixture.modules_blob
+    );
+
+    // Retry with frozen == parent_a reuses the exact pushed ref without pushing again.
+    let receives_before = h.central.requests("POST git-receive-pack");
+    let retried = runtime
+        .block_on(async_node.finish_result(
+            wt.path.clone(),
+            wt.attempt,
+            None,
+            Some(frozen),
+            async |_| panic!("pin-only frozen base must be reused"),
+        ))
+        .unwrap();
+    assert_eq!(retried, pushed);
+    assert_eq!(h.central.requests("POST git-receive-pack"), receives_before);
+
+    let journal = load_journal(&wt.path).unwrap().unwrap();
+    assert_eq!(journal.phase, PinUpdatePhase::IndexUpdated);
+    assert_eq!(journal.envelope.operation_id, envelope.operation_id);
+    assert_eq!(journal.envelope.attempt_id, envelope.attempt_id);
+    assert_eq!(
+        journal.delivered_pin_receipt.delivery_receipt_id,
+        Some(Uuid::from_u128(TRUSTED_RECEIPT))
+    );
+    assert_eq!(journal.original_pin_receipt.commit_oid, h.fixture.child_a);
+    assert_eq!(journal.delivered_pin_receipt.commit_oid, h.fixture.child_c);
+    h.assert_no_child_pushes();
+}
+
+/// Criteria 1 & 2: when a writable sibling is the submodule parent, `start_siblings`
+/// mounts delivered C and updates the sibling's live index to C while
+/// `finish_siblings` keeps outgoing source at A and rejects tampered pins.
+#[test]
+fn writable_sibling_parent_pin_update_keeps_a_in_outgoing_source_and_c_in_live_index() {
+    let plans: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Uuid, Workspaces>>> =
+        Default::default();
+    let served = plans.clone();
+    let results: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    let received = results.clone();
+    let central = Central::start_with(
+        axum::Router::new()
+            .route(
+                "/v1/git/grants/{attempt}/workspaces",
+                axum::routing::get(
+                    move |axum::extract::Path(attempt): axum::extract::Path<Uuid>| async move {
+                        axum::Json(
+                            served
+                                .lock()
+                                .unwrap()
+                                .get(&attempt)
+                                .cloned()
+                                .unwrap_or_default(),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/git/grants/{attempt}/workspaces/result",
+                axum::routing::put(move |axum::Json(value): axum::Json<Value>| async move {
+                    received.lock().unwrap().push(value);
+                    axum::http::StatusCode::NO_CONTENT
+                }),
+            ),
+    );
+    let primary_grant = central.grant("m9a-primary", None);
+    let fixture = central.submodule_pin_update_fixture();
+    central.reject_gitlink_and_modules_changes();
+
+    let sibling_project = Uuid::from_u128(21);
+    let sibling_repo = Uuid::from_u128(22);
+    let child_project = Uuid::from_u128(CHILD_PROJECT);
+    let child_repo = Uuid::from_u128(CHILD_REPOSITORY);
+    let second_project = Uuid::from_u128(SECOND_PROJECT);
+    let second_repo = Uuid::from_u128(SECOND_REPOSITORY);
+
+    let attempt = Uuid::from_u128(903);
+    let envelope = fixture.envelope(
+        (Uuid::from_u128(7903), attempt),
+        (sibling_repo, 4),
+        (child_repo, CHILD_GENERATION),
+        Uuid::from_u128(TRUSTED_RECEIPT),
+    );
+    let plan = Workspaces {
+        workspaces: vec![
+            workspaces::Project {
+                project_id: sibling_project,
+                project_revision: 1,
+                binding_generation: 4,
+                access: Access::Write,
+                checkout_head: fixture.parent_a.clone(),
+                lfs_v1: None,
+                submodule_v1: None,
+                git: Grant {
+                    endpoint: format!("/v1/git/workspaces/{sibling_project}/{sibling_repo}"),
+                    repository_id: sibling_repo,
+                    base: fixture.parent_a.clone(),
+                    task_ref: "refs/heads/aq/m9a-sibling".into(),
+                    lease: None,
+                    update_from_main: false,
+                    allow_merge: false,
+                    optional_history: false,
+                    branches: Default::default(),
+                },
+            },
+            fixture.updated_child(
+                (child_project, child_repo, CHILD_GENERATION),
+                (sibling_repo, &fixture.parent_a),
+                (&fixture.child_a, &fixture.child_c),
+            ),
+            fixture.second_child(second_project, second_repo, sibling_repo, &fixture.parent_a),
+        ],
+        submodule_pin_update_v1: Some(envelope),
+        ..Workspaces::default()
+    };
+    plans.lock().unwrap().insert(attempt, plan);
+
+    let state = tempfile::tempdir().unwrap();
+    let primary = at(state.path(), 903);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let async_node = config(state.path()).node(remote(&central));
+    runtime.block_on(async {
+        async_node
+            .start(attempt, primary.clone(), primary_grant)
+            .await
+            .unwrap();
+        async_node
+            .start_siblings(attempt, &primary, Duration::from_secs(30), true)
+            .await
+            .unwrap();
+    });
+
+    let sibling_path = checkout_path(&primary, sibling_project);
+    let child_path = checkout_path(&primary, child_project);
+    assert_eq!(git(&child_path, &["rev-parse", "HEAD"]), fixture.child_c);
+    assert_eq!(
+        staged_entry(&sibling_path, "deps/shared"),
+        format!("160000 {} 0\tdeps/shared", fixture.child_c)
+    );
+
+    // Tampered live index on the writable sibling parent (either target pin or
+    // unchanged sibling pin) refuses snapshot projection before touching output.
+    #[cfg(feature = "environment-try")]
+    {
+        let before = index_bytes(&sibling_path);
+        let bad = format!("160000,{},deps/shared", fixture.child_d);
+        git(&sibling_path, &["update-index", "--cacheinfo", &bad]);
+        let wt_primary = NodeGit::open(&primary).unwrap();
+        let err = node(state.path())
+            .checkpoint(&remote(&central), &wt_primary, "try", None, |_| Ok(()))
+            .unwrap_err();
+        assert!(err.downcast_ref::<PinConflict>().is_some(), "{err:#}");
+        std::fs::write(
+            git(
+                &sibling_path,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            ),
+            &before,
+        )
+        .unwrap();
+
+        let bad_other = format!("160000,{},deps/other", fixture.child_d);
+        git(&sibling_path, &["update-index", "--cacheinfo", &bad_other]);
+        let err = node(state.path())
+            .checkpoint(
+                &remote(&central),
+                &wt_primary,
+                "try other",
+                None,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unrelated submodule pins"),
+            "{err:#}"
+        );
+        std::fs::write(
+            git(
+                &sibling_path,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            ),
+            &before,
+        )
+        .unwrap();
+    }
+
+    // Sibling edit + finish_siblings keeps A on outgoing branch and C in sibling live index.
+    std::fs::write(sibling_path.join("a.txt"), "sibling rebuilt with C\n").unwrap();
+    let _ = std::fs::remove_dir(sibling_path.join("deps/shared"));
+    runtime
+        .block_on(async_node.finish_siblings(attempt, &primary, None))
+        .unwrap();
+    let pushed_sibling = central.head("refs/heads/aq/m9a-sibling").unwrap();
+    assert_eq!(
+        results.lock().unwrap().as_slice(),
+        &[json!({
+            "workspaces": [{
+                "project_id": sibling_project,
+                "repository_id": sibling_repo,
+                "result": {"status": "pushed", "head": pushed_sibling},
+            }]
+        })]
+    );
+    assert_eq!(
+        git(&sibling_path, &["ls-tree", &pushed_sibling, "deps/shared"]),
+        format!("160000 commit {}\tdeps/shared", fixture.child_a)
+    );
+    assert_eq!(
+        git(&sibling_path, &["ls-tree", &pushed_sibling, "deps/other"]),
+        format!("160000 commit {}\tdeps/other", fixture.second_pin)
+    );
+    assert_eq!(
+        git(&sibling_path, &["show", &format!("{pushed_sibling}:a.txt")]),
+        "sibling rebuilt with C"
+    );
+    assert_eq!(
+        staged_entry(&sibling_path, "deps/shared"),
+        format!("160000 {} 0\tdeps/shared", fixture.child_c)
+    );
+
+    let seen = central.seen.lock().unwrap().clone();
+    for ro in [child_project, second_project] {
+        let needle = format!("/v1/git/workspaces/{ro}/");
+        assert!(
+            !seen
+                .iter()
+                .any(|req| req.contains(&needle) && req.contains("receive-pack")),
+            "read-only child {ro} must never be pushed: {seen:?}"
+        );
+    }
+}
+
+/// Criterion 3: interrupt around both index edit and outgoing staging/transfer,
+/// clean stale temp indexes, verify retained checkout, and reuse frozen commit
+/// without rebuilding or hitting a stale lease.
+#[test]
+fn interrupt_and_resume_around_index_and_transfer_cleans_staging_and_avoids_stale_lease() {
+    let h = Harness::new();
+    h.central.reject_gitlink_and_modules_changes();
+    let wt = h.start_parent(904, None);
+    let envelope = h.envelope(904, 7904, TRUSTED_RECEIPT);
+    let plan = h.plan(envelope.clone());
+    h.seal_plan(&wt.path, &plan);
+    let authority = RecordedPinAuthority::new(envelope.clone());
+
+    // Interrupt after ChildFetched, then resume with refreshed worker.
+    let phase1 = h
+        .node
+        .prepare_pin_update_child(&h.remote, &wt.path, &plan, &envelope, &authority)
+        .unwrap();
+    assert_eq!(phase1.phase, PinUpdatePhase::ChildFetched);
+    let restarted = node(h.state.path());
+    assert_eq!(
+        restarted
+            .apply_pin_update(&h.remote, &wt.path, &plan, &envelope, &authority)
+            .unwrap(),
+        PinUpdateOutcome::Applied
+    );
+
+    // Plant stale staging artifacts as if a previous attempt crashed mid-staging.
+    let index = PathBuf::from(git(
+        &wt.path,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ));
+    let index_dir = index.parent().unwrap();
+    let stale_dir = index_dir.join("aq-pin-source-stale");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(stale_dir.join("index"), b"stale").unwrap();
+    std::fs::write(index_dir.join("index.aq-pin-source"), b"stale").unwrap();
+    std::fs::write(index_dir.join("index.aq-pins"), b"stale").unwrap();
+
+    // Interrupt transfer after central receives the push (drop_push with push_attempts=1).
+    std::fs::write(wt.path.join("a.txt"), "resumed parent edit\n").unwrap();
+    let mut cfg = config(h.state.path());
+    cfg.push_attempts = 1;
+    let flaky_node = cfg.node(remote(&h.central));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut frozen = None;
+    h.central
+        .drop_push
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = runtime
+        .block_on(
+            flaky_node.finish_result(wt.path.clone(), wt.attempt, None, None, async |head| {
+                frozen = Some(head);
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("failed"), "{err:#}");
+    let frozen = frozen.unwrap();
+
+    // No leaked staging index files remain in the worktree admin directory.
+    for entry in std::fs::read_dir(index_dir).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(
+            !name.starts_with("aq-pin-source-") && !name.starts_with("index.aq-"),
+            "leaked staging artifact in index_dir: {name}"
+        );
+    }
+
+    // Refreshed worker verifies retained checkout (HEAD=A+edit, live index=C) and resumes transfer once.
+    let refreshed = config(h.state.path()).node(remote(&h.central));
+    runtime
+        .block_on(refreshed.verify_checkout(
+            wt.attempt,
+            wt.path.clone(),
+            wt.grant.repository_id,
+            wt.grant.task_ref.clone(),
+            frozen.hex.clone(),
+        ))
+        .unwrap();
+    let receives_before = h.central.requests("POST git-receive-pack");
+    let pushed = runtime
+        .block_on(refreshed.finish_result(
+            wt.path.clone(),
+            wt.attempt,
+            None,
+            Some(frozen.clone()),
+            async |_| panic!("refreshed worker must not rebuild or invent a commit"),
+        ))
+        .unwrap();
+    assert_eq!(
+        pushed,
+        Pushed::Pushed {
+            task_ref: wt.grant.task_ref.clone(),
+            commit: frozen.hex.clone(),
+        }
+    );
+    assert_eq!(
+        h.central.requests("POST git-receive-pack"),
+        receives_before,
+        "resumed transfer detected task_ref already at frozen commit"
+    );
+    assert_eq!(
+        git(&wt.path, &["ls-tree", &frozen.hex, "deps/shared"]),
+        format!("160000 commit {}\tdeps/shared", h.fixture.child_a)
+    );
+    assert_eq!(
+        staged_entry(&wt.path, "deps/shared"),
+        format!("160000 {} 0\tdeps/shared", h.fixture.child_c)
+    );
+}
+
+/// Criterion 4: ordinary non-update tasks retain existing behavior and no
+/// source projection or local index edit authorizes a normal pin edit.
+#[test]
+fn ordinary_non_update_tasks_retain_behavior_and_source_projection_never_authorizes_pin_edit() {
+    let h = Harness::new();
+    h.central.reject_gitlink_and_modules_changes();
+    let wt = h.start_parent(905, None);
+    let ordinary_plan = Workspaces {
+        workspaces: vec![
+            h.fixture.updated_child(
+                (
+                    Uuid::from_u128(CHILD_PROJECT),
+                    Uuid::from_u128(CHILD_REPOSITORY),
+                    1,
+                ),
+                (Uuid::from_u128(PARENT_REPOSITORY), &h.fixture.parent_a),
+                (&h.fixture.child_a, &h.fixture.child_a),
+            ),
+            h.fixture.second_child(
+                Uuid::from_u128(SECOND_PROJECT),
+                Uuid::from_u128(SECOND_REPOSITORY),
+                Uuid::from_u128(PARENT_REPOSITORY),
+                &h.fixture.parent_a,
+            ),
+        ],
+        submodule_pin_update_v1: None,
+        ..Workspaces::default()
+    };
+    h.seal_plan(&wt.path, &ordinary_plan);
+
+    // Without submodule_pin_update_v1, a manual live index edit to C is refused on finish.
+    let info_c = format!("160000,{},deps/shared", h.fixture.child_c);
+    git(&wt.path, &["update-index", "--cacheinfo", &info_c]);
+    let err = h
+        .node
+        .finish(&h.remote, &wt, "unauthorized pin edit")
+        .unwrap_err();
+    assert!(err.downcast_ref::<PinsChanged>().is_some(), "{err:#}");
+
+    // Also verify stray pin-update journal is refused in ordinary tasks.
+    let fake_env = h.envelope(905, 7905, TRUSTED_RECEIPT);
+    let fake_journal = make_journal(
+        &fake_env,
+        Uuid::from_u128(CHILD_PROJECT),
+        PinUpdatePhase::IndexUpdated,
+    );
+    write_record(&journal_path(&wt.path), &fake_journal).unwrap();
+    assert!(
+        h.node
+            .finish(&h.remote, &wt, "finish with stray journal")
+            .is_err()
+    );
+    #[cfg(feature = "environment-try")]
+    assert!(
+        h.node
+            .checkpoint(&h.remote, &wt, "try with stray journal", None, |_| Ok(()))
+            .is_err()
+    );
+    std::fs::remove_file(journal_path(&wt.path)).unwrap();
+
+    // Restore original index pin A; ordinary non-update edits succeed and keep A.
+    let info_a = format!("160000,{},deps/shared", h.fixture.child_a);
+    git(&wt.path, &["update-index", "--cacheinfo", &info_a]);
+    std::fs::write(wt.path.join("a.txt"), "ordinary edit\n").unwrap();
+    let Pushed::Pushed { commit, task_ref } =
+        h.node.finish(&h.remote, &wt, "ordinary task").unwrap()
+    else {
+        panic!("ordinary push failed");
+    };
+    assert_eq!(h.central.head(&task_ref), Some(commit.clone()));
+    assert_eq!(
+        git(&wt.path, &["ls-tree", &commit, "deps/shared"]),
+        format!("160000 commit {}\tdeps/shared", h.fixture.child_a)
+    );
+    assert_eq!(
+        staged_entry(&wt.path, "deps/shared"),
+        format!("160000 {} 0\tdeps/shared", h.fixture.child_a)
     );
 }

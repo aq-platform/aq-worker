@@ -223,6 +223,13 @@ impl Supervisors<'_> {
             self.backend.environments[&worker.node_id].clone(),
             node_rx.clone(),
         ));
+        #[cfg(feature = "project_environments")]
+        let qualifications = tokio::spawn(qualify_node(
+            worker.clone(),
+            self.config.clone(),
+            self.backend.clone(),
+            node_rx.clone(),
+        ));
         let repositories = tokio::spawn(hold_repositories(
             worker.clone(),
             self.backend.clone(),
@@ -254,6 +261,8 @@ impl Supervisors<'_> {
             repositories.abort();
             #[cfg(feature = "project_environments")]
             environments.abort();
+            #[cfg(feature = "project_environments")]
+            qualifications.abort();
             result
         });
         Ok(())

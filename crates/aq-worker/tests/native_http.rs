@@ -736,6 +736,78 @@ fn node_headers_go_per_slot_on_poll_and_register_and_the_template_on_each_invent
     }
 }
 
+/// Each inventory reports what the node's sandbox can take, as measured on the host: no
+/// PostgreSQL is advertised when the daemon cannot run it, and the copy bound is the host's.
+#[test]
+fn each_inventory_reports_the_sandbox_copy_bound_and_task_postgres_as_measured() {
+    use aq_worker::native::http::{
+        SANDBOX_COPY_BOUND_HEADER, SandboxCapacity, TASK_POSTGRES_HEADER,
+    };
+    let config = WorkerConfig {
+        server_url: "https://aq.example".into(),
+        node_id: identity().node_id,
+        credential: "synthetic".into(),
+        cf_client_id: None,
+        cf_client_secret: None,
+    };
+    let node = NativeClient::from_config(&config)
+        .unwrap()
+        .for_node_slot(1, 1);
+    let headers = |client: &NativeClient, route: &str| {
+        let request = reqwest::Client::new().post("https://aq.example");
+        let request = client.route_headers().apply(request, route);
+        request.build().unwrap().headers().clone()
+    };
+    let bound = 256 << 20;
+    for (capacity, copy_bound, postgres) in [
+        // A single-UID laptop: its bound, and no PostgreSQL whatever images it holds.
+        (
+            SandboxCapacity {
+                copy_bound_bytes: Some(bound),
+                postgres: false,
+            },
+            Some("268435456"),
+            "0",
+        ),
+        (
+            SandboxCapacity {
+                copy_bound_bytes: Some(bound),
+                postgres: true,
+            },
+            Some("268435456"),
+            "1",
+        ),
+        // No sandbox executor: no bound to report, and no PostgreSQL.
+        (SandboxCapacity::default(), None, "0"),
+    ] {
+        let reporting = node.clone().with_sandbox_capacity(&capacity);
+        let sent = headers(&reporting, "inventory-v2");
+        assert_eq!(sent[TASK_POSTGRES_HEADER], postgres, "{capacity:?}");
+        assert_eq!(
+            sent.get(SANDBOX_COPY_BOUND_HEADER)
+                .map(|v| v.to_str().unwrap()),
+            copy_bound,
+            "{capacity:?}"
+        );
+        // Measured again on the next registration: the later report replaces the earlier one.
+        let again = reporting
+            .clone()
+            .with_sandbox_capacity(&SandboxCapacity::default());
+        let resent = headers(&again, "inventory-v2");
+        assert_eq!(resent[TASK_POSTGRES_HEADER], "0");
+        assert!(resent.get(SANDBOX_COPY_BOUND_HEADER).is_none());
+        for route in [
+            "poll",
+            "register",
+            "material-presence",
+            "started",
+            "stopped",
+        ] {
+            assert_eq!(headers(&reporting, route), headers(&node, route), "{route}");
+        }
+    }
+}
+
 #[test]
 fn native_transport_ignores_ambient_proxy_configuration() {
     // Child process isolates environment changes from parallel HTTP tests.
@@ -1070,4 +1142,56 @@ async fn service_provisioning_on_profiled_started_and_no_service_omission() {
     );
     assert!(seen[1].is_none());
     assert_eq!(request.digest().unwrap(), digest);
+}
+
+#[path = "support/dropping_front.rs"]
+mod dropping_front;
+
+/// P19: a result the restarting server never answered is resent with the same operation
+/// until it is acknowledged, and the server records it once.
+#[tokio::test]
+async fn a_result_outlasts_two_dropped_connections_and_is_recorded_once() {
+    let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../vendor/aq-admission-0.1.6/artifacts/result-record.fixture.json"
+    ))
+    .unwrap();
+    let report: aq_admission::transport::ResultReport =
+        serde_json::from_value(fixture["report"].clone()).unwrap();
+    let expected: result_record::Receipt =
+        serde_json::from_value(fixture["receipt"].clone()).unwrap();
+    let operations = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = operations.clone();
+    let receipt = expected.clone();
+    let server = Server::new(Router::new().route(
+        "/v1/worker/profiled/results",
+        post(
+            move |headers: HeaderMap, Json(r): Json<aq_admission::transport::ResultReport>| {
+                let (seen, receipt) = (seen.clone(), receipt.clone());
+                async move {
+                    auth(&headers);
+                    receipt.validate_for(&r).unwrap();
+                    seen.lock().unwrap().push(r.operation_id);
+                    Json(receipt)
+                }
+            },
+        ),
+    ))
+    .await;
+    let target = server.config.server_url.trim_start_matches("http://");
+    let front = dropping_front::DroppingFront::new(target.parse().unwrap(), 2).await;
+    let mut config = server.config.clone();
+    config.server_url = front.url();
+    let client = NativeClient::from_config(&config).unwrap();
+    let got = client
+        .report(
+            &report,
+            &expected.expected_outcome,
+            &expected.stopped_receipt,
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(got.disposition, result_record::Disposition::Recorded);
+    assert_eq!(front.connections.load(Ordering::SeqCst), 3);
+    assert_eq!(*operations.lock().unwrap(), [report.operation_id]);
 }

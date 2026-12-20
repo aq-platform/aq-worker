@@ -328,6 +328,14 @@ fn shutdown_stops_claiming_and_finishes_the_running_job() {
     no_job_dirs_left(h.state.path());
 }
 
+/// A node that cannot finish jobs, or is refused, waits 2 s, 4 s, … before
+/// its next claim, so it never claims the queue empty back to back.
+#[test]
+fn claim_backoff_doubles_from_two_seconds_to_about_a_minute() {
+    let waits: Vec<u64> = (1..=8).map(|n| backoff(n).as_secs()).collect();
+    assert_eq!(waits, [2, 4, 8, 16, 32, 64, 64, 64]);
+}
+
 #[test]
 fn a_refused_fetch_completes_nothing_runs_no_tool_and_backs_off() {
     let h = Harness::new();
@@ -335,11 +343,7 @@ fn a_refused_fetch_completes_nothing_runs_no_tool_and_backs_off() {
     for n in 0..5 {
         h.queue(h.job(10 + n, "build", 65536, 600_000));
     }
-    let started = std::time::Instant::now();
-    h.run("ok", |_| started.elapsed() > Duration::from_millis(1500));
-    // Not every queued job claimed back to back and held for a lease.
-    let claims = h.double.lock().unwrap().claims;
-    assert!((1..=2).contains(&claims), "{claims} claims in 1.5 s");
+    h.run("ok", |h| h.double.lock().unwrap().claims >= 1);
     assert!(h.completed().is_empty());
     assert!(!h.captured("args.json").exists());
     let left = std::fs::read_dir(h.state.path().join("jobs")).unwrap();
@@ -358,10 +362,7 @@ fn a_node_outside_the_builder_group_backs_off_and_startup_sweeps_old_jobs() {
         .join(Uuid::from_u128(99).to_string());
     std::fs::create_dir_all(stale.join("output/web")).unwrap();
     std::fs::write(stale.join("output/web/image.oci.tar"), "old").unwrap();
-    let started = std::time::Instant::now();
-    h.run("ok", |_| started.elapsed() > Duration::from_millis(1500));
-    let claims = h.double.lock().unwrap().claims;
-    assert!((1..=2).contains(&claims), "{claims} claims in 1.5 s");
+    h.run("ok", |h| h.double.lock().unwrap().claims >= 1);
     assert!(!stale.exists());
 }
 

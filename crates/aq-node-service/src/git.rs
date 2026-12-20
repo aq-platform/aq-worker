@@ -153,7 +153,22 @@ impl AqGit {
     pub async fn start(config: &AqGitConfig, state_dir: &Path, socket: &Path) -> Result<Self> {
         let git_dir = state_dir.join("git");
         reclaim(config, &git_dir, socket).await?;
-        let mut child = Command::new(&config.binary)
+        let mut command = Command::new(&config.binary);
+        let worker = std::process::id() as libc::pid_t;
+        // KillMode=process leaves the unit's other processes to us: aq-git ends with the
+        // worker. The signal follows the spawning thread, a runtime worker that lives as long.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != worker {
+                    libc::raise(libc::SIGTERM);
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
             .arg("--state-dir")
             .arg(&git_dir)
             .arg("--listen")

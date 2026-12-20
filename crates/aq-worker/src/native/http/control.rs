@@ -250,15 +250,18 @@ fn offer_deadline_ns(clock: &DeliveryClock, sent_ns: u64, received_ns: u64) -> R
         .context("native offer deadline overflow")
 }
 impl NativeClient {
+    /// `resend_until`: an accepted offer's deadline (P19). Until then a request that did not
+    /// reach the server is resent with the same operation; 0 resends nothing.
     async fn control_reply(
         &self,
         client: &reqwest::Client,
         path: &str,
         request: &impl Serialize,
+        resend_until: u64,
     ) -> Result<Received> {
         let bytes = serde_json::to_vec(request)?;
         ensure!(bytes.len() <= 65_536, "native control request size");
-        let mut tries = 0;
+        let (mut tries, mut unreachable) = (0, 0);
         let (response, nonce, sent_ns) = loop {
             let (nonce, sent_ns) = (Uuid::new_v4(), boot_ns()?);
             let request = self
@@ -277,10 +280,22 @@ impl NativeClient {
             } else {
                 request
             };
-            let response = aq_node_service::transport_health::observe(request.send().await).map_err(|e| {
-                tracing::warn!(cause = %aq_node_service::transport_health::chain(e), "native control transport failed");
-                anyhow::anyhow!("native control transport failed; disposition unknown")
-            })?;
+            let response = match aq_node_service::transport_health::observe(request.send().await) {
+                Ok(response) => response,
+                Err(e) => {
+                    tracing::warn!(cause = %aq_node_service::transport_health::chain(e), "native control transport failed");
+                    let wait = aq_node_service::native_transport::unreachable_wait(
+                        &mut unreachable,
+                        resend_until,
+                        boot_ns()?,
+                    );
+                    let Some(wait) = wait else {
+                        anyhow::bail!("native control transport failed; disposition unknown");
+                    };
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+            };
             // A 503 asks for the same operation again: resent in place, not failed.
             if !retry_same(&response, &mut tries, u64::MAX, sent_ns).await {
                 break (response, nonce, sent_ns);
@@ -313,7 +328,9 @@ impl NativeClient {
         TransportDocument::Poll(request.clone()).validate()?;
         ensure!(request.identity.node_id == self.node, "native node scope");
         let _slot = self.control_slots.try_acquire()?;
-        let got = self.control_reply(&self.control, "poll", request).await?;
+        let got = self
+            .control_reply(&self.control, "poll", request, 0)
+            .await?;
         let wire::ControlReply::Poll(page) = got.reply else {
             anyhow::bail!("unexpected native poll reply");
         };
@@ -361,7 +378,9 @@ impl NativeClient {
         });
         live(cap)?;
         let _slot = self.control_slots.try_acquire()?;
-        let got = self.control_reply(&self.control, "accept", request).await?;
+        let got = self
+            .control_reply(&self.control, "accept", request, cap)
+            .await?;
         let wire::ControlReply::Preparation(message) = got.reply else {
             anyhow::bail!("unexpected native preparation reply");
         };
@@ -408,7 +427,7 @@ impl NativeClient {
         }
         let _slot = self.control_slots.try_acquire()?;
         let got = self
-            .control_reply(&self.control, "prepare", request)
+            .control_reply(&self.control, "prepare", request, plan.deadline_ns)
             .await?;
         let wire::ControlReply::InitialGrant(message) = got.reply else {
             anyhow::bail!("unexpected native initial grant reply");
@@ -459,7 +478,9 @@ impl NativeClient {
         live(previous.deadline_ns)?;
         live(previous.hard_deadline_ns)?;
         let _slot = self.renewal_slots.try_acquire()?;
-        let got = self.control_reply(&self.renewal, "renew", request).await?;
+        let got = self
+            .control_reply(&self.renewal, "renew", request, 0)
+            .await?;
         let wire::ControlReply::Renewed(message) = got.reply else {
             anyhow::bail!("unexpected native renewal reply");
         };
@@ -492,7 +513,7 @@ impl NativeClient {
         ensure!(request.identity.node_id == self.node, "native node scope");
         let _slot = self.control_slots.try_acquire()?;
         let got = self
-            .control_reply(&self.control, "reconcile", request)
+            .control_reply(&self.control, "reconcile", request, 0)
             .await?;
         let wire::ControlReply::Reconciled(page) = got.reply else {
             anyhow::bail!("unexpected native reconciliation reply");

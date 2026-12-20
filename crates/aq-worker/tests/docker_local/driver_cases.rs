@@ -217,6 +217,9 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
             .unwrap()
             .contains("/run/aq-postgres/status")
     );
+    // P50: the runner is guarded, so an out-of-memory kill takes what the harness started.
+    let runner = container.body["Cmd"].as_array().unwrap().last().unwrap();
+    assert!(runner.as_str().unwrap().contains("oom_score_adj"), "{runner}");
     let args = std::str::from_utf8(&container.layer["/aq/in/args"].data).unwrap();
     assert!(args.contains("shell_environment_policy.set.PGHOST="));
     assert!(args.contains("shell_environment_policy.set.DATABASE_URL="));
@@ -280,7 +283,8 @@ async fn opt_in_git_source_and_postgres_share_a_sandbox_without_exposing_node_gi
     let source = host["Mounts"].as_array().unwrap().iter()
         .find(|mount| mount["Target"] == aq_sandbox_archive::git_source::TARGET).unwrap();
     assert_eq!(source["ReadOnly"], true, "daemon must refuse writes, including receive-pack");
-    let snapshot = run.dir.path().join("private/git-source");
+    let snapshot = run.dir.path().join("work.snapshots/git-source");
+    assert!(!run.dir.path().join("private/git-source").exists());
     assert_eq!(source["Source"], snapshot.to_str().unwrap());
     let work = run.dir.path().join("work");
     assert_eq!(git(&snapshot, &["rev-parse", "head"]), git(&work, &["rev-parse", "HEAD"]));

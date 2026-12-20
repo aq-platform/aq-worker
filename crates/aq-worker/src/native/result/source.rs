@@ -86,7 +86,8 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         return Ok(true);
     }
     let node = o.git().node.clone().context("node git is not configured")?;
-    // A moved task ref is recorded as push_conflict and reported; never forced.
+    // A failed push (a moved task ref included) is an error: the commit stays on the
+    // worktree's HEAD, the report waits, and each recovery pass retries. Never forced.
     let pushed = node
         .finish_result_with_checkpoint(
             path,

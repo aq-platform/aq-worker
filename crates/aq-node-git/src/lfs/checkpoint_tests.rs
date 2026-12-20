@@ -1322,10 +1322,11 @@ fn cancellation_retention_disk_cleanup_protection_and_read_only_refusal() {
     });
 }
 
-/// Criterion 3 (conflict retention): a push conflict records `refs/aq/unpushed/<attempt>`
-/// and keeps the pending LFS pin across `node.end` so disk cleanup cannot delete it.
+/// Criterion 3 (conflict retention): a push that meets another writer's head is
+/// refused and keeps its commit on the worktree's HEAD with the pending LFS pin,
+/// so disk cleanup cannot delete it before a later push.
 #[test]
-fn push_conflict_preserves_pending_lfs_pin_across_worktree_end() {
+fn push_conflict_keeps_the_commit_and_its_pending_lfs_pin() {
     let tools = tempfile::tempdir().unwrap();
     let git_bin = test_git_with_lfs(tools.path());
     let peer = Arc::new(Mutex::new(PeerState::default()));
@@ -1393,7 +1394,7 @@ fn push_conflict_preserves_pending_lfs_pin_across_worktree_end() {
             .unwrap()
             .unwrap(),
         );
-        // Move task_ref centrally so the push hits Pushed::Conflict.
+        // Move task_ref centrally so the push meets another writer's head.
         central.commit(&grant.task_ref, &base, "other.txt", "concurrent\n");
         std::fs::write(primary.join("design/brand logo.bin"), &v2).unwrap();
         let pushed = node
@@ -1408,10 +1409,10 @@ fn push_conflict_preserves_pending_lfs_pin_across_worktree_end() {
                 }),
                 async |_| Ok(()),
             )
-            .await
-            .unwrap();
-        assert_eq!(pushed, Pushed::Conflict);
-        node.end(primary.clone()).await.unwrap();
+            .await;
+        assert!(pushed.is_err());
+        let kept = git(&primary, &["rev-parse", "HEAD"]);
+        assert_ne!(kept, base);
         let repo = ng.repository(grant.repository_id);
         assert!(objects::pending_pins(&repo).unwrap().contains(&v2_digest));
         assert_eq!(
@@ -1755,4 +1756,224 @@ fn recorded_snapshot_stages_lfs_and_pins_intermediate_object() {
         .unwrap(),
         0
     );
+}
+
+/// M9a + L7: authorized pin update (`A -> C`) with LFS assets hydrates offline,
+/// keeps `C` in the live parent index across checkpoint, record, and result,
+/// keeps `A` in every outgoing Git commit, and pins/retains all LFS objects.
+#[test]
+fn pin_update_checkpoint_record_and_result_preserve_lfs_objects_and_keep_a() {
+    let tools = tempfile::tempdir().unwrap();
+    let git_bin = test_git_with_lfs(tools.path());
+    let peer = Arc::new(Mutex::new(PeerState::default()));
+    let central = Central::start_with(peer_router(Arc::clone(&peer)));
+    let v1 = brand_logo_v1();
+    let v2 = brand_logo_v2();
+    let v1_digest = sha256_hex(&v1);
+    let v2_digest = sha256_hex(&v2);
+    let (_lfs_base, lfs_manifest) = seed_lfs_repo(&central, &v1);
+    let fixture = central.submodule_pin_update_fixture();
+    central.reject_gitlink_and_modules_changes();
+
+    let attempt = Uuid::from_u128(791);
+    let parent_repo = Uuid::from_u128(7);
+    let child_project = Uuid::from_u128(31);
+    let child_repo = Uuid::from_u128(32);
+    let second_project = Uuid::from_u128(41);
+    let second_repo = Uuid::from_u128(42);
+    let grant = central.grant("l7-m9a", None);
+    assert_eq!(grant.base, fixture.parent_a);
+    central
+        .grants
+        .lock()
+        .unwrap()
+        .insert(attempt, grant.clone());
+
+    let manifest_bytes = serde_json::to_vec(&lfs_manifest).unwrap();
+    let primary_source = SourceIdentity {
+        repository_id: parent_repo,
+        binding_generation: 1,
+        checkout_head: fixture.parent_a.clone(),
+    };
+    let envelope = fixture.envelope(
+        (Uuid::from_u128(8791), attempt),
+        (parent_repo, 1),
+        (child_repo, 2),
+        Uuid::from_u128(9791),
+    );
+    let plan = Workspaces {
+        primary_lfs_v1: Some(LfsSource {
+            repository_id: parent_repo,
+            binding_generation: 1,
+            checkout_head: fixture.parent_a.clone(),
+            manifest_sha256: sha256_hex(&manifest_bytes),
+            manifest_size: manifest_bytes.len() as u64,
+        }),
+        workspaces: vec![
+            fixture.updated_child(
+                (child_project, child_repo, 2),
+                (parent_repo, &fixture.parent_a),
+                (&fixture.child_a, &fixture.child_c),
+            ),
+            fixture.second_child(second_project, second_repo, parent_repo, &fixture.parent_a),
+        ],
+        submodule_pin_update_v1: Some(envelope),
+        ..Workspaces::default()
+    };
+    {
+        let mut g = peer.lock().unwrap();
+        g.stored.insert(v1_digest.clone(), v1.clone());
+        g.manifests
+            .insert((parent_repo, fixture.parent_a.clone()), manifest_bytes);
+        g.plans.insert(attempt, plan);
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (ng, node) = make_node(root.path(), &git_bin, &central);
+    let primary = root.path().join("primary");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let wt = runtime.block_on(async {
+        let wt = node
+            .start(attempt, primary.clone(), grant.clone())
+            .await
+            .unwrap();
+        let hydrated = node
+            .prepare_workspace_sources(
+                LfsPreparation {
+                    attempt,
+                    project_id: Uuid::from_u128(77),
+                    primary: primary.clone(),
+                    source: primary_source,
+                    remaining: Duration::from_secs(60),
+                    required: true,
+                },
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        hydrated.revalidate(&primary).unwrap();
+        drop(hydrated);
+        wt
+    });
+
+    assert_eq!(
+        git(
+            &primary,
+            &["ls-files", "--stage", "--", ":(literal)deps/shared"]
+        ),
+        format!("160000 {} 0\tdeps/shared", fixture.child_c)
+    );
+    assert_eq!(
+        std::fs::read(primary.join("design/brand logo.bin")).unwrap(),
+        v1
+    );
+
+    // Checkpoint & record preserve LFS cleaning, keep A in outgoing commits, and keep C in live index.
+    #[cfg(feature = "environment-try")]
+    {
+        let tried = ng
+            .checkpoint(&remote(&central), &wt, "try lfs+pin", None, |tree| {
+                let _ = std::fs::remove_dir(tree.join("deps/shared"));
+                std::fs::write(tree.join("design/brand logo.bin"), &v2)?;
+                std::fs::write(tree.join("code.rs"), "pub fn v() -> u32 { 2 }\n")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            git(&primary, &["ls-tree", &tried, "deps/shared"]),
+            format!("160000 commit {}\tdeps/shared", fixture.child_a)
+        );
+        assert_eq!(
+            git(
+                &primary,
+                &[
+                    "cat-file",
+                    "blob",
+                    &format!("{tried}:design/brand logo.bin")
+                ]
+            ),
+            pointer_text(&v2).trim()
+        );
+
+        let recorded = ng
+            .record(&wt, "record lfs+pin", None, |tree| {
+                let _ = std::fs::remove_dir(tree.join("deps/shared"));
+                std::fs::write(tree.join("design/brand logo.bin"), &v2)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            git(&primary, &["ls-tree", &recorded, "deps/shared"]),
+            format!("160000 commit {}\tdeps/shared", fixture.child_a)
+        );
+        assert!(
+            objects::pending_pins(&wt.repository)
+                .unwrap()
+                .contains(&v2_digest)
+        );
+    }
+    let _ = (&ng, &wt);
+
+    // Final stopped result keeps A in outgoing commit, C in live index, and uploads v1 + v2 LFS objects.
+    let _ = std::fs::remove_dir(primary.join("deps/shared"));
+    std::fs::write(primary.join("design/brand logo.bin"), &v2).unwrap();
+    std::fs::write(primary.join("code.rs"), "pub fn v() -> u32 { 3 }\n").unwrap();
+    let operation = Uuid::from_u128(9792);
+    let mut frozen = None;
+    let pushed = runtime
+        .block_on(node.finish_result_with_checkpoint(
+            primary.clone(),
+            attempt,
+            None,
+            None,
+            Some(LfsCheckpoint {
+                operation,
+                binding_generation: 1,
+            }),
+            async |head| {
+                frozen = Some(head);
+                Ok(())
+            },
+        ))
+        .unwrap();
+    let Pushed::Pushed { commit, task_ref } = pushed else {
+        panic!("expected pushed result");
+    };
+    assert_eq!(commit, frozen.unwrap().hex);
+    assert_eq!(central.head(&task_ref), Some(commit.clone()));
+    assert_eq!(
+        git(&primary, &["ls-tree", &commit, "deps/shared"]),
+        format!("160000 commit {}\tdeps/shared", fixture.child_a)
+    );
+    assert_eq!(
+        git(&primary, &["ls-tree", &commit, "deps/other"]),
+        format!("160000 commit {}\tdeps/other", fixture.second_pin)
+    );
+    assert_eq!(
+        git(&primary, &["rev-parse", &format!("{commit}:.gitmodules")]),
+        fixture.modules_blob
+    );
+    assert_eq!(
+        git(
+            &primary,
+            &[
+                "cat-file",
+                "blob",
+                &format!("{commit}:design/brand logo.bin")
+            ]
+        ),
+        pointer_text(&v2).trim()
+    );
+    assert_eq!(
+        git(
+            &primary,
+            &["ls-files", "--stage", "--", ":(literal)deps/shared"]
+        ),
+        format!("160000 {} 0\tdeps/shared", fixture.child_c)
+    );
+    let peer_state = peer.lock().unwrap();
+    assert_eq!(peer_state.stored.get(&v2_digest), Some(&v2));
+    assert!(peer_state.receipts.contains_key(&operation));
+    assert!(central.child_pushes().is_empty());
 }
