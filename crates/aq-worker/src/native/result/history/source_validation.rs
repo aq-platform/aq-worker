@@ -152,6 +152,13 @@ impl ResultHistory {
                 (&s.source, &e.manifest.source),
             )?;
         }
+        if let Some(r) = &h.terminal_retention_receipt {
+            r.validate()?;
+            ensure!(
+                h.pushed.is_some(),
+                "result terminal retention receipt without pushed source"
+            );
+        }
         Ok(())
     }
 }

@@ -2172,3 +2172,43 @@ fn a_fetch_of_main_or_a_task_branch_becomes_the_merge_parent() {
     );
     node.end(&wt).unwrap();
 }
+
+/// Regression: `NodeGit::start` must strip group/other write bits (`0o022`) from the freshly
+/// created worktree directory so permissive process umasks (e.g. `0002`) never cause
+/// `result source directory owner/mode` failures during source retention.
+#[test]
+fn start_strips_group_and_other_write_bits_on_worktree_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = config(state.path()).node(remote(&central));
+    let (attempt, path) = (Uuid::from_u128(0x0022), at(state.path(), 0x0022));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let wt = node
+            .start(attempt, path.clone(), central.grant("umask-check", None))
+            .await
+            .unwrap();
+        let mode = std::fs::symlink_metadata(&wt.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            mode & 0o022,
+            0,
+            "worktree directory must not be group/world writable (mode {mode:04o})"
+        );
+        let parent_mode = std::fs::symlink_metadata(wt.path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            parent_mode & 0o077,
+            0,
+            "worktree parent must be private (mode {parent_mode:04o})"
+        );
+        node.end(wt.path).await.unwrap();
+    });
+}

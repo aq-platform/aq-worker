@@ -171,15 +171,54 @@ impl SlotRun {
             }
             Err(e) => {
                 self.recovery_failures = self.recovery_failures.saturating_add(1);
+                let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
+                let unconfirmed = shared
+                    .sup
+                    .backend
+                    .unconfirmed_retention(&ctx)
+                    .ok()
+                    .flatten();
+                let retention_hold = shared
+                    .sup
+                    .layout
+                    .held_reason(slot)
+                    .filter(|why| why.starts_with("result_source_retention_failed"));
                 if self.recovery_failures >= retry.recovery_pass_limit {
                     // Bounded: a specific, recorded reason instead of `recovery_retry` for
                     // good. Like any hold it keeps the slot's state and the attempt's
                     // sandbox (settle archived and released nothing), and is rechecked.
-                    shared.mark_held(slot, &exhausted_reason(&e, self.recovery_failures));
+                    let why = if let Some(attempt) = unconfirmed {
+                        retention_failure_reason(
+                            attempt,
+                            &format!(
+                                "{} recoveries failed, the last: {e:#}",
+                                self.recovery_failures
+                            ),
+                        )
+                    } else if retention_hold.is_some() {
+                        retention_failure_reason(
+                            e.downcast_ref::<RecoveringAttempt>()
+                                .map_or(Uuid::nil(), |a| a.0),
+                            &format!(
+                                "{} recoveries failed, the last: {e:#}",
+                                self.recovery_failures
+                            ),
+                        )
+                    } else {
+                        exhausted_reason(&e, self.recovery_failures)
+                    };
+                    shared.mark_held(slot, &why);
                     return self.await_held(shared, None).await;
                 }
-                let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
-                shared.observe_slot(slot, Some("recovery_retry"));
+                if let Some(attempt) = unconfirmed {
+                    let why = retention_failure_reason(attempt, &format!("{e:#}"));
+                    shared.mark_held(slot, &why);
+                } else if let Some(why) = retention_hold {
+                    shared.observe_slot(slot, Some(&why));
+                } else {
+                    let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
+                    shared.observe_slot(slot, Some("recovery_retry"));
+                }
                 tracing::warn!(
                     slot,
                     failures = self.recovery_failures,

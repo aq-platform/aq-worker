@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     os::{
         fd::AsRawFd,
-        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     process::Stdio,
@@ -146,12 +146,55 @@ async fn clear_fence(config: &AqGitConfig, git_dir: &Path) -> Result<()> {
 fn brief(v: &serde_json::Value) -> String {
     v.to_string().chars().take(500).collect()
 }
+/// Checks the same trust invariants `aq_node_git::client::validate_git_paths` enforces:
+/// real socket (not symlink) owned by this user with mode `0600` (no group/other bits),
+/// and a private `git_dir` owned by this user. `aq-git` binds and listens before calling
+/// `chmod(0600)`, so `AqGit::start` must wait until these checks pass before connecting.
+fn socket_ready(socket: &Path, git_dir: &Path) -> Result<()> {
+    let link =
+        std::fs::symlink_metadata(socket).with_context(|| format!("stat {}", socket.display()))?;
+    ensure!(
+        !link.file_type().is_symlink(),
+        "aq-git socket symlink refused"
+    );
+    let euid = unsafe { libc::geteuid() };
+    ensure!(
+        link.file_type().is_socket()
+            && link.uid() == euid
+            && link.permissions().mode() & 0o077 == 0,
+        "untrusted aq-git socket {} (mode {:04o})",
+        socket.display(),
+        link.permissions().mode() & 0o7777
+    );
+    let root = std::fs::canonicalize(git_dir)
+        .with_context(|| format!("canonicalize {}", git_dir.display()))?;
+    let root_meta = std::fs::metadata(&root)?;
+    ensure!(
+        root_meta.is_dir()
+            && root_meta.uid() == euid
+            && root_meta.permissions().mode() & 0o077 == 0,
+        "aq-git root {} must be private (mode {:04o})",
+        root.display(),
+        root_meta.permissions().mode() & 0o7777
+    );
+    Ok(())
+}
+
 impl AqGit {
     /// Spawns `<binary> --state-dir <dir>/git --listen <socket> --git-executable <git> serve`
     /// (stdio null, own process group) after `reclaim`, and waits up to 10 s until the socket
-    /// accepts a connection.
+    /// is private (`0600`), owned by this user, and accepts a connection.
     pub async fn start(config: &AqGitConfig, state_dir: &Path, socket: &Path) -> Result<Self> {
         let git_dir = state_dir.join("git");
+        if std::fs::symlink_metadata(&git_dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&git_dir)
+                .with_context(|| format!("create {}", git_dir.display()))?;
+        }
         reclaim(config, &git_dir, socket).await?;
         let mut command = Command::new(&config.binary);
         let worker = std::process::id() as libc::pid_t;
@@ -184,18 +227,32 @@ impl AqGit {
             .spawn()
             .with_context(|| format!("start {}", config.binary.display()))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while UnixStream::connect(socket).await.is_err() {
+        let mut last_error: Option<anyhow::Error> = None;
+        loop {
             if let Some(status) = child.try_wait()? {
                 bail!(
                     "worker-side aq-git exited ({status}) before it listened on {}",
                     socket.display()
                 );
             }
+            match socket_ready(socket, &git_dir) {
+                Ok(()) => match UnixStream::connect(socket).await {
+                    Ok(_) => break,
+                    Err(e) => last_error = Some(e.into()),
+                },
+                Err(e) => last_error = Some(e),
+            }
             if tokio::time::Instant::now() > deadline {
                 let _ = child.kill().await;
-                bail!("worker-side aq-git did not listen");
+                match last_error {
+                    Some(e) => bail!(
+                        "worker-side aq-git did not become ready on {}: {e:#}",
+                        socket.display()
+                    ),
+                    None => bail!("worker-side aq-git did not listen"),
+                }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok(Self {
             leader: child.id(),

@@ -32,7 +32,7 @@ use aq_worker::{
         ClaudeDockerExecutor, ExecutorConfig, NativeConfig, NativeExecutor, RunDisposition,
         SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, forget_agent_channel,
         lock_recovery_scope, readopt_running, retained_attempts, run_node_slot, run_until_attempt,
-        salvage_interrupted, settled_claimed_attempts,
+        salvage_interrupted, settled_claimed_attempts, unconfirmed_retention_attempt,
     },
 };
 use clap::{Args, Subcommand};
@@ -524,6 +524,9 @@ impl SlotBackend for NativeSlotBackend {
     }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
         retained_attempts(&self.native_config(ctx)?, ctx.node_id)
+    }
+    fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        unconfirmed_retention_attempt(&self.native_config(ctx)?, ctx.node_id)
     }
 }
 

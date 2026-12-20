@@ -1010,3 +1010,232 @@ async fn every_hold_kind_is_reported_and_a_release_frees_the_slot() {
     );
     stop(handle, tx).await;
 }
+
+/// Regression for the f4db7acf / `slot_not_reported_held` ordering bug:
+/// if an attempt ends normally (returning `AttemptStopped`) or recovery returns `Reported`
+/// while the attempt still lacks a confirmed retention receipt, the supervisor must NOT archive
+/// `current` or free the slot. It must immediately record and report the slot as held with
+/// `result_source_retention_failed` and keep retrying until retention is confirmed.
+#[tokio::test(start_paused = true)]
+async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held_and_retries() {
+    let mut rig = rig(1);
+    rig.config.retry.fault_backoff_start_ms = 5_000;
+    rig.config.retry.fault_backoff_max_ms = 10_000;
+    let attempt = Uuid::from_u128(0xf4db_7acf);
+    let backend = Arc::new(FakeBackend::default());
+    // 1) After Step::Finished (normal end), retention is still unconfirmed.
+    // 2) First recovery returns Reported while retention is STILL unconfirmed (must stay held!).
+    // 3) Second recovery confirms retention (None) -> slot archives and takes new work.
+    backend
+        .unconfirmed
+        .lock()
+        .unwrap()
+        .insert(1, [Some(attempt), Some(attempt), None].into());
+    backend.recovery.lock().unwrap().insert(
+        1,
+        [Ok(RecoverOutcome::Reported), Ok(RecoverOutcome::Reported)].into(),
+    );
+    script(&backend, 1, vec![Step::Finished, Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+
+    let unavailable = || {
+        let mut history = rig.history.lock().unwrap();
+        let report = history
+            .snapshot(Uuid::nil(), Uuid::nil(), 1, aq_machine_load::now_ms())
+            .expect("slot 1 observed");
+        report
+            .unavailable
+            .into_iter()
+            .map(|u| (u.slot, u.code))
+            .collect::<Vec<_>>()
+    };
+
+    // After Step::Finished returns Ok(AttemptStopped) with unconfirmed retention:
+    // current is NOT archived, slot_held is written, and SlotHistory reports it held!
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        rig.layout.current(1).join("journal").exists(),
+        "current must not be archived while retention is unconfirmed"
+    );
+    let held = rig
+        .layout
+        .held_reason(1)
+        .expect("slot_held must be recorded immediately");
+    assert!(
+        held.starts_with(&format!(
+            "result_source_retention_failed: attempt {attempt}:"
+        )),
+        "unexpected held reason: {held}"
+    );
+    assert_eq!(
+        unavailable(),
+        vec![(1, "result_source_retention_failed".to_owned())],
+        "slot must be reported held (never slot_not_reported_held)"
+    );
+
+    // Wait through fault backoff for the first recovery (still unconfirmed -> RetryHeld).
+    sleep(Duration::from_secs(6)).await;
+    assert!(
+        rig.layout.current(1).join("journal").exists(),
+        "slot must stay held when recovery returns Reported without confirmed retention"
+    );
+    assert_eq!(
+        unavailable(),
+        vec![(1, "result_source_retention_failed".to_owned())]
+    );
+    assert_eq!(
+        backend
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "run:1")
+            .count(),
+        1,
+        "must not start a second attempt before retention is confirmed"
+    );
+
+    // Next retry confirms retention (None) -> slot archives, clears hold, and takes new work.
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(rig.layout.held_reason(1), None);
+    assert!(
+        unavailable().is_empty(),
+        "slot is available after confirmed retention"
+    );
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        ["run:1", "recover:1", "recover:1", "run:1"]
+    );
+    stop(handle, tx).await;
+}
+
+/// Regression: when a stopped attempt fails live capture/push/receipt (`ErrorAdmitted` with
+/// unconfirmed retention) and subsequent recovery passes return transient errors, the slot
+/// must keep `slot_held` and keep reporting `result_source_retention_failed` (never deleting
+/// `slot_held` or dropping to `recovery_retry` / `slot_not_reported_held`).
+#[tokio::test(start_paused = true)]
+async fn retention_failure_recovery_retries_keep_slot_reported_held_across_errors() {
+    let mut rig = rig(1);
+    rig.config.retry.fault_backoff_start_ms = 5_000;
+    rig.config.retry.fault_backoff_max_ms = 10_000;
+    let attempt = Uuid::from_u128(0xc007_eef9);
+    let backend = Arc::new(FakeBackend::default());
+    // Unconfirmed after attempt failure, during two recovery errors, then confirmed on salvage.
+    backend.unconfirmed.lock().unwrap().insert(
+        1,
+        [Some(attempt), Some(attempt), Some(attempt), None].into(),
+    );
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Err(()), Err(()), Ok(RecoverOutcome::Salvaged)].into());
+    script(&backend, 1, vec![Step::ErrorAdmitted, Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+
+    let slot_code = || {
+        let mut history = rig.history.lock().unwrap();
+        history
+            .snapshot(Uuid::nil(), Uuid::nil(), 1, aq_machine_load::now_ms())
+            .and_then(|r| {
+                r.unavailable
+                    .into_iter()
+                    .find(|u| u.slot == 1)
+                    .map(|u| u.code)
+            })
+    };
+
+    // Immediately after attempt failure: held as result_source_retention_failed.
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        slot_code().as_deref(),
+        Some("result_source_retention_failed")
+    );
+    assert!(
+        rig.layout
+            .held_reason(1)
+            .is_some_and(|w| w.starts_with("result_source_retention_failed"))
+    );
+
+    // After first recovery Err(()): slot_held MUST NOT be deleted or downgraded to recovery_retry.
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        slot_code().as_deref(),
+        Some("result_source_retention_failed")
+    );
+    assert!(
+        rig.layout
+            .held_reason(1)
+            .is_some_and(|w| w.starts_with(&format!(
+                "result_source_retention_failed: attempt {attempt}:"
+            )))
+    );
+    assert!(rig.layout.current(1).join("journal").exists());
+
+    // After second recovery Err(()): still held as result_source_retention_failed.
+    sleep(Duration::from_secs(11)).await;
+    assert_eq!(
+        slot_code().as_deref(),
+        Some("result_source_retention_failed")
+    );
+    assert!(rig.layout.current(1).join("journal").exists());
+
+    // Third recovery salvages and confirms retention -> cleared and takes new work.
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(rig.layout.held_reason(1), None);
+    assert_eq!(slot_code(), None);
+    assert_eq!(
+        *backend.calls.lock().unwrap(),
+        ["run:1", "recover:1", "recover:1", "recover:1", "run:1"]
+    );
+    stop(handle, tx).await;
+}
+
+/// Regression for the c007eef9 `sandbox_absent` path: when recovery diagnoses `sandbox_absent`,
+/// the supervisor keeps `current`, writes `slot_held`, and reports `sandbox_absent` in
+/// `SlotHistory` (never freeing the slot or dropping to `slot_not_reported_held`) until the
+/// server explicitly issues `SERVER_RELEASED`.
+#[tokio::test(start_paused = true)]
+async fn sandbox_absent_hold_stays_reported_and_preserves_current_until_released() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let attempt = Uuid::from_u128(0xc007_eef9);
+    let absent = format!("sandbox_absent: attempt {attempt}");
+    let backend = Arc::new(FakeBackend::default());
+    backend.recovery.lock().unwrap().insert(
+        1,
+        std::iter::repeat_with(|| Ok(RecoverOutcome::Held(absent.clone())))
+            .take(10)
+            .collect(),
+    );
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+
+    sleep(Duration::from_secs(1)).await;
+    assert!(rig.layout.current(1).join("journal").exists());
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(absent.as_str()));
+    let code = {
+        let mut history = rig.history.lock().unwrap();
+        history
+            .snapshot(Uuid::nil(), Uuid::nil(), 1, aq_machine_load::now_ms())
+            .and_then(|r| {
+                r.unavailable
+                    .into_iter()
+                    .find(|u| u.slot == 1)
+                    .map(|u| u.code)
+            })
+    };
+    assert_eq!(code.as_deref(), Some("sandbox_absent"));
+    assert!(
+        !backend.calls.lock().unwrap().contains(&"run:1".to_owned()),
+        "sandbox_absent slot must not run new work"
+    );
+
+    // Explicit server release archives current and frees the slot.
+    write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
+    sleep(Duration::from_secs(70)).await;
+    assert_eq!(rig.layout.held_reason(1), None);
+    assert!(!rig.layout.current(1).join("journal").exists());
+    assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+    stop(handle, tx).await;
+}

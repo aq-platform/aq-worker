@@ -192,6 +192,7 @@ pub(crate) fn hold_unless(ok: bool, reason: &'static str, why: &'static str) -> 
 }
 pub struct Journal {
     storage: Storage,
+    state_dir: std::path::PathBuf,
     state: State,
     limits: Limits,
     invocation: Uuid,
@@ -529,8 +530,13 @@ impl Journal {
             attempts: BTreeMap::new(),
         };
         let storage = Storage::open(root, true)?;
+        let state_dir = root
+            .parent()
+            .context("journal root has no parent state directory")?
+            .to_path_buf();
         let mut result = Self {
             storage,
+            state_dir,
             state,
             limits,
             invocation: identity.boot_id,
@@ -552,8 +558,13 @@ impl Journal {
             storage.read(c"journal.pending", MAX_BYTES)?;
             storage.remove_pending()?;
         }
+        let state_dir = root
+            .parent()
+            .context("journal root has no parent state directory")?
+            .to_path_buf();
         Ok(Self {
             storage,
+            state_dir,
             state,
             limits,
             invocation: Uuid::new_v4(),
@@ -607,6 +618,9 @@ impl Journal {
     }
     pub fn state(&self) -> &State {
         &self.state
+    }
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
     /// Capacity for new polling is available only to this original live owner.
     /// Every retained record holds resources, including expired/unknown requests.
