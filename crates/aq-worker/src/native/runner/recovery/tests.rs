@@ -706,6 +706,31 @@ async fn salvage_is_idempotent_after_report() {
     assert!(error.to_string().contains("report intent"), "{error:#}");
 }
 
+/// A report intent carries the stop evidence of the acknowledged Stopped request; the
+/// journal must accept it (#330 compared it with the whole request and refused every report).
+#[test]
+fn report_intent_matches_the_acknowledged_stop() {
+    let (_dir, mut h, a) = salvage_fixture();
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../vendor/aq-admission-0.1.10/artifacts/result-record.fixture.json"
+    ))
+    .unwrap();
+    let mut request: aq_admission::transport::ResultReport =
+        serde_json::from_value(fixture["report"].clone()).unwrap();
+    request.stop = crate::native::journal::result_terminal_stop(&a)
+        .unwrap()
+        .0
+        .evidence
+        .clone();
+    h.report = Some(crate::native::result::history::ReportIntent {
+        request,
+        bytes: vec![],
+        digest: aq_session_protocol::Digest::of(b"report"),
+        recorded_revision: 4,
+    });
+    crate::native::journal::validate_terminal_records(&h, &a, 5).unwrap();
+}
+
 /// Review M8, the widened gate: a claim the driver already recorded is kept (no second
 /// claim), a Failed stop anchor is added only when none exists, and two claims are refused.
 #[tokio::test]
