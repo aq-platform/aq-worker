@@ -16,7 +16,11 @@ requires no larger setting. Streaming workers report `u64::MAX` in the existing
 meaning of no sandbox executor. This is wire compatibility for the streaming
 implementation, not a larger configured buffering allowance. Independently authorized artifact, source pool,
 build-cache, transcript, result and resource limits retain their existing contracts.
-No files are excluded to meet a byte allowance.
+No files are excluded to meet a byte allowance. Generated files such as
+`target/` outputs and Git-ignored regular files are retained by worker copy-back;
+existing validation of unsafe install links is unchanged. Archive decoding and
+checkout writes run off the async runtime so large returns do not block its
+heartbeats.
 
 Read-only projects and history are staged as input-only snapshots. Their bytes
 are counted at staging, never charged to writable return transfers. Read-only

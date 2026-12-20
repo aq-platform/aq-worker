@@ -878,3 +878,57 @@ fn m6_pin_update_requires_index_updated_journal_before_mounting_c_and_verifies_c
         "{note_text}"
     );
 }
+
+/// A primary restored from an authenticated bundle has no node worktree
+/// record: its verified bundle source record names the parent repository.
+/// Mount plan and copy-back then behave exactly as for a node worktree.
+#[test]
+fn bundle_primary_record_authorizes_its_children_mounts_and_copy_back() {
+    use aq_node_git::workspaces::{BundlePrimary, SourceIdentity};
+    let bundle = |fixture: &Fixture, repository: Uuid| {
+        std::fs::remove_file(fixture.primary.with_extension("grant.json")).ok();
+        let record = BundlePrimary {
+            attempt: Uuid::from_u128(1),
+            source: SourceIdentity {
+                repository_id: repository,
+                binding_generation: 1,
+                checkout_head: oid('a'),
+            },
+        };
+        std::fs::write(
+            fixture.primary.with_extension("bundle-source.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    };
+    let fixture = Fixture::new(1);
+    bundle(&fixture, PRIMARY_REPOSITORY);
+    let mounts = child_mounts(&fixture.primary).unwrap();
+    let primary_child = mounts.iter().find(|m| m.parent.is_none()).unwrap();
+    assert_eq!(primary_child.project, Uuid::from_u128(10));
+    assert_eq!(primary_child.target(), "/aq/work/deps/c0");
+    fixture.stage(1 << 20).unwrap();
+    let launch = LaunchTrees::collect(&fixture.primary, 1 << 20).unwrap();
+    let mut returned = launch.home.clone();
+    returned.retain(|e| e.path() != "src/parent.txt");
+    returned.push(TreeEntry::File {
+        path: "deps/c0/shared.txt".into(),
+        mode: 0o644,
+        data: format!("child {} bytes", Uuid::from_u128(10)).into_bytes(),
+    });
+    returned.push(TreeEntry::File {
+        path: "src/parent.txt".into(),
+        mode: 0o644,
+        data: b"edited parent".to_vec(),
+    });
+    let kept = without_children(&fixture.primary, None, returned).unwrap();
+    assert!(kept.iter().all(|e| !e.path().starts_with("deps/c0/")));
+    let changed = launch.copy_back(&fixture.primary, &kept, &[]).unwrap();
+    assert_eq!(changed, ["src/parent.txt"]);
+    let placeholder = fixture.primary.join("deps/c0");
+    assert!(placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none());
+    // Another repository's bundle never stands in for the declared parent.
+    let fixture = Fixture::new(1);
+    bundle(&fixture, Uuid::from_u128(99));
+    assert!(format!("{:#}", fixture.stage(1 << 20).unwrap_err()).contains("parent not authorized"));
+}

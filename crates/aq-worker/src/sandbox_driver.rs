@@ -34,7 +34,6 @@ use crate::backend::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use aq_antigravity_mapper::{docker_local as antigravity, login as agy_login};
-use aq_handoff_note::Secrets;
 pub use aq_handoff_note::harness::{CHANNEL_NOTE, CLAUDE_RUNNER as RUNNER, RUNNER_NOTE};
 use aq_handoff_note::harness::{STOP_MARKER, checked_stop_stream};
 pub use aq_handoff_note::{
@@ -272,6 +271,7 @@ where
         runner_may_have_started: false,
         cache: cache.as_ref(),
         workspace_budget,
+        ended_stream: None,
     };
     let drove = match drive.run(&prompt, terminal, &mut signals).await {
         Ok(v) => v,
@@ -283,7 +283,7 @@ where
     }
     drop(login);
     drove.write_transcript(config_path, &config);
-    let stopped = backend.stop(&sandbox).await;
+    let stopped = backend.stop_or_kill(&sandbox).await;
     // A claim lets the node destroy the stopped sandbox; without one it is kept for salvage.
     let code = drove.claim(config_path, &config, note);
     println!(

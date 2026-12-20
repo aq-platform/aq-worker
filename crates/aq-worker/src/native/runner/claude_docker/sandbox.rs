@@ -124,7 +124,7 @@ pub(crate) async fn stop_owned_sandboxes<B: crate::backend::PlacementBackend>(
         {
             continue;
         }
-        let stopped = backend.stop(&entry.sandbox).await;
+        let stopped = backend.stop_or_kill(&entry.sandbox).await;
         tracing::warn!(attempt_id = %attempt, sandbox = %entry.sandbox.backend_id,
             confirmed = stopped.is_confirmed(), "attempt sandbox stop");
         ensure!(

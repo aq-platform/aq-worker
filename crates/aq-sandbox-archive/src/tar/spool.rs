@@ -184,6 +184,7 @@ pub fn read(
         container_root: container,
         expected_directory: directory,
         saw_directory: false,
+        skip: |_: &str| false,
     };
     loop {
         let mut block = [0; BLOCK];

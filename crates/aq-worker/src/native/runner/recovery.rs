@@ -50,6 +50,19 @@ pub fn source_retention_unknown(a: &Attempt) -> bool {
     })
 }
 
+/// A stopped worktree attempt whose source was pushed to `aq-git` but whose durable
+/// terminal-retention receipt or result report did not finish before a crash or stop.
+pub fn needs_pushed_retention_or_report(a: &Attempt) -> bool {
+    a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+        && a.result.as_ref().is_some_and(|h| {
+            h.report.is_none()
+                && h.receipt.is_none()
+                && h.stop.is_some()
+                && h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
+                && h.source.pushed.is_some()
+        })
+}
+
 /// The state-dir lock, so a running node never shares the scope with recovery.
 pub fn lock_recovery_scope(config: &NativeConfig) -> Result<std::fs::File> {
     aq_node_service::session::lock_state_root(&config.state_dir)
@@ -65,6 +78,33 @@ pub fn claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec<Uuid>> 
     attempts_where(config, node, |a| {
         (a.result.as_ref().and_then(|h| h.claim.as_ref())).is_some_and(|c| !preserved(&c.bytes))
     })
+}
+/// Like [`claimed_attempts`], but only includes attempts whose source retention is
+/// durably confirmed and whose result receipt is recorded so `release_claimed` after a
+/// failed live capture/push/receipt/report keeps the sandbox intact for recovery rather
+/// than turning a failed attempt into `sandbox_absent`.
+pub fn settled_claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec<Uuid>> {
+    attempts_where(config, node, |a| {
+        a.result.as_ref().is_some_and(|h| {
+            h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
+                && h.source.has_confirmed_retention()
+                && h.receipt.is_some()
+        })
+    })
+}
+/// Returns the first stopped attempt in `config.state_dir`'s journal whose result scope
+/// lacks a confirmed server source-retention receipt or recorded result receipt. Returns
+/// `Ok(None)` when no journal exists, an attempt is still running (e.g. detached for
+/// re-adoption), or every stopped attempt with a result scope is durably retained and reported.
+pub fn unconfirmed_retention_attempt(config: &NativeConfig, node: Uuid) -> Result<Option<Uuid>> {
+    Ok(attempts_where(config, node, |a| {
+        a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
+            && a.result
+                .as_ref()
+                .is_some_and(|h| !h.source.has_confirmed_retention() || h.receipt.is_none())
+    })?
+    .into_iter()
+    .next())
 }
 fn attempts_where(
     config: &NativeConfig,
@@ -159,7 +199,9 @@ pub async fn reconcile_native(
         receipt.retain(&mut journal, attempt_id)
     })
     .await?;
-    if replayed != ReconcileDisposition::StopReported || !source_retention_unknown(&attempt) {
+    if replayed != ReconcileDisposition::StopReported
+        || !(source_retention_unknown(&attempt) || needs_pushed_retention_or_report(&attempt))
+    {
         return Ok(replayed);
     }
     let roots = salvage_roots(journal.state().result_history(attempt_id)?)
@@ -234,12 +276,7 @@ pub async fn salvage_interrupted(
         Some(true) if own_claim => aq_admission::transport::ProcessOutcome::Success,
         _ => aq_admission::transport::ProcessOutcome::Failed,
     };
-    // A normal driver claim already follows copy-back. Older preserved or
-    // salvaged claims may have been journaled after an unverified import.
-    let needs_staging_evidence = h.salvaged.is_some()
-        || h.claim
-            .as_ref()
-            .is_some_and(|claim| preserved(&claim.bytes));
+    let needs_staging_evidence = needs_staging_evidence(&h);
     let claim = if h.claim.is_some() && !needs_staging_evidence {
         None
     } else {
@@ -322,7 +359,13 @@ async fn finish_stopped(
     (roots, outcome): (SalvageRoots, aq_admission::transport::ProcessOutcome),
 ) -> Result<()> {
     let git = config.git_client(worker)?;
-    if source_retention_unknown(&journal.state().attempts[&id]) {
+    let recorded = &journal.state().attempts[&id];
+    if source_retention_unknown(recorded)
+        && recorded
+            .source
+            .as_ref()
+            .is_none_or(|s| s.worktree.is_none())
+    {
         let h = journal.state().result_history(id)?;
         git.register_result(h.scope.source.clone(), h.source.checkpoint.clone())
             .await?;
@@ -352,6 +395,15 @@ fn settled(reconciled: ReconcileDisposition) -> Option<SalvageDisposition> {
     }
 }
 /// The attempt's stopped sandboxes (reconcile_native stopped any still running).
+/// A normal driver claim already follows copy-back. A preserved claim, or one a salvage
+/// imported from the sandbox (recorded at the salvage revision), may have been journaled
+/// after an unverified import. A driver claim recorded before the salvage marker was not:
+/// re-running recovery after a failed report must not need the removed sandbox.
+fn needs_staging_evidence(h: &crate::native::result::history::ResultHistory) -> bool {
+    h.claim.as_ref().is_some_and(|claim| {
+        preserved(&claim.bytes) || h.salvaged.is_some_and(|s| claim.recorded_revision >= s)
+    })
+}
 async fn stopped_sandboxes(
     backend: &mut impl crate::backend::PlacementBackend,
     node: Uuid,

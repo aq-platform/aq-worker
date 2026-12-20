@@ -46,6 +46,20 @@ fn workspace_read_error(error: anyhow::Error) -> BackendError {
     }
 }
 
+// Disk I/O, hashing and archive validation must not hold up runtime heartbeats.
+async fn decode_workspace(
+    raw: tempfile::NamedTempFile,
+    container: bool,
+    directory: Option<String>,
+) -> Result<Vec<tar::TreeEntry>, BackendError> {
+    tokio::task::spawn_blocking(move || {
+        aq_sandbox_archive::tar::spool::read(raw.as_file(), container, directory.as_deref())
+            .map_err(workspace_read_error)
+    })
+    .await
+    .map_err(|_| BackendError::Uncertain(UnconfirmedReason::BackendFailure))?
+}
+
 /// Docker Engine API version; Podman's compat API and Docker 25+ both serve it.
 pub const API_VERSION: &str = "/v1.44";
 /// Allowance for tar headers and padding around a capped file read.
@@ -484,8 +498,7 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             .rsplit('/')
             .next()
             .ok_or(BackendError::InvalidState)?;
-        aq_sandbox_archive::tar::spool::read(raw.as_file(), true, Some(directory))
-            .map_err(workspace_read_error)
+        decode_workspace(raw, true, Some(directory.to_owned())).await
     }
     async fn download_workspace(
         &self,
@@ -581,8 +594,7 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         if after.entry.state != SandboxState::Stopped || !after.container {
             return Err(BackendError::InvalidState);
         }
-        aq_sandbox_archive::tar::spool::read(raw.as_file(), true, Some(&project.to_string()))
-            .map_err(workspace_read_error)
+        decode_workspace(raw, true, Some(project.to_string())).await
     }
 
     pub async fn stopped_work_tree(
@@ -606,12 +618,12 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         if after.entry.state != SandboxState::Stopped || after.container != observed.container {
             return Err(BackendError::InvalidState);
         }
-        aq_sandbox_archive::tar::spool::read(
-            raw.as_file(),
+        decode_workspace(
+            raw,
             observed.container,
-            Some("work").filter(|_| observed.container),
+            Some("work".to_owned()).filter(|_| observed.container),
         )
-        .map_err(workspace_read_error)
+        .await
     }
 
     async fn download_archive(
@@ -993,6 +1005,35 @@ impl<T: DockerTransport> PlacementBackend for DockerLocalBackend<T> {
                 }
                 Ok(_) => return Confirmation::Unconfirmed(UnconfirmedReason::BackendFailure),
             }
+        }
+        match self.observe(sandbox).await {
+            Err(error) => Confirmation::Unconfirmed(unconfirmed(error)),
+            Ok(observed) if observed.entry.state == SandboxState::Running => {
+                Confirmation::Unconfirmed(UnconfirmedReason::StillRunning)
+            }
+            Ok(observed) => observed.entry.writer_proof(),
+        }
+    }
+
+    async fn stop_or_kill(
+        &mut self,
+        sandbox: &SandboxIdentity,
+    ) -> Confirmation<StoppedWriterProof> {
+        let stopped = self.stop(sandbox).await;
+        if stopped.is_confirmed() {
+            return stopped;
+        }
+        let name = &sandbox.backend_id;
+        let path = format!("/containers/{name}/kill?signal=SIGKILL");
+        let timeout = self.api_timeout();
+        match self
+            .api
+            .send_with(DockerMethod::Post, &path, None, timeout)
+            .await
+        {
+            Err(error) => return Confirmation::Unconfirmed(unconfirmed(error.into())),
+            Ok(response) if matches!(response.status, 204 | 304 | 404 | 409) => {}
+            Ok(_) => return Confirmation::Unconfirmed(UnconfirmedReason::BackendFailure),
         }
         match self.observe(sandbox).await {
             Err(error) => Confirmation::Unconfirmed(unconfirmed(error)),

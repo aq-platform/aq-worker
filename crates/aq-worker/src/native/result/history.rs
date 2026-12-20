@@ -131,12 +131,24 @@ pub struct SourceHistory {
     pub transfer: Option<TransferManifest>,
     pub upload: Option<UploadState>,
     pub receipt: Option<CentralRetentionReceipt>,
-    /// What the push to central aq-git did: the branch
-    /// ref is the record of the result, no retention receipt.
+    /// What the push to central aq-git did: the branch ref and commit pushed
+    /// before confirming the server terminal-retention receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed: Option<aq_node_git::Pushed>,
+    /// Server-confirmed terminal-retention receipt reference for a pushed worktree
+    /// attempt (`POST /v1/worker/profiled/terminal-retention`), durably persisted
+    /// before the result report or slot release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_retention_receipt: Option<ArtifactRef>,
 }
 impl SourceHistory {
+    /// True only when central source custody has been durably confirmed by a server
+    /// retention receipt: either a `CentralRetentionReceipt` (bundle upload) or a
+    /// pushed task branch confirmed by a server terminal-retention receipt.
+    pub fn has_confirmed_retention(&self) -> bool {
+        self.receipt.is_some()
+            || (self.pushed.is_some() && self.terminal_retention_receipt.is_some())
+    }
     /// What the report names as the result's source.
     pub fn receipt_ids(&self) -> Result<Vec<Uuid>> {
         if self.pushed.is_some() {

@@ -242,3 +242,6 @@ mod tests {
 mod checkpoint_tests;
 #[cfg(test)]
 mod preparation_tests;
+
+#[cfg(test)]
+mod test_exchange;

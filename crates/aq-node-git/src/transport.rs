@@ -223,13 +223,13 @@ impl Remote {
         Ok(plan)
     }
 
-    pub(crate) async fn workspace_bundle(
+    pub(crate) async fn try_workspace_bundle(
         &self,
         attempt: Uuid,
         endpoint: &str,
         bundle: std::fs::File,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         use sha2::{Digest, Sha256};
         use tokio::io::AsyncWriteExt;
 
@@ -258,6 +258,9 @@ impl Remote {
                     .send()
                     .await
                     .map_err(|_| anyhow::anyhow!("workspace bundle request failed"))?;
+                if offset == 0 && reply.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(false);
+                }
                 ensure!(
                     reply.status().is_success(),
                     "workspace bundle refused ({})",
@@ -318,7 +321,7 @@ impl Remote {
                         "workspace bundle bytes differ from manifest"
                     );
                     file.flush().await?;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         };
@@ -329,6 +332,7 @@ impl Remote {
         &self,
         attempt: Uuid,
         outputs: &[Output],
+        checkpoint_operation: Option<Uuid>,
         timeout: Duration,
     ) -> Result<()> {
         let http = reqwest::Client::builder()
@@ -340,7 +344,10 @@ impl Remote {
                 "{}/v1/git/grants/{attempt}/workspaces/result",
                 self.origin
             ))
-            .json(&serde_json::json!({"workspaces": outputs}));
+            .json(&match checkpoint_operation {
+                Some(id) => serde_json::json!({"checkpoint_operation_id":id,"workspaces": outputs}),
+                None => serde_json::json!({"workspaces": outputs}),
+            });
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }

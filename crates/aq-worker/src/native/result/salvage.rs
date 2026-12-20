@@ -145,7 +145,7 @@ pub async fn finish_salvage(
 ) -> Result<aq_admission::result_record::Receipt> {
     journal.salvage_result(id, claim, outcome)?;
     let owner = Salvage::new(journal, id, roots, git)?;
-    super::source::retain(&owner, transfer).await?;
+    super::source::retain(&owner, transfer, client).await?;
     let receipt = super::report::record_report(&owner, client).await?;
     super::source::cleanup(&owner).await;
     Ok(receipt)

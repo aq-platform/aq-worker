@@ -161,9 +161,11 @@ struct Central {
     receipts_created: u32,
     calls: Vec<(String, Uuid)>,
     reports: Vec<Vec<u8>>,
+    terminal_retentions: Vec<Vec<u8>>,
     recorded: BTreeMap<Uuid, aq_admission::result_record::Receipt>,
     lose: Vec<&'static str>,
     down: bool,
+    terminal_retention_down: bool,
     stopped_receipt: Option<aq_session_protocol::ArtifactRef>,
 }
 type Shared = State<Arc<Mutex<Central>>>;
@@ -270,6 +272,47 @@ async fn result(State(c): Shared, bytes: Bytes) -> Response {
     Json(recorded).into_response()
 }
 
+async fn terminal_retention(State(c): Shared, bytes: Bytes) -> Response {
+    use crate::native::result::terminal_retention as tr;
+    let mut c = c.lock().unwrap();
+    let req: tr::Request = serde_json::from_slice(&bytes).unwrap();
+    req.validate().unwrap();
+    c.calls
+        .push(("terminal_retention".into(), req.operation_id));
+    c.terminal_retentions.push(bytes.to_vec());
+    if c.terminal_retention_down {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if lost(&mut c, "terminal_retention") {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let retention = match &req.retention {
+        tr::Retention::SourceExport { artifact_id, .. } => aq_admission::ArtifactRef {
+            id: aq_admission::Text::new(format!("aq.source-export/{artifact_id}")).unwrap(),
+            version: aq_admission::Text::new("1").unwrap(),
+            digest: aq_admission::Digest::of(b"confirmed-source-export"),
+        },
+        tr::Retention::Retained { receipt } => receipt.clone(),
+        tr::Retention::QuarantinedSandbox { .. } => unreachable!(),
+    };
+    let receipt = tr::Receipt {
+        schema_version: 1,
+        operation_id: req.operation_id,
+        request_digest: aq_admission::Digest::of(&bytes),
+        node_id: req.node_id().unwrap(),
+        attempt_id: req.binding.attempt_id,
+        task_id: Uuid::from_u128(1),
+        disposition: tr::Disposition::TerminalRetentionConfirmed,
+        owner: req.owner,
+        grant_id: req.grant_id,
+        stopped_receipt: req.stopped_receipt,
+        retention_identity: req.retention,
+        retention,
+        recorded_at_ms: 1,
+    };
+    Json(serde_json::json!({"outcome": "confirmed", "receipt": receipt})).into_response()
+}
+
 /// One polling slot holding stopped attempts: its native config, worker and peers.
 struct Slot {
     _dir: tempfile::TempDir,
@@ -292,6 +335,10 @@ impl Slot {
             .route("/v1/execution/sources/finalize", post(finalize))
             .route("/v1/execution/sources/{transfer}/{file}", put(chunk))
             .route("/v1/worker/profiled/results", post(result))
+            .route(
+                "/v1/worker/profiled/terminal-retention",
+                post(terminal_retention),
+            )
             .with_state(central.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -765,4 +812,572 @@ async fn stopped_without_telemetry_reports_an_explicit_hold_when_salvage_is_impo
         serde_json::to_value(Some(checkpoint)).unwrap()
     );
     assert!(slot.central.lock().unwrap().reports.is_empty());
+}
+
+/// Criterion 2: when capture or source checkpoint fails after the agent pushed commits via
+/// `agent_channel`, the branch head and pushed commit are retained in the journal, never
+/// marked `SourceRetentionUnknown`, and `settled_claimed_attempts` leaves an unreported
+/// claimed sandbox intact for recovery rather than causing `sandbox_absent`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_failure_retains_pushed_branch_head_and_keeps_sandbox_for_recovery() {
+    use crate::native::runner::settled_claimed_attempts;
+    use aq_node_git::test_support::{
+        Central as GitCentral, config as git_config, git as run_git, remote as git_remote,
+    };
+
+    let mut slot = Slot::new().await;
+    let central = GitCentral::start();
+    let repos = slot._dir.path().join("repositories");
+    let wt_root = slot._dir.path().join("worktrees");
+    std::fs::create_dir_all(&repos).unwrap();
+    let node_cfg = git_config(&repos);
+    slot.config.node_git = Some(node_cfg.clone());
+    let node = node_cfg.node(git_remote(&central));
+
+    let id = Uuid::from_u128(0x5ec);
+    let grant = central.grant("t-retained", None);
+    let worktree = wt_root.join(id.to_string());
+    let wt = node
+        .start(id, worktree.clone(), grant.clone())
+        .await
+        .unwrap();
+    assert_eq!(wt.path, worktree);
+    std::fs::write(worktree.join("committed.txt"), "agent work\n").unwrap();
+    run_git(&worktree, &["add", "committed.txt"]);
+    run_git(&worktree, &["commit", "-qm", "agent commit"]);
+    let pushed_hex = run_git(&worktree, &["rev-parse", "HEAD"]);
+    run_git(
+        &worktree,
+        &[
+            "push",
+            "--quiet",
+            central.remote().to_str().unwrap(),
+            &format!("HEAD:{}", grant.task_ref),
+        ],
+    );
+    assert_eq!(
+        central.head(&grant.task_ref).as_deref(),
+        Some(pushed_hex.as_str())
+    );
+
+    let mut attempt = source_unknown(&slot.config.git_root, "one", false);
+    attempt.source.as_mut().unwrap().worktree = Some(worktree.clone());
+    let history = attempt.result.as_mut().unwrap();
+    history.failure = None;
+    history.source = Default::default();
+    history.report = None;
+    history.receipt = None;
+    let mut journal = Journal::create(
+        &slot.config.state_dir.join("journal"),
+        slot.worker.node_id,
+        slot.config.capacity.clone(),
+    )
+    .unwrap();
+    let boot_id = journal.state().identity.boot_id;
+    journal.insert_synthetic(10, vec![(id, attempt)]).unwrap();
+    // MaterialStore requires a 0700 root; create_dir_all would follow the
+    // process umask (0755 on CI runners).
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(slot.config.state_dir.join("materials"))
+        .unwrap();
+    let materials = crate::native::materials::MaterialStore::open(
+        &slot.config.state_dir.join("materials"),
+        aq_admission::transport::WorkerIdentity {
+            node_id: slot.worker.node_id,
+            boot_id,
+        },
+        32,
+    )
+    .unwrap();
+    let pipeline = InputPipeline::new(
+        journal,
+        materials,
+        NativeClient::from_config(&slot.worker).unwrap(),
+    );
+    let node_arc = Arc::new(node);
+    let pushed = pipeline
+        .retain_branch_head_with_node(id, Some(node_arc))
+        .await
+        .unwrap();
+    assert!(pushed, "pushed commits must be recognized");
+    drop(pipeline);
+
+    let saved = slot.history(id);
+    assert_eq!(
+        saved.source.head.as_ref().map(|h| h.hex.as_str()),
+        Some(pushed_hex.as_str())
+    );
+    assert_eq!(
+        saved.source.pushed,
+        Some(aq_node_git::Pushed::Pushed {
+            task_ref: grant.task_ref,
+            commit: pushed_hex,
+        })
+    );
+    assert_ne!(
+        saved.failure,
+        Some(local::RecoveryCode::SourceRetentionUnknown)
+    );
+    // Because receipt is still None (capture/report did not finish), settled_claimed_attempts
+    // must NOT destroy this sandbox during post-attempt release_claimed even though a claim exists.
+    assert_eq!(
+        crate::native::runner::claimed_attempts(&slot.config, slot.worker.node_id).unwrap(),
+        vec![id]
+    );
+    assert!(
+        settled_claimed_attempts(&slot.config, slot.worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    tokio::task::spawn_blocking(move || drop(central))
+        .await
+        .unwrap();
+}
+
+/// Starts a slot backed by `aq_node_git::test_support::Central::start_with`, sharing one HTTP
+/// endpoint for both central `aq-git` (`/v1/git/...`) and AQ worker routes
+/// (`/v1/worker/profiled/terminal-retention`, `/v1/worker/profiled/results`).
+struct WorktreeSlot {
+    _dir: tempfile::TempDir,
+    config: NativeConfig,
+    worker: WorkerConfig,
+    _git: Git,
+    central: Arc<Mutex<Central>>,
+    git_central: Option<aq_node_git::test_support::Central>,
+    node: aq_node_git::Node,
+    grant: aq_node_git::Grant,
+    worktree: PathBuf,
+    id: Uuid,
+}
+
+impl WorktreeSlot {
+    async fn new() -> Self {
+        use aq_node_git::test_support::{
+            Central as GitCentral, config as git_config, remote as git_remote,
+        };
+        let (dir, mut config) = super::super::super::tests::config();
+        std::fs::create_dir(&config.git_root).unwrap();
+        std::fs::set_permissions(&config.git_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = config.git_root.canonicalize().unwrap();
+        let git = Git::serve(
+            &config.git_socket,
+            root.clone(),
+            allocation(&config.git_root),
+        );
+        let central = Arc::new(Mutex::new(Central::default()));
+        let extra = Router::new()
+            .route("/v1/worker/profiled/results", post(result))
+            .route(
+                "/v1/worker/profiled/terminal-retention",
+                post(terminal_retention),
+            )
+            .with_state(central.clone());
+        let git_central = GitCentral::start_with(extra);
+        let repos = dir.path().join("repositories");
+        std::fs::create_dir_all(&repos).unwrap();
+        let node_cfg = git_config(&repos);
+        config.node_git = Some(node_cfg.clone());
+        let node = node_cfg.node(git_remote(&git_central));
+        let id = Uuid::from_u128(1);
+        let task_id = Uuid::from_u128(1);
+        let grant = git_central.grant(&task_id.to_string(), None);
+        let worktree = root.join("worktrees").join(id.to_string());
+        node.start(id, worktree.clone(), grant.clone())
+            .await
+            .unwrap();
+        let mut w = worker(&git_central.url, Uuid::from_u128(1));
+        w.credential = "node-secret".into();
+        Self {
+            _dir: dir,
+            config,
+            worker: w,
+            _git: git,
+            central,
+            git_central: Some(git_central),
+            node,
+            grant,
+            worktree,
+            id,
+        }
+    }
+
+    fn build_attempt(&self, mark_failure: bool) -> Attempt {
+        let mut a = source_unknown(&self.config.git_root, "one", false);
+        let root = self.config.git_root.canonicalize().unwrap();
+        let pin = |p: &FsPath| {
+            let m = std::fs::metadata(p).unwrap();
+            crate::native::result::history::DirectoryPin {
+                device: m.dev(),
+                inode: m.ino(),
+            }
+        };
+        let base_oid = ObjectId {
+            algorithm: ObjectAlgorithm::Sha1,
+            hex: self.grant.base.clone(),
+        };
+        let binding = a.reservation.offer.offered.offer.binding.clone();
+        let source_binding = aq_worker_protocol::SourceBinding {
+            repository_id: self.grant.repository_id,
+            binding_generation: 1,
+            logical_identity: "fixture".into(),
+            base: base_oid.clone(),
+        };
+        let artifact_id = Uuid::from_u128(0x21);
+        let manifest = TransferManifest {
+            transfer_id: artifact_id,
+            role: aq_worker_protocol::SourceRole::Base,
+            checkpoint: base_oid,
+            attempt: aq_worker_protocol::AttemptRef {
+                attempt_id: binding.attempt_id,
+                session_id: Uuid::from_u128(1),
+                generation: binding.assignment_generation,
+            },
+            resolved_spec_digest: binding.execution_spec_digest.as_str().into(),
+            source: source_binding.clone(),
+            artifact_id,
+            manifest_digest: "c".repeat(64),
+            bundle_digest: Some("d".repeat(64)),
+            manifest_bytes: 128,
+            bundle_bytes: 256,
+        };
+        let s = a.source.as_mut().unwrap();
+        s.manifest = Some(manifest);
+        s.worktree = Some(self.worktree.clone());
+        s.git_grant = Some(self.grant.clone());
+        let h = a.result.as_mut().unwrap();
+        h.scope.source = source_binding;
+        h.scope.managed_root = root.clone();
+        h.scope.workspace.path = self.worktree.clone();
+        h.scope.git_pin = pin(&root);
+        h.scope.workspace_pin = pin(&self.worktree);
+        h.source = Default::default();
+        h.report = None;
+        h.receipt = None;
+        h.failure = mark_failure.then_some(local::RecoveryCode::SourceRetentionUnknown);
+        h.validate().unwrap();
+        a
+    }
+
+    fn write_journal(&self, attempt: Attempt) {
+        let root = self.config.state_dir.join("journal");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut journal =
+            Journal::create(&root, self.worker.node_id, self.config.capacity.clone()).unwrap();
+        let stop = attempt.result.as_ref().unwrap().stop.as_ref().unwrap();
+        self.central.lock().unwrap().stopped_receipt = Some(stop.stopped_receipt.clone());
+        journal
+            .insert_synthetic(10, vec![(self.id, attempt)])
+            .unwrap();
+    }
+
+    fn history(&self) -> ResultHistory {
+        let root = self.config.state_dir.join("journal");
+        let journal =
+            Journal::open(&root, self.worker.node_id, self.config.capacity.clone()).unwrap();
+        journal.state().result_history(self.id).unwrap().clone()
+    }
+
+    fn calls(&self) -> Vec<(String, Uuid)> {
+        self.central.lock().unwrap().calls.clone()
+    }
+
+    fn git_head(&self) -> Option<String> {
+        self.git_central
+            .as_ref()
+            .unwrap()
+            .head(&self.grant.task_ref)
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(central) = self.git_central.take() {
+            tokio::task::spawn_blocking(move || drop(central))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Criterion 2 & 4: normal worktree attempt end enforces the strict sequence:
+/// `source capture (commit) -> push to aq-git task branch -> durable terminal-retention receipt
+/// -> result report -> worktree cleanup / slot release`. Also reproduces the previous bug where
+/// `pushed` without a terminal-retention receipt was treated as complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_normal_end_enforces_push_then_terminal_retention_receipt_then_report_then_cleanup()
+ {
+    use crate::native::result::terminal_retention as tr;
+    use crate::native::runner::{settled_claimed_attempts, unconfirmed_retention_attempt};
+
+    let slot = WorktreeSlot::new().await;
+    std::fs::write(slot.worktree.join("work.txt"), "normal end output\n").unwrap();
+    let mut attempt = slot.build_attempt(true);
+
+    // Reproduce the previous bug: a pushed worktree WITHOUT terminal_retention_receipt must
+    // NOT count as confirmed retention, must NOT settle claimed sandboxes, and must block release.
+    {
+        let mut unconfirmed = attempt.clone();
+        unconfirmed.result.as_mut().unwrap().source.pushed = Some(aq_node_git::Pushed::Pushed {
+            task_ref: slot.grant.task_ref.clone(),
+            commit: "e".repeat(40),
+        });
+        assert!(
+            !unconfirmed
+                .result
+                .as_ref()
+                .unwrap()
+                .source
+                .has_confirmed_retention()
+        );
+        slot.write_journal(unconfirmed);
+        assert_eq!(
+            unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+            Some(slot.id),
+            "pushed worktree without terminal retention receipt must block slot release"
+        );
+        assert!(
+            settled_claimed_attempts(&slot.config, slot.worker.node_id)
+                .unwrap()
+                .is_empty(),
+            "sandbox must not be destroyed before retention receipt and result report"
+        );
+    }
+
+    // Now run the full normal-end sequence from unpushed worktree edits.
+    attempt.result.as_mut().unwrap().source = Default::default();
+    slot.write_journal(attempt);
+    assert!(slot.git_head().is_none(), "nothing pushed before retention");
+
+    let disp = reconcile_native(&slot.worker, &slot.config, slot.id)
+        .await
+        .unwrap();
+    assert_eq!(disp, ReconcileDisposition::ResultRecorded);
+
+    // 1. Source captured and pushed to central aq-git task branch.
+    let h = slot.history();
+    let Some(aq_node_git::Pushed::Pushed { task_ref, commit }) = &h.source.pushed else {
+        panic!("expected pushed commit in journal: {:?}", h.source.pushed);
+    };
+    assert_eq!(task_ref, &slot.grant.task_ref);
+    assert_eq!(slot.git_head().as_deref(), Some(commit.as_str()));
+
+    // 2. Durable terminal-retention receipt obtained BEFORE result report.
+    let calls = slot.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected [terminal_retention, report]: {calls:?}"
+    );
+    assert_eq!(calls[0].0, "terminal_retention");
+    assert_eq!(calls[1].0, "report");
+    let req_path = tr::path(&slot.config.state_dir, slot.id, "request");
+    let ack_path = tr::path(&slot.config.state_dir, slot.id, "receipt");
+    assert!(req_path.is_file(), "durable request outbox persisted");
+    assert!(ack_path.is_file(), "durable receipt persisted");
+    assert_eq!(std::fs::metadata(&ack_path).unwrap().mode() & 0o777, 0o600);
+    assert!(
+        h.source.terminal_retention_receipt.is_some() && h.source.has_confirmed_retention(),
+        "journal must record confirmed terminal-retention receipt"
+    );
+
+    // 3. Result report recorded after retention receipt.
+    assert!(h.receipt.is_some());
+
+    // 4. Worktree cleaned up and slot eligible for release ONLY now.
+    assert!(
+        !slot.worktree.exists(),
+        "worktree removed after both receipts"
+    );
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    assert_eq!(
+        settled_claimed_attempts(&slot.config, slot.worker.node_id).unwrap(),
+        vec![slot.id]
+    );
+    slot.shutdown().await;
+}
+
+/// Criterion 3: crash between `push` to central `aq-git` and receiving the durable
+/// terminal-retention receipt. Before recovery completes, the slot stays unconfirmed (blocked
+/// from release), the sandbox is not destroyed, the worktree is kept, and no result report is
+/// sent. After restart, recovery replays the exact same `operation_id`/request bytes without
+/// pushing again, persists the receipt, reports the result, and only then allows slot release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_crash_between_push_and_terminal_retention_receipt_replays_exact_operation() {
+    use crate::native::result::terminal_retention as tr;
+    use crate::native::runner::{
+        needs_pushed_retention_or_report, settled_claimed_attempts, unconfirmed_retention_attempt,
+    };
+
+    let slot = WorktreeSlot::new().await;
+    std::fs::write(slot.worktree.join("work.txt"), "crash before receipt\n").unwrap();
+    // Simulate a crash right after push succeeded and BEFORE terminal-retention receipt:
+    // commit & push the worktree, record `h.source.pushed`, leave `failure = None` (hard crash).
+    let (_, pushed) = slot
+        .node
+        .finish(slot.worktree.clone(), "AQ attempt".into())
+        .await
+        .unwrap();
+    let aq_node_git::Pushed::Pushed {
+        commit: head_hex, ..
+    } = pushed.clone()
+    else {
+        panic!("expected pushed commit: {pushed:?}");
+    };
+    assert_eq!(slot.git_head().as_deref(), Some(head_hex.as_str()));
+    let mut attempt = slot.build_attempt(false);
+    attempt.result.as_mut().unwrap().source.head = Some(ObjectId {
+        algorithm: ObjectAlgorithm::Sha1,
+        hex: head_hex.clone(),
+    });
+    attempt.result.as_mut().unwrap().source.pushed = Some(pushed.clone());
+    assert!(needs_pushed_retention_or_report(&attempt));
+    slot.write_journal(attempt);
+
+    // First recovery pass loses the terminal-retention reply (502 after writing .request.json).
+    slot.central.lock().unwrap().lose.push("terminal_retention");
+    let err = reconcile_native(&slot.worker, &slot.config, slot.id)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("502"),
+        "expected 502 terminal retention error: {err:#}"
+    );
+    let req_bytes = std::fs::read(tr::path(&slot.config.state_dir, slot.id, "request")).unwrap();
+    assert!(!tr::path(&slot.config.state_dir, slot.id, "receipt").exists());
+    assert!(slot.worktree.exists(), "worktree kept until confirmed");
+    assert!(
+        slot.central.lock().unwrap().reports.is_empty(),
+        "must not report result before terminal-retention receipt"
+    );
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        Some(slot.id)
+    );
+    assert!(
+        settled_claimed_attempts(&slot.config, slot.worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Restart recovery: replays the exact same request bytes/operation_id, gets receipt, reports.
+    let disp = reconcile_native(&slot.worker, &slot.config, slot.id)
+        .await
+        .unwrap();
+    assert_eq!(disp, ReconcileDisposition::ResultRecorded);
+    assert_eq!(slot.git_head().as_deref(), Some(head_hex.as_str()));
+    {
+        let c = slot.central.lock().unwrap();
+        assert_eq!(
+            c.terminal_retentions,
+            vec![req_bytes.clone(), req_bytes],
+            "retry must replay exact original request bytes and operation_id"
+        );
+        assert_eq!(c.reports.len(), 1);
+    }
+    let h = slot.history();
+    assert!(h.source.has_confirmed_retention() && h.receipt.is_some());
+    assert!(!slot.worktree.exists());
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    assert_eq!(
+        settled_claimed_attempts(&slot.config, slot.worker.node_id).unwrap(),
+        vec![slot.id]
+    );
+    slot.shutdown().await;
+}
+
+/// Criterion 3: crash between receiving the durable terminal-retention receipt and slot release.
+/// Covers both (a) crash after `.receipt.json` is written on disk before journal update / result
+/// report (recovery adopts `.receipt.json` with 0 extra `/terminal-retention` POSTs, sends result
+/// report, then clears `unconfirmed_retention_attempt`), and (b) crash after both receipts are
+/// journaled before slot archive (recovery settles cleanly with 0 extra HTTP POSTs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_crash_between_terminal_retention_receipt_and_slot_release_settles_without_reposting()
+ {
+    use crate::native::result::terminal_retention as tr;
+    use crate::native::runner::{settled_claimed_attempts, unconfirmed_retention_attempt};
+
+    let slot = WorktreeSlot::new().await;
+    std::fs::write(slot.worktree.join("work.txt"), "crash after receipt\n").unwrap();
+    let (_, pushed) = slot
+        .node
+        .finish(slot.worktree.clone(), "AQ attempt".into())
+        .await
+        .unwrap();
+    let aq_node_git::Pushed::Pushed {
+        commit: head_hex, ..
+    } = pushed.clone()
+    else {
+        panic!("expected pushed commit: {pushed:?}");
+    };
+    let mut attempt = slot.build_attempt(false);
+    attempt.result.as_mut().unwrap().source.head = Some(ObjectId {
+        algorithm: ObjectAlgorithm::Sha1,
+        hex: head_hex,
+    });
+    attempt.result.as_mut().unwrap().source.pushed = Some(pushed);
+    slot.write_journal(attempt.clone());
+
+    // (a) Simulate crash right after `.receipt.json` is durably written on disk BEFORE the
+    // journal is updated with `terminal_retention_receipt` or `report`.
+    let client = NativeClient::from_config(&slot.worker).unwrap();
+    let identity = tr::Identity::for_pushed_attempt(&attempt, slot.worker.node_id).unwrap();
+    let held = tr::open_state_dir(&slot.config.state_dir).unwrap();
+    let op = tr::Operation::open(&slot.config.state_dir, &held, identity).unwrap();
+    op.acknowledge_with(|bytes| client.confirm_terminal_retention(bytes))
+        .await
+        .unwrap();
+    drop(held);
+    assert!(tr::path(&slot.config.state_dir, slot.id, "receipt").is_file());
+    assert_eq!(slot.central.lock().unwrap().terminal_retentions.len(), 1);
+    assert!(slot.central.lock().unwrap().reports.is_empty());
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        Some(slot.id)
+    );
+    assert!(
+        settled_claimed_attempts(&slot.config, slot.worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(slot.worktree.exists());
+
+    // Restart recovery: adopts `.receipt.json` (0 extra terminal-retention POSTs), sends report.
+    let disp = reconcile_native(&slot.worker, &slot.config, slot.id)
+        .await
+        .unwrap();
+    assert_eq!(disp, ReconcileDisposition::ResultRecorded);
+    assert_eq!(
+        slot.central.lock().unwrap().terminal_retentions.len(),
+        1,
+        "must adopt durable .receipt.json without re-posting"
+    );
+    assert_eq!(slot.central.lock().unwrap().reports.len(), 1);
+    let h = slot.history();
+    assert!(h.source.has_confirmed_retention() && h.receipt.is_some());
+    assert!(!slot.worktree.exists());
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    assert_eq!(
+        settled_claimed_attempts(&slot.config, slot.worker.node_id).unwrap(),
+        vec![slot.id]
+    );
+
+    // (b) Simulate crash after both receipts are journaled before the supervisor archives the slot.
+    let calls_before = slot.calls().len();
+    let again = reconcile_native(&slot.worker, &slot.config, slot.id)
+        .await
+        .unwrap();
+    assert_eq!(again, ReconcileDisposition::ResultRecorded);
+    assert_eq!(slot.calls().len(), calls_before, "no extra HTTP calls");
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    slot.shutdown().await;
 }

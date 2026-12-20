@@ -431,6 +431,7 @@ fn route(state: &mut State, request: &DockerRequest) -> DockerResponse {
             ok_json(200, json!({}))
         }
         (Post, ["containers", name, "stop"]) => state.stop_container(name),
+        (Post, ["containers", name, "kill"]) => state.stop_container(name),
         (Delete, ["containers", name]) => state.delete_container(name),
         (Get, ["volumes"]) => state.list_volumes(&query),
         (Post, ["volumes", "create"]) => state.create_volume(&request.body),

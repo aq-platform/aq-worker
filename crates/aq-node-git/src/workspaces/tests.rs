@@ -202,7 +202,7 @@ fn large_immutable_manifest_transfer_binds_attempt_repository_generation_revisio
         "blob_oid":"b".repeat(40), "sha256":"c".repeat(64), "size":1048576})
         })
         .collect();
-    let bytes = serde_json::to_vec(&json!({"entries":entries})).unwrap();
+    let bytes = serde_json::to_vec(&json!({"repository_id":primary().repository_id,"binding_generation":primary().binding_generation,"checkout_head":primary().checkout_head,"entries":entries})).unwrap();
     assert!(bytes.len() > 32768);
     let descriptor = lfs(&primary(), &bytes);
     let request = ManifestRequest {
@@ -287,6 +287,12 @@ fn malformed_or_ambiguous_inventory_is_rejected_after_byte_verification() {
         cases.push(serde_json::to_vec(&json!({"entries":[bad_entry]})).unwrap());
     }
     for bytes in cases {
+        // Add scope without reparsing: duplicate JSON members must stay duplicated.
+        let scope = serde_json::to_string(&primary()).unwrap();
+        let mut scoped = scope.as_bytes()[..scope.len() - 1].to_vec();
+        scoped.push(b',');
+        scoped.extend_from_slice(&bytes[1..]);
+        let bytes = scoped;
         assert!(lfs(&primary(), &bytes).verify_manifest(&bytes).is_err());
     }
 }
@@ -417,7 +423,7 @@ fn trusted_lfs_inventory_matches_pointer_length_digest_and_history() {
             size: 1048576,
         }],
     };
-    let inventory_bytes = serde_json::to_vec(&manifest).unwrap();
+    let inventory_bytes = serde_json::to_vec(&ScopedLfsManifest::new(&source, &manifest)).unwrap();
     let descriptor = lfs(&source, &inventory_bytes);
     let attempt = Uuid::from_u128(11);
     let peer = RecordedPeer {
@@ -666,7 +672,7 @@ fn primary_only_large_inventory_is_reverified_on_replay_and_restart_against_real
             })
             .collect(),
     };
-    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let bytes = serde_json::to_vec(&ScopedLfsManifest::new(&source, &manifest)).unwrap();
     assert!(bytes.len() > 32768);
     let descriptor = lfs(&source, &bytes);
     let attempt = Uuid::from_u128(11);
@@ -990,7 +996,12 @@ fn returned_candidate_requires_fresh_exact_plan_and_keeps_original_grant_and_wor
         write_record(&record(&path), &record_value).unwrap();
         let record_before = std::fs::read(record(&path)).unwrap();
         let attempt = record_value.attempt;
-        let bytes = b"{\"entries\":[]}";
+        let inventory_bytes = serde_json::to_vec(&ScopedLfsManifest::new(
+            &source,
+            &LfsManifest { entries: vec![] },
+        ))
+        .unwrap();
+        let bytes = inventory_bytes.as_slice();
         let mut peer = RecordedSources(vec![RecordedPeer {
             expected: ManifestRequest {
                 attempt,
@@ -1029,7 +1040,11 @@ fn returned_candidate_requires_fresh_exact_plan_and_keeps_original_grant_and_wor
                         size: 7,
                     }],
                 };
-                let bytes = serde_json::to_vec(&inventory).unwrap();
+                let bytes = serde_json::to_vec(&ScopedLfsManifest::new(
+                    &project.source_identity(),
+                    &inventory,
+                ))
+                .unwrap();
                 let descriptor = lfs(&project.source_identity(), &bytes);
                 peer.0.push(RecordedPeer {
                     expected: ManifestRequest {
@@ -1208,7 +1223,12 @@ fn current_assignment_is_checked_before_and_after_manifest_transfer() {
     std::fs::write(original.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
     commit(&original);
     let (node, path, source) = trusted_checkout(dir.path(), &original, primary().repository_id);
-    let bytes = b"{\"entries\":[]}";
+    let inventory_bytes = serde_json::to_vec(&ScopedLfsManifest::new(
+        &source,
+        &LfsManifest { entries: vec![] },
+    ))
+    .unwrap();
+    let bytes = inventory_bytes.as_slice();
     let descriptor = lfs(&source, bytes);
     let plan = Workspaces {
         primary_lfs_v1: Some(descriptor.clone()),

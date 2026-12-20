@@ -272,22 +272,32 @@ async fn codex_package(helpers: &std::path::Path) -> Result<std::fs::File> {
 }
 async fn check_completed(config: &NativeConfig, pipeline: &InputPipeline, id: Uuid) -> Result<()> {
     let state = pipeline.snapshot().await?;
-    let host = state
+    let attempt = state
         .attempts
         .get(&id)
-        .and_then(|a| a.native_host.as_ref())
+        .context("native executor returned without retained attempt history")?;
+    let host = attempt
+        .native_host
+        .as_ref()
         .context("native executor returned without retained host history")?;
     ensure!(
         host.stopped.is_some(),
         "native executor returned without retained physical stop"
     );
     ensure!(
-        config
-            .negotiation
-            .profile()
-            .complete(state.attempts.get(&id).unwrap())?,
+        config.negotiation.profile().complete(attempt)?,
         "native executor missing matching durable lifecycle acknowledgments"
     );
+    if let Some(result) = attempt.result.as_ref() {
+        ensure!(
+            result.source.has_confirmed_retention(),
+            "native executor returned without confirmed source retention receipt"
+        );
+        ensure!(
+            result.receipt.is_some(),
+            "native executor returned without recorded result receipt"
+        );
+    }
     Ok(())
 }
 fn open_scope(

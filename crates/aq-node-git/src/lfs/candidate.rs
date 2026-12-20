@@ -306,6 +306,11 @@ impl NodeGit {
             return Ok(());
         }
         let source = source.context("LFS candidate requires original source identity")?;
+        source.validate()?;
+        ensure!(
+            source.repository_id == tree.grant.repository_id && source.checkout_head == tree.start,
+            "LFS candidate source differs from checkout"
+        );
         let digests: BTreeSet<String> = range.objects.iter().map(|o| o.sha256.clone()).collect();
         objects::pin_pending(&tree.repository, tree.attempt, &digests)?;
         let request = CandidateWrite {
@@ -319,11 +324,58 @@ impl NodeGit {
         };
         let journal = tree.path.with_extension("lfs-journal.json");
         let receipt = tree.path.with_extension("lfs-result.json");
+        crate::transport::lfs::CandidateUploadJournal::prepare(&request, &journal)?;
+        ensure!(
+            self.run(
+                &tree.path,
+                &["merge-base", "--is-ancestor", &tree.start, head],
+                None
+            )?
+            .ok,
+            "LFS candidate does not descend from granted base"
+        );
         // These records live outside the checkout. Retries reconcile peer state
         // with the exact original checkpoint identity before sending any bytes.
+        // The transfer ref and prerequisite freeze exactly the range already journaled
+        // by the result owner. Keep the bundle outside the task checkout for retries.
+        let transfer_ref = format!("refs/aq-git/transfers/{}", request.transfer_id());
+        self.ok(&tree.path, &["update-ref", &transfer_ref, head], None)?;
+        let bundle = tree.path.with_extension("lfs-transfer.bundle");
+        if !bundle.exists() {
+            let temp =
+                tempfile::NamedTempFile::new_in(tree.path.parent().context("checkout parent")?)?;
+            self.ok(
+                &tree.path,
+                &[
+                    "bundle",
+                    "create",
+                    temp.path().to_str().context("bundle path")?,
+                    &transfer_ref,
+                    &format!("^{}", tree.start),
+                ],
+                None,
+            )?;
+            temp.as_file().sync_all()?;
+            temp.persist(&bundle)?;
+        }
+        ensure!(
+            self.ok(
+                &tree.path,
+                &[
+                    "bundle",
+                    "list-heads",
+                    bundle.to_str().context("bundle path")?
+                ],
+                None
+            )?
+            .trim()
+                == format!("{head} {transfer_ref}"),
+            "stored LFS bundle range differs"
+        );
         remote.retain_lfs_candidate(
             &request,
             &tree.repository,
+            &bundle,
             &journal,
             &receipt,
             self.limits.command_timeout,

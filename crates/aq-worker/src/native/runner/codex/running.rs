@@ -294,12 +294,13 @@ impl RunningHost {
         }
         stopped?;
         intake_closed?;
-        let result = pipeline
-            .retain_stopped_result(id, cause)
-            .await?
-            .context("explicit local result claim absent; stopped attempt retained")?;
+        let Some(result) = pipeline.retain_stopped_result(id, cause).await? else {
+            let _ = pipeline.retain_branch_head_if_pushed(id).await;
+            anyhow::bail!("explicit local result claim absent; stopped attempt retained");
+        };
         let source = pipeline.retain_result_source(&result, transfer).await;
         if source.is_err() {
+            let _ = pipeline.retain_branch_head_if_pushed(id).await;
             let _ = pipeline
                 .result_needs_reconciliation(
                     id,

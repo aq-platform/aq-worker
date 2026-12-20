@@ -5,14 +5,14 @@ use aq_node_git::{
     Grant, Node, Pushed,
     lfs::{HydratedLfsSources, LfsPreparation, objects},
     test_support::{SubmoduleFixture, node_with},
-    workspaces::{Access, LfsEntry, LfsManifest, LfsSource, Project, SourceIdentity},
+    workspaces::{Access, LfsEntry, LfsSource, Project, ScopedLfsManifest, SourceIdentity},
 };
 use axum::{
     Json, Router,
-    extract::{Path as Route, State},
+    extract::{Path as Route, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
 use std::{collections::BTreeSet, fs, time::Instant};
 
@@ -63,56 +63,45 @@ async fn supplemental(
 
 async fn source(
     State(peer): State<Peer>,
-    Route((attempt, member)): Route<(Uuid, String)>,
+    Route((attempt, repository, digest)): Route<(Uuid, Uuid, String)>,
     headers: HeaderMap,
-    Json(request): Json<Value>,
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
 ) -> Response {
-    let refused = StatusCode::FORBIDDEN;
     if !authenticated(&headers)
         || headers
             .get("aq-source-api-version")
             .is_none_or(|v| v != "1")
-        || request["attempt"] != json!(attempt)
     {
-        return refused.into_response();
+        return StatusCode::FORBIDDEN.into_response();
     }
     let mut state = peer.lock().unwrap();
-    let Some(descriptor) = state.plans.get(&attempt).and_then(|plan| {
-        plan.workspaces
-            .iter()
-            .find_map(|project| project.lfs_v1.clone())
-    }) else {
-        return refused.into_response();
+    let Some(descriptor) = state
+        .plans
+        .get(&attempt)
+        .and_then(|plan| {
+            plan.workspaces
+                .iter()
+                .filter_map(|p| p.lfs_v1.as_ref())
+                .find(|d| d.repository_id == repository)
+        })
+        .cloned()
+    else {
+        return StatusCode::FORBIDDEN.into_response();
     };
     let asset = state.assets[&descriptor.checkout_head].clone();
-    let source = json!(descriptor.identity());
-    let object = json!({"sha256": asset.entry.sha256, "size": asset.entry.size});
-    let (kind, bytes) = match member.as_str() {
-        "manifest" if request == json!({"attempt": attempt, "source": descriptor}) => {
-            ("application/octet-stream", asset.manifest.into())
-        }
-        "authorize"
-            if request
-                == json!({"attempt": attempt, "source": source,
-                                         "objects": [object], "missing": []}) =>
+    let (kind, bytes) = if digest == descriptor.manifest_sha256 {
+        state.authorized.push(attempt);
+        ("application/json", axum::body::Bytes::from(asset.manifest))
+    } else {
+        if digest != asset.entry.sha256
+            || query.get("binding_generation") != Some(&descriptor.binding_generation.to_string())
+            || query.get("checkout_head") != Some(&descriptor.checkout_head)
+            || query.get("size") != Some(&asset.entry.size.to_string())
         {
-            state.authorized.push(attempt);
-            let reply = json!({"attempt": attempt, "source": source,
-                               "sha256": asset.entry.sha256, "size": asset.entry.size});
-            (
-                "application/json",
-                serde_json::to_vec(&reply).unwrap().into(),
-            )
+            return StatusCode::FORBIDDEN.into_response();
         }
-        "object"
-            if request
-                == json!({"attempt": attempt, "source": source,
-                                      "missing": [object]}) =>
-        {
-            state.reads.push((attempt, asset.entry.size));
-            ("application/octet-stream", asset.payload)
-        }
-        _ => return refused.into_response(),
+        state.reads.push((attempt, asset.entry.size));
+        ("application/octet-stream", asset.payload)
     };
     (
         [
@@ -173,7 +162,10 @@ fn seed_assets(central: &Central, peer: &Peer, runtime: &Path) -> SubmoduleFixtu
                 entry.sha256, entry.size
             )
         );
-        let manifest = serde_json::to_vec(&LfsManifest {
+        let manifest = serde_json::to_vec(&ScopedLfsManifest {
+            repository_id: CHILD,
+            binding_generation: 1,
+            checkout_head: head.clone(),
             entries: vec![entry.clone()],
         })
         .unwrap();
@@ -447,8 +439,12 @@ fn run(image: Option<&str>, runtime: &Path) -> Value {
         Router::new()
             .route("/v1/git/grants/{attempt}/workspaces", get(supplemental))
             .route(
-                "/v1/worker/profiled/source/{attempt}/lfs/{member}",
-                post(source),
+                "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}",
+                get(source),
+            )
+            .route(
+                "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}/object",
+                get(source),
             )
             .with_state(peer.clone()),
     );
@@ -510,16 +506,15 @@ fn run(image: Option<&str>, runtime: &Path) -> Value {
         assert_eq!(evidence["warm"]["object_transfers"], 0);
         assert!(evidence["warm"]["authorizations"].as_u64().unwrap() > 0);
         let warm_source = warm.plan.workspaces[0].source_identity();
-        let peer_url = format!("{}/v1/worker/profiled/source/{}/lfs/authorize", central.url, warm.id);
+        let peer_url = format!("{}/v1/git/grants/{}/workspaces/lfs/{}/{}/object", central.url, warm.id, CHILD, warm.asset.entry.sha256);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         for (token, source) in [
             ("node-secret", SourceIdentity { checkout_head: cold.pin().into(), ..warm_source.clone() }),
             ("wrong-fixture-node", warm_source.clone()),
         ] {
-            let response = client.post(&peer_url).bearer_auth(token)
+            let response = client.get(&peer_url).bearer_auth(token)
                 .header("aq-source-api-version", "1")
-                .json(&json!({"attempt": warm.id, "source": source, "missing": [],
-                    "objects": [{"sha256": warm.asset.entry.sha256, "size": warm.asset.entry.size}]}))
+                .query(&json!({"binding_generation":source.binding_generation,"checkout_head":source.checkout_head,"size":warm.asset.entry.size}))
                 .send().await.unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
         }
