@@ -168,6 +168,30 @@ async fn send_json(
     }
     Ok(response)
 }
+/// Removes the per-result `last_output_sequence` the shared readoption types do not carry.
+fn take_output_sequences(reply: &mut serde_json::Value) -> Result<Vec<Option<u64>>> {
+    use anyhow::Context as _;
+    let Some(results) = reply
+        .pointer_mut("/body/results")
+        .and_then(|r| r.as_array_mut())
+    else {
+        return Ok(vec![]);
+    };
+    results
+        .iter_mut()
+        .map(|result| {
+            match result
+                .as_object_mut()
+                .and_then(|r| r.remove("last_output_sequence"))
+            {
+                None => Ok(None),
+                Some(sequence) => Ok(Some(
+                    sequence.as_u64().context("invalid last_output_sequence")?,
+                )),
+            }
+        })
+        .collect()
+}
 impl NativeClient {
     pub fn from_config(config: &WorkerConfig) -> Result<Self> {
         let url = reqwest::Url::parse(&config.server_url)
@@ -265,10 +289,15 @@ impl NativeClient {
     /// P18: whether the attempts a restarted service found running are still current
     /// (`/v2/worker/readopt`, the node's credential). The answer is read by
     /// `runner::readoption`.
+    /// Each result comes with the highest terminal output sequence the server holds for that
+    /// sandbox (`last_output_sequence` on a `rebound` result), when it sent one.
     pub async fn readopt(
         &self,
         request: &aq_admission_sandbox::sandbox::ReadoptionRequest,
-    ) -> Result<aq_admission_sandbox::sandbox::ReadoptionResponse> {
+    ) -> Result<(
+        aq_admission_sandbox::sandbox::ReadoptionResponse,
+        Vec<Option<u64>>,
+    )> {
         use aq_admission_sandbox::sandbox::SandboxDocument;
         request.validate()?;
         ensure!(request.current.node_id == self.node, "native node scope");
@@ -279,9 +308,9 @@ impl NativeClient {
             .header(header::CONTENT_TYPE, "application/json");
         let document = SandboxDocument::ReadoptionRequest(request.clone());
         let response = send_json(builder, &document, 32_768).await?;
-        let SandboxDocument::ReadoptionResponse(reply) =
-            serde_json::from_slice(&body(response, 65_536).await?)?
-        else {
+        let mut value: serde_json::Value = serde_json::from_slice(&body(response, 65_536).await?)?;
+        let sequences = take_output_sequences(&mut value)?;
+        let SandboxDocument::ReadoptionResponse(reply) = serde_json::from_value(value)? else {
             anyhow::bail!("unexpected re-adoption reply");
         };
         reply.validate()?;
@@ -291,7 +320,7 @@ impl NativeClient {
                 && reply.current == request.current,
             "re-adoption reply names another request"
         );
-        Ok(reply)
+        Ok((reply, sequences))
     }
     pub async fn register(&self, request: &Register) -> Result<Register> {
         let document = TransportDocument::Register(request.clone());
@@ -471,5 +500,28 @@ impl NativeClient {
             login_version,
             bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod readopt_tests {
+    /// P18: the optional `last_output_sequence` is taken off each result, so the shared
+    /// (closed) readoption types still decode the reply.
+    #[test]
+    fn output_sequences_are_taken_off_each_result() {
+        let mut reply = serde_json::json!({"kind": "readoption_response", "body": {"results": [
+            {"kind": "rebound", "last_output_sequence": 41},
+            {"kind": "refused"}
+        ]}});
+        assert_eq!(
+            super::take_output_sequences(&mut reply).unwrap(),
+            [Some(41), None]
+        );
+        assert_eq!(
+            reply["body"]["results"][0],
+            serde_json::json!({"kind": "rebound"})
+        );
+        let mut bad = serde_json::json!({"body": {"results": [{"last_output_sequence": -1}]}});
+        assert!(super::take_output_sequences(&mut bad).is_err());
     }
 }

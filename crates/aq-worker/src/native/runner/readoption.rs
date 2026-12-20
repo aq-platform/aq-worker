@@ -12,11 +12,13 @@ use aq_admission_sandbox::{
 use aq_session_host::{GuardianIdentity, HostPhase, SessionHost};
 use aq_session_protocol::ResourceLimits;
 use std::time::Duration;
+mod relay;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Authority {
-    /// The attempt still holds its task: carry on.
-    Current,
+    /// The attempt still holds its task: carry on. It carries the highest terminal output
+    /// sequence the server holds for the sandbox, when the server sent one.
+    Current(Option<u64>),
     /// The server closed it: stop it.
     Closed,
 }
@@ -29,6 +31,7 @@ struct LiveHost {
     resources: ResourceLimits,
     previous: WorkerIdentity,
     current: WorkerIdentity,
+    registration: Option<relay::Registration>,
 }
 
 /// Re-adopts `attempt` when its host still runs, this is a later service start than the one
@@ -49,10 +52,10 @@ pub async fn readopt_running(
         return Ok(false);
     };
     let client = NativeClient::from_config(worker)?;
-    if ask(&client, &live).await? == Authority::Closed {
+    let Authority::Current(through) = ask(&client, &live).await? else {
         tracing::warn!(%attempt, "the server closed this running attempt; it is stopped");
         return Ok(false);
-    }
+    };
     tracing::warn!(%attempt, "re-adopted a running agent after the service started again");
     // The agent's `aq` commands reach the server again through its channel, opened in the
     // directory its sandbox has mounted. Without it the agent runs on; its calls fail.
@@ -63,8 +66,15 @@ pub async fn readopt_running(
             None
         }
     };
+    let relay = relay_output(worker, &handle, &live, through);
+    let relaying = async {
+        match relay {
+            Some(relay) => relay.run().await,
+            None => std::future::pending().await,
+        }
+    };
     let sequence = std::sync::atomic::AtomicU64::new(handle.observe()?.permit_sequence);
-    keep_alive(
+    let kept = keep_alive(
         crate::native::launch::renewal_interval(&live.resources),
         || {
             handle
@@ -82,12 +92,41 @@ pub async fn readopt_running(
             }
         },
         || ask(&client, &live),
-    )
-    .await;
+    );
+    tokio::select! {
+        () = kept => {}
+        () = relaying => {}
+    }
     if let Some(channel) = channel {
         let _ = channel.stop().await;
     }
     Ok(true)
+}
+
+/// The terminal output relay, resumed above `through`. Without that sequence the relay
+/// cannot continue the server's stream, so nothing is relayed.
+fn relay_output(
+    worker: &WorkerConfig,
+    handle: &aq_session_host::SessionHandle,
+    live: &LiveHost,
+    through: Option<u64>,
+) -> Option<relay::AdoptedRelay> {
+    let attempt = live.attempt;
+    let Some(through) = through else {
+        tracing::warn!(%attempt, "no last_output_sequence for the re-adopted terminal; its output is not relayed");
+        return None;
+    };
+    let opened = (live.registration.clone())
+        .context("relay registration unavailable")
+        .and_then(|registration| {
+            let http = super::claude_docker::node_relay(worker)?;
+            relay::AdoptedRelay::open(handle, http, registration, through)
+        });
+    opened
+        .inspect_err(
+            |error| tracing::warn!(%attempt, "re-adopted terminal output not relayed: {error:#}"),
+        )
+        .ok()
 }
 
 /// Opens the attempt's agent channel again in its existing directory, under the current
@@ -164,7 +203,7 @@ pub(crate) async fn keep_alive<F>(
         tokio::time::sleep(interval).await;
         match ask().await {
             Ok(Authority::Closed) => return,
-            Ok(Authority::Current) => {}
+            Ok(Authority::Current(_)) => {}
             Err(error) => tracing::warn!("re-adoption check unanswered: {error:#}"),
         }
     }
@@ -185,13 +224,19 @@ async fn ask(client: &NativeClient, live: &LiveHost) -> Result<Authority> {
             sandbox_id: live.intent.launch_id,
         }],
     };
-    let reply = client.readopt(&request).await?;
-    authority(&reply.results, live.intent.launch_id)
+    let (reply, sequences) = client.readopt(&request).await?;
+    authority(&reply.results, &sequences, live.intent.launch_id)
 }
 
-fn authority(results: &[ReadoptionResult], launch: Uuid) -> Result<Authority> {
+fn authority(
+    results: &[ReadoptionResult],
+    sequences: &[Option<u64>],
+    launch: Uuid,
+) -> Result<Authority> {
     match results {
-        [ReadoptionResult::Rebound { .. }] => Ok(Authority::Current),
+        [ReadoptionResult::Rebound { .. }] => {
+            Ok(Authority::Current(sequences.first().copied().flatten()))
+        }
         [ReadoptionResult::Refused { sandbox_id, .. }] if *sandbox_id == launch => {
             Ok(Authority::Closed)
         }
@@ -239,6 +284,9 @@ fn live_host(
             node_id: previous.node_id,
             boot_id: current_boot,
         },
+        registration: crate::native::launch::adopted_registration(a)
+            .inspect_err(|error| tracing::warn!(%attempt, "relay registration: {error:#}"))
+            .ok(),
     }))
 }
 
@@ -261,7 +309,7 @@ mod tests {
                 *t.lock().unwrap() <= 4 // the harness ends on the fifth look
             },
             move || *r.lock().unwrap() += 1,
-            || async { Ok(Authority::Current) },
+            || async { Ok(Authority::Current(None)) },
         )
         .await;
         assert_eq!(*renewals.lock().unwrap(), 4);
@@ -273,7 +321,7 @@ mod tests {
         let answers = Arc::new(Mutex::new(vec![
             Ok(Authority::Closed),
             Err(anyhow::anyhow!("server unreachable")),
-            Ok(Authority::Current),
+            Ok(Authority::Current(None)),
         ]));
         let renewals = Arc::new(Mutex::new(0));
         let r = renewals.clone();
@@ -298,10 +346,10 @@ mod tests {
             code: aq_admission_sandbox::sandbox::ReadoptionRefusal::NoCurrentGrant,
         };
         assert_eq!(
-            authority(&[refused(launch)], launch).unwrap(),
+            authority(&[refused(launch)], &[None], launch).unwrap(),
             Authority::Closed
         );
-        assert!(authority(&[refused(Uuid::from_u128(8))], launch).is_err());
-        assert!(authority(&[], launch).is_err());
+        assert!(authority(&[refused(Uuid::from_u128(8))], &[None], launch).is_err());
+        assert!(authority(&[], &[], launch).is_err());
     }
 }

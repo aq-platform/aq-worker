@@ -110,6 +110,45 @@ fn a_lost_read_client_re_attaches_and_output_continues() {
     host.stop().unwrap();
     host.wait_stopped(Duration::from_secs(3)).unwrap();
 }
+/// P18: a restarted worker re-adopting a running host resumes its output with the claim the
+/// dead owner process saved, and sees output written after it attached.
+#[test]
+#[ignore = "explicit local tmux guardian read-lease qualification"]
+fn a_new_owner_process_resumes_output_with_the_saved_claim() {
+    use terminal_output::ControlEvent;
+    let (_case, mut host, io, lease) = io_setup();
+    let mut consumer = spawn_reader_owner(&host, "dead");
+    lose_reader_owner(&host, "dead", &mut consumer);
+    consumer.wait().unwrap();
+    assert!(terminal_output::OutputObserver::open(&io).is_err());
+    let mut observer = wait_named("resumed with the saved claim", || {
+        terminal_output::OutputObserver::resume(&io).ok()
+    });
+    let mut events = vec![];
+    wait_named("resumed client attached", || {
+        events.extend(observer.poll().unwrap_or_default());
+        observer.is_attached().then_some(())
+    });
+    assert!(events.iter().any(|e| matches!(e, ControlEvent::Attached)));
+    io.submit(
+        &aq_terminal_relay_protocol::Effect::Input(io_input(&lease, b"after-restart\n")),
+        terminal_io::QualifiedClock::assume_bounded_skew(0).unwrap(),
+    )
+    .unwrap();
+    let mut bytes = vec![];
+    wait_named("output after the resume", || {
+        for event in observer.poll().unwrap_or_default() {
+            if let ControlEvent::Bytes(b) = event {
+                bytes.extend(b);
+            }
+        }
+        String::from_utf8_lossy(&bytes)
+            .contains("echo:after-restart")
+            .then_some(())
+    });
+    host.stop().unwrap();
+    host.wait_stopped(Duration::from_secs(3)).unwrap();
+}
 /// On a busy machine the guardian can be held between reading its clock and
 /// receiving a drain receipt. A receipt stamped in that gap is fresh, not from
 /// the future: refusing it closed the one-shot reader, and the attempt's

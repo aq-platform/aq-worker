@@ -167,6 +167,51 @@ impl Relay {
         Ok(q)
     }
 }
+/// P18: the relay registration of a re-adopted attempt. The terminal keeps its launch
+/// session and the peer is that session's (launch) boot, which the server accepts only for
+/// an attempt the current boot re-adopted. The original Started acknowledgment gives the
+/// authority revision; the operation is new. Returns the sealed policy registration expects
+/// and the local framing the tail uses.
+pub(crate) fn adopted_registration(
+    attempt: &crate::native::journal::Attempt,
+) -> Result<(Register, TerminalPolicy, TerminalPolicy)> {
+    let history = attempt
+        .native_host
+        .as_ref()
+        .context("native output retained host absent")?;
+    let aq_session_protocol::SessionIdentity::Remote {
+        node_id, boot_id, ..
+    } = history.intent.terminal.session
+    else {
+        anyhow::bail!("re-adopted terminal is not a remote node session");
+    };
+    let peer = Peer::Remote { node_id, boot_id };
+    let ack = RetainedStarted::capture(attempt)?.acknowledgment(history)?;
+    let q = Register {
+        version: wire::VERSION,
+        capability: Text::new(wire::CAPABILITY)?,
+        operation_id: Uuid::new_v4(),
+        peer,
+        terminal: history.intent.terminal.clone(),
+        expected_authority_revision: ack.authority_revision_at_record,
+        input_mode: wire::InputMode::FiniteV1,
+        advertised_capabilities: vec![aq_session_protocol::Capability {
+            id: Text::new(wire::CAPABILITY)?,
+            version: wire::VERSION,
+        }],
+    };
+    q.validate()?;
+    let policy = attempt
+        .reservation
+        .offer
+        .offered
+        .offer
+        .manifest
+        .terminal
+        .clone();
+    let framing = local_framing(&policy);
+    Ok((q, policy, framing))
+}
 impl Drop for Relay {
     fn drop(&mut self) {
         if let Ok(task) = self.task.get_mut()

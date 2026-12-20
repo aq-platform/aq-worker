@@ -39,6 +39,7 @@ use crate::native::journal::launch::{LaunchFailure, NativeHostHistory, NativeLau
 pub use control_relay::PhaseControlRelay;
 use execution::LaunchExecutionScope;
 pub use native::NativeCodexHostProfile;
+pub(crate) use output_relay::adopted_registration;
 pub use output_relay::{PhaseOutputRelay, PhaseOutputStatus};
 use root::RootGuard;
 #[cfg(any(test, feature = "test-support"))]
