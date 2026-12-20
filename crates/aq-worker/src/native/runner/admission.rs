@@ -91,6 +91,8 @@ impl Admission {
         // Each inventory names the template image this node launches, as resolved here.
         let template = config.resolved_launch_template().await;
         client = client.with_sandbox_template(template.as_ref());
+        // And what its sandbox can actually take: copy bound and task PostgreSQL.
+        client = client.with_sandbox_capacity(&config.sandbox_capacity().await);
         let (held, journal) = open_scope(&config, worker.node_id, &node)?;
         let (heartbeat, shutdown) = if serviced {
             (None, shutdown)

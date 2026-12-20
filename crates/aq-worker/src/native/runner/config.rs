@@ -292,6 +292,32 @@ impl NativeConfig {
         resolved.ok().flatten()
     }
 
+    /// What this node's sandbox can take, measured now: the host's `max_workspace_bytes` (the
+    /// copy bound staging enforces) and whether a task PostgreSQL can run. That needs a
+    /// `project_environments` build and a qualified sandbox daemon whose user namespace maps the
+    /// runner and database accounts; a single-UID daemon cannot, whatever images it holds.
+    pub(super) async fn sandbox_capacity(&self) -> crate::native::http::SandboxCapacity {
+        use crate::backend::docker_local::{DockerLocalBackend as Docker, UnixSocketTransport};
+        let Some(settings) = self.docker_settings() else {
+            return Default::default();
+        };
+        let docker = &settings.host.docker_local;
+        let postgres = cfg!(feature = "project_environments")
+            && Docker::connect_unix(docker.clone()).await.is_ok()
+            && aq_sandbox_archive::docker_engine::maps_task_postgres_accounts(
+                &UnixSocketTransport::new(docker.socket.clone()),
+                std::time::Duration::from_millis(docker.api_timeout_ms),
+            )
+            .await;
+        if !postgres {
+            tracing::info!("task PostgreSQL not reported: the sandbox daemon cannot run it");
+        }
+        crate::native::http::SandboxCapacity {
+            copy_bound_bytes: Some(settings.host.max_workspace_bytes),
+            postgres,
+        }
+    }
+
     /// The slot's aq-git and, when `node_git` is configured, the node's git with its remote.
     pub fn git_client(&self, worker: &crate::config::WorkerConfig) -> Result<GitClient> {
         let mut git = GitClient::new(&self.git_socket, &self.git_root)?;
