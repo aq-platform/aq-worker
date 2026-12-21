@@ -39,6 +39,28 @@ impl LocalPhaseHost {
         }
         Ok(())
     }
+    /// Keep the existing channel alive through stopped source retention and the
+    /// bounded final-message post. The caller drops it before releasing the slot.
+    pub(crate) fn take_stopped_comment_channel(
+        &self,
+    ) -> Result<Option<aq_agent_channel::AgentChannel>> {
+        Ok(lock(&self.entry.physical)?.channel.take())
+    }
+    pub(crate) fn stopped_comment_transcript(&self) -> Option<std::path::PathBuf> {
+        if let Some(driver) = self.claude_driver_dir() {
+            return Some(driver_transcript_dir(&driver));
+        }
+        let Profile::Native(_) = self.entry.profile.as_ref()? else {
+            return None;
+        };
+        let intent = lock(&self.entry.history).ok()?.as_ref()?.intent.clone();
+        Some(
+            intent
+                .host_root
+                .join(intent.launch_id.to_string())
+                .join("codex-home/sessions"),
+        )
+    }
     pub fn observe(&self) -> Result<HostObservation> {
         lock(&self.entry.physical)?
             .handle
