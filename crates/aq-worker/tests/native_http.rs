@@ -736,8 +736,7 @@ fn node_headers_go_per_slot_on_poll_and_register_and_the_template_on_each_invent
     }
 }
 
-/// Each inventory reports what the node's sandbox can take, as measured on the host: no
-/// PostgreSQL is advertised when the daemon cannot run it, and the copy bound is the host's.
+/// Inventory preserves legacy and streaming capacity reports and the independent PostgreSQL flag.
 #[test]
 fn each_inventory_reports_the_sandbox_copy_bound_and_task_postgres_as_measured() {
     use aq_worker::native::http::{
@@ -776,6 +775,15 @@ fn each_inventory_reports_the_sandbox_copy_bound_and_task_postgres_as_measured()
             },
             Some("268435456"),
             "1",
+        ),
+        // Streaming retains the existing capacity header's executor semantics.
+        (
+            SandboxCapacity {
+                copy_bound_bytes: Some(u64::MAX),
+                postgres: false,
+            },
+            Some("18446744073709551615"),
+            "0",
         ),
         // No sandbox executor: no bound to report, and no PostgreSQL.
         (SandboxCapacity::default(), None, "0"),

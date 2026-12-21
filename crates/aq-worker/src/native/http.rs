@@ -68,7 +68,8 @@ pub use fetch_retried as fetch_retried_for_test;
 /// What one node's sandbox can take, as measured on the host (see `with_sandbox_capacity`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SandboxCapacity {
-    /// The bound staging enforces on an attempt's sources; `None` without a sandbox executor.
+    /// Compatibility copy capacity; streaming executors report `u64::MAX`.
+    /// `None` means there is no sandbox executor.
     pub copy_bound_bytes: Option<u64>,
     /// Whether a task PostgreSQL can run in this node's sandbox.
     pub postgres: bool,

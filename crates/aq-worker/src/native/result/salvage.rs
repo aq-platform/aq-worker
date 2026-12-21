@@ -3,8 +3,10 @@
 //! writes only through `Journal::salvage_result`'s gate and checks the original
 //! source directories against the pins the journal recorded at launch.
 use super::*;
+use crate::native::journal::{Attempt, RecoveryHold};
 use crate::{source::GitClient, transfer_client::TransferClient};
 use aq_worker_protocol::CentralRetentionReceipt;
+use serde::Serialize;
 use std::{future::Future, pin::Pin};
 
 type Job<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -71,13 +73,54 @@ impl StoppedOwner for Live<'_> {
 /// checked against the journal's launch pins.
 pub struct SalvageRoots(Arc<roots::SourceRoots>);
 pub fn salvage_roots(h: &ResultHistory) -> Result<SalvageRoots> {
-    let roots = roots::SourceRoots::new(&h.scope.managed_root, &h.scope.workspace.path)?;
-    ensure!(
-        roots.pins()? == (h.scope.git_pin.clone(), h.scope.workspace_pin.clone()),
-        "salvage source directories differ from the launch"
-    );
+    let roots = roots::SourceRoots::reopen(
+        &h.scope.managed_root,
+        &h.scope.workspace.path,
+        (&h.scope.git_pin, &h.scope.workspace_pin),
+    )?;
     Ok(SalvageRoots(Arc::new(roots)))
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoppedWorkspaceState {
+    Present,
+    RecordedPathMissing,
+    Unverified,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StoppedWorkspaceEvidence {
+    pub state: StoppedWorkspaceState,
+    pub stopped_receipt_digest: Digest,
+}
+
+/// Observe launch-pinned source from a validated journal attempt with a physical
+/// stop and its acknowledged receipt. The result describes only the recorded
+/// path at inspection time. Central retention and alternate custody are separate.
+pub fn observe_stopped_workspace(attempt: &Attempt) -> Option<StoppedWorkspaceEvidence> {
+    let host = attempt.native_host.as_ref()?;
+    host.stopped.as_ref()?;
+    let receipt = terminal_retention::stopped_receipt(host)?.artifact().ok()?;
+    let result = attempt.result.as_ref()?;
+    let state = match salvage_roots(result) {
+        Ok(_) => StoppedWorkspaceState::Present,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<RecoveryHold>(),
+                Some(RecoveryHold("result_source_workspace_missing", _))
+            ) =>
+        {
+            StoppedWorkspaceState::RecordedPathMissing
+        }
+        Err(_) => StoppedWorkspaceState::Unverified,
+    };
+    Some(StoppedWorkspaceEvidence {
+        state,
+        stopped_receipt_digest: receipt.digest,
+    })
+}
+
 struct Salvage {
     journal: Arc<Mutex<Journal>>,
     id: Uuid,

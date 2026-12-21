@@ -34,7 +34,6 @@ use crate::backend::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use aq_antigravity_mapper::{docker_local as antigravity, login as agy_login};
-use aq_handoff_note::Secrets;
 pub use aq_handoff_note::harness::{CHANNEL_NOTE, CLAUDE_RUNNER as RUNNER, RUNNER_NOTE};
 use aq_handoff_note::harness::{STOP_MARKER, checked_stop_stream};
 pub use aq_handoff_note::{
@@ -86,6 +85,7 @@ pub struct DriverConfig {
     pub settings_json: String,
     /// Local result channel (`AQ_AGENT_RESULT_DIR`); absent means no claim.
     pub result_dir: Option<PathBuf>,
+    /// Legacy configuration compatibility; streamed workspace transfers ignore this value.
     pub max_workspace_bytes: u64,
     /// Mount the node's channel for this attempt; launch fails without it.
     #[serde(default)]
@@ -146,7 +146,6 @@ mod drive;
 mod outcome;
 #[cfg(feature = "project_environments")]
 pub mod qualify;
-use aq_sandbox_archive::workspace::tree_bytes;
 pub use aq_sandbox_archive::workspace::{collect_tree, sync_tree, token_leak};
 pub(crate) use aq_sandbox_archive::{projects, staging};
 

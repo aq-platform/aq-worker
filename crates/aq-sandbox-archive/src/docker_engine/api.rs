@@ -116,6 +116,16 @@ impl<T: DockerTransport> Api<T> {
             .any(|d| d.ends_with(&suffix)))
     }
 
+    pub async fn workspace(
+        &self,
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, CallError> {
+        self.transport.workspace(request).await.map_err(|error| {
+            tracing::warn!(cause=%error.message,"workspace transfer failed; preserved sandbox can be retried");
+            CallError::Transport
+        })
+    }
+
     pub async fn archive(&self, path: String, max: usize) -> Result<Option<Vec<u8>>, CallError> {
         archive(&self.transport, path, max, self.timeout).await
     }
