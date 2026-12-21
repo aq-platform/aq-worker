@@ -11,6 +11,44 @@ attest that the outstanding operator criteria are complete. The earlier
 integration result `e638c523-03d1-4896-8d34-636c5ccf071e` is referenced by the
 assignment but its document is not in this workspace.
 
+## Global supervisor credential scan summary (comment 975e0741)
+
+Recorded from owner comment `975e0741-19ba-435f-a573-05e245137556` on
+integration task `87b7ecb6-e317-4913-979b-da2a4488a230` (posted
+2026-12-21T04:18:53Z by the global supervisor; read with
+`aq comment list --task 87b7ecb6-e317-4913-979b-da2a4488a230 --json`, exit 0).
+Counts and shape types only; no raw values are reproduced here.
+
+| Scope | Matches | By type |
+| --- | ---: | --- |
+| Retained result `355c3e09-baed-4b81-81d2-279abc87d1de` patch (4,985 bytes, SHA-256 `8da6f8cf…`) | 1 | API-key shape: 1 (in added `opencode-probe-1.md`) |
+| Full source at main `e20ac30a51f607c2e75659b634c7c1cd83688f0b` | 38 across 17 files | AQ: 5; API-key: 21; JWT: 8; private-key header: 4 |
+| Worker logs for attempts `2cb3257a` and `34bd7acb` | not scanned | unavailable |
+
+The matches are mostly fixtures, evidence logs and documentation. Their
+**authenticity is not established**: pattern matching cannot tell a real
+credential from a fixture, and this is not a clean-result claim.
+Classification of each match is task
+`84a0156f-0000-4000-8000-0000000001d0`. The per-file breakdown is in
+section 3 below.
+
+## Unverified operator-only gaps
+
+Cause: no host access (2026-12-21). Neither the task sandbox nor the global
+supervisor can read host or operator records. These items moved to follow-up
+task `84a0156f-0000-4000-8000-0000000001c9`. Until that task closes them they
+are **unverified**:
+
+| Gap | Attempt(s) | Status |
+| --- | --- | --- |
+| Worker release digest and credential-leak-fix ancestry (fix commit an ancestor of the deployed worker source) | `2cb3257a-c1dc-59ba-904b-6292ca8ee149` | unverified; see section 1 |
+| Ollama AQ events/usage export (provider, model, usage, observation gaps) | `2cb3257a-c1dc-59ba-904b-6292ca8ee149` | unverified; see section 2 |
+| Worker-log credential scan | `2cb3257a-c1dc-59ba-904b-6292ca8ee149` | unverified; not scanned |
+| Worker-log credential scan | `34bd7acb-f806-5a0d-9e65-981a3c26aabe` | unverified; not scanned |
+
+Classification of the source/patch matches above is tracked separately in
+`84a0156f-0000-4000-8000-0000000001d0`.
+
 ## 1. Historical worker release and fix inclusion: unverified
 
 Successful probe attempt: `2cb3257a-c1dc-59ba-904b-6292ca8ee149`, task
@@ -225,3 +263,9 @@ The document diff was reviewed. No Rust implementation changed; Rust tests,
 full CI, deployment and new live attempts were not run. Criteria 1 and 2
 remain unverified, criterion 3 lacks both worker log scans, and criterion 4
 lacks the integration-task comment and the missing operator evidence.
+
+The criterion numbers in the paragraph above refer to attempt `97368b3f`'s
+earlier assignment. Task `84a0156f-0000-4000-8000-0000000001c1` (revision 5)
+now records the supervisor scan summary and the operator-only gaps above. The
+operator evidence itself is tracked in `84a0156f-0000-4000-8000-0000000001c9`.
+Match classification is tracked in `84a0156f-0000-4000-8000-0000000001d0`.
