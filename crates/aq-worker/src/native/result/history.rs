@@ -135,6 +135,9 @@ pub struct SourceHistory {
     /// before confirming the server terminal-retention receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed: Option<aq_node_git::Pushed>,
+    /// Whether the final pushed commit's tree differs from the admitted base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_tree_changed: Option<bool>,
     /// Server-confirmed terminal-retention receipt reference for a pushed worktree
     /// attempt (`POST /v1/worker/profiled/terminal-retention`), durably persisted
     /// before the result report or slot release.
@@ -147,7 +150,28 @@ impl SourceHistory {
     /// pushed task branch confirmed by a server terminal-retention receipt.
     pub fn has_confirmed_retention(&self) -> bool {
         self.receipt.is_some()
-            || (self.pushed.is_some() && self.terminal_retention_receipt.is_some())
+            || (matches!(self.pushed, Some(aq_node_git::Pushed::Pushed { .. }))
+                && self.terminal_retention_receipt.is_some())
+    }
+    pub(super) fn result_conclusion(&self, claim: &str) -> String {
+        let changes = match self.commit_tree_changed {
+            Some(true) => "committed tree differs from attempt base",
+            Some(false) => "none; Final tree matches attempt base",
+            None => return claim.to_owned(),
+        };
+        let (outcome, narrative) = claim
+            .split_once(';')
+            .filter(|(first, _)| first.starts_with("Outcome:"))
+            .map_or((String::new(), claim), |(first, rest)| {
+                (format!("{first}; "), rest.trim_start())
+            });
+        // The driver already labels copy-back separately. Keep its original
+        // summary visible without a second authoritative Changes field.
+        let narrative = match narrative.strip_prefix("Changes:") {
+            Some(original) => format!("Agent change summary:{original}"),
+            None => format!("Agent report: {narrative}"),
+        };
+        aq_handoff_note::fold_claim(format!("{outcome}Changes: {changes}; {narrative}"))
     }
     /// What the report names as the result's source.
     pub fn receipt_ids(&self) -> Result<Vec<Uuid>> {

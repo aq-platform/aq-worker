@@ -75,6 +75,11 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         h.source.has_confirmed_retention(),
         "confirmed source retention receipt required before result report"
     );
+    ensure!(
+        a.source.as_ref().is_none_or(|s| s.worktree.is_none())
+            || h.source.commit_tree_changed.is_some(),
+        "final worktree tree comparison required before result report"
+    );
     let receipts = h.source.receipt_ids()?;
     let stop = h.stop.as_ref().context("actual result stop required")?;
     let (stopped, _) = crate::native::journal::result_terminal_stop(a)?;
@@ -97,7 +102,7 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         // This producer owns no complete effect ledger. Empty is an
         // honest known-ID claim, never proof of effect quiescence.
         pending_effect_ids: vec![],
-        conclusion: Label::new(claim.conclusion.as_str())?,
+        conclusion: Label::new(h.source.result_conclusion(claim.conclusion.as_str()))?,
         agent_turns: stopped.agent_turns,
     };
     result_record::validate_report(&report)?;
