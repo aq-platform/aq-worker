@@ -219,7 +219,8 @@ where
     let (mut docker, request, cache, workspace_budget) =
         config.sandbox_request().inspect_err(|error| {
             write_exit(config_path, false);
-            submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
+            // The run fails with this error either way (exit 2); a refused claim is logged.
+            let _ = submit_claim(&config, format!("Changes: none; Runner failure: {error:#}"));
         })?;
     if config.read_only_git && !docker.readonly_sources.has_history() {
         config.read_only_git = false;
@@ -310,15 +311,47 @@ pub fn channel_ready(config: &DriverConfig) -> Result<()> {
     Ok(())
 }
 
-/// Submits the final message as the attempt's result claim. A claim the local result
-/// owner did not accept (no channel, a refusal, or a client exit other than 0 recorded or
-/// 10 pending) is never reported as submitted: the pane and the worker log name it, and the
-/// node then retains the stopped attempt's worktree source as an attempt without a claim.
-fn submit_claim(config: &DriverConfig, text: String) {
-    let Some(dir) = &config.result_dir else {
+/// What became of the driver's result claim.
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClaimOutcome {
+    /// The launch has no result channel: no claim is owed.
+    NoResultChannel,
+    /// The node recorded the claim; the result client's exit code.
+    Submitted { exit_code: u8 },
+    /// The claim was not recorded (the result client refused or failed); the reason.
+    Refused(String),
+}
+/// The driver's exit code when its result claim was refused: no claim is recorded, so the node
+/// keeps the stopped sandbox for salvage, as with exit code 5.
+pub(crate) const CLAIM_REFUSED_EXIT: i32 = 6;
+impl ClaimOutcome {
+    /// The driver's exit code: `code`, or [`CLAIM_REFUSED_EXIT`] when the claim was refused.
+    pub(crate) fn exit_code(&self, code: i32) -> i32 {
+        match self {
+            Self::Refused(_) => CLAIM_REFUSED_EXIT,
+            _ => code,
+        }
+    }
+}
+
+fn submit_claim(config: &DriverConfig, text: String) -> ClaimOutcome {
+    let outcome = submit_claim_to(config.result_dir.as_deref(), text);
+    match &outcome {
+        ClaimOutcome::NoResultChannel => {
+            tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not submitted: no local result channel");
+        }
+        ClaimOutcome::Refused(why) => {
+            tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not accepted: {why}");
+        }
+        ClaimOutcome::Submitted { .. } => {}
+    }
+    outcome
+}
+fn submit_claim_to(dir: Option<&Path>, text: String) -> ClaimOutcome {
+    let Some(dir) = dir else {
         say!("aq-sandbox-harness: result claim NOT submitted: no local result channel");
-        tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not submitted: no local result channel");
-        return;
+        return ClaimOutcome::NoResultChannel;
     };
     let text = fold_claim(text);
     let result = (|| -> Result<(u8, serde_json::Value)> {
@@ -331,10 +364,13 @@ fn submit_claim(config: &DriverConfig, text: String) {
         Ok((outcome.exit_code, outcome.value))
     })();
     match claim_disposition(result) {
-        Ok(code) => say!("aq-sandbox-harness: result claim submitted (exit {code})"),
+        Ok(exit_code) => {
+            say!("aq-sandbox-harness: result claim submitted (exit {exit_code})");
+            ClaimOutcome::Submitted { exit_code }
+        }
         Err(why) => {
             say!("aq-sandbox-harness: result claim NOT accepted: {why}");
-            tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not accepted: {why}");
+            ClaimOutcome::Refused(why)
         }
     }
 }
@@ -522,6 +558,29 @@ impl DriverConfig {
         let cache = (self.build_cache.as_ref()).and_then(|c| c.open(&self.workspace));
         docker.cache_binds = cache.iter().flat_map(|c| c.binds()).collect();
         (request, cache)
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    /// A claim the result client refuses is a typed outcome and changes the driver's exit
+    /// code; it is not only logged.
+    #[test]
+    fn a_refused_claim_is_a_typed_outcome() {
+        let none = submit_claim_to(None, "Changes: none".into());
+        assert_eq!(none, ClaimOutcome::NoResultChannel);
+        assert_eq!(none.exit_code(0), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-result-channel");
+        let refused = submit_claim_to(Some(&missing), "Changes: none".into());
+        assert!(
+            matches!(&refused, ClaimOutcome::Refused(why) if !why.is_empty()),
+            "{refused:?}"
+        );
+        assert_eq!(refused.exit_code(0), CLAIM_REFUSED_EXIT);
+        assert_eq!(refused.exit_code(3), CLAIM_REFUSED_EXIT);
+        assert_eq!(ClaimOutcome::Submitted { exit_code: 0 }.exit_code(4), 4);
     }
 }
 
