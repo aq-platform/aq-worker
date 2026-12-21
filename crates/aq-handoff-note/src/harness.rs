@@ -16,6 +16,15 @@ pub enum DriverHarness {
     OpenCode,
     Antigravity,
 }
+/// The deterministic test harness: Claude's docker-local recipe run with the
+/// template image's own CLI (a scripted agent in test templates). It has no
+/// catalog entry, so no bundle, and a node is offered it only when its native
+/// configuration declares it.
+pub const FIXTURE_HARNESS: &str = "fixture";
+/// The harnesses that run Claude's recipe.
+pub fn runs_claude_recipe(harness: &str) -> bool {
+    matches!(harness, "claude" | FIXTURE_HARNESS)
+}
 /// The offered manifest's `harness.harness` to the harness this node launches.
 /// Codex and OpenCode need the node's configuration of them; anything else is refused.
 pub fn select_harness(
@@ -25,7 +34,7 @@ pub fn select_harness(
     antigravity: bool,
 ) -> Result<DriverHarness> {
     match harness {
-        "claude" => Ok(DriverHarness::Claude),
+        "claude" | FIXTURE_HARNESS => Ok(DriverHarness::Claude),
         "codex" if codex => Ok(DriverHarness::Codex),
         "codex" => anyhow::bail!("this docker-local node has no Codex harness configured"),
         "opencode" if opencode => Ok(DriverHarness::OpenCode),
