@@ -154,6 +154,43 @@ pub fn unconfirmed_retention_attempt(config: &NativeConfig, node: Uuid) -> Resul
     .into_iter()
     .next())
 }
+/// A retained attempt's node-git worktree whose work may still owe its task ref a push
+/// (aq-server dd06277d): its result neither pushed it nor durably retained it.
+#[derive(Debug, Clone)]
+pub struct OwedSource {
+    pub attempt: Uuid,
+    pub worktree: std::path::PathBuf,
+    /// Its result claim is recorded (not a preserved sandbox's): the copy-back is in the
+    /// worktree, so an uncommitted tree is owed too.
+    pub claimed: bool,
+    pub author: Option<aq_worker_protocol::git_author::GitAuthor>,
+}
+/// The candidates for an owed source push in `config.state_dir`'s journal (none without a
+/// journal). Whether one is owed is the worktree's to say (`aq_node_git::Node::owes_push`).
+pub fn owed_source_candidates(config: &NativeConfig, node: Uuid) -> Result<Vec<OwedSource>> {
+    let root = config.state_dir.join("journal");
+    if std::fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(vec![]);
+    }
+    let _held = aq_node_service::session::own_state_root(&config.state_dir)?;
+    let journal = Journal::open(&root, node, config.capacity.clone())?;
+    let owed = journal.state().attempts.iter().filter_map(|(id, a)| {
+        let worktree = a.source.as_ref()?.worktree.clone()?;
+        let retained = a.result.as_ref().is_some_and(|h| {
+            h.source.receipt.is_some()
+                || matches!(h.source.pushed, Some(aq_node_git::Pushed::Pushed { .. }))
+        });
+        let claimed = (a.result.as_ref().and_then(|h| h.claim.as_ref()))
+            .is_some_and(|c| !preserved(&c.bytes));
+        (!retained).then(|| OwedSource {
+            attempt: *id,
+            worktree,
+            claimed,
+            author: a.reservation.git_author.clone(),
+        })
+    });
+    Ok(owed.collect())
+}
 fn attempts_where(
     config: &NativeConfig,
     node: Uuid,

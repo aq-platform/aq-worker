@@ -184,11 +184,27 @@ pub trait SlotBackend: Send + Sync + 'static {
     fn unconfirmed_retention(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(None)
     }
+<<<<<<< HEAD
     /// A claimed worktree whose source receipt is pending. A release disposition
     /// alone cannot allow this checkout to be archived or pruned.
     fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(None)
     }
+=======
+    /// An attempt in `ctx.state_dir` whose stopped work still owes its task branch a source
+    /// push: committed (or claimed, copied-back) work in its worktree that is neither on its
+    /// task ref nor durably retained by its result. While this returns `Some(_)` or `Err(_)`
+    /// the supervisor never archives `current`, whatever released the slot (aq-server
+    /// dd06277d: a slot freed before the checkpoint discarded finished work).
+    async fn owed_push(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
+        Ok(None)
+    }
+    /// Settles `attempt`'s owed push: commits the claimed work if needed and pushes the
+    /// worktree's HEAD to the task ref under the attempt's lease. Never forces.
+    async fn push_owed(&self, _ctx: &SlotContext, _attempt: Uuid) -> Result<()> {
+        Ok(())
+    }
+>>>>>>> refs/remotes/central/main
     /// Destroys the leftover stopped sandboxes of the slot's claimed attempts (their work is in
     /// the worktree): the driver can be killed between its claim and the node's destroy.
     async fn release_claimed(&self, ctx: SlotContext) -> Result<usize>;
@@ -526,6 +542,8 @@ impl HeldWatch {
 
 /// Waits for a recorded handoff, a server release, or the next recovery pass (true),
 /// or for the service to stop (false). Transfer retries use the fault backoff timer.
+/// A release order the slot already had when it was held (an owed push keeps a released
+/// slot held) does not end the wait again, or it would cut every backoff to one interval.
 async fn await_recheck<B: SlotBackend>(
     recorded: &Path,
     watch: &mut HeldWatch,
@@ -534,9 +552,13 @@ async fn await_recheck<B: SlotBackend>(
     retry_delay: Option<Duration>,
 ) -> bool {
     let released = ctx.state_dir.join(SERVER_RELEASED);
+<<<<<<< HEAD
     // A release racing the transition to Held must still wake that slot.
     // A slot retrying source custody after release uses its normal backoff.
     let already_released = retry_delay.is_some() && released.exists();
+=======
+    let already_released = released.exists();
+>>>>>>> refs/remotes/central/main
     let retry = async {
         match retry_delay {
             Some(delay) => tokio::time::sleep(delay).await,
@@ -718,6 +740,11 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
         }
         if current.exists() {
+            // Whatever released the slot (a settled journal, the server's order, a release
+            // recovery found, a lost attempt), never before an owed push has landed.
+            if let Some(held) = self.settle_owed_push(&ctx).await {
+                return Ok(held);
+            }
             self.archive(&ctx);
         }
         let _ = layout.prune_empty(slot);
@@ -909,8 +936,19 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 Some(Uuid::nil())
             }
         };
-        let uncertain = result.is_err() || released.is_err() || unconfirmed.is_some();
-        self.archive_finished(&ctx, uncertain);
+        // A stopped attempt whose work is not on its task branch yet keeps `current`: settle
+        // pushes it before the slot is freed (aq-server dd06277d).
+        let owed = match self.sup.backend.owed_push(&ctx).await {
+            Ok(owed) => owed.is_some(),
+            Err(e) => {
+                tracing::warn!(slot, "check for an owed source push: {e:#}");
+                true
+            }
+        };
+        if !owed {
+            let uncertain = result.is_err() || released.is_err() || unconfirmed.is_some();
+            self.archive_finished(&ctx, uncertain);
+        }
         if let Some(attempt) = unconfirmed {
             let cause = match &result {
                 Err(e) => format!("{e:#}"),
@@ -964,6 +1002,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
 
 mod control;
 mod handoff;
+mod owed_push;
 mod slots;
 
 #[cfg(test)]
