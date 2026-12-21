@@ -153,6 +153,26 @@ impl Unconfirmed {
 }
 
 impl Hook {
+    // This message goes only to the private failure marker/transcript. The
+    // driver's existing secret redaction and 256-byte cap apply before it
+    // becomes a conclusion. Never copy whole hook payloads or terminal screens.
+    fn failure_message(&self) -> String {
+        fn field(value: Option<&str>) -> &str {
+            match value {
+                None => "absent",
+                Some("") => "empty",
+                Some(text) => text,
+            }
+        }
+        // The hook already has a 1 MiB input bound. Preserve complete values:
+        // clipping or stripping controls before redaction could split a secret.
+        format!(
+            "Antigravity idle Stop failed: termination_reason={}; error={}",
+            field(self.termination_reason.as_deref()),
+            field(self.error.as_deref()),
+        )
+    }
+
     /// `None` when this is not a read of the task file at all.
     fn task_read(&self) -> Option<Result<u64, Unconfirmed>> {
         let tool = self.tool_call.as_ref()?;
@@ -262,29 +282,27 @@ impl Session {
         }
         let mut result = json!({"conversation_id":id});
         let mut event = json!({"event":"result"});
-        if hook.termination_reason.as_deref() == Some("NO_TOOL_CALL") && !self.records.task_read() {
+        if hook.termination_reason.as_deref() != Some("NO_TOOL_CALL")
+            || hook.error.as_deref() != Some("")
+        {
+            result["status"] = "ERROR".into();
+            result["message"] = stream.diagnostic(hook.failure_message()).into();
+        } else if !self.records.task_read() {
             let reason = self.read.unwrap_or(Unconfirmed::NotRead);
             result["status"] = "ERROR".into();
             result["message"] = reason.message().into();
             event["aq_subtype"] = super::TASK_FILE_UNCONFIRMED.into();
-        } else if hook.termination_reason.as_deref() == Some("NO_TOOL_CALL")
-            && hook.error.as_deref() == Some("")
+        } else if let Some(answer) = self
+            .records
+            .take_final(&hook.transcript_path)?
+            .filter(|text| !text.trim().is_empty())
         {
-            if let Some(answer) = self
-                .records
-                .take_final(&hook.transcript_path)?
-                .filter(|text| !text.trim().is_empty())
-            {
-                result["status"] = "SUCCESS".into();
-                result["response"] = answer.into();
-            } else {
-                result["status"] = "ERROR".into();
-                result["message"] =
-                    "Antigravity missing_final_message: no completed planner response".into();
-            }
+            result["status"] = "SUCCESS".into();
+            result["response"] = answer.into();
         } else {
             result["status"] = "ERROR".into();
-            result["message"] = "Antigravity ended without a successful idle Stop".into();
+            result["message"] =
+                "Antigravity missing_final_message: no completed planner response".into();
         }
         event["result"] = result;
         Ok(Some(event))
