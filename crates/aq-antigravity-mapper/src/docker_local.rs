@@ -626,6 +626,20 @@ enum Transcript<'a> {
 }
 
 impl<'a> Transcript<'a> {
+    fn diagnostic(&self, mut message: String) -> String {
+        if let Self::Pending { original, home, .. } = self {
+            let Ok(current) = crate::home::read_login(home) else {
+                return "Antigravity Stop diagnostic withheld: cannot verify current login".into();
+            };
+            let mut markers = [original.markers(), current.markers()].concat();
+            markers.sort_by_key(|marker| std::cmp::Reverse(marker.len()));
+            for marker in markers {
+                message = message.replace(marker, "[redacted]");
+            }
+        }
+        message
+    }
+
     fn open(directory: &Path, name: &str) -> std::io::Result<fs::File> {
         fs::OpenOptions::new()
             .write(true)
