@@ -122,9 +122,10 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         })
         .await?;
     let expected = snapshot(o).await?;
+    let needs_tree_observation = expected.claim.is_some() && expected.report.is_none();
     if path.is_some()
         && expected.source.has_confirmed_retention()
-        && (expected.source.commit_tree_changed.is_some() || expected.report.is_some())
+        && (!needs_tree_observation || expected.source.commit_tree_changed.is_some())
     {
         return Ok(true);
     }
@@ -195,17 +196,21 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         )
         .await?
     };
-    let tree_changed = node
-        .result_tree_changed(path, id, expected.scope.source.base.hex.clone(), &pushed)
-        .await?;
+    // A legacy report is immutable. Repair its source without changing its conclusion.
+    let tree_changed = if needs_tree_observation {
+        Some(
+            node.result_tree_changed(path, id, expected.scope.source.base.hex.clone(), &pushed)
+                .await?,
+        )
+    } else {
+        None
+    };
     let digest = snapshot(o).await?.digest()?;
     update(o, digest, move |h| {
         if h.source.head.is_none() {
             h.source.head = frozen;
         }
-        // Legacy reports are immutable. The server can now verify their saved
-        // source from the task ref, while new reports carry our observation.
-        if h.report.is_none() {
+        if let Some(tree_changed) = tree_changed {
             h.source.commit_tree_changed = Some(tree_changed);
         }
         h.source.pushed = Some(pushed);

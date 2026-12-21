@@ -13,7 +13,7 @@ use aq_worker_protocol::{
     CentralRetentionReceipt, ObjectAlgorithm, ObjectId, TransferManifest, TransferStatus,
     TransferStatusRequest,
 };
-use axum::{body::Bytes, extract::Query, routing::put};
+use axum::{body::Bytes, extract::Query, http::HeaderMap, routing::put};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -165,6 +165,7 @@ struct Central {
     receipts_created: u32,
     calls: Vec<(String, Uuid)>,
     reports: Vec<Vec<u8>>,
+    reported_source: Option<(String, String)>,
     terminal_retentions: Vec<Vec<u8>>,
     recorded: BTreeMap<Uuid, aq_admission::result_record::Receipt>,
     lose: Vec<&'static str>,
@@ -246,11 +247,22 @@ async fn finalize(State(c): Shared, Json(r): Json<TransferStatusRequest>) -> Res
     }
     Json(status).into_response()
 }
-async fn result(State(c): Shared, bytes: Bytes) -> Response {
+async fn result(State(c): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
+    use aq_node_git::transport::{PUSHED_HEAD_HEADER, PUSHED_REF_HEADER};
+
     let mut c = c.lock().unwrap();
     let report: aq_admission::transport::ResultReport = serde_json::from_slice(&bytes).unwrap();
     c.calls.push(("report".into(), report.operation_id));
     c.reports.push(bytes.to_vec());
+    c.reported_source = headers
+        .get(PUSHED_REF_HEADER)
+        .zip(headers.get(PUSHED_HEAD_HEADER))
+        .map(|(task_ref, head)| {
+            (
+                task_ref.to_str().unwrap().to_owned(),
+                head.to_str().unwrap().to_owned(),
+            )
+        });
     let receipt = aq_admission::result_record::Receipt {
         schema_version: 1,
         operation_id: report.operation_id,
@@ -1186,14 +1198,23 @@ impl WorktreeSlot {
         assert!(h.source.terminal_retention_receipt.is_some());
         assert!(h.receipt.is_some());
         let c = self.central.lock().unwrap();
-        assert_eq!(
-            c.calls
+        assert!(c.calls.len() >= 2);
+        let (report_call, retention_calls) = c.calls.split_last().unwrap();
+        assert_eq!(report_call.0, "report");
+        assert!(
+            retention_calls
                 .iter()
-                .map(|call| call.0.as_str())
-                .collect::<Vec<_>>(),
-            ["terminal_retention", "report"]
+                .all(|call| call.0 == "terminal_retention")
+        );
+        assert_eq!(
+            c.reported_source,
+            Some((self.grant.task_ref.clone(), head.to_owned()))
         );
         let report = aq_admission::result_record::decode_report(&c.reports[0]).unwrap();
+        assert!(matches!(
+            report.outcome,
+            aq_admission::transport::ProcessOutcome::Success
+        ));
         assert!(
             report
                 .conclusion
@@ -1221,8 +1242,8 @@ impl WorktreeSlot {
 async fn worktree_claim_no_changes_is_corrected_after_a_changed_commit() {
     let slot = WorktreeSlot::new().await;
     let attempt = slot.claim("Outcome: done; Changes: none; Copied: none", true);
-    let head = slot.commit_after_claim(true);
     slot.write_journal(attempt);
+    let head = slot.commit_after_claim(true);
     assert_eq!(
         slot.reconcile().await.unwrap(),
         ReconcileDisposition::ResultRecorded
@@ -1239,8 +1260,8 @@ async fn worktree_claim_no_changes_is_corrected_after_a_changed_commit() {
 async fn worktree_claim_with_tree_identical_commit_records_no_source_changes() {
     let slot = WorktreeSlot::new().await;
     let attempt = slot.claim("Outcome: done; Changes: none; Copied: none", true);
-    let head = slot.commit_after_claim(false);
     slot.write_journal(attempt);
+    let head = slot.commit_after_claim(false);
     assert_eq!(
         slot.reconcile().await.unwrap(),
         ReconcileDisposition::ResultRecorded
@@ -1255,10 +1276,24 @@ async fn worktree_claim_with_tree_identical_commit_records_no_source_changes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_claim_accurate_changed_head_recovers_without_failure_marker() {
+    use crate::native::runner::unconfirmed_worktree_claim;
+
     let slot = WorktreeSlot::new().await;
     let attempt = slot.claim("Outcome: done; Changes: work.txt", false);
-    let head = slot.commit_after_claim(true);
     slot.write_journal(attempt);
+    let head = slot.commit_after_claim(true);
+    // A stopped claim with no failure marker must recover all the way to the push,
+    // and an unavailable receipt must keep the slot held and the report unsent.
+    slot.central.lock().unwrap().lose.push("terminal_retention");
+    let error = slot.reconcile().await.unwrap_err();
+    assert!(format!("{error:#}").contains("502"), "{error:#}");
+    assert_eq!(slot.git_head().as_deref(), Some(head.as_str()));
+    assert_eq!(slot.history().source.commit_tree_changed, Some(true));
+    assert!(slot.central.lock().unwrap().reports.is_empty());
+    assert_eq!(
+        unconfirmed_worktree_claim(&slot.config, slot.worker.node_id).unwrap(),
+        Some(slot.id)
+    );
     assert_eq!(
         slot.reconcile().await.unwrap(),
         ReconcileDisposition::ResultRecorded
@@ -1267,6 +1302,10 @@ async fn worktree_claim_accurate_changed_head_recovers_without_failure_marker() 
         &head,
         true,
         "Changes: committed tree differs from attempt base;",
+    );
+    assert_eq!(
+        unconfirmed_worktree_claim(&slot.config, slot.worker.node_id).unwrap(),
+        None
     );
     slot.shutdown().await;
 }
@@ -1536,7 +1575,7 @@ async fn worktree_normal_end_enforces_push_then_terminal_retention_receipt_then_
 async fn worktree_crash_between_push_and_terminal_retention_receipt_replays_exact_operation() {
     use crate::native::result::terminal_retention as tr;
     use crate::native::runner::{
-        claimed_worktree_needs_retention, settled_claimed_attempts, unconfirmed_retention_attempt,
+        needs_pushed_retention_or_report, settled_claimed_attempts, unconfirmed_retention_attempt,
     };
 
     let slot = WorktreeSlot::new().await;
@@ -1561,7 +1600,7 @@ async fn worktree_crash_between_push_and_terminal_retention_receipt_replays_exac
         hex: head_hex.clone(),
     });
     attempt.result.as_mut().unwrap().source.pushed = Some(pushed.clone());
-    assert!(claimed_worktree_needs_retention(&attempt));
+    assert!(needs_pushed_retention_or_report(&attempt));
     slot.write_journal(attempt);
 
     // First recovery pass loses the terminal-retention reply (502 after writing .request.json).

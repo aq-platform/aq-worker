@@ -54,6 +54,19 @@ pub fn source_retention_unknown(a: &Attempt) -> bool {
     })
 }
 
+/// A stopped worktree attempt whose source was pushed to `aq-git` but whose durable
+/// terminal-retention receipt or result report did not finish before a crash or stop.
+pub fn needs_pushed_retention_or_report(a: &Attempt) -> bool {
+    a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+        && a.result.as_ref().is_some_and(|h| {
+            h.report.is_none()
+                && h.receipt.is_none()
+                && h.stop.is_some()
+                && h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
+                && h.source.pushed.is_some()
+        })
+}
+
 fn stopped_worktree_claim(a: &Attempt) -> bool {
     a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
         && a.source.as_ref().is_some_and(|s| s.worktree.is_some())
@@ -230,22 +243,9 @@ pub async fn reconcile_native(
         );
     }
     let client = NativeClient::from_config(worker)?;
-    let mut retain = |receipt: replay::Receipt| {
+    replay::replay_stop(&client, &attempt, &mut |receipt| {
         check_root(config, &held)?;
         receipt.retain(&mut journal, attempt_id)
-<<<<<<< HEAD
-    };
-    replay::replay_stop(&client, &attempt, &mut retain).await?;
-    // Even an acknowledged historical report can still owe source. Repair
-    // custody first, then replay only the original report if it still needs an ACK.
-    let resume_worktree = stopped_worktree_claim(&attempt)
-        && attempt.result.as_ref().is_some_and(|h| {
-            (!needs_staging_evidence(h) || h.source.head.is_some() || h.report.is_some())
-                && (!h.source.has_confirmed_retention() || h.report.is_none())
-        });
-    if !(resume_worktree || source_retention_unknown(&attempt)) {
-        return replay::replay_result(&client, &attempt, retain).await;
-=======
     })
     .await?;
     // A stop without a result claim: retain its worktree (checkpoint, push, receipt) before
@@ -255,8 +255,7 @@ pub async fn reconcile_native(
         config.executor,
         Some(ExecutorConfig::ClaudeDockerLocalResultLocal { .. })
     );
-    if replayed == ReconcileDisposition::StopReported
-        && unclaimed_source_unretained(&attempt)
+    if unclaimed_source_unretained(&attempt)
         && (!sandboxed
             || attempt
                 .result
@@ -282,13 +281,22 @@ pub async fn reconcile_native(
                 "attempt without a result claim: worktree source pushed and retained after restart");
             return Ok(ReconcileDisposition::UnclaimedSourceRetained);
         }
-        return Ok(replayed);
+        return Ok(ReconcileDisposition::StopReported);
     }
-    if replayed != ReconcileDisposition::StopReported
-        || !(source_retention_unknown(&attempt) || needs_pushed_retention_or_report(&attempt))
-    {
-        return Ok(replayed);
->>>>>>> refs/remotes/central/main
+    // An acknowledged historical report can still owe source. Repair custody
+    // before replaying a report that still needs an ACK.
+    let resume_worktree = needs_pushed_retention_or_report(&attempt)
+        || (stopped_worktree_claim(&attempt)
+            && attempt.result.as_ref().is_some_and(|h| {
+                (!needs_staging_evidence(h) || h.source.head.is_some() || h.report.is_some())
+                    && (!h.source.has_confirmed_retention() || h.report.is_none())
+            }));
+    if !(resume_worktree || source_retention_unknown(&attempt)) {
+        return replay::replay_result(&client, &attempt, |receipt| {
+            check_root(config, &held)?;
+            receipt.retain(&mut journal, attempt_id)
+        })
+        .await;
     }
     let history = journal.state().result_history(attempt_id)?;
     let roots = match salvage_roots(history) {
@@ -362,6 +370,7 @@ async fn recover_retained_conflict(
     check_root(config, held)?;
     let (pushed, tree_changed) = node.push_retained_result(id, grant, head.clone()).await?;
     h.source.pushed = Some(pushed.clone());
+    check_root(config, held)?;
     let retention = crate::native::result::terminal_retention::confirm_pushed_attempt(
         client,
         &config.state_dir,
