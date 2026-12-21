@@ -1190,6 +1190,10 @@ struct WorktreeSlot {
 
 impl WorktreeSlot {
     async fn new() -> Self {
+        Self::with_routes(Router::new()).await
+    }
+
+    async fn with_routes(routes: Router) -> Self {
         use aq_node_git::test_support::{
             Central as GitCentral, config as git_config, remote as git_remote,
         };
@@ -1209,7 +1213,8 @@ impl WorktreeSlot {
                 "/v1/worker/profiled/terminal-retention",
                 post(terminal_retention),
             )
-            .with_state(central.clone());
+            .with_state(central.clone())
+            .merge(routes);
         let git_central = GitCentral::start_with(extra);
         let repos = dir.path().join("repositories");
         std::fs::create_dir_all(&repos).unwrap();
@@ -1334,6 +1339,9 @@ impl WorktreeSlot {
         }
     }
 }
+
+#[path = "recovery_final_message.rs"]
+mod recovery_final_message;
 
 /// Criterion 2 & 4: normal worktree attempt end enforces the strict sequence:
 /// `source capture (commit) -> push to aq-git task branch -> durable terminal-retention receipt
