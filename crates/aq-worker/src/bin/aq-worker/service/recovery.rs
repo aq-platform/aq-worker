@@ -603,8 +603,8 @@ pub(super) fn disposition(
             None => held_attempt(why, attempt),
         }),
         SalvageDisposition::Salvaged => RecoverOutcome::Salvaged,
-        SalvageDisposition::AlreadyReported | SalvageDisposition::NotStarted => {
-            RecoverOutcome::Reported
-        }
+        SalvageDisposition::AlreadyReported
+        | SalvageDisposition::NotStarted
+        | SalvageDisposition::SourceRetained => RecoverOutcome::Reported,
     })
 }

@@ -69,6 +69,39 @@ impl StoppedOwner for Live<'_> {
     }
 }
 
+/// The live owner of a stop without a result claim (see [`super::UnclaimedStop`]).
+pub(super) struct UnclaimedLive<'a>(pub(super) &'a InputPipeline, pub(super) &'a UnclaimedStop);
+impl ResultJournal for UnclaimedLive<'_> {
+    fn journal<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Journal) -> Result<T> + Send + 'static,
+    ) -> Job<'_, T> {
+        self.0.journal(f)
+    }
+}
+impl StoppedOwner for UnclaimedLive<'_> {
+    fn attempt_id(&self) -> Uuid {
+        self.1.attempt_id()
+    }
+    fn verify(&self) -> Result<()> {
+        self.1.verify(self.0)
+    }
+    fn roots(&self) -> Arc<roots::SourceRoots> {
+        self.1.custody.roots.clone()
+    }
+    fn git(&self) -> GitClient {
+        self.1.custody.scope.inputs.workspace().git().clone()
+    }
+    fn source_lane(&self) -> Result<Option<tokio::sync::SemaphorePermit<'_>>> {
+        Ok(Some(
+            self.0
+                .bulk_slots
+                .try_acquire()
+                .context("native source capture or transfer overloaded")?,
+        ))
+    }
+}
+
 /// The original source directories of a result, opened after a restart and
 /// checked against the journal's launch pins.
 pub struct SalvageRoots(Arc<roots::SourceRoots>);
@@ -192,6 +225,29 @@ pub async fn finish_salvage(
     let receipt = super::report::record_report(&owner, client).await?;
     super::source::cleanup(&owner).await;
     Ok(receipt)
+}
+
+/// After a restart: retains the worktree source of a physically stopped attempt that has no
+/// result claim (checkpoint commit, push to its task branch, durable terminal-retention
+/// receipt) and records no claim and no report. Repeated calls resume from the journal and
+/// the terminal-retention outbox. `None`: the attempt has no linked worktree.
+pub async fn retain_unclaimed_after_restart(
+    journal: Journal,
+    id: Uuid,
+    roots: SalvageRoots,
+    git: GitClient,
+    client: &NativeClient,
+) -> Result<Option<super::source::UnclaimedRetention>> {
+    let a = journal.state().result_attempt(id)?;
+    let h = a.result.as_ref().context("result history absent")?;
+    ensure!(
+        h.claim.is_none()
+            && h.salvaged.is_none()
+            && a.native_host.as_ref().is_some_and(|n| n.stopped.is_some()),
+        "unclaimed retention needs a physically stopped attempt without a result claim"
+    );
+    let owner = Salvage::new(journal, id, roots, git)?;
+    super::source::retain_unclaimed(&owner, client).await
 }
 
 /// Reconcile the original stopped upload through the node-authenticated transfer API.
