@@ -257,7 +257,11 @@ async fn result(State(c): Shared, headers: HeaderMap, bytes: Bytes) -> Response 
     let report: aq_admission::transport::ResultReport = serde_json::from_slice(&bytes).unwrap();
     c.calls.push(("report".into(), report.operation_id));
     c.reports.push(bytes.to_vec());
-<<<<<<< HEAD
+    if c.refuse_reports > 0 {
+        c.refuse_reports -= 1;
+        let body = r#"{"error":"handler_error","message":"result upload failed"}"#;
+        return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
+    }
     c.reported_source = headers
         .get(PUSHED_REF_HEADER)
         .zip(headers.get(PUSHED_HEAD_HEADER))
@@ -267,13 +271,6 @@ async fn result(State(c): Shared, headers: HeaderMap, bytes: Bytes) -> Response 
                 head.to_str().unwrap().to_owned(),
             )
         });
-=======
-    if c.refuse_reports > 0 {
-        c.refuse_reports -= 1;
-        let body = r#"{"error":"handler_error","message":"result upload failed"}"#;
-        return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
-    }
->>>>>>> refs/remotes/central/main
     let receipt = aq_admission::result_record::Receipt {
         schema_version: 1,
         operation_id: report.operation_id,
