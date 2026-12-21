@@ -311,6 +311,7 @@ pub fn channel_ready(config: &DriverConfig) -> Result<()> {
     Ok(())
 }
 
+<<<<<<< HEAD
 /// What became of the driver's result claim.
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,16 +342,29 @@ fn submit_claim(config: &DriverConfig, text: String) -> ClaimOutcome {
 fn submit_claim_to(dir: Option<&Path>, text: String) -> ClaimOutcome {
     let Some(dir) = dir else {
         return ClaimOutcome::NoResultChannel;
+=======
+/// Submits the final message as the attempt's result claim. A claim the local result
+/// owner did not accept (no channel, a refusal, or a client exit other than 0 recorded or
+/// 10 pending) is never reported as submitted: the pane and the worker log name it, and the
+/// node then retains the stopped attempt's worktree source as an attempt without a claim.
+fn submit_claim(config: &DriverConfig, text: String) {
+    let Some(dir) = &config.result_dir else {
+        say!("aq-sandbox-harness: result claim NOT submitted: no local result channel");
+        tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not submitted: no local result channel");
+        return;
+>>>>>>> refs/remotes/central/main
     };
     let text = fold_claim(text);
-    let result = (|| -> Result<u8> {
+    let result = (|| -> Result<(u8, serde_json::Value)> {
         let input = aq_agent_result_local::SubmissionInput {
             schema_version: 1,
             conclusion: aq_agent_result_local::Conclusion::new(text)?,
         };
         let client = aq_agent_client::completion::ResultClient::open(dir)?;
-        Ok(client.submit(input)?.exit_code)
+        let outcome = client.submit(input)?;
+        Ok((outcome.exit_code, outcome.value))
     })();
+<<<<<<< HEAD
     match result {
         Ok(exit_code) => {
             say!("aq-sandbox-harness: result claim submitted (exit {exit_code})");
@@ -360,6 +374,23 @@ fn submit_claim_to(dir: Option<&Path>, text: String) -> ClaimOutcome {
             say!("aq-sandbox-harness: result claim refused: {error:#}");
             ClaimOutcome::Refused(format!("{error:#}"))
         }
+=======
+    match claim_disposition(result) {
+        Ok(code) => say!("aq-sandbox-harness: result claim submitted (exit {code})"),
+        Err(why) => {
+            say!("aq-sandbox-harness: result claim NOT accepted: {why}");
+            tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not accepted: {why}");
+        }
+    }
+}
+/// Exit 0 (recorded) and 10 (published, pending the worker's acknowledgment) leave a
+/// claim the worker takes; any other exit or error left none it can take.
+fn claim_disposition(result: Result<(u8, serde_json::Value)>) -> Result<u8, String> {
+    match result {
+        Ok((code @ (0 | 10), _)) => Ok(code),
+        Ok((code, value)) => Err(format!("client exit {code}: {value}")),
+        Err(error) => Err(format!("{error:#}")),
+>>>>>>> refs/remotes/central/main
     }
 }
 
@@ -541,6 +572,7 @@ impl DriverConfig {
 }
 
 #[cfg(test)]
+<<<<<<< HEAD
 mod claim_tests {
     use super::*;
     /// A claim the result client refuses is a typed outcome and changes the driver's exit
@@ -560,5 +592,20 @@ mod claim_tests {
         assert_eq!(refused.exit_code(0), CLAIM_REFUSED_EXIT);
         assert_eq!(refused.exit_code(3), CLAIM_REFUSED_EXIT);
         assert_eq!(ClaimOutcome::Submitted { exit_code: 0 }.exit_code(4), 4);
+=======
+mod claim_disposition_tests {
+    #[test]
+    fn only_a_recorded_or_pending_claim_counts_as_submitted() {
+        use super::claim_disposition;
+        assert_eq!(claim_disposition(Ok((0, serde_json::Value::Null))), Ok(0));
+        assert_eq!(claim_disposition(Ok((10, serde_json::Value::Null))), Ok(10));
+        let unavailable =
+            serde_json::json!({"phase":{"kind":"needs_reconciliation","code":"owner_unavailable"}});
+        for code in [11, 13] {
+            let why = claim_disposition(Ok((code, unavailable.clone()))).unwrap_err();
+            assert!(why.contains(&format!("client exit {code}")), "{why}");
+        }
+        assert!(claim_disposition(Err(anyhow::anyhow!("intake closed"))).is_err());
+>>>>>>> refs/remotes/central/main
     }
 }
