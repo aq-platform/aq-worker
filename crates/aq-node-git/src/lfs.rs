@@ -146,18 +146,25 @@ mod tests {
     #[test]
     fn missing_client_is_feature_specific_and_ordinary_git_still_works() {
         // A private trusted executable intentionally reports no LFS, independent of host tools.
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("git");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ncase \" $* \" in *' lfs '*) exit 1;; esac\nexec '{}' \"$@\"\n",
-                git_executable()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A child writes the script: a writable descriptor held by this multithreaded test
+        // process can leak into another test's fork and make exec fail with ETXTBSY.
+        let body = format!(
+            "#!/bin/sh\ncase \" $* \" in *' lfs '*) exit 1;; esac\nexec '{}' \"$@\"\n",
+            git_executable()
+        );
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .arg(&body)
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(written.success());
         let mut node = node(temp.path());
         node.git = script;
         let error = format!("{:#}", node.offline_lfs_version().unwrap_err());
