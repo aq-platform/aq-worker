@@ -253,9 +253,21 @@ pub async fn reconcile_native(
         if let Some(retained) = retained {
             tracing::warn!(%attempt_id, head = %retained.head.hex,
                 "attempt without a result claim: worktree source pushed and retained after restart");
+            let final_message = super::final_message::after_restart(worker, config, &attempt).await;
+            tracing::warn!(%attempt_id, head = %retained.head.hex, outcome = ?aq_admission::transport::ProcessOutcome::Unknown,
+                ?final_message, "stopped without a result claim; retained head reported after restart");
             return Ok(ReconcileDisposition::UnclaimedSourceRetained);
         }
         return Ok(replayed);
+    }
+    if replayed == ReconcileDisposition::StopReported
+        && attempt
+            .result
+            .as_ref()
+            .is_some_and(|h| h.claim.is_none() && h.source.has_confirmed_retention())
+    {
+        let final_message = super::final_message::after_restart(worker, config, &attempt).await;
+        tracing::warn!(%attempt_id, ?final_message, "unclaimed retained stop final message replay");
     }
     if replayed != ReconcileDisposition::StopReported
         || !(source_retention_unknown(&attempt) || needs_pushed_retention_or_report(&attempt))
