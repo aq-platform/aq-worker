@@ -21,11 +21,21 @@ impl Receipt {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn replay(
     client: &NativeClient,
     attempt: &Attempt,
     mut retain: impl FnMut(Receipt) -> Result<()>,
 ) -> Result<ReconcileDisposition> {
+    replay_stop(client, attempt, &mut retain).await?;
+    replay_result(client, attempt, retain).await
+}
+
+pub(super) async fn replay_stop(
+    client: &NativeClient,
+    attempt: &Attempt,
+    retain: &mut impl FnMut(Receipt) -> Result<()>,
+) -> Result<()> {
     // A missing or mixed history cannot change on retry: the service holds the slot (R1).
     let profile = TerminalProfile::for_attempt(attempt);
     let profile = profile.map_err(|e| RecoveryHold("journal_inconsistent", e))?;
@@ -34,8 +44,7 @@ pub(super) async fn replay(
         host.stopped.is_some(),
         "native recovery requires retained physical stop"
     );
-    replay_terminal(client, host, profile, &mut retain).await?;
-    replay_result(client, attempt, retain).await
+    replay_terminal(client, host, profile, retain).await
 }
 async fn replay_terminal(
     client: &NativeClient,
@@ -99,7 +108,7 @@ async fn replay_gate(client: &NativeClient, host: &NativeHostHistory) {
         tracing::warn!(attempt_id = %host.intent.binding.attempt_id, %error, "could not replay retained PostgreSQL evidence");
     }
 }
-async fn replay_result(
+pub(super) async fn replay_result(
     client: &NativeClient,
     attempt: &Attempt,
     mut retain: impl FnMut(Receipt) -> Result<()>,

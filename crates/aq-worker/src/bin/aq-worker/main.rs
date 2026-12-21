@@ -138,7 +138,7 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
-    /// Replay retained reports for one stopped native attempt; preserves all local state.
+    /// Reconcile retained source and reports for one stopped native attempt.
     ReconcileNative {
         #[arg(long)]
         native_config: PathBuf,

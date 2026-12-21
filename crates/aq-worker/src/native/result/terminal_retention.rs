@@ -302,7 +302,10 @@ impl Identity {
         );
         let result = a.result.as_ref().context("result history absent")?;
         ensure!(
-            result.source.pushed.is_some(),
+            matches!(
+                result.source.pushed,
+                Some(aq_node_git::Pushed::Pushed { .. })
+            ),
             "worktree source must be pushed to aq-git before confirming terminal retention"
         );
         let m = source
@@ -362,6 +365,21 @@ pub fn stopped_receipt(host: &NativeHostHistory) -> Option<&aq_admission::stoppe
         (None, Some(s)) => s.receipt.as_ref().map(|r| &r.original),
         _ => None,
     }
+}
+
+pub(in crate::native) async fn confirm_pushed_attempt(
+    client: &crate::native::http::NativeClient,
+    state_dir: &Path,
+    attempt: &Attempt,
+    node: Uuid,
+) -> Result<ArtifactRef> {
+    let identity = Identity::for_pushed_attempt(attempt, node)?;
+    let held = open_state_dir(state_dir)?;
+    let operation = Operation::open(state_dir, &held, identity)?;
+    Ok(operation
+        .acknowledge_with(|bytes| client.confirm_terminal_retention(bytes))
+        .await?
+        .retention)
 }
 
 pub fn path(root: &Path, attempt: Uuid, kind: &str) -> PathBuf {
