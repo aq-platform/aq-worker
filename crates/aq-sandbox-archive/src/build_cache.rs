@@ -715,6 +715,20 @@ impl Opened {
         })?)
     }
 
+    /// Disk-backed form used for worker-owned workspace uploads.
+    pub async fn work_spool(
+        &self,
+        entries: &[TreeEntry],
+        socket: &Path,
+        image: Option<&str>,
+    ) -> Result<tempfile::NamedTempFile> {
+        let stamped = self.stamp(entries)?;
+        if let (Some(job), Some(image)) = (&stamped.warm, image) {
+            let _ = job.start(socket, image).await;
+        }
+        crate::tar::spool::archive("aq/work", entries, &|p| stamped.mtime(p))
+    }
+
     /// Records the tree being uploaded and gives every file its mtime: the one
     /// it had when this content was last uploaded (0 for the generation's own
     /// content), else now. Starts a generation when the tree calls for one.
@@ -726,16 +740,20 @@ impl Opened {
         let mut ledger = Ledger::new();
         let mut tree = Sha256::new();
         for entry in entries {
-            let TreeEntry::File { path, data, .. } = entry else {
+            let Some(digest) = crate::tar::spool::file_digest(entry) else {
                 continue;
             };
-            let sha = hex(Sha256::new_with_prefix(data));
+            let path = entry.path();
+            let sha = digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
             tree.update(format!("{path}\0{sha}\n"));
             let mtime = match known.get(path) {
                 Some((old, mtime)) if *old == sha => *mtime,
                 _ => now / 1000,
             };
-            ledger.insert(path.clone(), (sha, mtime));
+            ledger.insert(path.to_owned(), (sha, mtime));
         }
         write_ledger(&self.slot.join("ledger.json"), &ledger)?;
         let warm = if self.fresh && !self.cache.cache.warm.is_empty() {
@@ -776,6 +794,12 @@ impl Opened {
             match entry {
                 TreeEntry::Dir { .. } => mkdir(&path)?,
                 TreeEntry::Symlink { target, .. } => std::os::unix::fs::symlink(target, &path)?,
+                TreeEntry::SpoolFile { mode, data, .. } => {
+                    let mut file = fs::File::create(&path)?;
+                    std::io::copy(&mut data.reader()?, &mut file)?;
+                    file.set_modified(UNIX_EPOCH)?;
+                    file.set_permissions(fs::Permissions::from_mode(*mode))?;
+                }
                 TreeEntry::File { mode, data, .. } => {
                     use std::io::Write;
                     let mut file = fs::File::create(&path)?;
@@ -818,6 +842,17 @@ impl Opened {
 
 /// The workspace upload: `Opened::work_archive` on `daemon` (its socket and the
 /// template image) with a cache, the plain `tree_archive` without one.
+pub async fn work_spool(
+    cache: Option<&Opened>,
+    entries: &[TreeEntry],
+    daemon: (&Path, Option<&str>),
+) -> Result<tempfile::NamedTempFile> {
+    match cache {
+        Some(cache) => cache.work_spool(entries, daemon.0, daemon.1).await,
+        None => crate::tar::spool::archive("aq/work", entries, &|_| 0),
+    }
+}
+
 pub async fn work_archive(
     cache: Option<&Opened>,
     entries: &[TreeEntry],

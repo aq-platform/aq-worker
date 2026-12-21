@@ -123,12 +123,12 @@ also hides all refs from receive-pack. Git has no authority to push to the
 node or central repository. The snapshot stays outside the work volume and
 copy-back. The launch owner removes it with the driver directory.
 
-The pack reader stops at the remaining byte budget plus one byte, killing
-and reaping an oversized producer. The snapshot's metadata, pack and index
-share `max_workspace_bytes` with approved project snapshots, Home and
-writable siblings. Missing history or an oversized required source refuses
-launch. Home still excludes `.git`. The optional `/aq/main` view uses only
-the bytes left over, with or without Git enabled.
+The worker streams the pinned pack into private temporary storage and verifies
+its exact refs and connectivity before exposing the snapshot. Workspace size
+does not share a fixed `max_workspace_bytes` allowance with history. Missing
+required history still refuses launch, and optional history may be omitted if
+staging fails. Home still excludes `.git`; the optional `/aq/main` view is
+streamed separately and stays input-only. See [workspace transfers](workspace-transfers.md).
 
 Inside the sandbox, compare the pinned revisions with
 

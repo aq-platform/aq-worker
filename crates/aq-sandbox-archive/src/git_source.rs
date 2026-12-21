@@ -94,21 +94,21 @@ fn entries(
         .stderr(Stdio::null())
         .spawn()
         .context("start pinned Git pack")?;
-    let result = (|| -> Result<Vec<u8>> {
+    let result = (|| -> Result<crate::tar::spool::Spool> {
         child
             .stdin
             .take()
             .context("Git pack stdin")?
             .write_all(revisions.as_bytes())?;
-        let mut pack = Vec::new();
-        child
-            .stdout
-            .take()
-            .context("Git pack stdout")?
-            .take(remaining.saturating_add(1))
-            .read_to_end(&mut pack)?;
+        let pack = crate::tar::spool::Spool::capture(
+            child
+                .stdout
+                .take()
+                .context("Git pack stdout")?
+                .take(remaining.saturating_add(1)),
+        )?;
         ensure!(
-            pack.len() as u64 <= remaining,
+            pack.len() <= remaining,
             "Git source exceeds the sandbox copy bound"
         );
         Ok(pack)
@@ -119,7 +119,7 @@ fn entries(
     let status = child.wait()?;
     let pack = result?;
     ensure!(status.success(), "pinned Git pack failed");
-    entries.push(TreeEntry::File {
+    entries.push(TreeEntry::SpoolFile {
         path: "objects/pack/source.pack".into(),
         mode: 0o444,
         data: pack,
@@ -154,10 +154,14 @@ pub(crate) fn stage(
         std::fs::create_dir(snapshot.join(dir))?;
     }
     for entry in entries {
-        if let crate::tar::TreeEntry::File { path, data, .. } = entry {
-            let target = snapshot.join(path);
-            std::fs::create_dir_all(target.parent().context("Git ref directory")?)?;
-            std::fs::write(target, data)?;
+        let target = snapshot.join(entry.path());
+        std::fs::create_dir_all(target.parent().context("Git ref directory")?)?;
+        match entry {
+            crate::tar::TreeEntry::File { data, .. } => std::fs::write(target, data)?,
+            crate::tar::TreeEntry::SpoolFile { data, .. } => {
+                std::io::copy(&mut data.reader()?, &mut std::fs::File::create(target)?)?;
+            }
+            _ => anyhow::bail!("unexpected Git source entry"),
         }
     }
     // index-pack reads the self-contained pack; it must not consult node objects.
@@ -176,7 +180,7 @@ pub(crate) fn stage(
         "pinned Git source is missing required history"
     );
     // The index also counts against the bound, including before a daemon mount.
-    let entries = crate::workspace::collect_tree(&snapshot, limit)?;
+    let entries = crate::workspace::collect_streamed(&snapshot)?;
     let remaining = crate::projects::after_tree(limit, &entries)?;
     for entry in &entries {
         let mode = if matches!(entry, crate::tar::TreeEntry::Dir { .. }) {
@@ -468,7 +472,7 @@ mod tests {
         let left = sources
             .stage(&primary, 1 << 20, Some(&mapping), Some(tree.attempt))
             .unwrap();
-        assert!(left < 1 << 20);
+        assert!(left < u64::MAX);
         let mounts: Vec<_> = sources.mounts().collect();
         assert_eq!(
             mounts,
@@ -494,24 +498,21 @@ mod tests {
             daemon_root: dir.path().to_owned(),
         };
         let mut sources = ReadOnlySources::default();
-        assert!(
-            sources
-                .stage(&primary, 100, Some(&mapping), Some(tree.attempt))
-                .is_err()
-        );
         tree.grant.optional_history = true;
         std::fs::write(
             primary.with_extension("grant.json"),
             serde_json::to_vec(&tree).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            sources
-                .stage(&primary, 100, Some(&mapping), Some(tree.attempt))
-                .unwrap(),
-            100
+        let left = sources
+            .stage(&primary, 100, Some(&mapping), Some(tree.attempt))
+            .unwrap();
+        assert!(
+            left > 100,
+            "legacy workspace ceiling no longer displaces optional history"
         );
-        assert!(!sources.has_history());
+        assert!(sources.has_history());
+        crate::projects::LaunchTrees::collect(&primary, 1).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Bounded reading of regular files and Docker directory archives.
 use super::{BLOCK, InvalidArchive, TreeEntry, padded, valid_relative};
-const MALFORMED: InvalidArchive = InvalidArchive("tree archive malformed or unsafe");
+pub(super) const MALFORMED: InvalidArchive = InvalidArchive("tree archive malformed or unsafe");
 const READ_CAP: InvalidArchive = InvalidArchive("archive exceeds read cap");
 
 pub(super) fn octal(field: &[u8]) -> Option<u64> {
@@ -12,10 +12,10 @@ pub(super) fn octal(field: &[u8]) -> Option<u64> {
     u64::from_str_radix(text, 8).ok()
 }
 
-struct ReadHeader<'a>(&'a [u8]);
+pub(super) struct ReadHeader<'a>(pub(super) &'a [u8]);
 
 impl ReadHeader<'_> {
-    fn size(&self) -> Option<u64> {
+    pub(super) fn size(&self) -> Option<u64> {
         let header = self.0;
         let stored = octal(&header[148..156])?;
         let sum: u64 = header[..148]
@@ -39,7 +39,7 @@ impl ReadHeader<'_> {
         }
     }
 
-    fn mode(&self) -> Result<u32, InvalidArchive> {
+    pub(super) fn mode(&self) -> Result<u32, InvalidArchive> {
         Ok(octal(&self.0[100..108]).ok_or(MALFORMED)? as u32 & 0o777)
     }
 
@@ -47,7 +47,7 @@ impl ReadHeader<'_> {
         field(&self.0[157..257])
     }
 
-    fn kind(&self) -> u8 {
+    pub(super) fn kind(&self) -> u8 {
         self.0[156]
     }
 }
@@ -106,15 +106,15 @@ fn field(header: &[u8]) -> String {
     String::from_utf8_lossy(&header[..end]).into_owned()
 }
 
-struct TreeReader<'a, F = fn(&str) -> bool> {
-    entries: Vec<TreeEntry>,
-    long_name: Option<String>,
-    remaining: u64,
+pub(super) struct TreeReader<'a, F = fn(&str) -> bool> {
+    pub(super) entries: Vec<TreeEntry>,
+    pub(super) long_name: Option<String>,
+    pub(super) remaining: u64,
     /// Container archives carry a directory prefix; volume exports are root-relative.
-    container_root: bool,
-    expected_directory: Option<&'a str>,
-    saw_directory: bool,
-    skip: F,
+    pub(super) container_root: bool,
+    pub(super) expected_directory: Option<&'a str>,
+    pub(super) saw_directory: bool,
+    pub(super) skip: F,
 }
 
 impl<F: FnMut(&str) -> bool> TreeReader<'_, F> {
@@ -123,7 +123,11 @@ impl<F: FnMut(&str) -> bool> TreeReader<'_, F> {
         Ok(())
     }
 
-    fn read_entry(&mut self, header: &ReadHeader<'_>, data: &[u8]) -> Result<(), InvalidArchive> {
+    pub(super) fn read_entry(
+        &mut self,
+        header: &ReadHeader<'_>,
+        data: &[u8],
+    ) -> Result<(), InvalidArchive> {
         match header.kind() {
             b'L' | b'x' => return self.read_long_name(header.kind(), data),
             b'g' => return Ok(()),
@@ -175,11 +179,14 @@ impl<F: FnMut(&str) -> bool> TreeReader<'_, F> {
                 target: header.link(),
             },
             b'1' => {
-                let file = self.hard_link(name, &header.link())?;
-                TreeEntry::File {
-                    path,
-                    mode,
-                    data: file,
+                if let Some(data) = self.spool_link(name, &header.link()) {
+                    TreeEntry::SpoolFile { path, mode, data }
+                } else {
+                    TreeEntry::File {
+                        path,
+                        mode,
+                        data: self.hard_link(name, &header.link())?,
+                    }
                 }
             }
             _ => return Err(MALFORMED),
@@ -204,6 +211,21 @@ impl<F: FnMut(&str) -> bool> TreeReader<'_, F> {
         Ok(())
     }
 
+    fn spool_link(&self, name: &str, link: &str) -> Option<super::spool::Spool> {
+        let link = link.trim_start_matches("./").trim_start_matches('/');
+        let target = match link.split_once('/') {
+            Some((first, rest))
+                if self.container_root && name.starts_with(&format!("{first}/")) =>
+            {
+                rest
+            }
+            _ => link,
+        };
+        self.entries.iter().find_map(|e| match e {
+            TreeEntry::SpoolFile { path, data, .. } if path == target => Some(data.clone()),
+            _ => None,
+        })
+    }
     fn hard_link(&mut self, name: &str, link: &str) -> Result<Vec<u8>, InvalidArchive> {
         let link = link.trim_start_matches("./").trim_start_matches('/');
         let target = match link.split_once('/') {

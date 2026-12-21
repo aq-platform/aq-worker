@@ -1,8 +1,10 @@
 //! Sandbox source trees and optional offline Git history. Git authority stays on the node.
+#[cfg(test)]
+use crate::workspace::collect_tree;
 use crate::{
     docker_engine::WorkspaceBindPaths,
     tar::TreeEntry,
-    workspace::{CopyBackRefused, changes_since, check_tree_in, collect_tree, sync_tree},
+    workspace::{CopyBackRefused, changes_since, check_tree_in, collect_streamed, sync_tree},
 };
 use anyhow::{Context, Result, ensure};
 use aq_node_git::workspaces::{self, Access, Workspaces};
@@ -272,7 +274,7 @@ fn check_returned(primary: &Path, mounts: &[ChildMount], entries: &[TreeEntry]) 
             };
             if snapshot.is_none() {
                 let root = workspaces::readonly_path(primary, mount.project);
-                let Ok(tree) = collect_tree(&root, u64::MAX) else {
+                let Ok(tree) = collect_streamed(&root) else {
                     let why = format!("read-only snapshot of {} unavailable", mount.path);
                     return refuse(path, why);
                 };
@@ -281,8 +283,8 @@ fn check_returned(primary: &Path, mounts: &[ChildMount], entries: &[TreeEntry]) 
             }
             let same = match (entry, snapshot.as_ref().and_then(|s| s.get(rel))) {
                 (TreeEntry::Dir { .. }, Some(TreeEntry::Dir { .. })) => true,
-                (TreeEntry::File { data, .. }, Some(TreeEntry::File { data: kept, .. })) => {
-                    data == kept
+                (TreeEntry::File { .. } | TreeEntry::SpoolFile { .. }, Some(kept)) => {
+                    crate::tar::spool::file_digest(entry) == crate::tar::spool::file_digest(kept)
                 }
                 (
                     TreeEntry::Symlink { target, .. },
@@ -326,10 +328,11 @@ impl ReadOnlySources {
     pub fn stage(
         &mut self,
         primary: &Path,
-        mut remaining: u64,
+        _legacy_limit: u64,
         mapping: Option<&WorkspaceBindPaths>,
         git: Option<uuid::Uuid>,
     ) -> Result<u64> {
+        let mut remaining = u64::MAX;
         let plan = workspaces::load(primary)?;
         plan.require_hydration_supported()?;
         aq_node_git::pin_update::require_applied(primary, &plan)?;
@@ -350,7 +353,7 @@ impl ReadOnlySources {
             // cache, and never its Git administration (no `.git`).
             let checkout = workspaces::checkout_path(primary, entry.project_id);
             let snapshot = workspaces::readonly_path(primary, entry.project_id);
-            let entries = collect_tree(&checkout, remaining)?;
+            let entries = collect_streamed(&checkout)?;
             remaining = after_tree(remaining, &entries)?;
             std::fs::create_dir_all(&snapshot)?;
             sync_tree(&snapshot, &entries)?;
@@ -417,8 +420,9 @@ pub struct LaunchTrees {
 }
 
 impl LaunchTrees {
-    pub fn collect(primary: &Path, limit: u64) -> Result<Self> {
-        let home = collect_tree(primary, limit)?;
+    pub fn collect(primary: &Path, _legacy_limit: u64) -> Result<Self> {
+        let limit = u64::MAX;
+        let home = collect_streamed(primary)?;
         let siblings = upload_trees(primary, after_tree(limit, &home)?)?;
         let children = child_mounts(primary)?;
         for child in &children {
@@ -496,16 +500,17 @@ impl LaunchTrees {
 
 pub fn after_tree(mut remaining: u64, entries: &[TreeEntry]) -> Result<u64> {
     for entry in entries {
-        if let TreeEntry::File { data, .. } = entry {
+        if let Some(len) = crate::tar::spool::file_len(entry) {
             remaining = remaining
-                .checked_sub(data.len() as u64)
+                .checked_sub(len)
                 .context("sibling workspace byte bound")?;
         }
     }
     Ok(remaining)
 }
 
-pub fn writable_trees(primary: &Path, limit: u64) -> Result<Vec<ProjectTree>> {
+pub fn writable_trees(primary: &Path, _legacy_limit: u64) -> Result<Vec<ProjectTree>> {
+    let limit = u64::MAX;
     let plan = workspaces::load(primary)?;
     let mut remaining = limit;
     let mut trees = Vec::new();
@@ -515,7 +520,7 @@ pub fn writable_trees(primary: &Path, limit: u64) -> Result<Vec<ProjectTree>> {
         .filter(|entry| entry.access == Access::Write)
     {
         let path = workspaces::checkout_path(primary, entry.project_id);
-        let entries = collect_tree(&path, remaining)?;
+        let entries = collect_streamed(&path)?;
         remaining = after_tree(remaining, &entries)?;
         trees.push(ProjectTree {
             project: entry.project_id,
@@ -528,17 +533,15 @@ pub fn writable_trees(primary: &Path, limit: u64) -> Result<Vec<ProjectTree>> {
 }
 
 /// The trees uploaded beside Home: the writable projects, then the attempt's
-/// view of main ([`aq_node_git::main_view`]) when it fits what is left of `limit`.
-pub fn upload_trees(primary: &Path, limit: u64) -> Result<Vec<ProjectTree>> {
+/// view of main ([`aq_node_git::main_view`]); legacy limits are ignored.
+pub fn upload_trees(primary: &Path, _legacy_limit: u64) -> Result<Vec<ProjectTree>> {
+    let limit = u64::MAX;
     let mut trees = writable_trees(primary, limit)?;
     let view = aq_node_git::main_view(primary);
     if !aq_node_git::NodeGit::open(primary).is_ok_and(|tree| tree.main.is_some()) {
         return Ok(trees);
     }
-    let remaining = trees
-        .iter()
-        .try_fold(limit, |left, tree| after_tree(left, &tree.entries))?;
-    match collect_tree(&view, remaining) {
+    match collect_streamed(&view) {
         Ok(entries) => trees.push(ProjectTree {
             project: uuid::Uuid::nil(),
             path: view,
@@ -554,6 +557,11 @@ pub fn upload_trees(primary: &Path, limit: u64) -> Result<Vec<ProjectTree>> {
 /// the daemon can unpack into them.
 fn read_only(entry: TreeEntry) -> TreeEntry {
     match entry {
+        TreeEntry::SpoolFile { path, mode, data } => TreeEntry::SpoolFile {
+            path,
+            mode: mode & !0o222,
+            data,
+        },
         TreeEntry::File { path, mode, data } => TreeEntry::File {
             path,
             mode: mode & !0o222,
@@ -565,12 +573,13 @@ fn read_only(entry: TreeEntry) -> TreeEntry {
 
 pub async fn returned_trees<F>(
     primary: &Path,
-    mut remaining: u64,
+    _legacy_limit: u64,
     mut read: impl FnMut(uuid::Uuid, u64) -> F,
 ) -> Result<Vec<ProjectTree>>
 where
     F: Future<Output = Result<Vec<TreeEntry>>> + Send,
 {
+    let mut remaining = u64::MAX;
     let plan = workspaces::load(primary)?;
     let mut trees = Vec::new();
     for entry in plan
@@ -646,9 +655,11 @@ pub fn note(primary: &Path) -> Result<String> {
 
 /// Verify every recovered tree before a checkout is modified.
 pub fn refuse_credentials(primary: &[TreeEntry], siblings: &[ProjectTree]) -> Result<()> {
-    use crate::workspace::{CredentialRefused, credential_shaped};
-    let leaked =
-        credential_shaped(primary) || siblings.iter().any(|tree| credential_shaped(&tree.entries));
+    use crate::workspace::{CredentialRefused, try_credential_shaped};
+    let mut leaked = try_credential_shaped(primary)?;
+    for tree in siblings {
+        leaked |= try_credential_shaped(&tree.entries)?;
+    }
     if leaked {
         let e = anyhow::anyhow!("credential in stopped workspace");
         return Err(e.context(CredentialRefused));

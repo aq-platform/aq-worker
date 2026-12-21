@@ -154,7 +154,7 @@ where
         let original = projects::LaunchTrees::collect(&config.workspace, budget)?;
         let image = config.docker_local.template_image(&config.template);
         let daemon = (config.docker_local.socket.as_path(), image);
-        let archive = aq_sandbox_archive::build_cache::work_archive(
+        let archive = aq_sandbox_archive::build_cache::work_spool(
             cache.as_ref(),
             &original.upload_home(),
             daemon,
@@ -162,9 +162,20 @@ where
         .await
         .context("prepare sandbox workspace archive")?;
         backend
-            .put_archive(&sandbox, archive)
+            .put_workspace(&sandbox, archive)
             .await
             .context("sandbox workspace upload")?;
+        for tree in &original.siblings {
+            let archive = aq_sandbox_archive::tar::spool::archive(
+                tree.target.trim_start_matches('/'),
+                &original.upload_sibling(tree),
+                &|_| 0,
+            )?;
+            backend
+                .put_workspace(&sandbox, archive)
+                .await
+                .context("qualification related project upload")?;
+        }
         backend
             .start_runner(&sandbox)
             .await

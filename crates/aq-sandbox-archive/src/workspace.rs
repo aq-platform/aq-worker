@@ -23,6 +23,14 @@ fn relative(path: &Path, root: &Path) -> Result<String> {
 
 /// The worktree as archive entries, without `.git` at its root.
 pub fn collect_tree(root: &Path, max_bytes: u64) -> Result<Vec<TreeEntry>> {
+    collect(root, max_bytes, false)
+}
+/// Worker workspace snapshot. File payloads live in private temporary storage;
+/// there is no aggregate workspace byte ceiling.
+pub fn collect_streamed(root: &Path) -> Result<Vec<TreeEntry>> {
+    collect(root, u64::MAX, true)
+}
+fn collect(root: &Path, max_bytes: u64, streamed: bool) -> Result<Vec<TreeEntry>> {
     use std::os::unix::fs::MetadataExt;
     let mut entries = Vec::new();
     let mut total = 0u64;
@@ -53,11 +61,24 @@ pub fn collect_tree(root: &Path, max_bytes: u64) -> Result<Vec<TreeEntry>> {
                     total <= max_bytes,
                     "workspace exceeds the sandbox copy bound"
                 );
-                entries.push(TreeEntry::File {
-                    path: rel,
-                    mode,
-                    data: std::fs::read(&path)?,
-                });
+                if streamed {
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&path)?;
+                    let data = crate::tar::spool::Spool::capture(file)?;
+                    entries.push(TreeEntry::SpoolFile {
+                        path: rel,
+                        mode,
+                        data,
+                    });
+                } else {
+                    entries.push(TreeEntry::File {
+                        path: rel,
+                        mode,
+                        data: std::fs::read(&path)?,
+                    });
+                }
             } else {
                 bail!("workspace holds an unsupported file type");
             }
@@ -171,7 +192,7 @@ pub fn sync_tree(root: &Path, entries: &[TreeEntry]) -> Result<Vec<String>> {
 /// Compare with the tree uploaded at launch, not the live node copy. A repeated
 /// copy-back may already have copied the sandbox's edits onto that node copy.
 pub(crate) fn changes_since(root: &Path, original: &[TreeEntry]) -> Result<Vec<String>> {
-    let current = collect_tree(root, u64::MAX).context(CopyBackIncomplete)?;
+    let current = collect_streamed(root).context(CopyBackIncomplete)?;
     fn index(entries: &[TreeEntry]) -> BTreeMap<&str, &TreeEntry> {
         entries
             .iter()
@@ -185,7 +206,10 @@ pub(crate) fn changes_since(root: &Path, original: &[TreeEntry]) -> Result<Vec<S
         .chain(after.keys())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .filter(|p| before.get(*p) != after.get(*p))
+        .filter(|p| match (before.get(*p), after.get(*p)) {
+            (Some(a), Some(b)) => !crate::tar::spool::same(a, b),
+            _ => true,
+        })
         .map(|p| (*p).to_owned())
         .collect())
 }
@@ -300,7 +324,7 @@ fn remove_stale(
     omitted: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
     // Remove what the sandbox no longer has (deepest first); a path left out stays as it is.
-    let current = collect_tree(root, u64::MAX)?;
+    let current = collect_streamed(root)?;
     let mut stale: Vec<_> = current
         .iter()
         .map(|e| e.path().to_owned())
@@ -321,7 +345,7 @@ fn apply_tree(
     omitted: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
     let mut changed = remove_stale(root, wanted, omitted)?;
-    let current: BTreeMap<String, TreeEntry> = collect_tree(root, u64::MAX)?
+    let current: BTreeMap<String, TreeEntry> = collect_streamed(root)?
         .into_iter()
         .map(|e| (e.path().to_owned(), e))
         .collect();
@@ -332,7 +356,7 @@ fn apply_tree(
         }
         let path = root.join(rel);
         let existing = current.get(rel);
-        if existing == Some(entry) {
+        if existing.is_some_and(|e| already_applied(e, entry)) {
             continue;
         }
         write_entry(&path, entry, existing)?;
@@ -341,13 +365,47 @@ fn apply_tree(
     Ok(changed)
 }
 
+/// Compare against the permissions copy-back actually installs. Worker access
+/// bits are retained by the existing policy; they must not cause every recovery
+/// retry to rewrite an otherwise identical read-only file or directory.
+fn already_applied(current: &TreeEntry, desired: &TreeEntry) -> bool {
+    if current.path() != desired.path() {
+        return false;
+    }
+    match (current, desired) {
+        (
+            TreeEntry::Dir { mode: actual, .. },
+            TreeEntry::Dir {
+                mode: requested, ..
+            },
+        ) => *actual == (*requested | 0o700),
+        (
+            TreeEntry::File { mode: actual, .. } | TreeEntry::SpoolFile { mode: actual, .. },
+            TreeEntry::File {
+                mode: requested, ..
+            }
+            | TreeEntry::SpoolFile {
+                mode: requested, ..
+            },
+        ) => {
+            *actual == (*requested | 0o600)
+                && crate::tar::spool::file_digest(current)
+                    == crate::tar::spool::file_digest(desired)
+        }
+        _ => current == desired,
+    }
+}
+
 fn write_entry(path: &Path, entry: &TreeEntry, existing: Option<&TreeEntry>) -> Result<()> {
     // Replace any differing kind; never write through a symlink.
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         let same_kind = matches!(
             (entry, existing),
             (TreeEntry::Dir { .. }, Some(TreeEntry::Dir { .. }))
-                | (TreeEntry::File { .. }, Some(TreeEntry::File { .. }))
+                | (
+                    TreeEntry::File { .. } | TreeEntry::SpoolFile { .. },
+                    Some(TreeEntry::File { .. } | TreeEntry::SpoolFile { .. })
+                )
         );
         if !same_kind {
             remove_entry(path, &meta)?;
@@ -369,6 +427,17 @@ fn write_entry(path: &Path, entry: &TreeEntry, existing: Option<&TreeEntry>) -> 
             file.write_all(data)?;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode | 0o600))?;
         }
+        TreeEntry::SpoolFile { mode, data, .. } => {
+            // Write beside the destination, then rename: ENOSPC leaves this file intact.
+            let mut pending =
+                tempfile::NamedTempFile::new_in(path.parent().context("workspace file parent")?)?;
+            std::io::copy(&mut data.reader()?, &mut pending)
+                .context("copy workspace file (check available checkout storage)")?;
+            pending
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(*mode | 0o600))?;
+            pending.persist(path).map_err(|e| e.error)?;
+        }
         TreeEntry::Symlink { target, .. } => {
             std::os::unix::fs::symlink(target, path)?;
         }
@@ -376,40 +445,91 @@ fn write_entry(path: &Path, entry: &TreeEntry, existing: Option<&TreeEntry>) -> 
     Ok(())
 }
 
-/// An entry's path and its content or link target.
+/// An entry's path and its in-memory content or link target. Spool payloads
+/// must additionally pass the fallible streaming scanners below.
 pub fn tree_bytes(e: &TreeEntry) -> [&[u8]; 2] {
     let held: &[u8] = match e {
         TreeEntry::File { data, .. } => data,
         TreeEntry::Symlink { target, .. } => target.as_bytes(),
-        TreeEntry::Dir { .. } => b"",
+        TreeEntry::Dir { .. } | TreeEntry::SpoolFile { .. } => b"",
     };
     [e.path().as_bytes(), held]
+}
+
+/// Baseline allowance includes complete credential identities from streamed files.
+pub fn secrets_of_trees<'a>(
+    tokens: Vec<&'a [u8]>,
+    trees: impl IntoIterator<Item = &'a TreeEntry>,
+) -> Result<Secrets<'a>> {
+    let entries: Vec<_> = trees.into_iter().collect();
+    let mut secrets = Secrets::of_tokens(tokens, entries.iter().flat_map(|e| tree_bytes(e)));
+    for entry in entries {
+        if let TreeEntry::SpoolFile { data, .. } = entry {
+            secrets.extend_base_reader(data.reader()?)?;
+        }
+    }
+    Ok(secrets)
 }
 
 /// MS1 review S3b: the agent's tools can read the token from the claude environment. Refuse the
 /// copy-back when a copied-back entry or the transcript holds a secret the base tree did not.
 pub fn token_leak(entries: &[TreeEntry], stream: &[u8], by: &Secrets) -> Option<&'static str> {
-    if entries.iter().flat_map(tree_bytes).any(|b| by.holds(b)) {
+    try_token_leak(entries, stream, by).unwrap_or_else(|error| {
+        tracing::warn!(%error,"workspace credential scan failed");
+        Some("workspace credential scan failed")
+    })
+}
+/// Fallible worker scan: temporary storage errors are retried, never labeled
+/// as credential content refusals.
+pub fn try_token_leak(
+    entries: &[TreeEntry],
+    stream: &[u8],
+    by: &Secrets,
+) -> Result<Option<&'static str>> {
+    let mut leaked = entries.iter().flat_map(tree_bytes).any(|b| by.holds(b));
+    for entry in entries {
+        if let TreeEntry::SpoolFile { data, .. } = entry {
+            leaked |= by
+                .holds_reader(data.reader()?)
+                .context("scan staged workspace credentials")?;
+        }
+    }
+    Ok(if leaked {
         Some("a secret (login token or AQ credential) appeared in the workspace")
     } else if by.holds(stream) {
         Some("a secret (login token or AQ credential) appeared in the Claude transcript")
     } else {
         None
-    }
+    })
 }
 
 /// The credential scanner's shape-only pattern scan (no login token): a path,
 /// file or link target that holds an AQ agent credential or a Claude token
 /// shape. Salvage and the `aq environment try` checkpoint refuse on it.
 pub fn credential_shaped(entries: &[TreeEntry]) -> bool {
+    try_credential_shaped(entries).unwrap_or_else(|error| {
+        tracing::warn!(%error,"workspace credential scan failed");
+        true
+    })
+}
+pub fn try_credential_shaped(entries: &[TreeEntry]) -> Result<bool> {
     let secret = |b: &[u8]| {
         aq_agent_channel::holds_agent_credential(b) || aq_agent_channel::holds_claude_token_shape(b)
     };
-    entries.iter().any(|e| {
-        secret(e.path().as_bytes())
-            || matches!(e, TreeEntry::File { data, .. } if secret(data))
-            || matches!(e, TreeEntry::Symlink { target, .. } if secret(target.as_bytes()))
-    })
+    for entry in entries {
+        if tree_bytes(entry).into_iter().any(secret) {
+            return Ok(true);
+        }
+        if let TreeEntry::SpoolFile { data, .. } = entry {
+            let mut leaked = false;
+            data.scan(256, |bytes| leaked |= secret(bytes))
+                .context("scan staged workspace credentials")?;
+            if leaked {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

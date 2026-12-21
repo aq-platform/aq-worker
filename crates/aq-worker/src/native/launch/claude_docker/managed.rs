@@ -36,6 +36,7 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 impl SnapshotSource {
+    // The managed source profile is independent of the legacy worker copy ceiling.
     pub(super) fn limit(&self, max: u64) -> u64 {
         match self {
             Self::Worktree(_) => max,
@@ -87,7 +88,7 @@ impl ManagedRecording {
             let _guard = guard;
             let tokens = self.tokens.iter().map(|token| token.as_slice()).collect();
             let secrets = aq_handoff_note::Secrets::of_tokens(tokens, []);
-            if workspace::token_leak(&entries, message.as_bytes(), &secrets).is_some()
+            if workspace::try_token_leak(&entries, message.as_bytes(), &secrets)?.is_some()
                 || entries.iter().any(|entry| {
                     entry
                         .path()

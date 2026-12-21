@@ -366,3 +366,38 @@ async fn assert_outbox_hold(stopped: &mut StoppedArchive, h: &ResultHistory, why
 async fn refuse_archive(_: &SandboxIdentity) -> Result<Vec<TreeEntry>> {
     panic!("outbox recovery cannot read the sandbox archive until custody is verified")
 }
+
+#[tokio::test]
+async fn streamed_large_recovery_replays_pending_result_without_another_attempt() {
+    use aq_sandbox_archive::{tar::spool, workspace};
+    let (dir, mut history) = salvage_workspace();
+    let (_channel, original) = crate::native::result::tests::pending_submission(&mut history);
+    let source = dir.path().join("stopped-tree");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("kept.txt"), b"edited").unwrap();
+    fs::write(source.join("large.bin"), vec![b'z'; 256 * 1024]).unwrap();
+    let captured = workspace::collect_streamed(&source).unwrap();
+    let archive = spool::archive("work", &captured, &|_| 0).unwrap();
+    let mut stopped = StoppedArchive::new(&history).await;
+    let work = &history.scope.workspace.path;
+    fs::write(work.join("deleted"), b"gone").unwrap();
+    for retry in 0..2 {
+        let entries = spool::read(archive.reopen().unwrap(), true, Some("work")).unwrap();
+        if retry == 1 {
+            assert!(workspace::sync_tree(work, &entries).unwrap().is_empty());
+        }
+        let replay = stopped
+            .claim(&history, async |_| Ok(entries))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay, original);
+        assert!(!work.join("deleted").exists());
+        assert_eq!(fs::read(work.join("kept.txt")).unwrap(), b"edited");
+        let current = workspace::collect_streamed(work).unwrap();
+        for (a, b) in captured.iter().zip(&current) {
+            assert!(spool::same(a, b));
+        }
+        assert!(history.claim.is_none() && history.report.is_none());
+    }
+}

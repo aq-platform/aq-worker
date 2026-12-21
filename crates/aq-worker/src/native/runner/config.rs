@@ -292,8 +292,8 @@ impl NativeConfig {
         resolved.ok().flatten()
     }
 
-    /// What this node's sandbox can take, measured now: the host's `max_workspace_bytes` (the
-    /// copy bound staging enforces) and whether a task PostgreSQL can run. That needs a
+    /// Workspace transfers stream without an aggregate byte ceiling. Report
+    /// whether a task PostgreSQL can run. That needs a
     /// `project_environments` build and a qualified sandbox daemon whose user namespace maps the
     /// runner and database accounts; a single-UID daemon cannot, whatever images it holds.
     pub(super) async fn sandbox_capacity(&self) -> crate::native::http::SandboxCapacity {
@@ -313,7 +313,9 @@ impl NativeConfig {
             tracing::info!("task PostgreSQL not reported: the sandbox daemon cannot run it");
         }
         crate::native::http::SandboxCapacity {
-            copy_bound_bytes: Some(settings.host.max_workspace_bytes),
+            // Keep the existing capacity wire contract: None means no executor.
+            // Streaming has no aggregate copy ceiling; report the representable maximum.
+            copy_bound_bytes: Some(u64::MAX),
             postgres,
         }
     }
