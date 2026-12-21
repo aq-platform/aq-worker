@@ -1,0 +1,227 @@
+# OpenCode integration operator evidence
+
+Task: `84a0156f-0000-4000-8000-0000000001c1`.
+Integration task: `87b7ecb6-e317-4913-979b-da2a4488a230`.
+Collected on 2026-12-21 by attempt `97368b3f-565e-5f27-8a34-921aaa7f757f`.
+
+This document was absent from supplied main
+`4ac1f5f2586fb47b79a38f7d5bb575a906e352a5`. This record consolidates the
+accessible historical evidence and the new retained-source scan; it does not
+attest that the outstanding operator criteria are complete. The earlier
+integration result `e638c523-03d1-4896-8d34-636c5ccf071e` is referenced by the
+assignment but its document is not in this workspace.
+
+## 1. Historical worker release and fix inclusion: unverified
+
+Successful probe attempt: `2cb3257a-c1dc-59ba-904b-6292ca8ee149`, task
+`d26cbd97-07d1-47f7-8892-3f8cbc4213d1`, result
+`355c3e09-baed-4b81-81d2-279abc87d1de`, revision
+`e47f90658ed358b56343781af4c30ba839ba947228e4a255e174f9556ab69a1f`.
+The retained result reports success and a published source head
+`e20ac30a51f607c2e75659b634c7c1cd83688f0b`.
+
+The [probe report](opencode-probe-1.md) describes worker `0.5.1+aa5f20fd`
+on node `863c386e` **per its task description**. That is not an operator
+attestation of the historical binary/image digest. The current attempt's
+node binding is not proof of the earlier attempt's placement or build.
+No historical release digest, deployed worker source revision, or definitive
+credential-leak fix revision has been obtained here. Consequently no
+fix-to-deployed-worker ancestry check can be performed. The result's source
+revision is the agent workspace, not the worker executable's source revision.
+
+Required operator evidence: historical attempt-to-node/build binding, immutable
+release/image digest and source provenance, exact merged fix revision, and
+`git merge-base --is-ancestor <fix-commit> <deployed-worker-source-commit>`
+with its exit status. Neither a current image nor ancestry of the probe's
+workspace substitutes for those records.
+
+## 2. Ollama event and usage attribution: unverified
+
+The historical probe report names `ollama/qwen3.8:27b-96k`. This is a
+reported model selection, not verified AQ event/usage attribution.
+`aq commands` (exit 0) exposes retained-result and comment reads but no
+session-event, usage, deployment-history, or worker-log reads for this attempt.
+
+| Observation gap in this evidence collection | Cause / required closure |
+| --- | --- |
+| Successful probe's AQ session identity and complete event stream | Session API absent from scoped grants; operator must export every page and identify query bounds/cursors. |
+| Provider/model and usage accounting | Usage API absent; operator must supply accepted provider `ollama`, model, usage categories/values and their attempt/session linkage. |
+| Observation-gap count and causes | Event and usage records unavailable; neither zero gaps nor individual runtime gap causes can be established. Operator must enumerate each actual gap and cause. |
+
+These are access gaps in this record, not a claim that AQ emitted runtime
+observation gaps. Retained-result `complete: true` describes result retrieval,
+not event-stream or accounting completeness.
+
+## 3. Credential-shape scan: source/patch findings escalated; logs unscanned
+
+Exact result retrieval commands (both exited 0):
+
+```sh
+aq run result.review.show -p report_id=355c3e09-baed-4b81-81d2-279abc87d1de -p revision=e47f90658ed358b56343781af4c30ba839ba947228e4a255e174f9556ab69a1f --json > /tmp/opencode-result.json
+aq run result.review.patch -p report_id=355c3e09-baed-4b81-81d2-279abc87d1de -p revision=e47f90658ed358b56343781af4c30ba839ba947228e4a255e174f9556ab69a1f --json > /tmp/opencode-patch.json
+```
+
+Queries omitting the exact revision returned HTTP 400; adding the revision
+resolved retrieval. The patch API served a complete base64-encoded Git patch.
+The scanner below verified its size (4,985 bytes) and SHA-256
+`8da6f8cf5ecbc1f2e46ba25a67f42cd8cd078e456686ddf2f25d71552183f1d4`
+before scanning it. It also scanned all 3,964 regular files (53,175,569 bytes)
+in the recorded source head via `git archive`; no working-tree substitutions,
+file-type exclusions, or raw match output were used. Git symlinks/submodules
+are not regular-file contents and are not followed.
+
+Command: save the following Python block as `/tmp/check-opencode-credentials.py`,
+then run `python3 /tmp/check-opencode-credentials.py > /tmp/opencode-scan.json`.
+Executed here: exit 0 (scan and integrity checks completed; this exit status
+**does not mean no matches**).
+
+```python
+import base64
+import hashlib
+import json
+import re
+import subprocess
+import tarfile
+from pathlib import Path
+
+head = 'e20ac30a51f607c2e75659b634c7c1cd83688f0b'
+git = ['git', '-c', 'safe.directory=/aq/git-source', '--git-dir=/aq/git-source']
+patch = json.loads(Path('/tmp/opencode-patch.json').read_text())['data']['patch']
+raw = base64.b64decode(patch['value'], validate=True)
+assert patch['complete'] and patch['served'] and patch['head'] == head
+assert len(raw) == patch['size'] and hashlib.sha256(raw).hexdigest() == patch['sha256']
+patterns = {
+    'aq': rb'aq' + rb'a_[A-Za-z0-9_-]{32,}',
+    'api-key': rb'sk' + rb'-(?:ant-)?[A-Za-z0-9_-]{20,}',
+    'github': rb'(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}',
+    'aws': rb'AKIA[A-Z0-9]{16}',
+    'slack': rb'xox[baprs]-[A-Za-z0-9-]{20,}',
+    'google': rb'AIza[A-Za-z0-9_-]{30,}',
+    'jwt': rb'ey' + rb'J[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}',
+    'private-key': rb'-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----',
+    'refresh-token': rb'refresh_token[\s"\x27]*[:=][\s"\x27]*[A-Za-z0-9_./+-]{32,}',
+}
+compiled = {k: re.compile(v) for k, v in patterns.items()}
+def scan(name, data):
+    return [{'path': name, 'category': key, 'count': len(matches)}
+            for key, regex in compiled.items() if (matches := regex.findall(data))]
+findings = scan('retained.diff', raw)
+files = 0
+size = 0
+archive = subprocess.Popen(git + ['archive', head], stdout=subprocess.PIPE)
+with tarfile.open(fileobj=archive.stdout, mode='r|') as tree:
+    for entry in tree:
+        if entry.isfile():
+            data = tree.extractfile(entry).read()
+            files += 1
+            size += len(data)
+            findings.extend(scan(entry.name, data))
+assert archive.wait() == 0
+print(json.dumps({'head': head, 'patch_bytes': len(raw), 'patch_sha256': hashlib.sha256(raw).hexdigest(),
+                  'source_regular_files': files, 'source_bytes': size,
+                  'findings': findings, 'worker_logs': 'unavailable; not scanned'}, indent=2))
+```
+
+Results (no matched credential material retained):
+
+- Exact historical patch: **1 API-key shape**, in the added probe report.
+- Full historical source: **38 matches across 17 files**: 5 AQ shapes,
+  21 API-key shapes, 8 JWT shapes, and 4 private-key headers.
+- These shapes occur in fixtures, documentation and evidence logs; their
+  authenticity is not established by pattern matching. This is not a clean
+  result attestation. Historical finding adjudication is requested from the
+  supervisor. The current main probe report redacts the quoted fixture;
+  that does not alter the retained historical patch.
+
+| Historical source path | Shape category | Matches |
+| --- | --- | ---: |
+| `crates/aq-handoff-note/src/lib.rs` | aq | 4 |
+| `crates/aq-sandbox-archive/src/redact.rs` | aq | 1 |
+| `crates/aq-session-host/src/private_inputs/tests.rs` | api-key | 2 |
+| `crates/aq-session-host/tests/fixtures/native-stdin-peer.c` | api-key | 1 |
+| `crates/aq-session-host/tests/local_tmux/native_private.rs` | api-key | 3 |
+| `crates/aq-worker/tests/sandbox_runner/login.rs` | api-key | 1 |
+| `docs/implementation/C3b-evidence/review-red.log` | jwt | 4 |
+| `docs/implementation/C3b-evidence/secret-shapes-red.log` | jwt | 3 |
+| `docs/implementation/C3b-public-constants-evidence/capability-label-root-cause.log` | api-key | 1 |
+| `docs/implementation/C3b-public-constants-evidence/metadata-red.log` | api-key | 1 |
+| `docs/implementation/C3b-public-constants-evidence/regression-red.log` | private-key | 1 |
+| `docs/implementation/C3b-public-constants.md` | api-key | 1 |
+| `docs/implementation/evidence/live-probes/opencode-probe-1.md` | api-key | 1 |
+| `docs/operations/task-postgres.md` | api-key | 5 |
+| `packaging/service/tests/test_install.py` | api-key | 1 |
+| `scripts/tests/test_boat_materialize.py` | api-key | 1 |
+| `scripts/tests/test_template_tool.py` | api-key | 3 |
+| `scripts/tests/test_template_tool.py` | jwt | 1 |
+| `scripts/tests/test_template_tool.py` | private-key | 3 |
+
+The full worker logs for attempts `2cb3257a-c1dc-59ba-904b-6292ca8ee149`
+and `34bd7acb-f806-5a0d-9e65-981a3c26aabe` are unavailable in this sandbox:
+**neither set was scanned**. Operator follow-up must identify log inputs,
+retention/truncation coverage, immutable input digests, exact scan command,
+exit status and counts, and escalate any findings without quoting values.
+Filtering logs to lines containing the attempt UUID would not establish
+full-session log coverage. A regex scan detects only its listed shapes; it
+cannot establish absence of every possible credential format.
+
+Findings were escalated via `aq message send --to supervisor` (exit 0), message
+`d7092e25-eb98-4c8e-806a-6bbc4fecad50`; corrected arithmetic was sent in
+`7ed2aec4-b9ab-4556-9ab2-412b67f188fb` (exit 0). Correct counts are those above.
+Both responses reported `queued`, with delivery `not_attempted`; acknowledgement
+and operator adjudication are unconfirmed.
+
+## Preserved cancellation evidence
+
+Integration task comment `84a0156f-0000-4000-8000-00000000014e`, read using
+`aq run comment.list --param task_id=87b7ecb6-e317-4913-979b-da2a4488a230`
+(exit 0), records the supervisor's live cancellation of separate attempt
+`34bd7acb-f806-5a0d-9e65-981a3c26aabe`: OpenCode/Ollama, desktop node
+`863c386e`, stop `stopped`, stopped-at `1797814047132`, proven-stop receipt
+`ce30b78f9ee899c2a76d145f1ec19894310e52179bf11d390a4431a4b278f389`.
+This preserves the supplied cancellation evidence; it does not provide the
+missing worker logs or successful probe's event/usage records.
+
+## Operator requests and handoff
+
+Supervisor request `d3e1c4fb-3a35-45b5-92e9-70342474749e` supplies exact
+host discovery commands (`docker ps`, image/container inspection, and
+attempt-bound `journalctl` discovery), requests complete owner-side event/usage
+exports and log scans, and requests a summary comment on the integration task.
+Follow-up `48d4d03a-e05f-42c7-b005-39c868ae0c58` corrects result retrieval
+parameters and supplies the full integration task UUID. All were queued;
+operator evidence has not been received at this writing.
+
+The scoped `task.comment.add` command targets only the agent's own task
+(`aq run task.comment.add --describe`). Summary comment `adfa47d0-ccf0-403a-b8aa-8ba60c75740a` was posted on this
+task with `aq run task.comment.add --param body=...` (exit 0); the
+supervisor must post the requested summary on integration task `87b7ecb6`.
+That second comment remains unverified, not implicitly completed by sending mail.
+
+The authorized main fetch endpoint returned
+`4ac1f5f2586fb47b79a38f7d5bb575a906e352a5`, equal to the supplied managed
+checkout's `base` and `head`. No merge or conflict resolution is needed against
+that fetched revision. AQ retains and publishes the document; no commit or
+push was made locally. A later main change requires AQ integration.
+
+## Local validation
+
+- `CARGO_HOME=/tmp/aq-cargo CARGO_TARGET_DIR=/tmp/aq-target cargo fmt --all -- --check`:
+  exit 0.
+- `python3 scripts/build-budget.py --base-dir /aq/main`: exit 0, full comparison
+  against supplied main `4ac1f5f2586fb47b79a38f7d5bb575a906e352a5`,
+  105 integration test binaries, limit 105, baseline `/aq/main`.
+- `python3 /tmp/check-opencode-evidence.py`: checks the embedded scanner,
+  reproduces its reported counts, scans this new document, verifies its local
+  link, and compares the full workspace to `/aq/main`; exit 0, only this
+  document differs, no document shape matches or conflict markers. The first
+  run exited 1 because its comparator included write-permission bits from the
+  read-only baseline; comparing content, symlinks and executable bits instead
+  fixed the checker. The subsequent run exited 0; no repository files were
+  changed to address that checker error.
+- `git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main head`:
+  exit 0 against fetched main above. No unresolved paths.
+
+The document diff was reviewed. No Rust implementation changed; Rust tests,
+full CI, deployment and new live attempts were not run. Criteria 1 and 2
+remain unverified, criterion 3 lacks both worker log scans, and criterion 4
+lacks the integration-task comment and the missing operator evidence.
