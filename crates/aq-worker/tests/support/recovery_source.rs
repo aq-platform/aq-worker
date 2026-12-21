@@ -1431,3 +1431,209 @@ async fn worktree_crash_between_terminal_retention_receipt_and_slot_release_sett
     );
     slot.shutdown().await;
 }
+
+impl WorktreeSlot {
+    /// The attempt as a stop without a result claim leaves it (task 84a0156f-…-0192): the
+    /// physical stop and its acknowledged Stopped receipt are journaled, the result intake is
+    /// closed with no claim, stop anchor, report or source custody, and the attempt's real
+    /// (empty) local result channel proves that no submission is pending.
+    fn unclaimed_attempt(&self) -> (Attempt, aq_session_protocol::ArtifactRef) {
+        let mut a = self.build_attempt(false);
+        let h = a.result.as_mut().unwrap();
+        let stopped_receipt = h.stop.as_ref().unwrap().stopped_receipt.clone();
+        (h.claim, h.stop) = (None, None);
+        let storage = aq_agent_client::completion::storage::ChannelStorage::create(
+            &h.scope.root,
+            &h.scope.workspace.path,
+        )
+        .unwrap();
+        let crate::native::result::history::StorageStage::Ready { pins, .. } = &mut h.scope.storage
+        else {
+            panic!("fixture storage is ready");
+        };
+        *pins = storage.pins().clone();
+        h.validate().unwrap();
+        (a, stopped_receipt)
+    }
+
+    fn write_unclaimed_journal(
+        &self,
+        attempt: Attempt,
+        stopped_receipt: aq_session_protocol::ArtifactRef,
+    ) {
+        let root = self.config.state_dir.join("journal");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut journal =
+            Journal::create(&root, self.worker.node_id, self.config.capacity.clone()).unwrap();
+        self.central.lock().unwrap().stopped_receipt = Some(stopped_receipt);
+        journal
+            .insert_synthetic(10, vec![(self.id, attempt)])
+            .unwrap();
+    }
+
+    /// Agent work as a session leaves it: one commit not pushed and one uncommitted file.
+    fn leave_unpushed_and_uncommitted_work(&self) {
+        use aq_node_git::test_support::git as run_git;
+        std::fs::write(
+            self.worktree.join("committed.txt"),
+            "committed, not pushed\n",
+        )
+        .unwrap();
+        run_git(&self.worktree, &["add", "committed.txt"]);
+        run_git(&self.worktree, &["commit", "-qm", "agent commit"]);
+        std::fs::write(self.worktree.join("uncommitted.txt"), "never committed\n").unwrap();
+    }
+
+    fn assert_retained_commit_holds_the_work(&self, commit: &str) {
+        use aq_node_git::test_support::git as run_git;
+        for (file, text) in [
+            ("committed.txt", "committed, not pushed"),
+            ("uncommitted.txt", "never committed"),
+        ] {
+            let shown = run_git(&self.worktree, &["show", &format!("{commit}:{file}")]);
+            assert_eq!(
+                shown.trim(),
+                text,
+                "{file} retained in the pushed checkpoint"
+            );
+        }
+    }
+}
+
+/// Task 84a0156f-…-0192, criteria 1, 2 and 4 (restart owner): a worktree attempt that stopped
+/// without a result claim (natural exit, a killed process or a freed slot all leave this same
+/// journal) holds its slot until its committed-unpushed and uncommitted work is checkpointed,
+/// pushed to its aq-git task branch and confirmed by a durable terminal-retention receipt.
+/// No claim and no result report are made. On main 4ac1f5f2 nothing was pushed: the
+/// attempt had no claim, so the source was never captured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclaimed_stop_pushes_unpushed_and_uncommitted_work_before_the_slot_is_released() {
+    use crate::native::result::terminal_retention as tr;
+    use crate::native::runner::{
+        settled_claimed_attempts, unclaimed_source_unretained, unconfirmed_retention_attempt,
+    };
+
+    let slot = WorktreeSlot::new().await;
+    slot.leave_unpushed_and_uncommitted_work();
+    let (attempt, stopped_receipt) = slot.unclaimed_attempt();
+    assert!(unclaimed_source_unretained(&attempt));
+    slot.write_unclaimed_journal(attempt, stopped_receipt);
+    assert!(
+        slot.git_head().is_none(),
+        "nothing pushed when the session ended"
+    );
+    // The owed push keeps the slot held: it is never released before retention.
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        Some(slot.id),
+        "an unclaimed stop with an owed push must keep its slot held"
+    );
+
+    let disp = reconcile_native(&slot.worker, &slot.config, slot.id)
+        .await
+        .unwrap();
+    assert_eq!(disp, ReconcileDisposition::UnclaimedSourceRetained);
+
+    let h = slot.history();
+    let Some(aq_node_git::Pushed::Pushed { task_ref, commit }) = &h.source.pushed else {
+        panic!("expected a pushed checkpoint: {:?}", h.source.pushed);
+    };
+    assert_eq!(task_ref, &slot.grant.task_ref);
+    assert_eq!(slot.git_head().as_deref(), Some(commit.as_str()));
+    assert_eq!(
+        h.source.head.as_ref().map(|o| o.hex.as_str()),
+        Some(commit.as_str()),
+        "the retained head is journaled"
+    );
+    slot.assert_retained_commit_holds_the_work(commit);
+    assert!(h.source.terminal_retention_receipt.is_some() && h.source.has_confirmed_retention());
+    assert!(tr::path(&slot.config.state_dir, slot.id, "receipt").is_file());
+    // No result claim is fabricated and no report is sent.
+    assert!(h.claim.is_none() && h.stop.is_none() && h.report.is_none() && h.receipt.is_none());
+    let calls: Vec<_> = slot.calls().into_iter().map(|(c, _)| c).collect();
+    assert_eq!(calls, ["terminal_retention"]);
+    // Only now may the slot be released; the unclaimed sandbox is never destroyed as claimed.
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    assert!(
+        settled_claimed_attempts(&slot.config, slot.worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    // A repeated pass changes nothing and posts nothing.
+    assert_eq!(
+        reconcile_native(&slot.worker, &slot.config, slot.id)
+            .await
+            .unwrap(),
+        ReconcileDisposition::StopReported
+    );
+    assert_eq!(slot.calls().len(), 1);
+    slot.shutdown().await;
+}
+
+/// Task 84a0156f-…-0192, criterion 3: the terminal-retention reply is lost after the push (a
+/// crash between push and receipt). The slot stays held with the pushed head journaled; the
+/// next pass after a restart replays the exact stored request, records the receipt and only
+/// then lets the slot go. The owed push is never given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclaimed_stop_whose_retention_receipt_is_lost_stays_held_and_recovers_after_restart() {
+    use crate::native::result::terminal_retention as tr;
+    use crate::native::runner::unconfirmed_retention_attempt;
+
+    let slot = WorktreeSlot::new().await;
+    slot.leave_unpushed_and_uncommitted_work();
+    let (attempt, stopped_receipt) = slot.unclaimed_attempt();
+    slot.write_unclaimed_journal(attempt, stopped_receipt);
+
+    slot.central.lock().unwrap().lose.push("terminal_retention");
+    let err = reconcile_native(&slot.worker, &slot.config, slot.id)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("502"), "{err:#}");
+    let h = slot.history();
+    let Some(aq_node_git::Pushed::Pushed { commit, .. }) = h.source.pushed.clone() else {
+        panic!(
+            "the push is journaled before the receipt: {:?}",
+            h.source.pushed
+        );
+    };
+    assert_eq!(slot.git_head().as_deref(), Some(commit.as_str()));
+    assert!(h.source.terminal_retention_receipt.is_none());
+    assert!(!tr::path(&slot.config.state_dir, slot.id, "receipt").exists());
+    let request = std::fs::read(tr::path(&slot.config.state_dir, slot.id, "request")).unwrap();
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        Some(slot.id),
+        "retention failure keeps the slot held"
+    );
+
+    // Restart: the same journal and outbox, a new recovery pass.
+    let disp = reconcile_native(&slot.worker, &slot.config, slot.id)
+        .await
+        .unwrap();
+    assert_eq!(disp, ReconcileDisposition::UnclaimedSourceRetained);
+    assert_eq!(
+        slot.central.lock().unwrap().terminal_retentions,
+        vec![request.clone(), request],
+        "the retry replays the exact stored request"
+    );
+    let h = slot.history();
+    assert_eq!(
+        h.source.pushed,
+        Some(aq_node_git::Pushed::Pushed {
+            task_ref: slot.grant.task_ref.clone(),
+            commit: commit.clone(),
+        }),
+        "no second checkpoint or push"
+    );
+    slot.assert_retained_commit_holds_the_work(&commit);
+    assert!(h.source.has_confirmed_retention() && h.claim.is_none() && h.report.is_none());
+    assert!(slot.central.lock().unwrap().reports.is_empty());
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    slot.shutdown().await;
+}
