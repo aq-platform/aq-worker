@@ -528,6 +528,12 @@ impl SlotBackend for NativeSlotBackend {
     fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         unconfirmed_retention_attempt(&self.native_config(ctx)?, ctx.node_id)
     }
+    fn unconfirmed_worktree_claim(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        aq_worker::native::runner::unconfirmed_worktree_claim(
+            &self.native_config(ctx)?,
+            ctx.node_id,
+        )
+    }
 }
 
 /// The outbox survives slot rotation and worker restart. An attempt may still

@@ -1232,3 +1232,34 @@ async fn sandbox_absent_hold_stays_reported_and_preserves_current_until_released
     assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
     stop(handle, tx).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn released_slot_keeps_claimed_worktree_until_source_receipt() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let current = rig.layout.current(1);
+    write_private(&current.join(SERVER_RELEASED), b"op").unwrap();
+    let backend = Arc::new(FakeBackend::default());
+    let attempt = Uuid::from_u128(203);
+    *backend.pending_worktree_claim.lock().unwrap() = Some(attempt);
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+
+    sleep(Duration::from_secs(1)).await;
+    assert!(current.join("journal").exists());
+    assert!(
+        rig.layout
+            .held_reason(1)
+            .unwrap()
+            .contains(&attempt.to_string())
+    );
+    assert!(backend.releases.lock().unwrap().is_empty());
+    assert!(!backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+
+    *backend.pending_worktree_claim.lock().unwrap() = None;
+    write_private(&rig.layout.recovery_recorded(1), attempt.as_bytes()).unwrap();
+    sleep(Duration::from_secs(70)).await;
+    assert!(!current.join("journal").exists());
+    assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+    stop(handle, tx).await;
+}

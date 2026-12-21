@@ -113,6 +113,12 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         })
         .await?;
     let expected = snapshot(o).await?;
+    if path.is_some()
+        && expected.source.has_confirmed_retention()
+        && (expected.source.commit_tree_changed.is_some() || expected.report.is_some())
+    {
+        return Ok(true);
+    }
     ensure!(
         required == aq_node_git::workspaces::load(&expected.scope.workspace.path)?.has_resources(),
         "workspace_required_mismatch: frozen supplemental result plan absent or changed",
@@ -134,18 +140,37 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
     let Some(path) = path else {
         return Ok(false);
     };
-    if expected.source.pushed.is_some() {
-        return Ok(true);
-    }
     let node = o.git().node.clone().context("node git is not configured")?;
+    // A legacy push projection is not a retention receipt. Retry under the
+    // original lease using the exact frozen head, including after a lost reply.
+    let frozen = expected
+        .source
+        .head
+        .clone()
+        .or_else(|| match &expected.source.pushed {
+            Some(aq_node_git::Pushed::Pushed { commit, .. }) => {
+                Some(aq_worker_protocol::ObjectId {
+                    algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
+                    hex: commit.clone(),
+                })
+            }
+            _ => None,
+        });
     // A failed push (a moved task ref included) is an error: the commit stays on the
     // worktree's HEAD, the report waits, and each recovery pass retries. Never forced.
-    let pushed = node
-        .finish_result_with_checkpoint(
-            path,
+    let pushed = if let Some(pushed) = expected
+        .source
+        .pushed
+        .as_ref()
+        .filter(|_| expected.source.has_confirmed_retention())
+    {
+        pushed.clone()
+    } else {
+        node.finish_result_with_checkpoint(
+            path.clone(),
             id,
             expected.scope.git_author.clone(),
-            expected.source.head.clone(),
+            frozen.clone(),
             Some(aq_node_git::lfs::LfsCheckpoint {
                 operation: expected.scope.operations.checkpoint,
                 binding_generation: expected.scope.source.binding_generation,
@@ -159,9 +184,21 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
                 o.verify()
             },
         )
+        .await?
+    };
+    let tree_changed = node
+        .result_tree_changed(path, id, expected.scope.source.base.hex.clone(), &pushed)
         .await?;
     let digest = snapshot(o).await?.digest()?;
     update(o, digest, move |h| {
+        if h.source.head.is_none() {
+            h.source.head = frozen;
+        }
+        // Legacy reports are immutable. The server can now verify their saved
+        // source from the task ref, while new reports carry our observation.
+        if h.report.is_none() {
+            h.source.commit_tree_changed = Some(tree_changed);
+        }
         h.source.pushed = Some(pushed);
         Ok(())
     })
@@ -221,14 +258,10 @@ async fn confirm_terminal_retention<O: StoppedOwner>(o: &O, client: &NativeClien
     if already {
         return Ok(());
     }
-    let identity = super::terminal_retention::Identity::for_pushed_attempt(&attempt, node_id)?;
-    let held = super::terminal_retention::open_state_dir(&state_dir)?;
-    let operation = super::terminal_retention::Operation::open(&state_dir, &held, identity)?;
-    let receipt = operation
-        .acknowledge_with(|bytes| client.confirm_terminal_retention(bytes))
-        .await?;
+    let retention =
+        super::terminal_retention::confirm_pushed_attempt(client, &state_dir, &attempt, node_id)
+            .await?;
     o.verify()?;
-    let retention = receipt.retention;
     update(o, expected_digest, move |h| {
         h.source.terminal_retention_receipt = Some(retention);
         Ok(())

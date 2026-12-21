@@ -57,6 +57,7 @@ struct FakeBackend {
     runtime_down: std::sync::atomic::AtomicBool,
     /// Attempts whose retention receipt is not yet confirmed per slot.
     unconfirmed: Mutex<HashMap<u32, VecDeque<Option<Uuid>>>>,
+    pending_worktree_claim: Mutex<Option<Uuid>>,
 }
 impl FakeBackend {
     async fn report_until_ready(
@@ -229,6 +230,9 @@ impl SlotBackend for FakeBackend {
         } else {
             Ok(queue.front().copied().flatten())
         }
+    }
+    fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
+        Ok(*self.pending_worktree_claim.lock().unwrap())
     }
 }
 struct FakeControl {

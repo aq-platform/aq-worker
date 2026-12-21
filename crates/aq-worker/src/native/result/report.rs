@@ -97,7 +97,7 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         // This producer owns no complete effect ledger. Empty is an
         // honest known-ID claim, never proof of effect quiescence.
         pending_effect_ids: vec![],
-        conclusion: Label::new(claim.conclusion.as_str())?,
+        conclusion: Label::new(h.source.result_conclusion(claim.conclusion.as_str()))?,
         agent_turns: stopped.agent_turns,
     };
     result_record::validate_report(&report)?;

@@ -4,7 +4,9 @@ use aq_admission::{
     transport::{JournalEvidence, Reconcile, ReconcileAttempt},
 };
 use aq_worker::native::{
-    http::NativeClient, journal::canonical_digest, runner::source_retention_unknown,
+    http::NativeClient,
+    journal::canonical_digest,
+    runner::{claimed_worktree_needs_retention, source_retention_unknown},
 };
 use recover_checkout::detach;
 
@@ -379,7 +381,7 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
-        let (binding, frozen_output, source_unknown, stopped) = {
+        let (binding, frozen_output, source_unknown, stopped, worktree_pending) = {
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
             let capacity = self.cfg.capacity.clone();
@@ -401,8 +403,23 @@ impl Recovery<'_> {
                 .as_ref()
                 .is_some_and(|h| h.stopped.is_some())
                 && recorded.result.as_ref().is_none_or(|h| h.receipt.is_none());
-            (binding, frozen_output, source_unknown, stopped)
+            (
+                binding,
+                frozen_output,
+                source_unknown,
+                stopped,
+                claimed_worktree_needs_retention(recorded),
+            )
         };
+        if worktree_pending {
+            // The retained checkout must survive a refused publication, and an old
+            // source-retry hold must not prevent the new source reconciliation path.
+            // The supervisor retries under the slot's normal recovery backoff.
+            return disposition(
+                attempt,
+                Box::pin(salvage_interrupted(&self.worker, &self.cfg, attempt)).await,
+            );
+        }
         // R4: keep the salvage future small when the retry state owns it.
         let recover = Box::pin(async {
             if !source_unknown && let Some(binding) = binding {

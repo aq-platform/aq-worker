@@ -300,7 +300,6 @@ impl RunningHost {
         };
         let source = pipeline.retain_result_source(&result, transfer).await;
         if source.is_err() {
-            let _ = pipeline.retain_branch_head_if_pushed(id).await;
             let _ = pipeline
                 .result_needs_reconciliation(
                     id,

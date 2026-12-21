@@ -179,8 +179,14 @@ pub trait SlotBackend: Send + Sync + 'static {
     /// Returns an attempt in `ctx.state_dir` whose source retention receipt (or result report
     /// custody) is still unconfirmed. While this returns `Some(_)` or `Err(_)`, the supervisor
     /// must neither archive `current` nor remove the slot from the held report (except on
-    /// explicit server release, lost-attempt settlement, or confirmed terminal detachment).
+    /// explicit server release, lost-attempt settlement, or confirmed terminal detachment,
+    /// subject to the claimed worktree custody check below).
     fn unconfirmed_retention(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
+        Ok(None)
+    }
+    /// A stopped, claimed worktree whose source receipt is pending. A release
+    /// disposition alone cannot allow this checkout to be archived or pruned.
+    fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(None)
     }
     /// Destroys the leftover stopped sandboxes of the slot's claimed attempts (their work is in
@@ -528,6 +534,7 @@ async fn await_recheck<B: SlotBackend>(
     retry_delay: Option<Duration>,
 ) -> bool {
     let released = ctx.state_dir.join(SERVER_RELEASED);
+    let already_released = released.exists();
     let retry = async {
         match retry_delay {
             Some(delay) => tokio::time::sleep(delay).await,
@@ -542,7 +549,7 @@ async fn await_recheck<B: SlotBackend>(
             () = tokio::time::sleep(CONTROL_INTERVAL) => {}
         }
         if std::fs::remove_file(recorded).is_ok()
-            || released.exists()
+            || (!already_released && released.exists())
             || (retry_delay.is_none() && watch.pass(backend.runtime_available(ctx).await))
         {
             return true;
@@ -720,21 +727,22 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let layout = &self.sup.layout;
         let current = &ctx.state_dir;
         let recovered = self.recover(ctx).await;
-        // The server's order outranks the journal: a slot it released takes work again.
+        // A server release ends lifecycle recovery. The source gate below still
+        // applies to a claimed worktree.
         let released = current.join(SERVER_RELEASED).exists()
             || matches!(recovered, Ok(RecoverOutcome::Released));
         let recovered = match recovered {
             Ok(RecoverOutcome::Held(why) | RecoverOutcome::RetryHeld(why)) if released => {
                 tracing::warn!(
                     slot,
-                    "the server released this slot; archived instead of held: {why}"
+                    "the server released this slot while recovery was held: {why}"
                 );
                 Ok(RecoverOutcome::Clean)
             }
             Err(e) if released => {
                 tracing::warn!(
                     slot,
-                    "the server released this slot; archived instead of retried: {e:#}"
+                    "the server released this slot while recovery was retrying: {e:#}"
                 );
                 Ok(RecoverOutcome::Clean)
             }
@@ -763,10 +771,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 return Ok(Settlement::RetryHeld);
             }
             RecoverOutcome::Released => {
-                tracing::warn!(
-                    slot,
-                    "the server released this attempt; archiving its workspace"
-                );
+                tracing::warn!(slot, "the server released this attempt");
             }
             RecoverOutcome::TerminalRetained {
                 attempt,
@@ -796,28 +801,25 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             _ => {}
         }
-        // Never release or stop reporting a slot as held while its attempt lacks a confirmed
-        // retention receipt (unless the server explicitly released it, or it was lost-settled).
-        if !released && !matches!(recovered, RecoverOutcome::Lost) {
-            match self.sup.backend.unconfirmed_retention(ctx) {
-                Ok(None) => {}
-                Ok(Some(attempt)) => {
-                    let why = retention_failure_reason(
-                        attempt,
-                        "recovery ended without confirmed source retention receipt",
-                    );
-                    self.mark_held(slot, &why);
-                    return Ok(Settlement::RetryHeld);
-                }
-                Err(e) => {
-                    let why = retention_failure_reason(
-                        Uuid::nil(),
-                        &format!("could not verify source retention receipt: {e:#}"),
-                    );
-                    self.mark_held(slot, &why);
-                    return Ok(Settlement::RetryHeld);
-                }
-            }
+        let unconfirmed = if released || matches!(recovered, RecoverOutcome::Lost) {
+            self.sup.backend.unconfirmed_worktree_claim(ctx)
+        } else {
+            self.sup.backend.unconfirmed_retention(ctx)
+        };
+        let why = match unconfirmed {
+            Ok(None) => None,
+            Ok(Some(attempt)) => Some(retention_failure_reason(
+                attempt,
+                "recovery ended without confirmed source retention receipt",
+            )),
+            Err(e) => Some(retention_failure_reason(
+                Uuid::nil(),
+                &format!("could not verify source retention receipt: {e:#}"),
+            )),
+        };
+        if let Some(why) = why {
+            self.mark_held(slot, &why);
+            return Ok(Settlement::RetryHeld);
         }
         // Which claims preserved their sandbox is read from the journal (durable), so this
         // holds after a reboot emptied the runtime dir and its driver markers.
