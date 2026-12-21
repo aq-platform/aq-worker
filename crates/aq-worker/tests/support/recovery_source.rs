@@ -1074,6 +1074,104 @@ async fn capture_failure_retains_pushed_branch_head_and_keeps_sandbox_for_recove
         .unwrap();
 }
 
+/// aq-server dd06277d (5cd7c5ec): a stopped attempt's committed work that never reached its
+/// task ref is an owed push the slot reports (so the node service keeps the slot and the
+/// workspace) until the push lands; a result that pushed or retained its source owes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpushed_stopped_worktree_is_an_owed_push_until_it_lands() {
+    use crate::native::runner::owed_source_candidates;
+    use aq_node_git::test_support::{Central as GitCentral, config as git_config, git as run_git};
+
+    let (dir, mut config) = super::super::super::tests::config();
+    let central = GitCentral::start();
+    std::fs::create_dir(&config.git_root).unwrap();
+    config.node_git = Some(git_config(dir.path()));
+    // Slot settlement runs after the supervisor stops the slot's aq-git service.
+    let worker = WorkerConfig {
+        credential: "node-secret".into(),
+        ..worker(&central.url, Uuid::from_u128(1))
+    };
+    let node = config.git_node(&worker).unwrap();
+    let id = Uuid::from_u128(0x5cd7_c5ec);
+    let grant = central.grant("t-owed", None);
+    let worktree = dir.path().join("worktrees").join(id.to_string());
+    node.start(id, worktree.clone(), grant.clone())
+        .await
+        .unwrap();
+    std::fs::write(worktree.join("done.txt"), "verified work\n").unwrap();
+    run_git(&worktree, &["add", "done.txt"]);
+    run_git(&worktree, &["commit", "-qm", "agent commit"]);
+    let head = run_git(&worktree, &["rev-parse", "HEAD"]);
+
+    let mut attempt = source_unknown(&config.git_root, "one", false);
+    attempt.source.as_mut().unwrap().worktree = Some(worktree.clone());
+    let history = attempt.result.as_mut().unwrap();
+    (history.failure, history.report, history.receipt) = (None, None, None);
+    history.source = Default::default();
+    let root = config.state_dir.join("journal");
+    let publish = |attempt: Attempt| {
+        let _ = std::fs::remove_dir_all(&root);
+        let mut journal = Journal::create(&root, worker.node_id, config.capacity.clone()).unwrap();
+        journal.insert_synthetic(10, vec![(id, attempt)]).unwrap();
+    };
+    publish(attempt.clone());
+
+    let owed = owed_source_candidates(&config, worker.node_id).unwrap();
+    assert_eq!(owed.len(), 1);
+    let owed = owed.into_iter().next().unwrap();
+    assert_eq!(
+        (owed.attempt, &owed.worktree, owed.claimed),
+        (id, &worktree, true)
+    );
+    let path = owed.worktree.clone();
+    assert!(
+        node.owes_push(path.clone(), id, owed.claimed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        central.head(&grant.task_ref),
+        None,
+        "the work is not on the task ref"
+    );
+
+    // Older journals could record a push conflict. It leaves the same work owed.
+    attempt.result.as_mut().unwrap().source.pushed = Some(aq_node_git::Pushed::Conflict);
+    publish(attempt.clone());
+    let candidates = owed_source_candidates(&config, worker.node_id).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].attempt, id);
+
+    let pushed = node
+        .push_owed(path.clone(), id, owed.claimed, owed.author)
+        .await
+        .unwrap();
+    assert_eq!(
+        pushed,
+        aq_node_git::Pushed::Pushed {
+            task_ref: grant.task_ref.clone(),
+            commit: head.clone()
+        }
+    );
+    assert_eq!(
+        central.head(&grant.task_ref).as_deref(),
+        Some(head.as_str())
+    );
+    assert!(!node.owes_push(path, id, true).await.unwrap(), "settled");
+
+    // A result whose source push is journaled owes nothing, whatever its receipts.
+    attempt.result.as_mut().unwrap().source.pushed = Some(pushed);
+    publish(attempt);
+    assert!(
+        owed_source_candidates(&config, worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    tokio::task::spawn_blocking(move || drop(central))
+        .await
+        .unwrap();
+}
+
 /// Starts a slot backed by `aq_node_git::test_support::Central::start_with`, sharing one HTTP
 /// endpoint for both central `aq-git` (`/v1/git/...`) and AQ worker routes
 /// (`/v1/worker/profiled/terminal-retention`, `/v1/worker/profiled/results`).

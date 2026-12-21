@@ -4,6 +4,7 @@ mod enrollment;
 mod journal_snapshot;
 mod lost_attempt;
 mod machine_reporting;
+mod owed_push;
 mod recover_checkout;
 mod recovery;
 mod release_sandbox;
@@ -527,6 +528,12 @@ impl SlotBackend for NativeSlotBackend {
     }
     fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         unconfirmed_retention_attempt(&self.native_config(ctx)?, ctx.node_id)
+    }
+    async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        self.owed_source_push(ctx).await
+    }
+    async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
+        self.push_owed_source(ctx, attempt).await
     }
 }
 
