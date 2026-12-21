@@ -162,8 +162,7 @@ pub async fn reconcile_native(
     if replayed != ReconcileDisposition::StopReported || !source_retention_unknown(&attempt) {
         return Ok(replayed);
     }
-    let roots = salvage_roots(journal.state().result_history(attempt_id)?)
-        .map_err(|e| RecoveryHold("result_source_workspace_missing", e))?;
+    let roots = salvage_roots(journal.state().result_history(attempt_id)?)?;
     check_root(config, &held)?;
     Box::pin(finish_stopped(
         (worker, config),

@@ -873,9 +873,13 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
         "terminal_retention_pending" | "terminal_detach_failed" => format!(
             "recovery: automatic terminal retention rechecks attempt {attempt}. Run `aq-worker service diagnose-hold --profile {profile} --node {node} --node-id <node-uuid> --slot {slot} --expected-attempt-id {attempt}` and share the original output identity and recorded cause with the AQ owner."
         ),
-        "result_source_workspace_missing"
-        | "result_source_workspace_changed"
-        | "result_source_retention_failed" => format!(
+        "result_source_workspace_missing" => format!(
+            "recovery: source retention is held for stopped attempt {attempt}. Ask the enrolled host owner and AQ owner to check local custody and central aq-git receipts for the original assignment."
+        ),
+        "result_source_workspace_changed" => format!(
+            "recovery: source retention is held for stopped attempt {attempt}. Verify the original workspace route, directory identity and permissions with the enrolled host owner."
+        ),
+        "result_source_retention_failed" => format!(
             "recovery: source retention is held for stopped attempt {attempt}. Share this reason with the AQ owner"
         ),
         aq_node_service::RECOVERY_EXHAUSTED => format!(

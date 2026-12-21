@@ -40,7 +40,13 @@ fn snapshot(
     limits: Limits,
 ) -> std::result::Result<State, &'static str> {
     use std::os::unix::fs::MetadataExt;
-    let before = std::fs::symlink_metadata(root).map_err(|_| "journal_missing")?;
+    let before = std::fs::symlink_metadata(root).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "journal_missing"
+        } else {
+            "journal_unreadable"
+        }
+    })?;
     if !before.is_dir() || root.canonicalize().ok().as_deref() != Some(root) {
         return Err("slot_state_unavailable");
     }
@@ -65,12 +71,22 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
     let mut roots = vec![current.clone()];
     if let Some(generation) = query.expected_generation {
         let retained = layout.terminal_custody(query.slot, query.expected_attempt_id, generation);
-        if retained.exists() {
-            roots.push(retained);
+        match retained.symlink_metadata() {
+            Ok(_) => roots.push(retained),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                evidence.reason = Some("journal_unreadable");
+                return evidence;
+            }
         }
     }
-    match std::fs::read_dir(layout.archive_dir(query.slot)) {
+    let archive = layout.archive_dir(query.slot);
+    match std::fs::read_dir(&archive) {
         Ok(entries) => {
+            if archive.canonicalize().ok().as_ref() != Some(&archive) {
+                evidence.reason = Some("journal_unreadable");
+                return evidence;
+            }
             for (index, entry) in entries.take(257).enumerate() {
                 let Ok(entry) = entry else {
                     evidence.reason = Some("journal_unreadable");
@@ -83,7 +99,11 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
                 roots.push(entry.path());
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && archive
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
         Err(_) => {
             evidence.reason = Some("journal_unreadable");
             return evidence;
@@ -98,11 +118,11 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
                 // Missing empty polls are normal, unreadable histories are not proof.
                 if root == &current {
                     evidence.reason = Some(gap);
-                } else if evidence.reason == Some("journal_unreadable") {
+                } else {
                     history_clear &= matches!(
                         gap,
                         "journal_format" | "journal_inconsistent" | "journal_checksum"
-                    ) && root.starts_with(layout.archive_dir(query.slot))
+                    ) && root.starts_with(&archive)
                         && journal_snapshot::unrelated(
                             &root.join("journal"),
                             query.node_id,
@@ -130,9 +150,16 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
         }
     }
     let Some((root, journal)) = matched else {
-        // The previous attempt is absent only when the live poll is verifiably
-        // empty. The daemon must still repeat custody checks under its own
-        // inventory gate and supply independent stop proof.
+        if !history_clear
+            && matches!(
+                evidence.reason,
+                Some("journal_attempt_missing" | "journal_missing")
+            )
+        {
+            evidence.reason = Some("journal_unreadable");
+        }
+        // Even a locked journal can be checked for an idle poll. A missing
+        // journal entry alone cannot establish that custody is absent.
         if history_clear
             && evidence.reason == Some("journal_unreadable")
             && query.expected_generation.is_some()

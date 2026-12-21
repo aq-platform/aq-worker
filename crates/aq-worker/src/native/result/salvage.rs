@@ -71,11 +71,11 @@ impl StoppedOwner for Live<'_> {
 /// checked against the journal's launch pins.
 pub struct SalvageRoots(Arc<roots::SourceRoots>);
 pub fn salvage_roots(h: &ResultHistory) -> Result<SalvageRoots> {
-    let roots = roots::SourceRoots::new(&h.scope.managed_root, &h.scope.workspace.path)?;
-    ensure!(
-        roots.pins()? == (h.scope.git_pin.clone(), h.scope.workspace_pin.clone()),
-        "salvage source directories differ from the launch"
-    );
+    let roots = roots::SourceRoots::reopen(
+        &h.scope.managed_root,
+        &h.scope.workspace.path,
+        (&h.scope.git_pin, &h.scope.workspace_pin),
+    )?;
     Ok(SalvageRoots(Arc::new(roots)))
 }
 struct Salvage {

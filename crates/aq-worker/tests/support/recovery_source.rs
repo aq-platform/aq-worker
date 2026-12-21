@@ -620,12 +620,16 @@ async fn a_missing_or_moved_workspace_holds_its_attempt_and_the_slot_recovers_th
     ];
     slot.journal(attempts);
     let gone = slot.history(missing).scope.workspace.path;
-    std::fs::remove_dir_all(gone).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
     *slot.git.head.lock().unwrap() = "d".repeat(40);
     let hold = |e: anyhow::Error| e.downcast_ref::<RecoveryHold>().map(|h| h.0);
     let before = slot.history(missing).digest().unwrap();
     let e = slot.reconcile(missing).await.unwrap_err();
     assert_eq!(hold(e), Some("result_source_workspace_missing"));
+    std::os::unix::fs::symlink(gone.with_extension("missing"), &gone).unwrap();
+    let e = slot.reconcile(missing).await.unwrap_err();
+    assert_eq!(hold(e), Some("result_source_workspace_changed"));
+    std::fs::remove_file(&gone).unwrap();
     let e = slot.reconcile(moved).await.unwrap_err();
     assert_eq!(hold(e), Some("result_source_workspace_changed"));
     assert!(

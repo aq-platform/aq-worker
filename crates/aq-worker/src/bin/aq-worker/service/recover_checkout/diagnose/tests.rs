@@ -341,6 +341,34 @@ async fn slot_hold_diagnosis_available_reports_reuse_without_claiming_old_stop()
 }
 
 #[test]
+fn available_diagnosis_distinguishes_missing_attempt_from_unreadable_custody() {
+    let f = Fixture::new(8);
+    drop(Journal::create_identity(&f.journal(), f.identity.clone(), limits()).unwrap());
+    let assert_unknown = |reason| {
+        let diagnosis = f.sample();
+        assert_eq!(diagnosis.missing_evidence, Some(reason));
+        let evidence = diagnosis.available_slot.unwrap();
+        assert_eq!(evidence.state, "unknown");
+        assert_eq!(evidence.reason, Some(reason));
+        assert_eq!(evidence.stop_proof_digest, None);
+    };
+    assert_unknown("journal_attempt_missing");
+
+    let archive = f.layout.archive_dir(8).join("unreadable");
+    fs::create_dir_all(&archive).unwrap();
+    assert_unknown("journal_unreadable");
+    fs::remove_dir(archive).unwrap();
+
+    let retained = f
+        .layout
+        .terminal_custody(8, f.query.expected_attempt_id, f.generation);
+    std::os::unix::fs::symlink(retained.with_extension("missing"), &retained).unwrap();
+    assert_unknown("journal_unreadable");
+    fs::remove_file(retained).unwrap();
+    assert_unknown("journal_attempt_missing");
+}
+
+#[test]
 fn setup_failures_produce_bounded_json_reasons() {
     let mut f = Fixture::new(1);
     let assert_reason = |reason| {
