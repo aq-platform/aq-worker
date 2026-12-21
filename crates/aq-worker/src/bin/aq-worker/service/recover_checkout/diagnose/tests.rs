@@ -127,6 +127,7 @@ async fn slot_hold_diagnosis_checks_current_identity_without_using_the_historica
     assert_eq!(shown.hold_code, Some("recovery_exhausted"));
     assert_eq!(shown.hold_attempt_id, Some(attempt));
     assert_eq!(shown.missing_evidence, Some("physical_stop_missing"));
+    assert!(shown.source_workspace.is_none());
     assert_eq!(shown.recovery_owner, "aq_owner");
     let evidence = shown.journal_attempt.as_ref().unwrap();
     assert_eq!(evidence.boot_id, f.identity.boot_id);
@@ -146,6 +147,9 @@ async fn slot_hold_diagnosis_checks_current_identity_without_using_the_historica
         Some("expected_generation_mismatch")
     );
     f.query.expected_generation = Some(f.generation);
+    f.query.expected_boot_id = Some(Uuid::new_v4());
+    assert_eq!(f.sample().missing_evidence, Some("expected_boot_mismatch"));
+    f.query.expected_boot_id = Some(f.identity.boot_id);
     f.query.expected_attempt_id = Uuid::new_v4();
     assert_eq!(
         f.sample().missing_evidence,
@@ -347,6 +351,9 @@ fn available_diagnosis_distinguishes_missing_attempt_from_unreadable_custody() {
     let assert_unknown = |reason| {
         let diagnosis = f.sample();
         assert_eq!(diagnosis.missing_evidence, Some(reason));
+        let report = serde_json::to_value(&diagnosis).unwrap();
+        assert_eq!(report["next_action"], "inspect_retained_history");
+        assert!(report.get("source_workspace").is_none());
         let evidence = diagnosis.available_slot.unwrap();
         assert_eq!(evidence.state, "unknown");
         assert_eq!(evidence.reason, Some(reason));
@@ -376,6 +383,7 @@ fn setup_failures_produce_bounded_json_reasons() {
         let value = serde_json::to_value(diagnosis).unwrap();
         assert_eq!(value["missing_evidence"], reason);
         assert!(!value["missing_evidence"].as_str().unwrap().is_empty());
+        assert_eq!(value["next_action"], "verify_worker_configuration");
         assert!(!value.to_string().contains(&f.credential));
     };
     assert_reason(f.query.setup_profile(&f.machine).err().unwrap());

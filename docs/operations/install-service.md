@@ -382,10 +382,18 @@ report recording are separate operations.
 Use `service diagnose-hold` with the original node, slot, boot, attempt ID and
 generation. `journal_unreadable` calls for checking access and retrying the
 scoped diagnosis. `journal_attempt_missing` means no matching readable journal
-was found in the inspected slot history. `result_source_workspace_missing`
-means recovery could not find the recorded workspace path under its pinned Git
-root. `result_source_workspace_changed` calls for checking the original route,
-directory identity and permissions. These observations leave the attempt held.
+was found in the inspected slot history. The local JSON includes a
+`next_action` for those cases.
+
+When the original journal has a physical stop, its acknowledged stop receipt
+and the recorded result scope, the local diagnosis includes `source_workspace`
+and the `stopped_receipt_digest` to match with the server. It works before a
+result report has been recorded. `present` identifies the original pinned
+checkout. `recorded_path_missing` records absence at the original path under the
+pinned Git root at inspection time. `unverified` calls for checking directory
+identity, permissions and any redirected route. The enrolled v1 receiver
+projects its existing fields, so collect the local JSON from the service owner
+and keep it with the disposition evidence.
 
 Before requesting a terminal disposition, the enrolled host owner and the AQ
 owner must establish that the attempt's output is absent. Tie the evidence to
@@ -402,7 +410,8 @@ AQ owner can end the stopped attempt's lineage with `attempt.abandon`. Include
 the evidence references in its reason and record the receipt from
 `attempt.disposition.show`. The disposition releases the task claim for a
 fresh lineage and preserves the old source and effect records. Verify the
-claim release and the new attempt separately.
+claim release and the new attempt separately. The operator supplies the
+custody and effects checks for this command.
 
 ### Stopped npm workspaces
 

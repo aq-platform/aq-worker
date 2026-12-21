@@ -1,7 +1,6 @@
 //! Available inventory is not stop proof. Inspect only this slot's sealed history.
 use super::*;
 use crate::service::journal_snapshot;
-use aq_worker::native::journal::State;
 
 #[derive(Serialize)]
 pub(super) struct Evidence {
@@ -65,7 +64,12 @@ fn snapshot(
     Ok(second)
 }
 
-pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> Evidence {
+pub(super) fn observe(
+    query: &DiagnoseHold,
+    layout: &Layout,
+    limits: Limits,
+    source_workspace: &mut Option<StoppedWorkspaceEvidence>,
+) -> Evidence {
     let mut evidence = Evidence::unknown();
     let current = layout.current(query.slot);
     let mut roots = vec![current.clone()];
@@ -207,6 +211,18 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
                     .is_ok()
             })
     });
+    let workspace = if history_clear
+        && (matches!(
+            evidence.reason,
+            Some("journal_attempt_missing" | "journal_missing")
+        ) || (evidence.reason == Some("journal_unreadable")
+            && journal_snapshot::observe_poll(&current, query.node_id, journal.identity.boot_id)
+                .is_ok()))
+    {
+        query.observe_workspace(&journal)
+    } else {
+        None
+    };
     // Revalidate after observing the host and after any slot reuse/rename.
     if !matches!(snapshot(root, query, limits), Ok(after) if after.revision == journal.revision)
         || !matches!(
@@ -230,6 +246,7 @@ pub(super) fn observe(query: &DiagnoseHold, layout: &Layout, limits: Limits) -> 
     };
     evidence.stop_proof_digest = stop;
     evidence.reason = (evidence.state == "unknown").then_some("physical_stop_missing");
+    *source_workspace = workspace;
     evidence
 }
 

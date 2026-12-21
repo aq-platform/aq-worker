@@ -3,9 +3,17 @@ use super::history::DirectoryPin;
 use crate::native::journal::RecoveryHold;
 use anyhow::{Result, ensure};
 use std::{
+    ffi::CString,
     fs::{File, OpenOptions},
-    io::ErrorKind,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::{Error, ErrorKind},
+    mem::MaybeUninit,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
     path::{Path, PathBuf},
 };
 pub(super) struct SourceRoots {
@@ -38,6 +46,29 @@ fn pin(f: &File) -> Result<DirectoryPin> {
         inode: m.ino(),
     })
 }
+
+fn recorded_path_absent(git: &Path, git_dir: &File, workspace: &Path) -> Result<bool> {
+    let (Some(parent), Some(name)) = (workspace.parent(), workspace.file_name()) else {
+        return Ok(false);
+    };
+    let parent_dir = open(parent)?;
+    let name = CString::new(name.as_bytes())?;
+    let mut metadata = MaybeUninit::<libc::stat>::uninit();
+    // Look up just the final entry in the open directory, including a dangling
+    // symlink. The kernel writes into metadata only during this call.
+    let status = unsafe {
+        libc::fstatat(
+            parent_dir.as_raw_fd(),
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    let absent = status == -1 && Error::last_os_error().kind() == ErrorKind::NotFound;
+    // Require both directory handles to still match the recorded route.
+    Ok(absent && pin(git_dir)? == pin(&open(git)?)? && pin(&parent_dir)? == pin(&open(parent)?)?)
+}
+
 impl SourceRoots {
     pub(super) fn new(git: &Path, workspace: &Path) -> Result<Self> {
         Self::open(git, workspace, None)
@@ -78,12 +109,7 @@ impl SourceRoots {
                 && error
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == ErrorKind::NotFound)
-                && workspace
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                && workspace
-                    .parent()
-                    .is_some_and(|parent| parent.canonicalize().is_ok_and(|route| route == parent))
+                && recorded_path_absent(git, &git_dir, workspace).unwrap_or(false)
             {
                 // This only describes the recorded path under the pinned Git root.
                 RecoveryHold("result_source_workspace_missing", error).into()
