@@ -183,6 +183,19 @@ pub trait SlotBackend: Send + Sync + 'static {
     fn unconfirmed_retention(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(None)
     }
+    /// An attempt in `ctx.state_dir` whose stopped work still owes its task branch a source
+    /// push: committed (or claimed, copied-back) work in its worktree that is neither on its
+    /// task ref nor durably retained by its result. While this returns `Some(_)` or `Err(_)`
+    /// the supervisor never archives `current`, whatever released the slot (aq-server
+    /// dd06277d: a slot freed before the checkpoint discarded finished work).
+    async fn owed_push(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
+        Ok(None)
+    }
+    /// Settles `attempt`'s owed push: commits the claimed work if needed and pushes the
+    /// worktree's HEAD to the task ref under the attempt's lease. Never forces.
+    async fn push_owed(&self, _ctx: &SlotContext, _attempt: Uuid) -> Result<()> {
+        Ok(())
+    }
     /// Destroys the leftover stopped sandboxes of the slot's claimed attempts (their work is in
     /// the worktree): the driver can be killed between its claim and the node's destroy.
     async fn release_claimed(&self, ctx: SlotContext) -> Result<usize>;

@@ -1,6 +1,7 @@
 mod capacity;
 mod control;
 mod handoff;
+mod owed_push;
 mod recovery;
 mod retry;
 use super::*;
@@ -57,6 +58,10 @@ struct FakeBackend {
     runtime_down: std::sync::atomic::AtomicBool,
     /// Attempts whose retention receipt is not yet confirmed per slot.
     unconfirmed: Mutex<HashMap<u32, VecDeque<Option<Uuid>>>>,
+    /// The attempt whose source push each slot owes, until a push lands.
+    owed: Mutex<HashMap<u32, Uuid>>,
+    /// The owed pushes fail this many times before one lands.
+    push_failures: Mutex<u32>,
 }
 impl FakeBackend {
     async fn report_until_ready(
@@ -229,6 +234,21 @@ impl SlotBackend for FakeBackend {
         } else {
             Ok(queue.front().copied().flatten())
         }
+    }
+    async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        let owed = self.owed.lock().unwrap().get(&ctx.slot).copied();
+        // As the real backend: only the work in this slot's `current` is owed.
+        Ok(owed.filter(|_| ctx.state_dir.join("journal").exists()))
+    }
+    async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
+        (self.calls.lock().unwrap()).push(format!("push:{}", ctx.slot));
+        let mut failures = self.push_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            anyhow::bail!("push to refs/heads/aq/task failed 3 times: connection reset");
+        }
+        assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        Ok(())
     }
 }
 struct FakeControl {
