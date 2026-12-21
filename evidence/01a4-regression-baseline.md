@@ -2,6 +2,12 @@
 
 Task: `84a0156f-0000-4000-8000-00000000024e`, checked 2026-12-21.
 
+## Original verification on main 364131c9
+
+The sections through "Limits and delivery" below record the previous attempt.
+The read-only main and checkout names refer to that attempt; the current
+checkout and required-check status are recorded in the revalidation section.
+
 * Baseline: `4ac1f5f2586fb47b79a38f7d5bb575a906e352a5`.
 * Main: `364131c962c04ff91bd147f29eaf544a0781fccd`, the merge of PR #359.
 * `/aq/main` was tested unchanged. `/aq/work` has the same production source,
@@ -141,3 +147,97 @@ references.
 Publication, merge of the test strengthening, and required hosted CI on its exact
 delivery SHA remain for AQ. No hosted CI run ID or delivered SHA is available
 for this unpublished change; neither is claimed green here.
+
+## Revalidation after AQ integrated main
+
+This attempt starts from retained task commit
+`976bcf52409776953e02238ad0e6447595fd32b4`, with AQ's clean integration of
+main `be2fe3ae1f3f889f8d7650389a839adef905fd39` supplied as prepared commit
+`5bf07b207f05faee2b8dca5c31ee5889bda33906`.
+
+Both ancestry checks exited **0**:
+
+```sh
+git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor 364131c962c04ff91bd147f29eaf544a0781fccd main
+git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared
+```
+
+Thus supplied main contains PR #359, and AQ has already integrated that main
+into the task branch. No additional merge, commit, push, or publication was
+performed. AQ must refresh/integrate again if main moves before delivery.
+
+`diff -qr --exclude=.git /aq/main /aq/work` exited **1**, listing only the two
+test files above and `evidence/`. Production code is identical to supplied main.
+The supplied test diff was reviewed;
+`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff --check main prepared`
+exited **0**.
+All three task paths were inspected and contain no merge conflict markers;
+there are no unresolved paths.
+
+The fresh baseline checkout was made with
+`git -c safe.directory=/aq/git-source clone --no-local /aq/git-source /tmp/01a4-baseline`
+and `git -C /tmp/01a4-baseline checkout --detach 4ac1f5f2` (both exit **0**).
+Only the route/module hook from `git diff main prepared --
+crates/aq-worker/tests/support/recovery_source.rs`, the unchanged regression
+file, and the test-only `leave_unpushed_and_uncommitted_work` helper were
+overlaid. The helper is an additional `impl WorktreeSlot` block. No original
+post-fix tests or production APIs were copied. `cmp` of the regression files
+and `git -C /tmp/01a4-baseline diff --check` both exited **0**; the identical
+regression file still has SHA-256
+`7c0a26f678d95059105b65166c327319e75367853d4ae94d8302897ad8cfd81c`.
+
+### Local revalidation
+
+On baseline `4ac1f5f2586fb47b79a38f7d5bb575a906e352a5`, with
+`CARGO_HOME=/tmp/aq-cargo` and `CARGO_TARGET_DIR=/tmp/aq-target-baseline`:
+
+```sh
+cargo test --manifest-path /tmp/01a4-baseline/Cargo.toml -p aq-worker --locked --all-features --lib unclaimed_recovery_
+```
+
+This exited **101**, with **0 passed, 4 failed** in 3.77 seconds after compilation.
+All four fully qualified test names in the behavioral-comparison table above
+failed at `recovery_final_message.rs:175:9`, each with
+`recovery must post the final message`, `left: 0`, `right: 1`. No compilation or
+fixture failure is counted in these four failures.
+
+In `/aq/work`, with `CARGO_TARGET_DIR=/tmp/aq-target`,
+`cargo test -p aq-worker --locked --all-features --lib unclaimed` exited **0**:
+**9 passed, 0 failed**, including all four `unclaimed_recovery_` regressions,
+the two original final-message tests, and three existing no-claim outcome/source
+tests. Test execution took 16.67 seconds after the first build.
+
+The supporting checks ran in `/aq/work`; compilation for these uses
+`CARGO_HOME=/tmp/aq-cargo` and `CARGO_TARGET_DIR=/tmp/aq-target`:
+
+| Command | Outcome |
+| --- | --- |
+| `cargo test -p aq-worker --locked --all-features --test native_source` | Exit 0; 8 passed, 0 failed |
+| `cargo test -p aq-worker --locked --all-features --test native_materials` | Exit 0; 4 passed, 0 failed |
+| `cargo clippy -p aq-worker --locked --all-features --tests -- -D warnings` | Exit 0 |
+| `cargo fmt --all -- --check` | Exit 0 |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0; full comparison with supplied main `be2fe3ae`, 105 binaries, limit/ceiling 105 |
+
+The local `native_materials` run includes both tests named in the hosted failure
+below. That failure was **not reproduced locally**; the hosted result is still
+failed and no fix to material handling or its tests is claimed.
+
+### Required hosted checks
+
+The runner reports that required checks **failed** on retained commit
+`976bcf52409776953e02238ad0e6447595fd32b4`, GitHub Actions run
+**50892986173**, job **157093869170**:
+<https://github.com/aq-platform/aq-worker/actions/runs/50892986173/job/157093869170>.
+The failing test names were
+`installation_is_exact_durable_private_replay_without_secret_in_receipt`
+(`material replay cannot revive expiry`) and
+`root_symlinks_boot_mismatch_capacity_and_unknown_staging_refuse`
+(missing `.pending` directory), in the `native_materials` binary; cargo exited
+**101**. These tests are outside this task's regression coverage and have not
+been edited. Their source is byte-identical to supplied main (SHA-256
+`1634e0691faa77e78c7241411c9ae101af197c7ce258d85dc4b17a40a5607baf`).
+
+This failed hosted run is not evidence of green CI. Merge/publication of the
+test strengthening and required CI passing on the exact delivered revision
+remain **pending** for AQ. No new hosted run was requested against an older
+published tree, and no result was submitted manually.
