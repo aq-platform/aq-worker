@@ -600,7 +600,7 @@ impl Node {
                     );
                     match git.push(
                         &remote,
-                        &tree,
+                        (&tree).into(),
                         &lease,
                         &tree.grant.task_ref,
                         commit.trim().to_owned(),

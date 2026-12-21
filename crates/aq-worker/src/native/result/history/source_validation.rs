@@ -162,6 +162,14 @@ impl ResultHistory {
                 "result terminal retention receipt without pushed source"
             );
         }
+        if h.commit_tree_changed.is_some() {
+            ensure!(
+                matches!((&h.pushed, &h.head),
+                    (Some(aq_node_git::Pushed::Pushed { commit, .. }), Some(head))
+                        if commit == &head.hex),
+                "result tree observation without its pushed head"
+            );
+        }
         Ok(())
     }
 }
