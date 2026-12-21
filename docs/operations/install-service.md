@@ -377,6 +377,42 @@ output receipt with the server's retained transfer. Record a distinct later
 Started receipt for each recovered slot. Central source custody and result
 report recording are separate operations.
 
+### Stopped attempts with missing workspace evidence
+
+Use `service diagnose-hold` with the original node, slot, boot, attempt ID and
+generation. `journal_unreadable` calls for checking access and retrying the
+scoped diagnosis. `journal_attempt_missing` means no matching readable journal
+was found in the inspected slot history. The local JSON includes a
+`next_action` for those cases.
+
+When the original journal has a physical stop, its acknowledged stop receipt
+and the recorded result scope, the local diagnosis includes `source_workspace`
+and the `stopped_receipt_digest` to match with the server. It works before a
+result report has been recorded. `present` identifies the original pinned
+checkout. `recorded_path_missing` records absence at the original path under the
+pinned Git root at inspection time. `unverified` calls for checking directory
+identity, permissions and any redirected route. The enrolled v1 receiver
+projects its existing fields, so collect the local JSON from the service owner
+and keep it with the disposition evidence.
+
+Before requesting a terminal disposition, the enrolled host owner and the AQ
+owner must establish that the attempt's output is absent. Tie the evidence to
+the original assignment and stopped receipt. Check the local checkout,
+container and work volumes, slot archives and detached custody, and have the
+AQ owner check central aq-git refs and retention receipts, source transfers,
+and outstanding effects or publication. Record the checks and their results
+in the task. If any custody is found, use that source's recovery path. If any
+check is inconclusive or an effect is unresolved, keep the hold and escalate
+the specific missing evidence.
+
+Once those checks establish loss and effects are accounted for, an authorized
+AQ owner can end the stopped attempt's lineage with `attempt.abandon`. Include
+the evidence references in its reason and record the receipt from
+`attempt.disposition.show`. The disposition releases the task claim for a
+fresh lineage and preserves the old source and effect records. Verify the
+claim release and the new attempt separately. The operator supplies the
+custody and effects checks for this command.
+
 ### Stopped npm workspaces
 
 Stopped-work recovery can omit a disposable top-level `node_modules` symlink

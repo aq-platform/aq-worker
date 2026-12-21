@@ -26,7 +26,10 @@ use history::*;
 pub use pins::ResultInstallationPins;
 pub(in crate::native) use report::send_report;
 use salvage::{Live, ResultJournal, StoppedOwner};
-pub use salvage::{SalvageRoots, finish_salvage, resume_frozen_output, salvage_roots};
+pub use salvage::{
+    SalvageRoots, StoppedWorkspaceEvidence, StoppedWorkspaceState, finish_salvage,
+    observe_stopped_workspace, resume_frozen_output, salvage_roots,
+};
 use source::snapshot;
 pub use stopped::{DurableStoppedResult, ResultStopCause, StoppedSubmissionPending};
 use storage::{ChannelStorage, RetainedSubmissionError};

@@ -269,7 +269,14 @@ def test_held_slot_diagnosis_preserves_allowlisted_evidence(held_slot_receiver, 
                      recovery_owner="aq_owner" if gap else "enrolled_worker_owner")
     # Private and unrecognized fields must stay out of the report even when
     # the worker provides a recognized evidence gap.
-    answer = {**diagnosis, "local_path": str(worker)}
+    answer = {
+        **diagnosis, "local_path": str(worker),
+        "source_workspace": {
+            "state": "recorded_path_missing",
+            "stopped_receipt_digest": "a" * 64,
+        },
+        "next_action": "check_other_source_custody",
+    }
     answer["journal_attempt"] = {
         **diagnosis["journal_attempt"], "checkout": str(worker),
         "output_transfer": {"private_detail": str(worker)},
