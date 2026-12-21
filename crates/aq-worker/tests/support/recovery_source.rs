@@ -1672,7 +1672,7 @@ async fn unclaimed_native_stop_posts_final_text_after_retention_and_replays_with
             let record = if harness == "claude_docker" {
                 serde_json::json!({"type":"assistant","message":{"model":"claude","content":[{"type":"text","text":text}]}})
             } else {
-                serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":text}})
+                serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":text}]}}})
             };
             std::fs::write(transcript.join("session.jsonl"), format!("{record}\n")).unwrap();
             let receipt = crate::native::result::terminal_retention::path(
@@ -1742,7 +1742,7 @@ async fn unclaimed_native_stop_posts_final_text_after_retention_and_replays_with
                 complete_report(&mut report, Some(root.clone()), Some(transcript.clone())).await;
                 assert_eq!(report.final_message, PostStatus::Posted);
                 assert_eq!(
-                    serde_json::to_value(&report.outcome).unwrap(),
+                    serde_json::to_value(report.outcome).unwrap(),
                     serde_json::to_value(cause.unclaimed_outcome()).unwrap()
                 );
                 assert!(slot.history().claim.is_none() && slot.history().report.is_none());

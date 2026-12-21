@@ -128,6 +128,19 @@ fn final_record(record: &serde_json::Value) -> Option<String> {
             .filter(|part| part["type"] == "text")
             .filter_map(|part| part["text"].as_str())
             .collect()
+    } else if record["type"] == "event_msg" && payload["type"] == "task_complete" {
+        payload["last_agent_message"].as_str()?.to_owned()
+    } else if record["type"] == "event_msg"
+        && payload["type"] == "item_completed"
+        && payload["item"]["type"] == "AgentMessage"
+        && payload["item"]["phase"] == "final_answer"
+    {
+        payload["item"]["content"]
+            .as_array()?
+            .iter()
+            .filter(|part| part["type"] == "Text")
+            .filter_map(|part| part["text"].as_str())
+            .collect()
     } else if record["type"] == "event_msg" && payload["type"] == "agent_message" {
         payload["message"].as_str()?.to_owned()
     } else if record["type"] == "response_item"
@@ -163,6 +176,21 @@ mod tests {
             _ => unreachable!(),
         };
         std::fs::write(dir.join("session.jsonl"), format!("{record}\n")).unwrap();
+    }
+
+    #[test]
+    fn current_codex_native_transcript_retains_the_final_agent_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = include_str!("../../../aq-worker/tests/fixtures/codex-real-0.177.3.jsonl");
+        std::fs::write(dir.path().join("session.jsonl"), native).unwrap();
+        assert_eq!(
+            transcript_text(dir.path(), Instant::now() + POST_BUDGET)
+                .unwrap()
+                .as_deref(),
+            Some("[content removed]")
+        );
+        let item = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":"done"}]}}});
+        assert_eq!(final_record(&item).as_deref(), Some("done"));
     }
 
     #[test]

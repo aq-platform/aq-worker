@@ -224,18 +224,33 @@ pub async fn reconcile_native(
     // A stop without a result claim: retain its worktree (checkpoint, push, receipt) before
     // the slot may be released. A docker-local attempt's work may still be in its stopped
     // sandbox: unless the live owner already pushed it, salvage copies it back first.
-    let sandboxed = matches!(
-        config.executor,
-        Some(ExecutorConfig::ClaudeDockerLocalResultLocal { .. })
-    );
-    if replayed == ReconcileDisposition::StopReported
-        && unclaimed_source_unretained(&attempt)
-        && (!sandboxed
-            || attempt
+    if replayed == ReconcileDisposition::StopReported && unclaimed_source_unretained(&attempt) {
+        // Route the stopped sandbox through the existing no-claim retention
+        // path too: falling through to salvage would synthesize a handoff claim
+        // and skip the final-message evidence of this unclaimed stop.
+        if let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &config.executor
+            && attempt
                 .result
                 .as_ref()
-                .is_some_and(|h| h.source.pushed.is_some()))
-    {
+                .is_some_and(|h| h.source.pushed.is_none())
+        {
+            let workspace = &attempt
+                .result
+                .as_ref()
+                .context("result history absent")?
+                .scope
+                .workspace
+                .path;
+            copy_back_stopped_sandbox(
+                settings.host.docker_local.clone(),
+                worker.node_id,
+                attempt_id,
+                workspace,
+                config.node_git.as_ref(),
+            )
+            .await?;
+        }
         let roots = salvage_roots(journal.state().result_history(attempt_id)?)?;
         check_root(config, &held)?;
         let git = config.git_client(worker)?;
