@@ -383,10 +383,11 @@ impl RunningHost {
         }
         source?;
         let report = pipeline.record_result_report(&result).await;
-        if report.is_err() {
-            let _ = pipeline
-                .result_needs_reconciliation(id, aq_agent_result_local::RecoveryCode::ReportUnknown)
-                .await;
+        if let Err(error) = &report {
+            // A retryable refusal that outlasted the resends is `ReportUploadPending`: the
+            // journaled report is sent again by the next recovery or restart.
+            let code = crate::native::result::report_failure_code(error);
+            let _ = pipeline.result_needs_reconciliation(id, code).await;
         }
         report?;
         pipeline.end_result_source(&result).await;

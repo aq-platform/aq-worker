@@ -15,6 +15,7 @@ mod creation;
 pub mod history;
 mod pins;
 mod report;
+pub(crate) use report::report_failure_code;
 mod roots;
 mod salvage;
 mod source;

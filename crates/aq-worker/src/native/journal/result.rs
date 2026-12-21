@@ -314,6 +314,35 @@ impl Journal {
         self.persist(next)?;
         Ok(h)
     }
+    /// History-only upload failure for the exact saved report; no live or salvage custody.
+    pub(crate) fn result_report_upload_pending(
+        &mut self,
+        id: Uuid,
+        expected: &Digest,
+    ) -> Result<()> {
+        self.storage.check_owner()?;
+        ensure!(!self.poisoned, "native result writer poisoned");
+        let h = self.state.result_history(id)?;
+        let report = h.report.as_ref().context("result report intent absent")?;
+        ensure!(
+            &report.digest == expected,
+            "changed result report reconciliation"
+        );
+        let code = aq_agent_result_local::RecoveryCode::ReportUploadPending;
+        if h.receipt.is_some() || h.failure.as_ref() == Some(&code) {
+            return Ok(());
+        }
+        let mut state = self.next()?;
+        state
+            .attempts
+            .get_mut(&id)
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap()
+            .failure = Some(code);
+        self.persist(state)
+    }
     /// Safety/history-only reconciliation: does not refresh clocks, inputs,
     /// intake, execution or source custody after this invocation is gone.
     pub(crate) fn retain_result_receipt(
