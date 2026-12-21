@@ -15,8 +15,10 @@ WORKDIR /worker
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     revision=$(sed -n 's/^  "source_revision": "\([0-9a-f]\{40\}\)",$/\1/p' /inputs/build.json) \
     && test "${#revision}" -eq 40 \
-    && AQ_SOURCE_REVISION="$revision" cargo build --locked --profile "$CARGO_PROFILE" --features aq-worker/project_environments \
-       -p aq-worker --bin aq-worker -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
+    && AQ_SOURCE_REVISION="$revision" cargo build --locked --profile "$CARGO_PROFILE" \
+       -p aq-worker --bin aq-worker --features project_environments \
+    && AQ_SOURCE_REVISION="$revision" cargo build --locked --profile "$CARGO_PROFILE" \
+       -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
     && cp "target/$CARGO_PROFILE/aq-worker" "target/$CARGO_PROFILE/aq-session-host" "target/$CARGO_PROFILE/aq-agent" /out/
 WORKDIR /aq-git
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
