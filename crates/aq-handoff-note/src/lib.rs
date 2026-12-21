@@ -13,8 +13,10 @@ pub mod claim;
 pub mod final_message;
 pub mod harness;
 mod stream;
+mod turns;
 pub use secret_file::{parse_token, read_private};
 pub use stream::{conclusion, conclusion_of, final_text, proven_success};
+pub use turns::agent_turns;
 
 /// `println!` for a driver line on the pane, without its panic. The pane may be what
 /// failed (a broken pane write ends the attempt): a line that cannot be written is

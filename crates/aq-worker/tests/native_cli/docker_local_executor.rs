@@ -1,6 +1,9 @@
 //! Epic 0 W1: one docker-local executor with the Claude and Codex harnesses. The node's
 //! native configuration lists both, its inventory advertises both, and each offer's
 //! `harness.harness` selects the launch.
+#[path = "workspace_package.rs"]
+mod workspace_package;
+
 use aq_session_protocol::{ArtifactRef, Digest};
 use aq_worker::native::{
     launch::claude_docker::DockerHarness,

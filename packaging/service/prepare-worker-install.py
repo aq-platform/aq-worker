@@ -357,6 +357,21 @@ def stage_scripts(stage):
 
 def stage_runtime(args, stage):
     stage_scripts(stage)
+    git_runtime = getattr(args, 'git_runtime', None)
+    if git_runtime is None and (args.runtime.parent / 'aq-git-runtime').is_dir():
+        git_runtime = args.runtime.parent / 'aq-git-runtime'
+    if git_runtime is not None:
+        smoke = runpy.run_path(str(ROOT / 'packaging/native-runtime/smoke.py'))
+        record_path = git_runtime / 'git-runtime.json'
+        if not record_path.exists():
+            record_path = Path('/usr/share/agent-q/git-runtime.json')
+        record = json.loads(record_path.read_text())
+        for row in record['programs']:
+            row['path'] = str(git_runtime / 'bin' / row['name'])
+        smoke['verify_git_runtime'](record, git_runtime)
+        pins = json.loads((ROOT / 'packaging/native-runtime/pins.json').read_text())
+        smoke['probe_node_git_binaries'](pins, git_runtime / 'bin/git', git_runtime / 'bin/git-lfs')
+        shutil.copytree(git_runtime, stage / 'git-runtime', symlinks=True)
     with tarfile.open(stage / "podman-linux-amd64.tar.gz", "w:gz", compresslevel=3) as archive:
         archive.add(args.podman, arcname="podman-linux-amd64")
     if args.codex_helpers:
@@ -553,6 +568,7 @@ if __name__ == "__main__":
     parser.add_argument("--listen", default="127.0.0.1:28443")
     parser.add_argument("--worker-port", type=int, default=28081)
     parser.add_argument("--max-workspace-bytes", type=int)
+    parser.add_argument("--git-runtime", type=Path, help="verified Git runtime directory, including git-runtime.json from the image")
     parser.add_argument("--git-command-timeout-ms", type=int, help="node_git.command_timeout_ms for every machine")
     parser.add_argument("--gateway-url", help="the running install gateway (as http://127.0.0.1:28443): publish only "
                         "once it serves the manifest and blobs of the bundle's template image")

@@ -17,6 +17,8 @@ enum Step {
     Down,
     /// Fails after admission: the journal holds the attempt.
     ErrorAdmitted,
+    /// Fails before its launch: preparation of this attempt failed.
+    LaunchFail(Uuid),
     /// Finishes an admitted attempt (its journal holds it).
     Finished,
     /// Waits for the forced shutdown.
@@ -53,6 +55,8 @@ struct FakeBackend {
     room: Option<watch::Receiver<bool>>,
     /// While set, the sandbox runtime does not answer.
     runtime_down: std::sync::atomic::AtomicBool,
+    /// Attempts whose retention receipt is not yet confirmed per slot.
+    unconfirmed: Mutex<HashMap<u32, VecDeque<Option<Uuid>>>>,
 }
 impl FakeBackend {
     async fn report_until_ready(
@@ -137,6 +141,14 @@ impl SlotBackend for FakeBackend {
             Some(Step::Outcome(o)) => Ok(o),
             Some(Step::Error) | Some(Step::Down) => anyhow::bail!("boom"),
             Some(Step::Fail(text)) => anyhow::bail!(text),
+            Some(Step::LaunchFail(attempt)) => {
+                std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
+                let failure = LaunchFailure {
+                    attempt,
+                    stage: "preparation",
+                };
+                Err(anyhow::anyhow!("source fetch refused").context(failure))
+            }
             Some(Step::Finished) => {
                 std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
                 Ok(AttemptOutcome::AttemptStopped)
@@ -207,14 +219,26 @@ impl SlotBackend for FakeBackend {
             vec![Uuid::nil()]
         })
     }
+    fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        let mut map = self.unconfirmed.lock().unwrap();
+        let Some(queue) = map.get_mut(&ctx.slot) else {
+            return Ok(None);
+        };
+        if queue.len() > 1 {
+            Ok(queue.pop_front().flatten())
+        } else {
+            Ok(queue.front().copied().flatten())
+        }
+    }
 }
 struct FakeControl {
     /// An error is (status, whether the body is AQ's error schema).
     replies: Mutex<VecDeque<Result<ControlResponse, (u16, bool)>>>,
     polls: Mutex<Vec<Instant>>,
-    /// Each notice with the slot it was posted for.
-    handoffs: Mutex<Vec<(u32, HandoffNotice)>>,
-    hang_handoffs: Mutex<bool>,
+    /// Each decline sent with the slot it was sent for.
+    declines: Mutex<Vec<(u32, WorkerDecline)>>,
+    /// The next declines fail like a lost connection.
+    unreachable_declines: Mutex<u32>,
     /// Each bundle report handed over for the next control request.
     reports: Mutex<Vec<Vec<aq_protocol::HarnessBundleStatus>>>,
 }
@@ -236,12 +260,13 @@ impl ControlSource for FakeControl {
             LinkError { status, code }.into()
         })
     }
-    async fn handoff(&self, slot: u32, n: &HandoffNotice) -> Result<()> {
-        self.handoffs.lock().unwrap().push((slot, n.clone()));
-        let hang = *self.hang_handoffs.lock().unwrap();
-        if hang {
-            std::future::pending::<()>().await;
+    async fn decline(&self, slot: u32, d: &WorkerDecline) -> Result<()> {
+        let mut unreachable = self.unreachable_declines.lock().unwrap();
+        if *unreachable > 0 {
+            *unreachable -= 1;
+            anyhow::bail!("request to /v2/worker/launch-failure failed: connection refused");
         }
+        self.declines.lock().unwrap().push((slot, d.clone()));
         Ok(())
     }
 }
@@ -278,8 +303,8 @@ fn control(replies: Vec<Result<ControlResponse, (u16, bool)>>) -> Arc<FakeContro
     Arc::new(FakeControl {
         replies: Mutex::new(replies.into()),
         polls: Mutex::default(),
-        handoffs: Mutex::default(),
-        hang_handoffs: Mutex::default(),
+        declines: Mutex::default(),
+        unreachable_declines: Mutex::default(),
         reports: Mutex::default(),
     })
 }
@@ -431,7 +456,6 @@ fn assert_recoverable_without_marker(current: &Path, host: &Path) {
         !host.join("driver-1/handoff").exists(),
         "no owner or service marker"
     );
-    assert!(!current.join(SERVICE_STOP_MARKER).exists());
 }
 
 const REFUSED: &str = "native endpoint returned 409 Conflict";

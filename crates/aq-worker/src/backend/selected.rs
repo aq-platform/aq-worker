@@ -43,6 +43,9 @@ impl PlacementBackend for SelectedBackend {
     async fn stop(&mut self, s: &SandboxIdentity) -> Confirmation<StoppedWriterProof> {
         dispatch!(self, backend => backend.stop(s).await)
     }
+    async fn stop_or_kill(&mut self, s: &SandboxIdentity) -> Confirmation<StoppedWriterProof> {
+        dispatch!(self, backend => backend.stop_or_kill(s).await)
+    }
     async fn record_not_created(&mut self, r: &CreateRequest, at: u64) -> Result<(), BackendError> {
         dispatch!(self, backend => backend.record_not_created(r, at).await)
     }

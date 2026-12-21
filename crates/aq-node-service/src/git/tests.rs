@@ -12,8 +12,8 @@ for a; do [ "$prev" = --listen ] && listen=$a; prev=$a; done
 case " $* " in
 *" clear-fence "*) cat > "$(dirname "$0")/clear-fence.json"; echo '{"ok":true,"result":{}}' ;;
 *" serve "*) sleep 60 & echo $! > "$(dirname "$0")/engine.pid"
-  exec python3 -c 'import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8); time.sleep(60)' "$listen" ;;
+  exec python3 -c 'import os,socket,sys,time
+s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8); os.chmod(sys.argv[1], 0o600); time.sleep(60)' "$listen" ;;
 esac
 "#
         .to_owned(),
@@ -35,10 +35,16 @@ esac
         git_executable: "/usr/bin/git".into(),
     }
 }
+fn private_git_dir(state: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let git_dir = state.join("git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
 /// The state of an aq-git that was SIGKILLed: a socket nobody listens on and an active
 /// incarnation whose owner lock is free.
 fn killed(state: &Path, socket: &Path) {
-    std::fs::create_dir_all(state.join("git")).unwrap();
+    private_git_dir(state);
     std::fs::write(state.join("git/owner.lock"), b"").unwrap();
     let record = serde_json::json!({"active": true, "id": "inc-1", "guard_pid": 1,
             "boot_id": "b", "version": 1});
@@ -115,7 +121,7 @@ async fn real_aq_git_restarts_after_a_sigkill() {
     let binary = std::env::var_os("AQ_GIT_TEST_BINARY").expect("set AQ_GIT_TEST_BINARY");
     let dir = tempfile::tempdir().unwrap();
     let (state, socket) = (dir.path().join("current"), dir.path().join("git.sock"));
-    std::fs::create_dir_all(state.join("git")).unwrap();
+    private_git_dir(&state);
     let config = AqGitConfig {
         binary: binary.into(),
         git_executable: "/usr/bin/git".into(),
@@ -142,7 +148,7 @@ async fn stop_and_drop_kill_the_whole_process_group() {
     for drop_it in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (state, socket) = (dir.path().join("current"), dir.path().join("git.sock"));
-        std::fs::create_dir_all(state.join("git")).unwrap();
+        private_git_dir(&state);
         let config = fake_aq_git(dir.path(), None);
         let git = AqGit::start(&config, &state, &socket).await.unwrap();
         let engine: i32 = std::fs::read_to_string(dir.path().join("engine.pid"))
@@ -177,7 +183,7 @@ async fn stop_and_drop_kill_the_whole_process_group() {
 async fn the_group_kill_fires_after_the_leader_was_reaped() {
     let dir = tempfile::tempdir().unwrap();
     let (state, socket) = (dir.path().join("current"), dir.path().join("git.sock"));
-    std::fs::create_dir_all(state.join("git")).unwrap();
+    private_git_dir(&state);
     let config = fake_aq_git(dir.path(), None);
     let mut git = AqGit::start(&config, &state, &socket).await.unwrap();
     let engine: i32 = std::fs::read_to_string(dir.path().join("engine.pid"))
@@ -198,6 +204,43 @@ async fn the_group_kill_fires_after_the_leader_was_reaped() {
         })
     });
     assert!(gone, "the engine is gone after the stop");
+}
+
+/// Regression: `aq-git` binds and listens before calling `chmod(0o600)`. `AqGit::start` must
+/// wait until the socket has mode `0600` (matching `validate_git_paths`) so callers do not race
+/// into `untrusted aq-git socket` and fail source retention.
+#[tokio::test]
+async fn start_waits_for_private_socket_mode_before_returning() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, socket) = (dir.path().join("current"), dir.path().join("git.sock"));
+    private_git_dir(&state);
+    let script = dir.path().join("aq-git-delayed-chmod");
+    let body = r#"#!/bin/sh
+for a; do [ "$prev" = --listen ] && listen=$a; prev=$a; done
+exec python3 -c 'import os,socket,sys,time
+s=socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+os.chmod(sys.argv[1], 0o755)
+s.listen(8)
+time.sleep(0.15)
+os.chmod(sys.argv[1], 0o600)
+time.sleep(60)' "$listen"
+"#;
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = AqGitConfig {
+        binary: script,
+        git_executable: "/usr/bin/git".into(),
+    };
+    let git = AqGit::start(&config, &state, &socket).await.unwrap();
+    let mode = std::fs::symlink_metadata(&socket)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "start must wait until socket is chmod 0600");
+    git.stop().await.unwrap();
 }
 
 /// Registers (or re-registers: aq-git answers `binding_conflict` for a repository its state

@@ -31,6 +31,9 @@ mod pty;
 pub const INTERACTIVE_PROMPT: &str =
     "Use read_file to read /aq/in/prompt in full and carry out the task in it.";
 
+/// Stop-marker subtype for a native session whose task-file read was not confirmed.
+pub const TASK_FILE_UNCONFIRMED: &str = "error_task_file_unconfirmed";
+
 pub const TRANSCRIPT_DIR: &str = "/aq/events/antigravity";
 pub use aq_observation_engine::ANTIGRAVITY_TRANSCRIPT_FILE as TRANSCRIPT_FILE;
 pub const SOCKET: &str = "gemini.sock";
@@ -521,9 +524,19 @@ fn finish(
         // An early exit cannot substitute for a verified terminal message.
         // A normalized typed failure survives stop_stream and driver diagnostics.
         let missing = result.is_none_or(|result| result["status"] == "SUCCESS");
+        let subtype = if missing {
+            "error_missing_final_message"
+        } else if terminal
+            .as_ref()
+            .is_some_and(|e| e["aq_subtype"] == TASK_FILE_UNCONFIRMED)
+        {
+            TASK_FILE_UNCONFIRMED
+        } else {
+            "error_antigravity_result"
+        };
         let marker = json!({
             "type":"result", "is_error":true,
-            "subtype": if missing { "error_missing_final_message" } else { "error_antigravity_result" },
+            "subtype": subtype,
             "result":message.unwrap_or(if missing {
                 "Antigravity missing_final_message: CLI ended without a nonblank final response"
             } else {

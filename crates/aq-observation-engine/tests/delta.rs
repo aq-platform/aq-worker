@@ -115,6 +115,32 @@ fn four_source_fixture_semantics_match_pinned_reference_with_explicit_parser_ide
         }
     }
 }
+#[test]
+fn antigravity_step_usage_goes_to_the_model_the_step_reports() {
+    let mut configured = source(Format::AntigravityStreamJson1525);
+    configured.provider = Text::new("google").unwrap();
+    let mut n = Normalizer::new(configured, 4096).unwrap();
+    let step = |index: u64, model: Option<&str>| {
+        let mut step = json!({"conversation_id":"native-fixture","step_index":index,"state":"DONE",
+            "step_type":"agent_response","usage":{"input_tokens":3,"output_tokens":1}});
+        if let Some(model) = model {
+            step["model"] = model.into();
+        }
+        json!({"event":"step_update","step_update":step})
+    };
+    let init =
+        json!({"event":"init","conversation_id":"native-fixture","init":{"model":"main-model"}});
+    let mut models = vec![];
+    for row in [init, step(1, None), step(2, Some("aux-model"))] {
+        let (next, events) = n.apply(&frame(&row), 100).unwrap();
+        n = next;
+        models.extend(events.iter().filter_map(|e| match &e.body.kind {
+            ObservationKind::Usage { usage } => Some(usage.call.model.as_str().to_owned()),
+            _ => None,
+        }));
+    }
+    assert_eq!(models, ["main-model", "aux-model"]);
+}
 struct Broken;
 impl ReadView for Broken {
     fn get(&self, _: Table, _: &str) -> Result<Option<Value>> {

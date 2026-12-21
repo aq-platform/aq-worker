@@ -216,17 +216,35 @@ fn readopt_stopped_permit(permit: &DelegatedPermit, now_ms: u64) -> DelegatedPer
             sandbox_id: permit.binding.sandbox_id,
         }],
     };
-    ReadoptionResponse {
+    let response = ReadoptionResponse {
         schema_version: 1,
         operation_id: request.operation_id,
         previous: request.previous.clone(),
         current,
         results: vec![ReadoptionResult::Rebound {
             permit: rebound.clone(),
+            last_output_sequence: Some(41),
         }],
-    }
-    .validate_for(&request, std::slice::from_ref(permit), now_ms)
-    .unwrap();
+    };
+    response
+        .validate_for(&request, std::slice::from_ref(permit), now_ms)
+        .unwrap();
+    // The server's stored output sequence rides on the result; an older reply without it
+    // still decodes.
+    let mut result = serde_json::to_value(&response.results[0]).unwrap();
+    assert_eq!(result["kind"], "rebound");
+    assert_eq!(result["last_output_sequence"], 41);
+    result
+        .as_object_mut()
+        .unwrap()
+        .remove("last_output_sequence");
+    assert_eq!(
+        serde_json::from_value::<ReadoptionResult>(result).unwrap(),
+        ReadoptionResult::Rebound {
+            permit: rebound.clone(),
+            last_output_sequence: None,
+        }
+    );
     rebound
 }
 

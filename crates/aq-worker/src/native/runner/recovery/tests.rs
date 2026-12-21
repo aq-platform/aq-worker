@@ -706,6 +706,50 @@ async fn salvage_is_idempotent_after_report() {
     assert!(error.to_string().contains("report intent"), "{error:#}");
 }
 
+/// A report intent carries the stop evidence of the acknowledged Stopped request; the
+/// journal must accept it (#330 compared it with the whole request and refused every report).
+#[test]
+fn report_intent_matches_the_acknowledged_stop() {
+    let (_dir, mut h, a) = salvage_fixture();
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../vendor/aq-admission-0.1.10/artifacts/result-record.fixture.json"
+    ))
+    .unwrap();
+    let mut request: aq_admission::transport::ResultReport =
+        serde_json::from_value(fixture["report"].clone()).unwrap();
+    request.stop = crate::native::journal::result_terminal_stop(&a)
+        .unwrap()
+        .0
+        .evidence
+        .clone();
+    h.report = Some(crate::native::result::history::ReportIntent {
+        request,
+        bytes: vec![],
+        digest: aq_session_protocol::Digest::of(b"report"),
+        recorded_revision: 4,
+    });
+    crate::native::journal::validate_terminal_records(&h, &a, 5).unwrap();
+}
+
+/// A driver claim kept by a salvage (recorded before the marker) needs no sandbox evidence,
+/// so recovery can re-run after a failed report once the sandbox is gone; a claim the
+/// salvage imported still does.
+#[tokio::test]
+async fn kept_driver_claim_needs_no_staging_evidence_after_salvage() {
+    let (_dir, h, a) = salvage_fixture();
+    let note = claim(&h, &[]).await.unwrap();
+    let mut imported = h.clone();
+    salvage_history(&a, &mut imported, Some(note.clone()), 5).unwrap();
+    assert!(super::needs_staging_evidence(&imported));
+    let mut driver = imported.clone();
+    (driver.salvaged, driver.stop) = (None, None);
+    driver.claim.as_mut().unwrap().recorded_revision = 4;
+    assert!(!super::needs_staging_evidence(&driver));
+    salvage_history(&a, &mut driver, None, 6).unwrap();
+    assert_eq!(driver.salvaged, Some(6));
+    assert!(!super::needs_staging_evidence(&driver));
+}
+
 /// Review M8, the widened gate: a claim the driver already recorded is kept (no second
 /// claim), a Failed stop anchor is added only when none exists, and two claims are refused.
 #[tokio::test]

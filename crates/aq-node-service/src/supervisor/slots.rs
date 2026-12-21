@@ -21,6 +21,51 @@ struct SlotRun {
 }
 
 impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
+    /// Kept until the server answers it (`send_declines`), across a server outage and a
+    /// service restart.
+    fn keep_decline(&self, slot: u32, decline: &WorkerDecline) {
+        let dir = self.sup.layout.slot_declines(slot);
+        let kept = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                let path = dir.join(format!("{}.json", decline.attempt_id));
+                write_private(&path, &serde_json::to_vec(decline)?)
+            });
+        if let Err(e) = kept {
+            tracing::warn!(slot, attempt_id = %decline.attempt_id, "decline not kept: {e:#}");
+        }
+    }
+
+    /// Sends every kept decline of `slot`. One the server answered (accepted, or refused
+    /// because the attempt is granted, unknown or another node's) is done; one that did not
+    /// reach the server is kept for the next pass.
+    pub(super) async fn send_declines(&self, slot: u32) {
+        let Ok(entries) = std::fs::read_dir(self.sup.layout.slot_declines(slot)) else {
+            return;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            let read = std::fs::read(&path).map_err(anyhow::Error::from);
+            let decline = read.and_then(|b| Ok(serde_json::from_slice::<WorkerDecline>(&b)?));
+            let sent = match &decline {
+                Ok(decline) => self.sup.control.decline(slot, decline).await,
+                Err(e) => Err(anyhow::anyhow!("unreadable kept decline: {e:#}")),
+            };
+            if let Err(e) = &sent {
+                let retry = decline.is_ok()
+                    && e.downcast_ref::<LinkError>()
+                        .is_none_or(|l| l.status >= 500 || matches!(l.status, 401 | 408 | 429));
+                tracing::warn!(slot, path = %path.display(), retry, "launch failure decline: {e:#}");
+                if retry {
+                    continue;
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
     async fn await_enrollment(
         &self,
         slot: u32,
@@ -65,6 +110,8 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
 impl SlotRun {
     async fn run<B: SlotBackend, C: ControlSource>(&mut self, shared: &Shared<B, C>) -> bool {
         while !*self.stopping.borrow() {
+            // Before recovery and any back-off: the server closes a declined attempt at once.
+            shared.send_declines(self.slot).await;
             match self.next_action(shared).await {
                 SlotAction::Retire => return true,
                 SlotAction::Stop => return false,
@@ -124,15 +171,54 @@ impl SlotRun {
             }
             Err(e) => {
                 self.recovery_failures = self.recovery_failures.saturating_add(1);
+                let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
+                let unconfirmed = shared
+                    .sup
+                    .backend
+                    .unconfirmed_retention(&ctx)
+                    .ok()
+                    .flatten();
+                let retention_hold = shared
+                    .sup
+                    .layout
+                    .held_reason(slot)
+                    .filter(|why| why.starts_with("result_source_retention_failed"));
                 if self.recovery_failures >= retry.recovery_pass_limit {
                     // Bounded: a specific, recorded reason instead of `recovery_retry` for
                     // good. Like any hold it keeps the slot's state and the attempt's
                     // sandbox (settle archived and released nothing), and is rechecked.
-                    shared.mark_held(slot, &exhausted_reason(&e, self.recovery_failures));
+                    let why = if let Some(attempt) = unconfirmed {
+                        retention_failure_reason(
+                            attempt,
+                            &format!(
+                                "{} recoveries failed, the last: {e:#}",
+                                self.recovery_failures
+                            ),
+                        )
+                    } else if retention_hold.is_some() {
+                        retention_failure_reason(
+                            e.downcast_ref::<RecoveringAttempt>()
+                                .map_or(Uuid::nil(), |a| a.0),
+                            &format!(
+                                "{} recoveries failed, the last: {e:#}",
+                                self.recovery_failures
+                            ),
+                        )
+                    } else {
+                        exhausted_reason(&e, self.recovery_failures)
+                    };
+                    shared.mark_held(slot, &why);
                     return self.await_held(shared, None).await;
                 }
-                let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
-                shared.observe_slot(slot, Some("recovery_retry"));
+                if let Some(attempt) = unconfirmed {
+                    let why = retention_failure_reason(attempt, &format!("{e:#}"));
+                    shared.mark_held(slot, &why);
+                } else if let Some(why) = retention_hold {
+                    shared.observe_slot(slot, Some(&why));
+                } else {
+                    let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
+                    shared.observe_slot(slot, Some("recovery_retry"));
+                }
                 tracing::warn!(
                     slot,
                     failures = self.recovery_failures,
@@ -220,6 +306,9 @@ impl SlotRun {
                 );
             }
             Err(e) => {
+                if let Some(decline) = LaunchFailure::decline(&e) {
+                    shared.keep_decline(slot, &decline);
+                }
                 let text = format!("{e:#}");
                 let kind = FailureKind::of(&text);
                 let delay = self.failures.pause(kind, &shared.sup.config.retry);

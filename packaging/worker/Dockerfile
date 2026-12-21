@@ -4,6 +4,35 @@
 #   docker build -f packaging/worker/Dockerfile -t aq-worker:dev .
 # It talks only to the dedicated rootless sandbox daemon socket mounted at
 # /run/aq-sandbox; it never needs or accepts the host Docker socket.
+# Trusted node Git closure; no sandbox, credential or model inputs.
+FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS git-tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 ca-certificates build-essential xz-utils libssl-dev libcurl4-openssl-dev \
+    libexpat1-dev zlib1g-dev && rm -rf /var/lib/apt/lists/*
+COPY packaging/native-runtime/pins.json /inputs/pins.json
+COPY scripts/prepare-git-runtime.py /inputs/prepare-git-runtime.py
+RUN python3 /inputs/prepare-git-runtime.py /inputs/pins.json /inputs \
+    && mkdir /git /git-lfs \
+    && tar -xf /inputs/git-2.56.0.tar.xz -C /git --strip-components=1 \
+    && tar --no-same-owner -xzf /inputs/git-lfs-linux-amd64-v3.8.1.tar.gz -C /git-lfs --strip-components=1
+WORKDIR /git
+# Git 2.56 enables optional Rust code by default; this stage uses the C toolchain.
+RUN make -j2 prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_RUST=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease all \
+    && make prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_RUST=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease install \
+    && install -m 0755 /git-lfs/git-lfs /opt/aq-git-runtime/bin/git-lfs
+
+FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS git-lfs-check
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 ca-certificates libcurl4 libexpat1 libssl3 zlib1g \
+    && rm -rf /var/lib/apt/lists/* && mkdir -p /usr/share/agent-q
+COPY --from=git-tools /opt/aq-git-runtime /opt/aq-git-runtime
+COPY packaging/native-runtime/pins.json /usr/share/agent-q/pins.json
+COPY packaging/native-runtime/smoke.py /usr/local/lib/aq-native-runtime-smoke.py
+RUN ln -s /opt/aq-git-runtime/bin/git /usr/bin/git \
+    && ln -s /opt/aq-git-runtime/bin/git-lfs /usr/bin/git-lfs \
+    && python3 /usr/local/lib/aq-native-runtime-smoke.py --record-git-runtime
+RUN --network=none python3 /usr/local/lib/aq-native-runtime-smoke.py --check-git-lfs
+
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS harnesses
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -34,7 +63,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
     && install -Dm755 target/release/aq-worker /out/aq-worker
 
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3
+FROM git-lfs-check
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /config /state /run/aq-sandbox

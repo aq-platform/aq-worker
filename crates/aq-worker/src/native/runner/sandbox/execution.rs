@@ -126,8 +126,16 @@ fn deadlines(
     let deadline = initial_deadline
         .min(permit_deadline)
         .min(hard)
-        .min(now.saturating_add(aq_session_host::MAX_PERMIT_MS * 1_000_000));
+        .min(absence_end(frozen, now));
     Ok((deadline, hard))
+}
+/// The end of a local permit issued at `now` (ns): the worker's absence tolerance, or
+/// unbounded here when it is 0 (the grant deadline bounds it).
+pub(super) fn absence_end(frozen: &FrozenLaunch, now: u64) -> u64 {
+    match frozen.manifest.resources.worker_absence_ms.unwrap_or(0) {
+        0 => u64::MAX,
+        ms => now.saturating_add(ms.saturating_mul(1_000_000)),
+    }
 }
 pub(super) async fn run<S: LoginService, T: RunnerTransport>(
     site: Site<'_>,

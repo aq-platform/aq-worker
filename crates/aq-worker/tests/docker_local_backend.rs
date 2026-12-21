@@ -194,8 +194,11 @@ include!("docker_local/disk.rs");
 include!("docker_local/driver.rs");
 include!("docker_local/driver_cases.rs");
 include!("docker_local/harness_bundle.rs");
+include!("docker_local/qualify.rs");
 #[path = "docker_local/checkpoint.rs"]
 mod checkpoint;
+#[path = "docker_local/submodule_docker.rs"]
+mod submodule_docker;
 include!("docker_local/observation.rs");
 include!("docker_local/login.rs");
 include!("docker_local/opencode.rs");

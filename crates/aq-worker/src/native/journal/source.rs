@@ -29,6 +29,8 @@ pub struct SourceDownload {
     pub created_ns: u64,
     pub root: PathBuf,
     pub reserved_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lfs_disk_bytes: u64,
     pub discovery_id: Uuid,
     pub manifest: Option<TransferManifest>,
     pub manifest_offset: u64,
@@ -45,6 +47,14 @@ pub struct SourceDownload {
     /// The attempt's worktree of the node's repository; no bundle (spec 0016 §5.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
+    /// Original trusted source grants; durable history never renews their access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_grant: Option<aq_node_git::Grant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_grant: Option<aq_node_git::workspaces::Workspaces>,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 fn default_range_bytes() -> u32 {
     262144
@@ -56,6 +66,58 @@ impl SourceDownload {
     pub fn admission(&self) -> &SourceAdmission {
         &self.spec.source
     }
+    // The authenticated attempt grant names the only writable branch. A delivery
+    // repair advances the original task's leased PR without changing its own ID.
+    pub(crate) fn grant_task(&self, grant: &aq_node_git::Grant) -> Result<Uuid> {
+        grant.validate()?;
+        let task = grant
+            .task_ref
+            .strip_prefix("refs/heads/aq/")
+            .and_then(|id| Uuid::try_parse(id).ok())
+            .context("invalid task branch")?;
+        let leased_refresh = grant.update_from_main
+            && grant
+                .lease
+                .as_ref()
+                .is_some_and(|oid| oid.bytes().any(|b| b != b'0'));
+        ensure!(
+            !task.is_nil()
+                && grant.task_ref == format!("refs/heads/aq/{task}")
+                && (task == self.spec.task.task_id || leased_refresh)
+                && grant.repository_id == self.admission().repository_id
+                && grant.endpoint == format!("/v1/git/{}", grant.repository_id)
+                && grant.base == self.admission().resolved_object.hex,
+            "Git grant differs from source admission"
+        );
+        Ok(task)
+    }
+
+    /// Check the linked worktree against the frozen grant before acknowledging
+    /// retention. Older journals without a grant can only retain their own ref.
+    pub fn checkout_task(&self, attempt: Uuid) -> Result<Uuid> {
+        let Some(path) = &self.worktree else {
+            return Ok(self.spec.task.task_id);
+        };
+        let tree = aq_node_git::NodeGit::open(path)?;
+        let task = self
+            .git_grant
+            .as_ref()
+            .map(|grant| self.grant_task(grant))
+            .transpose()?
+            .unwrap_or(self.spec.task.task_id);
+        ensure!(
+            tree.attempt == attempt
+                && tree.grant.repository_id == self.admission().repository_id
+                && tree.grant.task_ref == format!("refs/heads/aq/{task}")
+                && self
+                    .git_grant
+                    .as_ref()
+                    .is_none_or(|grant| grant == &tree.grant),
+            "checkout differs from the original Git grant"
+        );
+        Ok(task)
+    }
+
     pub fn binding(&self) -> Result<&SourceBinding> {
         Ok(&self
             .manifest
@@ -239,6 +301,33 @@ fn validate_plan(
     revision: u64,
     ids: &mut BTreeSet<Uuid>,
 ) -> Result<()> {
+    if let Some(grant) = &s.git_grant {
+        s.grant_task(grant)
+            .context("journal Git grant differs from source admission")?;
+    }
+    if let Some(plan) = &s.workspace_grant {
+        let primary = aq_node_git::workspaces::SourceIdentity {
+            repository_id: s.admission().repository_id,
+            binding_generation: s.admission().repository_binding_generation,
+            checkout_head: s
+                .git_grant
+                .as_ref()
+                .map(|g| g.lease.as_ref().unwrap_or(&g.base))
+                .unwrap_or(&s.admission().resolved_object.hex)
+                .clone(),
+        };
+        plan.validate_for_project(s.admission().project_id, &primary)?;
+        if let Some(update) = &plan.submodule_pin_update_v1 {
+            ensure!(
+                update.attempt_id == a.reservation.offer.offered.offer.binding.attempt_id,
+                "journal submodule pin update belongs to another attempt"
+            );
+        }
+        ensure!(
+            plan.has_resources() == a.reservation.workspace_required,
+            "journal workspace requirements differ from sealed offer"
+        );
+    }
     s.preparation.validate(
         a,
         super::inputs::Creation::new(s.created_revision, s.created_ns),
@@ -337,6 +426,7 @@ impl Journal {
             created_ns: now,
             root: git.root().to_owned(),
             reserved_bytes: bytes,
+            lfs_disk_bytes: 0,
             discovery_id: Uuid::new_v4(),
             manifest: None,
             manifest_offset: 0,
@@ -347,11 +437,29 @@ impl Journal {
             verified: None,
             operations: BTreeMap::new(),
             worktree: None,
+            git_grant: None,
+            workspace_grant: None,
         };
         let mut next = self.next()?;
         next.attempt_mut(id)?.source = Some(plan.clone());
         self.persist(next)?;
         Ok(plan)
+    }
+    /// Reserve the verified inventory's cache, working copies and sandbox expansion
+    /// before any object transfer. Replaying preparation never charges twice.
+    pub(crate) fn reserve_lfs_bytes(&mut self, id: Uuid, bytes: u64) -> Result<()> {
+        self.live()?;
+        let mut next = self.next()?;
+        let attempt = next.attempt_mut(id)?;
+        let source = attempt.source.as_mut().context("LFS source owner absent")?;
+        // Accepted reservations are immutable. Supplemental source storage has
+        // its own durable charge, included by the journal's ordinary capacity gate.
+        ensure!(
+            bytes >= source.lfs_disk_bytes,
+            "LFS reservation cannot release retained data"
+        );
+        source.lfs_disk_bytes = bytes;
+        self.persist(next)
     }
     pub(crate) fn source_manifest(
         &mut self,
@@ -382,6 +490,33 @@ impl Journal {
                 "source worktree differs from its recorded plan"
             );
             s.worktree = Some(path);
+            Ok(())
+        })
+    }
+    pub(crate) fn source_git_grant(&mut self, id: Uuid, grant: aq_node_git::Grant) -> Result<()> {
+        self.source_update(id, |s| {
+            ensure!(
+                s.git_grant.as_ref().is_none_or(|old| old == &grant),
+                "original Git grant changed"
+            );
+            s.git_grant = Some(grant);
+            Ok(())
+        })
+    }
+    pub(crate) fn source_workspace_grant(
+        &mut self,
+        id: Uuid,
+        plan: aq_node_git::workspaces::Workspaces,
+    ) -> Result<()> {
+        self.source_update(id, |s| {
+            ensure!(
+                s.workspace_grant.as_ref().is_none_or(|old| old == &plan),
+                "original workspace grant changed"
+            );
+            // Preserve the legacy journal representation for a plain task.
+            if plan.has_resources() || s.workspace_grant.is_some() {
+                s.workspace_grant = Some(plan);
+            }
             Ok(())
         })
     }

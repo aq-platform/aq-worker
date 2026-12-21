@@ -131,16 +131,15 @@ fn command_input_and_output_above_pipe_capacity_progress_under_one_deadline() {
     )
     .unwrap();
     assert_eq!(output, bytes);
-    let started = Instant::now();
+    // A command that outlives its deadline is cut off: waiting for it would hang here.
     assert!(
         bounded_command_input(
-            Command::new("/bin/sleep").arg("2"),
+            Command::new("/bin/sleep").arg("infinity"),
             Some(&bytes),
             Duration::from_millis(50)
         )
         .is_err()
     );
-    assert!(started.elapsed() < Duration::from_secs(1));
 }
 #[test]
 fn nonregular_and_symlink_material_is_refused() {
