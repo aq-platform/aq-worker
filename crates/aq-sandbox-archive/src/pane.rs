@@ -414,17 +414,19 @@ mod tests {
         assert!(!shown.contains("QQQ"));
     }
 
-    /// A pane whose reader is gone: every write fails with a broken pipe.
-    fn broken_pane() -> (Pane, std::io::PipeWriter) {
+    /// Shut down the reader explicitly: close alone can leave a pipe readable by a
+    /// concurrently spawned child until exec, allowing the output write to succeed.
+    /// Keep the reader alive to model that inherited descriptor deterministically.
+    fn broken_pane() -> (Pane, std::io::PipeWriter, std::os::unix::net::UnixStream) {
         let (input, keys) = std::io::pipe().unwrap();
-        let (screen, output) = std::io::pipe().unwrap();
-        drop(screen);
+        let (screen, output) = std::os::unix::net::UnixStream::pair().unwrap();
+        screen.shutdown(std::net::Shutdown::Read).unwrap();
         let pane = Pane {
             input: Box::new(input),
             output: Box::new(output),
             tty: false,
         };
-        (pane, keys)
+        (pane, keys, screen)
     }
     /// stall_reproduction (aq-server stall bug 4d2b8e61): a broken pane write ended output
     /// forwarding while the attach stayed open, so the attempt looked alive and showed
@@ -433,7 +435,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stall_reproduction_a_broken_pane_write_ends_the_attach() {
         let (ours, mut sandbox) = tokio::io::duplex(1024);
-        let (pane, _keys) = broken_pane();
+        let (pane, _keys, _inherited_screen) = broken_pane();
         let relay = Relay::start(ours, pane, vec![]);
         sandbox.write_all(b"codex output\r\n").await.unwrap();
         let mut rest = [0u8; 16];
@@ -446,7 +448,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_broken_pane_write_is_a_typed_error_and_no_keys_reach_the_terminal_after_it() {
         let (ours, mut sandbox) = tokio::io::duplex(1024);
-        let (pane, mut keys) = broken_pane();
+        let (pane, mut keys, _inherited_screen) = broken_pane();
         let mut relay = Relay::start(ours, pane, vec![]);
         sandbox.write_all(b"codex output\r\n").await.unwrap();
         let error = tokio::time::timeout(Duration::from_secs(600), relay.failed())
@@ -472,7 +474,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_guarded_wait_ends_with_the_pane_write_error() {
         let (ours, mut sandbox) = tokio::io::duplex(1024);
-        let (pane, _keys) = broken_pane();
+        let (pane, _keys, _inherited_screen) = broken_pane();
         let mut relay = Relay::start(ours, pane, vec![]);
         sandbox.write_all(b"codex output\r\n").await.unwrap();
         let wait = std::future::pending::<Result<()>>();

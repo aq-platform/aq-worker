@@ -152,7 +152,7 @@ builds `/aq/git` for the sandbox:
    empty (no pack, no index), and the note says so (§6).
 3. The node's shared repository is never mounted, and no `alternates` file
    points at it. That repository holds other attempts' refs
-   (`refs/aq/unpushed/<attempt>`, other tasks' branches) and their objects.
+   (other attempts' worktrees, other tasks' branches) and their objects.
    Exposing it would widen read scope beyond [C-3]. Everything the agent gets
    beyond the start pack comes through the server, under the server's ref
    policy.

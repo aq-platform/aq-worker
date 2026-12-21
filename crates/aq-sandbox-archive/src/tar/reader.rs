@@ -106,7 +106,7 @@ fn field(header: &[u8]) -> String {
     String::from_utf8_lossy(&header[..end]).into_owned()
 }
 
-struct TreeReader<'a> {
+struct TreeReader<'a, F = fn(&str) -> bool> {
     entries: Vec<TreeEntry>,
     long_name: Option<String>,
     remaining: u64,
@@ -114,9 +114,10 @@ struct TreeReader<'a> {
     container_root: bool,
     expected_directory: Option<&'a str>,
     saw_directory: bool,
+    skip: F,
 }
 
-impl TreeReader<'_> {
+impl<F: FnMut(&str) -> bool> TreeReader<'_, F> {
     fn charge(&mut self, size: usize) -> Result<(), InvalidArchive> {
         self.remaining = self.remaining.checked_sub(size as u64).ok_or(READ_CAP)?;
         Ok(())
@@ -155,6 +156,9 @@ impl TreeReader<'_> {
         };
         if !valid_relative(rel) {
             return Err(MALFORMED);
+        }
+        if (self.skip)(rel) {
+            return Ok(());
         }
         let mode = header.mode()?;
         self.charge(data.len())?;
@@ -240,7 +244,84 @@ pub fn read_workspace_tree(
     max_total: u64,
     container_root: bool,
 ) -> Result<Vec<TreeEntry>, InvalidArchive> {
-    read_entries(archive, max_total, container_root, None)
+    read_entries(archive, max_total, container_root, None, |_| false)
+}
+
+/// Like [`read_workspace_tree`], but omits any validated relative path for which `skip`
+/// returns `true` before charging its payload bytes against `max_total` or copying it.
+pub fn read_workspace_tree_skipping<F>(
+    archive: &[u8],
+    max_total: u64,
+    container_root: bool,
+    skip: F,
+) -> Result<Vec<TreeEntry>, InvalidArchive>
+where
+    F: FnMut(&str) -> bool,
+{
+    read_entries(archive, max_total, container_root, None, skip)
+}
+
+/// Lists validated `(relative_path, is_dir)` entries of a tar archive without allocating
+/// regular-file payloads.
+pub fn list_workspace_paths(
+    archive: &[u8],
+    container_root: bool,
+) -> Result<Vec<(String, bool)>, InvalidArchive> {
+    let mut paths = Vec::new();
+    let mut long_name: Option<String> = None;
+    let mut offset = 0;
+    let mut complete = false;
+    while let Some(header) = archive.get(offset..offset + BLOCK) {
+        if header.iter().all(|b| *b == 0) {
+            complete = archive
+                .get(offset + BLOCK..offset + 2 * BLOCK)
+                .is_some_and(|next| next.iter().all(|b| *b == 0));
+            break;
+        }
+        let header = ReadHeader(header);
+        let size = header.size().ok_or(MALFORMED)? as usize;
+        let start = offset + BLOCK;
+        let data = archive.get(start..start + size).ok_or(MALFORMED)?;
+        match header.kind() {
+            b'L' | b'x' => {
+                if data.len() > 64 * 1024 {
+                    return Err(MALFORMED);
+                }
+                if header.kind() == b'L' {
+                    long_name = Some(
+                        String::from_utf8_lossy(data)
+                            .trim_end_matches('\0')
+                            .to_owned(),
+                    );
+                } else if let Some(path) = pax_path(data) {
+                    long_name = Some(path);
+                }
+            }
+            b'g' => {}
+            kind => {
+                let raw_name = long_name.take().unwrap_or_else(|| header.name());
+                let name = raw_name.trim_start_matches("./").trim_end_matches('/');
+                let rel = if container_root {
+                    name.split_once('/').map(|(_, rel)| rel)
+                } else if (name == "." || name.is_empty()) && kind == b'5' {
+                    None
+                } else {
+                    Some(name)
+                };
+                if let Some(rel) = rel {
+                    if !valid_relative(rel) {
+                        return Err(MALFORMED);
+                    }
+                    paths.push((rel.to_owned(), kind == b'5'));
+                }
+            }
+        }
+        offset = start + padded(size);
+    }
+    if !container_root && !complete {
+        return Err(MALFORMED);
+    }
+    Ok(paths)
 }
 
 /// Requires the exact directory and a complete archive, including for an
@@ -250,15 +331,19 @@ pub fn read_named_tree(
     max_total: u64,
     directory: &str,
 ) -> Result<Vec<TreeEntry>, InvalidArchive> {
-    read_entries(archive, max_total, true, Some(directory))
+    read_entries(archive, max_total, true, Some(directory), |_| false)
 }
 
-fn read_entries(
+fn read_entries<F>(
     archive: &[u8],
     max_total: u64,
     container_root: bool,
     expected_directory: Option<&str>,
-) -> Result<Vec<TreeEntry>, InvalidArchive> {
+    skip: F,
+) -> Result<Vec<TreeEntry>, InvalidArchive>
+where
+    F: FnMut(&str) -> bool,
+{
     let mut reader = TreeReader {
         entries: Vec::new(),
         long_name: None,
@@ -266,6 +351,7 @@ fn read_entries(
         container_root,
         expected_directory,
         saw_directory: false,
+        skip,
     };
     let mut offset = 0;
     let mut complete = false;

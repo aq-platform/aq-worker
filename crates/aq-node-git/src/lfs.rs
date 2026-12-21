@@ -1,5 +1,21 @@
-//! Offline clean filters only. This does not advertise end-to-end LFS support.
+//! Offline filters and verified hydration helpers. End-to-end support is not advertised.
 use super::*;
+
+mod candidate;
+mod hydration;
+mod preparation;
+pub use candidate::LfsRangeInventory;
+pub use preparation::LfsPreparation;
+pub mod objects;
+pub(crate) use hydration::verify_hydrated_entry;
+pub use hydration::{HydratedLfsSources, LfsUsage};
+
+/// Existing checkpoint identity plus its original repository binding generation.
+#[derive(Clone, Copy)]
+pub struct LfsCheckpoint {
+    pub operation: Uuid,
+    pub binding_generation: u64,
+}
 
 pub const MISSING_CLIENT: &str = "offline LFS clean unavailable: install the pinned Git LFS alongside the trusted Git executable and restart the worker";
 
@@ -221,3 +237,11 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod checkpoint_tests;
+#[cfg(test)]
+mod preparation_tests;
+
+#[cfg(test)]
+mod test_exchange;

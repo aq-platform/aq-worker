@@ -7,7 +7,7 @@ fn session() -> SessionIdentity {
     }
 }
 #[test]
-fn independent_permit_is_exact_bounded_and_expiring() {
+fn independent_permit_is_exact_and_expiring() {
     let s = session();
     let digest = Digest::of(b"manifest");
     let p = ExecutionPermit {
@@ -27,12 +27,17 @@ fn independent_permit_is_exact_bounded_and_expiring() {
         generation: 1,
     };
     assert!(p.validate_at(&other, &digest, 100).is_err());
-    let mut excessive = p;
-    excessive.expires_boot_ms = 100 + MAX_PERMIT_MS + 1;
-    assert!(excessive.validate_at(&s, &digest, 100).is_err());
+    let mut empty = p;
+    empty.expires_boot_ms = empty.issued_boot_ms;
+    assert!(
+        empty.validate_at(&s, &digest, 100).is_err(),
+        "an empty window is refused"
+    );
 }
+/// P16: the permit window is the worker's absence tolerance; 0 (or an interactive lease)
+/// leaves it to the grant deadline the caller checks.
 #[test]
-fn interactive_permit_has_no_window_cap_and_keeps_default_limit_and_expiry() {
+fn permit_window_is_the_worker_absence_tolerance() {
     let session = session();
     let digest = Digest::of(b"manifest");
     let mut permit = ExecutionPermit {
@@ -40,35 +45,50 @@ fn interactive_permit_has_no_window_cap_and_keeps_default_limit_and_expiry() {
         manifest_digest: digest.clone(),
         sequence: 1,
         issued_boot_ms: 100,
-        expires_boot_ms: 100 + MAX_PERMIT_MS,
+        expires_boot_ms: 100 + 600_000,
     };
-    assert!(permit.validate_at(&session, &digest, 100).is_ok());
+    let mut limits = aq_session_protocol::ResourceLimits {
+        memory_bytes: 1,
+        cpu_millis: 1,
+        process_limit: 1,
+        wall_time_ms: 14_400_000,
+        stop_grace_ms: 0,
+        worker_absence_ms: Some(600_000),
+    };
+    let cap = absence_cap(&limits);
+    assert!(permit.validate_window(&session, &digest, 100, cap).is_ok());
     permit.expires_boot_ms += 1;
-    assert!(permit.validate_at(&session, &digest, 100).is_err());
+    assert!(permit.validate_window(&session, &digest, 100, cap).is_err());
+    for absent in [None, Some(0)] {
+        limits.worker_absence_ms = absent;
+        assert_eq!(absence_cap(&limits), None);
+    }
     permit.expires_boot_ms = 100 + 14_400_000;
-    assert!(permit.validate_at(&session, &digest, 100).is_err());
+    assert!(permit.validate_window(&session, &digest, 100, None).is_ok());
     assert!(
         permit
-            .validate_at_scoped(&session, &digest, 100, true)
-            .is_ok()
-    );
-    assert!(
-        permit
-            .validate_at_scoped(&session, &digest, permit.expires_boot_ms, true)
-            .is_err()
-    );
-    assert!(
-        permit
-            .validate_at_scoped(&session, &Digest::of(b"other"), 100, true)
-            .is_err()
-    );
-    permit.expires_boot_ms = permit.issued_boot_ms;
-    assert!(
-        permit
-            .validate_at_scoped(&session, &digest, 100, true)
+            .validate_window(&session, &digest, permit.expires_boot_ms, None)
             .is_err(),
-        "an empty window is still refused"
+        "the uncapped permit still expires"
     );
+}
+/// The worker issues each permit to the tolerance, never past the grant deadline.
+#[test]
+fn permit_until_follows_the_tolerance_and_the_deadline() {
+    let mut limits = aq_session_protocol::ResourceLimits {
+        memory_bytes: 1,
+        cpu_millis: 1,
+        process_limit: 1,
+        wall_time_ms: 1,
+        stop_grace_ms: 0,
+        worker_absence_ms: None,
+    };
+    assert_eq!(limits.permit_until(1_000, 9_000), 9_000);
+    limits.worker_absence_ms = Some(0);
+    assert_eq!(limits.permit_until(1_000, 9_000), 9_000);
+    limits.worker_absence_ms = Some(500);
+    assert_eq!(limits.permit_until(1_000, 9_000), 1_500);
+    assert_eq!(limits.permit_until(8_800, 9_000), 9_000);
 }
 #[test]
 fn local_command_bounds_and_protected_environment() {

@@ -7,10 +7,10 @@ use crate::{
     git::AqGit,
 };
 use anyhow::{Context, Result};
-use aq_protocol::{ControlResponse, HandoffNotice, HandoffReason};
+use aq_protocol::{ControlResponse, HandoffReason, WorkerDecline};
 use std::{
     collections::HashSet,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -79,6 +79,21 @@ fn exhausted_reason(e: &anyhow::Error, failures: u32) -> String {
         attempt.unwrap_or_default()
     )
 }
+/// One printable hold reason for an unconfirmed source-retention failure, naming the attempt
+/// when known (`result_source_retention_failed: attempt <id>: <bounded cause>`).
+fn retention_failure_reason(attempt: Uuid, cause: &str) -> String {
+    const CAUSE_BOUND: usize = 240;
+    let bounded: String = cause
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(CAUSE_BOUND)
+        .collect();
+    if attempt.is_nil() {
+        format!("result_source_retention_failed: {bounded}")
+    } else {
+        format!("result_source_retention_failed: attempt {attempt}: {bounded}")
+    }
+}
 fn hold_log_key(reason: &str) -> (&str, &str) {
     if reason.starts_with(RECOVERY_EXHAUSTED)
         && let Some((_, cause)) = reason.split_once(" recoveries failed, the last: ")
@@ -86,6 +101,30 @@ fn hold_log_key(reason: &str) -> (&str, &str) {
         return (RECOVERY_EXHAUSTED, cause);
     }
     ("", reason)
+}
+/// Attached by the backend to the error of an attempt that failed before its launch: the slot
+/// declines it at once with the error's text, so the server closes it now, not at its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchFailure {
+    pub attempt: Uuid,
+    pub stage: &'static str,
+}
+impl std::fmt::Display for LaunchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attempt {} failed at {}", self.attempt, self.stage)
+    }
+}
+impl LaunchFailure {
+    /// The decline of the failure `e` carries, if any; its text leaves out this context.
+    pub fn decline(e: &anyhow::Error) -> Option<WorkerDecline> {
+        let failure = e.downcast_ref::<Self>()?;
+        let marker = failure.to_string();
+        let text = (e.chain().map(ToString::to_string))
+            .filter(|c| *c != marker)
+            .collect::<Vec<_>>()
+            .join(": ");
+        Some(WorkerDecline::new(failure.attempt, failure.stage, &text))
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoverOutcome {
@@ -137,6 +176,13 @@ pub trait SlotBackend: Send + Sync + 'static {
         true
     }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>>;
+    /// Returns an attempt in `ctx.state_dir` whose source retention receipt (or result report
+    /// custody) is still unconfirmed. While this returns `Some(_)` or `Err(_)`, the supervisor
+    /// must neither archive `current` nor remove the slot from the held report (except on
+    /// explicit server release, lost-attempt settlement, or confirmed terminal detachment).
+    fn unconfirmed_retention(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
+        Ok(None)
+    }
     /// Destroys the leftover stopped sandboxes of the slot's claimed attempts (their work is in
     /// the worktree): the driver can be killed between its claim and the node's destroy.
     async fn release_claimed(&self, ctx: SlotContext) -> Result<usize>;
@@ -144,14 +190,13 @@ pub trait SlotBackend: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait ControlSource: Send + Sync + 'static {
     async fn control(&self) -> Result<ControlResponse>;
-    /// Posts the notice for an attempt of `slot`, under that slot's node credential.
-    async fn handoff(&self, slot: u32, notice: &HandoffNotice) -> Result<()>;
+    /// Declines an attempt of `slot` that failed before launch, under that slot's credential.
+    async fn decline(&self, slot: u32, decline: &WorkerDecline) -> Result<()>;
     /// Spec 0022: the harness bundle report the next control request carries.
     fn report_harnesses(&self, _report: Vec<aq_protocol::HarnessBundleStatus>) {}
 }
-/// The machine's server calls. The control poll uses slot 1's credential (the
-/// server groups the slots by machine key). A handoff notice uses its own slot's: the server
-/// refuses a notice for an attempt the posting node does not own.
+/// The machine's control poll, under slot 1's credential (the server groups the slots by
+/// machine key).
 pub struct MachineLink {
     primary: Arc<ServerLink>,
     enrollments: Vec<PathBuf>,
@@ -179,11 +224,14 @@ impl ControlSource for MachineLink {
     async fn control(&self) -> Result<ControlResponse> {
         self.primary.control().await
     }
-    async fn handoff(&self, slot: u32, notice: &HandoffNotice) -> Result<()> {
-        if slot == 1 || self.single_node {
-            return self.primary.handoff(notice).await;
-        }
-        self.slot(slot)?.handoff(notice).await
+    async fn decline(&self, slot: u32, decline: &WorkerDecline) -> Result<()> {
+        let reply = if slot == 1 || self.single_node {
+            self.primary.decline(decline).await
+        } else {
+            self.slot(slot)?.decline(decline).await
+        }?;
+        tracing::info!(slot, attempt_id = %decline.attempt_id, %reply, "launch failure declined");
+        Ok(())
     }
     fn report_harnesses(&self, report: Vec<aq_protocol::HarnessBundleStatus>) {
         self.primary.set_harness_report(report);
@@ -216,13 +264,11 @@ pub const CONTROL_INTERVAL: Duration = Duration::from_secs(5);
 pub const BACKOFF_START: Duration = Duration::from_secs(30);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const REVOKED_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a stop waits for the slots to end after it told them to (inside systemd's stop
+/// margin). Running agents are not waited for: their hosts outlive the service.
 const FORCE_WAIT: Duration = Duration::from_secs(20);
-/// Bound on one handoff notice post during the stop (the posts also end with the grace).
-const HANDOFF_POST_WAIT: Duration = Duration::from_secs(4);
-// systemd's TimeoutStopSec is the grace plus STOP_MARGIN: the forced stop must fit in the
-// margin. A post started just before the grace ends is the most the handoff can add.
-const _: () = assert!(FORCE_WAIT.as_secs() + HANDOFF_POST_WAIT.as_secs() < STOP_MARGIN.as_secs());
-pub use handoff::{SERVICE_STOP_MARKER, mark_handoff, recorded_handoff, running_attempts};
+const _: () = assert!(FORCE_WAIT.as_secs() < STOP_MARGIN.as_secs());
+pub use handoff::{mark_handoff, recorded_handoff};
 
 /// Why polling is paused; slots poll only while no flag is set.
 const REVOKED: usize = 0;
@@ -426,27 +472,17 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         }
     }
 
+    /// Stops polling and tells every slot to end at once. A slot whose agent runs leaves its
+    /// host running and its state in `current`; the next start re-adopts it (P18).
     async fn stop_slots(&self, loops: &mut JoinSet<(u32, bool)>) {
         self.stopping.send_replace(true);
         self.pause.set(STOPPING, true);
-        let grace = tokio::time::sleep(Duration::from_millis(self.sup.config.shutdown_grace_ms));
-        tokio::pin!(grace);
-        let mut posted = HashSet::new();
-        let grace_end = grace.deadline();
-        while !loops.is_empty() {
-            // Bounded by the grace, so the stop stays inside systemd's TimeoutStopSec.
-            let _ = tokio::time::timeout_at(grace_end, self.hand_off_running(&mut posted)).await;
-            tokio::select! {
-                () = drain(loops) => {}
-                () = &mut grace => {
-                    self.force.send_replace(true);
-                    if tokio::time::timeout(FORCE_WAIT, drain(loops)).await.is_err() {
-                        tracing::error!("slots did not stop after the forced shutdown");
-                    }
-                    break;
-                }
-                () = tokio::time::sleep(CONTROL_INTERVAL) => {}
-            }
+        self.force.send_replace(true);
+        if tokio::time::timeout(FORCE_WAIT, drain(loops))
+            .await
+            .is_err()
+        {
+            tracing::error!("slots did not stop after the service stop");
         }
     }
 }
@@ -760,6 +796,29 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             _ => {}
         }
+        // Never release or stop reporting a slot as held while its attempt lacks a confirmed
+        // retention receipt (unless the server explicitly released it, or it was lost-settled).
+        if !released && !matches!(recovered, RecoverOutcome::Lost) {
+            match self.sup.backend.unconfirmed_retention(ctx) {
+                Ok(None) => {}
+                Ok(Some(attempt)) => {
+                    let why = retention_failure_reason(
+                        attempt,
+                        "recovery ended without confirmed source retention receipt",
+                    );
+                    self.mark_held(slot, &why);
+                    return Ok(Settlement::RetryHeld);
+                }
+                Err(e) => {
+                    let why = retention_failure_reason(
+                        Uuid::nil(),
+                        &format!("could not verify source retention receipt: {e:#}"),
+                    );
+                    self.mark_held(slot, &why);
+                    return Ok(Settlement::RetryHeld);
+                }
+            }
+        }
         // Which claims preserved their sandbox is read from the journal (durable), so this
         // holds after a reboot emptied the runtime dir and its driver markers.
         match self.sup.backend.release_claimed(ctx.clone()).await {
@@ -836,9 +895,29 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         if let Err(e) = &released {
             tracing::warn!(slot, "claimed sandbox release: {e:#}");
         }
-        // An attempt that failed after admission keeps its state for recovery (handoff
-        // notice and salvage); only a finished or never-admitted attempt is archived.
-        self.archive_finished(&ctx, result.is_err() || released.is_err());
+        // An attempt that failed after admission or lacks a confirmed retention receipt keeps
+        // its state for recovery and stays reported held; only a durably retained & reported
+        // (or never-admitted) attempt is archived.
+        let unconfirmed = match self.sup.backend.unconfirmed_retention(&ctx) {
+            Ok(attempt) => attempt,
+            Err(e) => {
+                tracing::warn!(slot, "check retention confirmation: {e:#}");
+                Some(Uuid::nil())
+            }
+        };
+        let uncertain = result.is_err() || released.is_err() || unconfirmed.is_some();
+        self.archive_finished(&ctx, uncertain);
+        if let Some(attempt) = unconfirmed {
+            let cause = match &result {
+                Err(e) => format!("{e:#}"),
+                Ok(_) => "attempt ended without confirmed source retention receipt".into(),
+            };
+            let why = retention_failure_reason(attempt, &cause);
+            self.mark_held(slot, &why);
+            if result.is_ok() {
+                return Err(anyhow::anyhow!("{why}"));
+            }
+        }
         result
     }
     fn watch_slot_pause(&self, slot: u32) -> (tokio::task::JoinHandle<()>, watch::Receiver<bool>) {

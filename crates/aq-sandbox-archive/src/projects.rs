@@ -2,7 +2,7 @@
 use crate::{
     docker_engine::WorkspaceBindPaths,
     tar::TreeEntry,
-    workspace::{changes_since, check_tree_in, collect_tree, sync_tree},
+    workspace::{CopyBackRefused, changes_since, check_tree_in, collect_tree, sync_tree},
 };
 use anyhow::{Context, Result, ensure};
 use aq_node_git::workspaces::{self, Access, Workspaces};
@@ -46,16 +46,16 @@ impl ChildMount {
 
 /// Every authorized child of the frozen plan with its verified parent. The
 /// declaration supplies no authority: the parent must be the primary's own
-/// repository (from its trusted record) or a writable sibling of the plan.
+/// repository (from its trusted worktree or bundle source record) or a
+/// writable sibling of the plan.
 pub fn child_mounts(primary: &Path) -> Result<Vec<ChildMount>> {
     let plan = workspaces::load(primary)?;
     if !plan.has_children() {
         return Ok(Vec::new());
     }
-    let repository = aq_node_git::NodeGit::open(primary)
-        .ok()
-        .map(|tree| tree.grant.repository_id);
-    children_of_plan(&plan, repository)
+    // A bundle-restored primary has no node worktree: its verified bundle
+    // source record names the repository instead.
+    children_of_plan(&plan, workspaces::primary_repository(primary))
 }
 
 pub fn children_of_plan(
@@ -182,6 +182,12 @@ fn upload_view<'a>(entries: &'a [TreeEntry], placeholders: &[&str]) -> Cow<'a, [
 /// Copy-back never takes a mounted child's files into its parent: anything
 /// returned at or below a placeholder is dropped and the placeholder comes
 /// back as the trusted, empty directory (so the gitlink stays unchanged).
+///
+/// The whole returned tree is checked first ([`check_returned`]), so an
+/// archive that includes the mounted content and one that omits it yield the
+/// same parent tree, and a suspicious archive is refused ([`CopyBackRefused`])
+/// before anything is written: the stopped sandbox keeps the evidence and the
+/// parent's edits for the owner.
 pub fn without_children(
     primary: &Path,
     parent: Option<uuid::Uuid>,
@@ -193,6 +199,10 @@ pub fn without_children(
         .collect();
     if mounts.is_empty() {
         return Ok(entries);
+    }
+    if let Err(error) = check_returned(primary, &mounts, &entries) {
+        tracing::warn!(error = %format!("{error:#}"), "copy-back of a submodule parent refused");
+        return Err(error.context(CopyBackRefused));
     }
     let mut kept: Vec<_> = entries
         .into_iter()
@@ -223,11 +233,89 @@ pub fn without_children(
     Ok(kept)
 }
 
+/// The returned tree of one parent, checked as a whole against its children:
+/// every path is plain and unique (no traversal, alias or conflicting entry);
+/// each ancestor of a destination and the destination itself (the exact
+/// protected path) is a directory, never a file or symlink shadowing it; and
+/// each descendant (the mounted content, if the runtime returned it) is
+/// exactly the child's read-only snapshot. A link, hard-linked alias or any
+/// other change below a destination differs from the snapshot and is refused.
+fn check_returned(primary: &Path, mounts: &[ChildMount], entries: &[TreeEntry]) -> Result<()> {
+    let refuse = |path: &str, why: String| {
+        Err(anyhow::anyhow!(why).context(crate::workspace::RefusedPath::new(path)))
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        let path = entry.path();
+        if !strictly_plain(path) {
+            return refuse(path, "copy-back path is not plain".into());
+        }
+        if !seen.insert(path) {
+            return refuse(path, "copy-back path appears twice".into());
+        }
+    }
+    for mount in mounts {
+        let below = format!("{}/", mount.path);
+        let mut snapshot: Option<BTreeMap<String, TreeEntry>> = None;
+        for entry in entries {
+            let path = entry.path();
+            if inside(&mount.path, path) {
+                // The exact destination or one of its ancestors.
+                if !matches!(entry, TreeEntry::Dir { .. }) {
+                    let why = format!("shadows the read-only submodule at {}", mount.path);
+                    return refuse(path, why);
+                }
+                continue;
+            }
+            let Some(rel) = path.strip_prefix(&below) else {
+                continue;
+            };
+            if snapshot.is_none() {
+                let root = workspaces::readonly_path(primary, mount.project);
+                let Ok(tree) = collect_tree(&root, u64::MAX) else {
+                    let why = format!("read-only snapshot of {} unavailable", mount.path);
+                    return refuse(path, why);
+                };
+                let tree = tree.into_iter().map(|e| (e.path().to_owned(), e));
+                snapshot = Some(tree.collect());
+            }
+            let same = match (entry, snapshot.as_ref().and_then(|s| s.get(rel))) {
+                (TreeEntry::Dir { .. }, Some(TreeEntry::Dir { .. })) => true,
+                (TreeEntry::File { data, .. }, Some(TreeEntry::File { data: kept, .. })) => {
+                    data == kept
+                }
+                (
+                    TreeEntry::Symlink { target, .. },
+                    Some(TreeEntry::Symlink { target: kept, .. }),
+                ) => target == kept,
+                _ => false,
+            };
+            if !same {
+                let why = format!("differs from the read-only snapshot of {}", mount.path);
+                return refuse(path, why);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Plain components only, with no empty or `.` component that `Path`
+/// would silently normalize away (`a//b`, `a/./b`, a trailing `/`).
+fn strictly_plain(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 /// Only the staging code can choose bind targets and daemon paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadOnlySources(BTreeMap<String, PathBuf>);
 
 impl ReadOnlySources {
+    pub fn has_history(&self) -> bool {
+        self.0.contains_key(crate::git_source::TARGET)
+    }
     pub fn mounts(&self) -> impl Iterator<Item = serde_json::Value> + '_ {
         self.0
             .iter()
@@ -240,10 +328,11 @@ impl ReadOnlySources {
         primary: &Path,
         mut remaining: u64,
         mapping: Option<&WorkspaceBindPaths>,
-        git: Option<(uuid::Uuid, &Path)>,
+        git: Option<uuid::Uuid>,
     ) -> Result<u64> {
         let plan = workspaces::load(primary)?;
-        plan.require_supported()?;
+        plan.require_hydration_supported()?;
+        aq_node_git::pin_update::require_applied(primary, &plan)?;
         let children = child_mounts(primary)?;
         let mut mounts = BTreeMap::new();
         let daemon =
@@ -276,15 +365,34 @@ impl ReadOnlySources {
                 "read-only source mount collision"
             );
         }
-        if let Some((attempt, driver_file)) = git {
+        if let Some(attempt) = git {
             let mapping = daemon()?;
-            let private = driver_file.parent().context("sandbox driver directory")?;
-            let (snapshot, left) = crate::git_source::stage(primary, attempt, private, remaining)?;
-            mounts.insert(
-                crate::git_source::TARGET.into(),
-                mapping.on_daemon(&snapshot)?,
+            // The driver can live under a separate short runtime path. Use
+            // the same mapped, attempt-owned directory as sibling snapshots.
+            let private = primary.with_extension("snapshots");
+            let tree = aq_node_git::NodeGit::open(primary)?;
+            ensure!(tree.attempt == attempt, "Git source attempt differs");
+            let optional = tree.grant.optional_history;
+            let staged = crate::git_source::stage(primary, attempt, &private, remaining).and_then(
+                |(snapshot, left)| {
+                    // A convenience mount must never displace the actual job.
+                    if optional {
+                        LaunchTrees::collect(primary, left).context("keep space for task files")?;
+                    }
+                    Ok((mapping.on_daemon(&snapshot)?, left))
+                },
             );
-            remaining = left;
+            match staged {
+                Ok((snapshot, left)) => {
+                    mounts.insert(crate::git_source::TARGET.into(), snapshot);
+                    remaining = left;
+                }
+                Err(error) if optional => {
+                    tracing::warn!(%attempt, %error, "optional Git history unavailable");
+                    eprintln!("aq-sandbox-harness: optional Git history unavailable: {error:#}");
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.0 = mounts;
         Ok(remaining)

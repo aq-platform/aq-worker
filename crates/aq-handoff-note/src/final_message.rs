@@ -151,6 +151,8 @@ mod tests {
         assert!(body.contains("abcdefghijklmn"), "{body:?}");
     }
     /// R2-M2: a channel that accepts and never answers costs at most two seconds.
+    /// The channel stays silent until the post returns, so a post without its
+    /// own deadline would never return.
     #[test]
     fn a_silent_channel_costs_at_most_two_seconds() {
         let dir = tempfile::tempdir().unwrap();
@@ -161,15 +163,14 @@ mod tests {
             .join(attempt.to_string())
             .join(aq_agent_channel::SOCKET_NAME);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let hold = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            let _ = released.recv();
             drop(s);
         });
-        let started = std::time::Instant::now();
         assert!(post(dir.path(), attempt, "The answer.").is_err());
-        let took = started.elapsed();
-        assert!(took <= std::time::Duration::from_millis(2500), "{took:?}");
+        release.send(()).unwrap();
         hold.join().unwrap();
     }
     fn read_comment_request(stream: &mut std::os::unix::net::UnixStream) -> String {

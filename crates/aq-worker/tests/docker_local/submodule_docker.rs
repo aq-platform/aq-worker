@@ -1,5 +1,6 @@
-//! M4 against a real, disposable Docker daemon (CI's `tests` job pulls the
-//! pinned image). Runs when the `docker` CLI reaches a daemon; on CI (`CI` set)
+//! M4 and M5 against a real, disposable Docker daemon (CI's `tests` job pulls
+//! the pinned image): the exact child mounted read-only, then the export
+//! replayed into the parent and committed without any child file. Runs when the `docker` CLI reaches a daemon; on CI (`CI` set)
 //! an unavailable daemon fails the test instead of skipping it.
 use aq_node_git::{
     test_support::{CHILD_A_BYTES, CHILD_B_BYTES, Central, at, config, git, remote},
@@ -20,6 +21,10 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(feature = "project_environments")]
+#[path = "workspace_sources.rs"]
+mod workspace_sources;
+
 const IMAGE: &str =
     "ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3";
 
@@ -31,7 +36,7 @@ fn daemon_available() -> bool {
         .status()
         .is_ok_and(|s| s.success());
     if !ok && std::env::var_os("CI").is_some() {
-        panic!("CI must provide a Docker daemon with {IMAGE} for the M4 mount test");
+        panic!("CI must provide a Docker daemon with {IMAGE} for the M4/M5 submodule test");
     }
     ok
 }
@@ -73,6 +78,13 @@ fn file(entries: &[aq_sandbox_archive::tar::TreeEntry], path: &str) -> Option<Ve
     })
 }
 
+/// The blob id `bytes` would have, without writing it anywhere.
+fn blob_id(dir: &Path, bytes: &[u8]) -> String {
+    let scratch = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(scratch.path(), bytes).unwrap();
+    git(dir, &["hash-object", scratch.path().to_str().unwrap()])
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -102,7 +114,24 @@ impl Sandbox {
     /// volume at /aq/work, the staged read-only mounts, the home uploaded
     /// into the created container before start.
     fn create(name: &str, primary: &Path, root: &Path) -> (Self, Value, u64, LaunchTrees) {
-        let budget = 1 << 20;
+        Self::create_running(name, primary, root, BUILD)
+    }
+    fn create_running(
+        name: &str,
+        primary: &Path,
+        root: &Path,
+        script: &str,
+    ) -> (Self, Value, u64, LaunchTrees) {
+        Self::create_with_image(name, primary, root, script, IMAGE)
+    }
+    fn create_with_image(
+        name: &str,
+        primary: &Path,
+        root: &Path,
+        script: &str,
+        image: &str,
+    ) -> (Self, Value, u64, LaunchTrees) {
+        let budget = 1 << 23;
         let mut sources = ReadOnlySources::default();
         let mapping = WorkspaceBindPaths {
             worker_root: root.to_owned(),
@@ -114,7 +143,11 @@ impl Sandbox {
         let mounts: Vec<Value> = sources.mounts().collect();
         let launch = LaunchTrees::collect(primary, left).unwrap();
         let volume = format!("{name}-work");
-        docker(&["volume", "create", &volume]);
+        let sandbox = Self {
+            name: name.into(),
+            volume,
+        };
+        docker(&["volume", "create", &sandbox.volume]);
         let mut args = vec![
             "create".to_owned(),
             "--pull=never".into(),
@@ -124,7 +157,7 @@ impl Sandbox {
             "--security-opt=no-new-privileges".into(),
             "--workdir=/aq/work".into(),
             "--mount".into(),
-            format!("type=volume,src={volume},dst=/aq/work"),
+            format!("type=volume,src={},dst=/aq/work", sandbox.volume),
         ];
         for mount in &mounts {
             assert_eq!(mount["Type"], "bind");
@@ -136,15 +169,17 @@ impl Sandbox {
                 mount["Target"].as_str().unwrap()
             ));
         }
-        args.extend([IMAGE.into(), "/bin/sh".into(), "-c".into(), BUILD.into()]);
+        args.extend([
+            "--user=0:0".into(),
+            "--entrypoint=/bin/sh".into(),
+            image.into(),
+            "-c".into(),
+            script.into(),
+        ]);
         docker(&args.iter().map(String::as_str).collect::<Vec<_>>());
         let archive =
             aq_sandbox_archive::tar::tree_archive("aq/work", &launch.upload_home()).unwrap();
         docker_stdin(&["cp", "-", &format!("{name}:/")], &archive);
-        let sandbox = Self {
-            name: name.into(),
-            volume,
-        };
         (sandbox, json!(mounts), budget - left, launch)
     }
     fn run(&self) -> String {
@@ -245,6 +280,12 @@ fn real_docker_mounts_exact_child_read_only_under_parent_and_attempts_tear_down_
         primaries.push(primary);
     }
     let tag = Uuid::new_v4().simple().to_string();
+    let runtime_name = docker(&["info", "--format", "{{.DefaultRuntime}}"])
+        .trim()
+        .to_owned();
+    let server_version = docker(&["version", "--format", "{{.Server.Version}}"])
+        .trim()
+        .to_owned();
     // Both attempts' sandboxes exist at once, on different child revisions.
     let (first, first_mounts, first_bytes, first_launch) =
         Sandbox::create(&format!("aq-m4-{tag}-a"), &primaries[0], &root);
@@ -282,6 +323,7 @@ fn real_docker_mounts_exact_child_read_only_under_parent_and_attempts_tear_down_
     assert!(built.ends_with(CHILD_A_BYTES), "the build read child A");
     let hash = String::from_utf8(file(&returned, "out/child.sha256").unwrap()).unwrap();
     assert_eq!(hash.trim(), sha256(CHILD_A_BYTES));
+    let returned_m5 = returned.clone();
     let kept = without_children(&primaries[0], None, returned).unwrap();
     let changed = first_launch.copy_back(&primaries[0], &kept, &[]).unwrap();
     assert!(
@@ -301,6 +343,65 @@ fn real_docker_mounts_exact_child_read_only_under_parent_and_attempts_tear_down_
         status.contains("a.txt") && status.contains("out/"),
         "{status}"
     );
+
+    // M5 replay: the same export without the mounted content gives the same
+    // parent-only diff, and the committed parent keeps exactly gitlink A.
+    let omitted: Vec<_> = (returned_m5.iter())
+        .filter(|e| !e.path().starts_with("deps/shared/"))
+        .cloned()
+        .collect();
+    let kept = without_children(&primaries[0], None, omitted).unwrap();
+    assert_eq!(
+        first_launch.copy_back(&primaries[0], &kept, &[]).unwrap(),
+        changed
+    );
+    let (_, pushed) = runtime
+        .block_on(node.finish(primaries[0].clone(), "AQ attempt m5".into()))
+        .unwrap();
+    let aq_node_git::Pushed::Pushed { commit, .. } = pushed else {
+        panic!("parent result not pushed")
+    };
+    assert_eq!(
+        git(&primaries[0], &["ls-tree", &commit, "deps/shared"]),
+        format!("160000 commit {}\tdeps/shared", fixture.child_a)
+    );
+    assert_eq!(
+        git(
+            &primaries[0],
+            &["rev-parse", &format!("{commit}:.gitmodules")]
+        ),
+        fixture.modules_blob
+    );
+    let reached = git(&primaries[0], &["rev-list", "--objects", &commit]);
+    for bytes in [CHILD_A_BYTES, CHILD_B_BYTES] {
+        let blob = blob_id(&primaries[0], bytes);
+        assert!(
+            !reached.contains(&blob),
+            "a child file entered the parent's objects"
+        );
+    }
+    assert!(
+        git(&primaries[0], &["ls-tree", "-r", "--name-only", &commit]).contains("out/build.txt")
+    );
+
+    // The live checkpoint reads a running sandbox: record what that export
+    // returns for the mount, and that it filters to the same parent tree.
+    let (live, _, _, _) = Sandbox::create_running(
+        &format!("aq-m4-{tag}-live"),
+        &primaries[0],
+        &root,
+        "exec sleep 300",
+    );
+    docker(&["start", &live.name]);
+    let raw = live.work_archive();
+    let running = aq_sandbox_archive::tar::read_workspace_tree(&raw, 1 << 22, true).unwrap();
+    let running_mounted_file = file(&running, "deps/shared/shared.txt");
+    if let Some(bytes) = &running_mounted_file {
+        assert_eq!(bytes, CHILD_A_BYTES);
+    }
+    let kept = without_children(&primaries[0], None, running).unwrap();
+    assert!(kept.iter().all(|e| !e.path().starts_with("deps/shared/")));
+    drop(live);
 
     // Teardown of the first attempt leaves the second usable.
     drop(first);
@@ -327,6 +428,15 @@ fn real_docker_mounts_exact_child_read_only_under_parent_and_attempts_tear_down_
         "child_oids": {"A": fixture.child_a, "B": fixture.child_b},
         "docker_returned_mounted_child_file": mounted_file.is_some(),
         "parent_changes": changed,
+        "m5": {
+            "runtime": runtime_name,
+            "server_version": server_version,
+            "stopped_export_included_mounted_child_file": mounted_file.is_some(),
+            "running_export_included_mounted_child_file": running_mounted_file.is_some(),
+            "parent_commit": commit,
+            "gitlink": fixture.child_a,
+            "child_blobs_in_parent_objects": 0,
+        },
     });
     println!("{evidence}");
     if let Some(dir) = std::env::var_os("AQ_EVIDENCE_DIR") {
@@ -336,4 +446,198 @@ fn real_docker_mounts_exact_child_read_only_under_parent_and_attempts_tear_down_
         )
         .unwrap();
     }
+}
+
+/// M6 against a real, disposable Docker daemon (runs on CI where Docker with
+/// the pinned Ubuntu image is available; skips locally without a daemon):
+/// applies one authorized A -> C pin update (delivered squash C, with B on
+/// child main and T on an unverified task branch), mounts C read-only alongside
+/// a byte-identical second pin, runs a parent build observing C, copies back,
+/// commits and pushes only the parent, and proves zero child blobs or pushes.
+#[test]
+fn real_docker_m6_pin_update_mounts_delivered_squash_c_and_preserves_second_pin_and_gitmodules() {
+    use aq_node_git::test_support::{
+        CHILD_C_BYTES, CHILD_D_BYTES, CHILD_TASK_TIP_BYTES, SECOND_PIN_BYTES,
+    };
+
+    if !daemon_available() {
+        eprintln!("skipped: no Docker daemon with {IMAGE} (CI runs this test)");
+        return;
+    }
+    let plans: Arc<Mutex<HashMap<Uuid, Workspaces>>> = Arc::default();
+    let served = plans.clone();
+    let central = Central::start_with(axum::Router::new().route(
+        "/v1/git/grants/{attempt}/workspaces",
+        axum::routing::get(
+            move |axum::extract::Path(attempt): axum::extract::Path<Uuid>| async move {
+                axum::Json(
+                    served
+                        .lock()
+                        .unwrap()
+                        .get(&attempt)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            },
+        ),
+    ));
+    let fixture = central.submodule_pin_update_fixture();
+    central.reject_gitlink_and_modules_changes();
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().to_path_buf();
+    let node = config(&root).node(remote(&central));
+    let (parent_repo, child_project, child_repo, second_project, second_repo) = (
+        Uuid::from_u128(7),
+        Uuid::from_u128(31),
+        Uuid::from_u128(32),
+        Uuid::from_u128(41),
+        Uuid::from_u128(42),
+    );
+    let attempt = Uuid::from_u128(601);
+    let primary = at(&root, attempt.as_u128());
+    let grant = central.grant("m6-docker-parent", None);
+    let envelope = fixture.envelope(
+        (Uuid::from_u128(7601), attempt),
+        (parent_repo, 1),
+        (child_repo, 2),
+        Uuid::from_u128(9601),
+    );
+    let plan = Workspaces {
+        workspaces: vec![
+            fixture.updated_child(
+                (child_project, child_repo, 2),
+                (parent_repo, &fixture.parent_a),
+                (&fixture.child_a, &fixture.child_c),
+            ),
+            fixture.second_child(second_project, second_repo, parent_repo, &fixture.parent_a),
+        ],
+        submodule_pin_update_v1: Some(envelope),
+        ..Workspaces::default()
+    };
+    plans.lock().unwrap().insert(attempt, plan);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        node.start(attempt, primary.clone(), grant).await.unwrap();
+        node.start_siblings(attempt, &primary, Duration::from_secs(30), true)
+            .await
+            .unwrap();
+    });
+
+    let script = r#"set -eu
+cd /aq/work
+test -d deps/shared && test ! -e deps/shared/.git && test ! -e .git
+test -d deps/other && test ! -e deps/other/.git
+mkdir -p out
+cat a.txt deps/shared/shared.txt deps/other/other.txt > out/build.txt
+sha256sum deps/shared/shared.txt | cut -d' ' -f1 > out/child.sha256
+sha256sum deps/other/other.txt | cut -d' ' -f1 > out/second.sha256
+printf 'parent rebuilt for C\n' >> a.txt
+if printf x > deps/shared/shared.txt 2>/dev/null; then echo child-writable; exit 3; fi
+if printf x > deps/other/other.txt 2>/dev/null; then echo second-writable; exit 4; fi
+echo built-m6
+"#;
+    let tag = Uuid::new_v4().simple().to_string();
+    let (sandbox, _, _, launch) =
+        Sandbox::create_running(&format!("aq-m6-{tag}"), &primary, &root, script);
+    assert!(sandbox.run().contains("built-m6"));
+
+    let raw = sandbox.work_archive();
+    let returned = aq_sandbox_archive::tar::read_workspace_tree(&raw, 1 << 22, true).unwrap();
+    let child_hash = String::from_utf8(file(&returned, "out/child.sha256").unwrap()).unwrap();
+    assert_eq!(child_hash.trim(), sha256(CHILD_C_BYTES));
+    let second_hash = String::from_utf8(file(&returned, "out/second.sha256").unwrap()).unwrap();
+    assert_eq!(second_hash.trim(), sha256(SECOND_PIN_BYTES));
+    let kept = without_children(&primary, None, returned).unwrap();
+    launch.copy_back(&primary, &kept, &[]).unwrap();
+
+    let (_, pushed) = runtime
+        .block_on(node.finish(primary.clone(), "AQ attempt m9a".into()))
+        .unwrap();
+    let aq_node_git::Pushed::Pushed { commit, .. } = pushed else {
+        panic!("parent result not pushed");
+    };
+    assert_eq!(
+        git(&primary, &["ls-tree", &commit, "deps/shared"]),
+        format!("160000 commit {}\tdeps/shared", fixture.child_a)
+    );
+    assert_eq!(
+        git(
+            &primary,
+            &["ls-files", "--stage", "--", ":(literal)deps/shared"]
+        ),
+        format!("160000 {} 0\tdeps/shared", fixture.child_c)
+    );
+    assert!(git(&primary, &["show", &format!("{commit}:a.txt")]).contains("parent rebuilt for C"));
+    assert_eq!(
+        git(&primary, &["ls-tree", &commit, "deps/other"]),
+        format!("160000 commit {}\tdeps/other", fixture.second_pin)
+    );
+    assert_eq!(
+        git(&primary, &["rev-parse", &format!("{commit}:.gitmodules")]),
+        fixture.modules_blob
+    );
+    let reached = git(&primary, &["rev-list", "--objects", &commit]);
+    for bytes in [
+        CHILD_A_BYTES,
+        CHILD_B_BYTES,
+        CHILD_TASK_TIP_BYTES,
+        CHILD_C_BYTES,
+        CHILD_D_BYTES,
+        SECOND_PIN_BYTES,
+    ] {
+        assert!(
+            !reached.contains(&blob_id(&primary, bytes)),
+            "child blob entered parent Git objects"
+        );
+    }
+    assert!(central.child_pushes().is_empty());
+    drop(sandbox);
+    runtime.block_on(node.end_siblings(&primary)).unwrap();
+    let evidence = json!({
+        "evidence": "m6-real-docker",
+        "image": IMAGE,
+        "parent_commit": commit,
+        "old_pin_a": fixture.child_a,
+        "delivered_pin_c": fixture.child_c,
+        "second_pin": fixture.second_pin,
+        "modules_blob": fixture.modules_blob,
+        "child_sha256_observed": child_hash.trim(),
+        "child_pushes": 0,
+    });
+    println!("{evidence}");
+}
+
+/// P50 against a real daemon: under the sandbox's memory limit, a child of the harness that
+/// allocates past it is killed, and the harness lives on to read its failure.
+#[test]
+fn real_docker_oom_kills_the_harness_child_not_the_harness() {
+    if !daemon_available() {
+        return;
+    }
+    // The harness (the runner's direct child) starts a build that waits until the guard
+    // raised its score, then allocates without bound; the harness reports how it ended.
+    let runner = r#"bash -c '
+bash -c "for i in \$(seq 600); do read a < /proc/self/oom_score_adj; [ \"\$a\" = 1000 ] && break; sleep 0.1; done; tail /dev/zero"
+echo "harness alive, build exit $?"'
+rc=$?
+exit "$rc""#;
+    let script = aq_sandbox_archive::oom::protect(runner);
+    let out = docker(&[
+        "run",
+        "--rm",
+        "--pull=never",
+        "--memory=64m",
+        "--memory-swap=64m",
+        "--user=1000:1000",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        IMAGE,
+        "/bin/bash",
+        "-c",
+        &script,
+    ]);
+    assert!(out.contains("harness alive, build exit 137"), "{out}");
 }

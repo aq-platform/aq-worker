@@ -4,6 +4,8 @@ use sha2::{Digest as _, Sha256};
 
 pub const LFS_FEATURE: &str = "lfs_v1";
 pub const SUBMODULE_FEATURE: &str = "submodule_v1";
+pub const SUBMODULE_PIN_UPDATE_FEATURE: &str = "submodule_pin_update_v1";
+pub const SUBMODULE_PIN_UPDATE_OPERATION: &str = "submodule.pin_update";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +33,77 @@ pub struct SubmoduleSource {
     pub modules_blob_oid: String,
     pub path: String,
     pub gitlink_oid: String,
+}
+
+/// Scoped payload for an authorized child-first submodule pin update (`A -> C`).
+/// Peers must agree on every field; `.gitmodules` and the declaration supply no authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmodulePinUpdatePayload {
+    pub parent_repository_id: Uuid,
+    pub parent_commit: String,
+    pub modules_blob_oid: String,
+    pub path: String,
+    pub old_oid: String,
+    pub child_repository_id: Uuid,
+    pub child_binding_generation: u64,
+    pub delivered_oid: String,
+    pub delivery_receipt_id: Uuid,
+}
+
+/// Server-authorized operation envelope for a single child-first submodule pin update.
+/// A deserialized envelope or receipt ID alone carries no authority: the execution
+/// owner must verify current authority and receipt trust before applying or mounting `C`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinUpdateEnvelope {
+    pub schema_version: u32,
+    pub operation: String,
+    pub operation_id: Uuid,
+    pub attempt_id: Uuid,
+    pub parent_binding_generation: u64,
+    pub payload: SubmodulePinUpdatePayload,
+}
+
+/// Source receipt retained for either the original pin `A` or the protected delivered commit `C`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinSourceReceipt {
+    pub repository_id: Uuid,
+    pub binding_generation: u64,
+    pub commit_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_receipt_id: Option<Uuid>,
+}
+
+/// Durable progress phase of a trusted submodule pin transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinUpdatePhase {
+    /// Authorized child commit `C` has been fetched and verified; parent index not yet updated.
+    ChildFetched,
+    /// Trusted `git update-index --cacheinfo 160000,<C>,<path>` applied and verified.
+    IndexUpdated,
+}
+
+/// Durable journal record beside the primary checkout (`<primary>.pin-update.json`).
+/// Preserves both source receipts (`A` and `C`) while either revision can be restored.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinUpdateJournal {
+    pub envelope: PinUpdateEnvelope,
+    pub child_project_id: Uuid,
+    pub phase: PinUpdatePhase,
+    pub original_pin_receipt: PinSourceReceipt,
+    pub delivered_pin_receipt: PinSourceReceipt,
+}
+
+/// Execution-owner verification for a pin update transition. Must validate
+/// current authority (not expired), matching operation identity, and that
+/// `delivery_receipt_id` is a trusted protected delivery receipt for
+/// `(child_repository_id, child_binding_generation, delivered_oid)`.
+pub trait PinUpdateAuthorization {
+    fn check_current(&self, request: &PinUpdateEnvelope) -> Result<()>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -190,10 +263,38 @@ impl LfsSource {
                 && format!("{:x}", Sha256::digest(bytes)) == self.manifest_sha256,
             "LFS manifest bytes differ from approved inventory"
         );
-        let manifest: LfsManifest =
+        let scoped: ScopedLfsManifest =
             serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid LFS inventory"))?;
+        ensure!(
+            scoped.repository_id == self.repository_id
+                && scoped.binding_generation == self.binding_generation
+                && scoped.checkout_head == self.checkout_head,
+            "LFS manifest scope differs"
+        );
+        let manifest = LfsManifest {
+            entries: scoped.entries,
+        };
         manifest.validate()?;
         Ok(manifest)
+    }
+}
+/// Exact hashed manifest returned by the authenticated workspace route.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedLfsManifest {
+    pub repository_id: Uuid,
+    pub binding_generation: u64,
+    pub checkout_head: String,
+    pub entries: Vec<LfsEntry>,
+}
+impl ScopedLfsManifest {
+    pub fn new(source: &SourceIdentity, manifest: &LfsManifest) -> Self {
+        Self {
+            repository_id: source.repository_id,
+            binding_generation: source.binding_generation,
+            checkout_head: source.checkout_head.clone(),
+            entries: manifest.entries.clone(),
+        }
     }
 }
 impl LfsManifest {
@@ -202,12 +303,19 @@ impl LfsManifest {
             disjoint(self.entries.iter().map(|e| e.path.as_str())),
             "unsafe or overlapping LFS destinations"
         );
+        let mut sizes = std::collections::BTreeMap::new();
         for entry in &self.entries {
             ensure!(
                 matches!(entry.mode.as_str(), "100644" | "100755")
                     && oid(&entry.blob_oid)
                     && sha256(&entry.sha256),
                 "invalid LFS inventory entry"
+            );
+            ensure!(
+                sizes
+                    .insert(&entry.sha256, entry.size)
+                    .is_none_or(|size| size == entry.size),
+                "ambiguous LFS object length"
             );
         }
         Ok(())
@@ -222,6 +330,96 @@ impl SubmoduleSource {
                 && oid(&self.gitlink_oid)
                 && safe_path(&self.path),
             "invalid submodule descriptor"
+        );
+        Ok(())
+    }
+}
+impl SubmodulePinUpdatePayload {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.parent_repository_id.is_nil()
+                && oid(&self.parent_commit)
+                && oid(&self.modules_blob_oid)
+                && safe_path(&self.path)
+                && oid(&self.old_oid)
+                && !self.child_repository_id.is_nil()
+                && self.child_repository_id != self.parent_repository_id
+                && self.child_binding_generation > 0
+                && oid(&self.delivered_oid)
+                && self.old_oid != self.delivered_oid
+                && !self.delivery_receipt_id.is_nil(),
+            "invalid submodule pin update payload"
+        );
+        Ok(())
+    }
+    pub fn child_source(&self) -> SourceIdentity {
+        SourceIdentity {
+            repository_id: self.child_repository_id,
+            binding_generation: self.child_binding_generation,
+            checkout_head: self.delivered_oid.clone(),
+        }
+    }
+}
+impl PinUpdateEnvelope {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == 1
+                && self.operation == SUBMODULE_PIN_UPDATE_OPERATION
+                && !self.operation_id.is_nil()
+                && !self.attempt_id.is_nil()
+                && self.parent_binding_generation > 0,
+            "invalid submodule pin update envelope"
+        );
+        self.payload.validate()
+    }
+    pub fn parent_source(&self) -> SourceIdentity {
+        SourceIdentity {
+            repository_id: self.payload.parent_repository_id,
+            binding_generation: self.parent_binding_generation,
+            checkout_head: self.payload.parent_commit.clone(),
+        }
+    }
+    pub fn child_source(&self) -> SourceIdentity {
+        self.payload.child_source()
+    }
+    pub fn targets(&self, child: &SubmoduleSource) -> bool {
+        child.parent_repository_id == self.payload.parent_repository_id
+            && child.path == self.payload.path
+    }
+}
+impl PinSourceReceipt {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.repository_id.is_nil()
+                && self.binding_generation > 0
+                && oid(&self.commit_oid)
+                && self.delivery_receipt_id.is_none_or(|id| !id.is_nil()),
+            "invalid pin source receipt"
+        );
+        Ok(())
+    }
+}
+impl PinUpdateJournal {
+    pub fn validate(&self) -> Result<()> {
+        self.envelope.validate()?;
+        self.original_pin_receipt.validate()?;
+        self.delivered_pin_receipt.validate()?;
+        ensure!(
+            !self.child_project_id.is_nil()
+                && self.original_pin_receipt.repository_id
+                    == self.envelope.payload.child_repository_id
+                && self.original_pin_receipt.binding_generation
+                    == self.envelope.payload.child_binding_generation
+                && self.original_pin_receipt.commit_oid == self.envelope.payload.old_oid
+                && self.original_pin_receipt.delivery_receipt_id.is_none()
+                && self.delivered_pin_receipt.repository_id
+                    == self.envelope.payload.child_repository_id
+                && self.delivered_pin_receipt.binding_generation
+                    == self.envelope.payload.child_binding_generation
+                && self.delivered_pin_receipt.commit_oid == self.envelope.payload.delivered_oid
+                && self.delivered_pin_receipt.delivery_receipt_id
+                    == Some(self.envelope.payload.delivery_receipt_id),
+            "pin update journal differs from its envelope receipts"
         );
         Ok(())
     }
@@ -280,6 +478,48 @@ impl Workspaces {
                 child.validate()?;
             }
         }
+        if let Some(update) = &self.submodule_pin_update_v1 {
+            update.validate()?;
+            let mut matched = 0usize;
+            for project in &self.workspaces {
+                let Some(child) = &project.submodule_v1 else {
+                    continue;
+                };
+                if update.targets(child) {
+                    ensure!(
+                        project.access == Access::Read
+                            && child.parent_commit == update.payload.parent_commit
+                            && child.modules_blob_oid == update.payload.modules_blob_oid
+                            && child.gitlink_oid == update.payload.old_oid
+                            && project.git.repository_id == update.payload.child_repository_id
+                            && project.binding_generation
+                                == update.payload.child_binding_generation
+                            && project.checkout_head == update.payload.delivered_oid
+                            && project.git.base == update.payload.delivered_oid
+                            && project.git.lease.is_none(),
+                        "submodule pin update differs from child grant"
+                    );
+                    matched += 1;
+                }
+            }
+            ensure!(
+                matched == 1,
+                "submodule pin update must match exactly one read-only child"
+            );
+            if let Some(parent) = self
+                .workspaces
+                .iter()
+                .find(|p| p.git.repository_id == update.payload.parent_repository_id)
+            {
+                ensure!(
+                    parent.access == Access::Write
+                        && parent.submodule_v1.is_none()
+                        && parent.binding_generation == update.parent_binding_generation
+                        && parent.checkout_head == update.payload.parent_commit,
+                    "submodule pin update parent differs from writable pinned grant"
+                );
+            }
+        }
         Ok(())
     }
     /// Join the supplemental grant to the trusted primary admission. workspaces[]
@@ -289,6 +529,16 @@ impl Workspaces {
         primary.validate()?;
         if let Some(lfs) = &self.primary_lfs_v1 {
             lfs.validate_for(primary)?;
+        }
+        if let Some(update) = &self.submodule_pin_update_v1 {
+            let sibling_parent = self
+                .workspaces
+                .iter()
+                .find(|p| p.git.repository_id == update.payload.parent_repository_id);
+            ensure!(
+                sibling_parent.is_some() || update.parent_source() == *primary,
+                "submodule pin update parent source differs from authorized primary"
+            );
         }
         for project in &self.workspaces {
             ensure!(
@@ -330,10 +580,24 @@ impl Workspaces {
         if self.workspaces.iter().any(|p| p.submodule_v1.is_some()) {
             features.insert(SUBMODULE_FEATURE);
         }
+        if self.submodule_pin_update_v1.is_some() {
+            features.insert(SUBMODULE_FEATURE);
+            features.insert(SUBMODULE_PIN_UPDATE_FEATURE);
+        }
         features
     }
-    /// LFS hydration is not implemented yet. Read-only submodule children are
-    /// placed by the docker-local mount backend (M4); other backends refuse them.
+    /// The authorized pin update targeting `parent`, if any.
+    pub fn pin_update_for(&self, parent: Uuid) -> Option<&PinUpdateEnvelope> {
+        self.submodule_pin_update_v1
+            .as_ref()
+            .filter(|u| u.payload.parent_repository_id == parent)
+    }
+    /// Trusted native preparation hydrates LFS; Docker places authorized children.
+    /// Source authentication and exact checkout validation are separate gates.
+    pub fn require_hydration_supported(&self) -> Result<()> {
+        self.validate()
+    }
+    /// Legacy preparation refuses sources requiring LFS hydration.
     pub fn require_supported(&self) -> Result<()> {
         ensure!(
             !self.required_features().contains(LFS_FEATURE),
@@ -384,11 +648,21 @@ impl NodeGit {
         // identity while inventories are in flight. Recheck trees as well: a
         // transfer cannot turn an earlier checkout observation into a new pin.
         self.source_attempt(request.primary, request.source, request.attempt)?;
+        self.source_working_tree(
+            request.primary,
+            inventories.get(&request.source.repository_id),
+            request.plan.pin_update_for(request.source.repository_id),
+        )?;
         for project in &request.plan.workspaces {
             self.source_attempt(
                 &checkout_path(request.primary, project.project_id),
                 &project.source_identity(),
                 request.attempt,
+            )?;
+            self.source_working_tree(
+                &checkout_path(request.primary, project.project_id),
+                inventories.get(&project.git.repository_id),
+                request.plan.pin_update_for(project.git.repository_id),
             )?;
         }
         current()?;
@@ -449,6 +723,11 @@ impl NodeGit {
             };
             // An omitted descriptor must not hide committed LFS pointers.
             self.verify_lfs_checkout(&path, &identity, &manifest)?;
+            self.source_working_tree(
+                &path,
+                Some(&manifest),
+                plan.pin_update_for(identity.repository_id),
+            )?;
             let children: Vec<_> = plan
                 .workspaces
                 .iter()
@@ -486,17 +765,35 @@ impl NodeGit {
         }
         Ok(inventories)
     }
-    fn source_attempt(&self, path: &Path, source: &SourceIdentity, attempt: Uuid) -> Result<()> {
+    pub(crate) fn source_attempt(
+        &self,
+        path: &Path,
+        source: &SourceIdentity,
+        attempt: Uuid,
+    ) -> Result<()> {
         self.source_head(path, source)?;
-        let tree = NodeGit::open(path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
-        ensure!(tree.attempt == attempt, "trusted checkout attempt differs");
-        ensure!(
-            self.inspect_source_git(
+        let attempted = match NodeGit::open(path) {
+            Ok(tree) => tree.attempt,
+            Err(_) => {
+                super::load_bundle_primary(path)?
+                    .context("trusted source checkout record unavailable")?
+                    .attempt
+            }
+        };
+        ensure!(attempted == attempt, "trusted checkout attempt differs");
+        Ok(())
+    }
+    pub(crate) fn source_working_tree(
+        &self,
+        path: &Path,
+        manifest: Option<&LfsManifest>,
+        pin_update: Option<&PinUpdateEnvelope>,
+    ) -> Result<()> {
+        let output = self
+            .run(
                 path,
                 &[
-                    // Preparation compares raw committed pointers before any
-                    // hydration; it must not run an LFS clean process here.
+                    // Never execute clean filters just to inspect a checkout.
                     "-c",
                     "filter.lfs.required=false",
                     "-c",
@@ -507,17 +804,111 @@ impl NodeGit {
                     "filter.lfs.process=",
                     "status",
                     "--porcelain=v1",
+                    "-z",
                     "--untracked-files=all",
-                    "--ignore-submodules=none"
+                    "--ignore-submodules=none",
                 ],
-                None
-            )?
-            .is_empty(),
-            "trusted source checkout has unapproved changes"
-        );
+                None,
+            )
+            .map_err(|_| anyhow::anyhow!("trusted source Git inspection failed"))?;
+        ensure!(output.ok, "trusted source Git inspection failed");
+        if let Some(update) = pin_update
+            && self.only_authorized_pin_diff(path, update)?
+        {
+            return Ok(());
+        }
+        for record in output.stdout.split('\0').filter(|r| !r.is_empty()) {
+            if let Some(update) = pin_update
+                && record.strip_prefix("M  ") == Some(update.payload.path.as_str())
+            {
+                let cached = self.inspect_source_git(
+                    path,
+                    &[
+                        "diff",
+                        "--cached",
+                        "--raw",
+                        "--no-abbrev",
+                        "-z",
+                        "--ignore-submodules=none",
+                    ],
+                    None,
+                )?;
+                let expected = format!(
+                    ":160000 160000 {} {} M\0{}\0",
+                    update.payload.old_oid, update.payload.delivered_oid, update.payload.path
+                );
+                ensure!(
+                    cached == expected,
+                    "trusted source checkout has unapproved changes"
+                );
+                continue;
+            }
+            let entry = record
+                .strip_prefix(" M ")
+                .and_then(|path| manifest.and_then(|m| m.entries.iter().find(|e| e.path == path)));
+            let entry = entry.context("trusted source checkout has unapproved changes")?;
+            // On restart, an already hydrated file is acceptable only if its
+            // bytes still match the newly authenticated inventory. Retained
+            // edits, staged changes, aliases and untracked files still fail.
+            crate::lfs::verify_hydrated_entry(path, entry)
+                .context("trusted source checkout has unapproved changes")?;
+        }
         Ok(())
     }
-    fn inspect_source_git(
+    /// True only when the working tree has no untracked/unstaged edits and the
+    /// index differs from HEAD solely by the authorized `old_oid -> delivered_oid`
+    /// mode 160000 gitlink at `path`.
+    pub(crate) fn only_authorized_pin_diff(
+        &self,
+        path: &Path,
+        update: &PinUpdateEnvelope,
+    ) -> Result<bool> {
+        let unstaged = self.inspect_source_git(
+            path,
+            &[
+                "-c",
+                "filter.lfs.required=false",
+                "-c",
+                "filter.lfs.clean=",
+                "-c",
+                "filter.lfs.smudge=",
+                "-c",
+                "filter.lfs.process=",
+                "diff",
+                "--raw",
+                "--no-abbrev",
+                "-z",
+                "--ignore-submodules=none",
+            ],
+            None,
+        )?;
+        let untracked = self.inspect_source_git(
+            path,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            None,
+        )?;
+        if !unstaged.is_empty() || !untracked.is_empty() {
+            return Ok(false);
+        }
+        let cached = self.inspect_source_git(
+            path,
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "--no-abbrev",
+                "-z",
+                "--ignore-submodules=none",
+            ],
+            None,
+        )?;
+        let expected = format!(
+            ":160000 160000 {} {} M\0{}\0",
+            update.payload.old_oid, update.payload.delivered_oid, update.payload.path
+        );
+        Ok(cached == expected)
+    }
+    pub(crate) fn inspect_source_git(
         &self,
         path: &Path,
         args: &[&str],
@@ -535,15 +926,27 @@ impl NodeGit {
     }
     fn source_head(&self, path: &Path, source: &SourceIdentity) -> Result<()> {
         source.validate()?;
-        let tree = NodeGit::open(path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout record unavailable"))?;
-        ensure!(
-            tree.grant.repository_id == source.repository_id
-                && tree.repository == self.repository(source.repository_id),
-            "trusted checkout differs from approved source"
-        );
-        self.verified_link(&tree.repository, path)
-            .map_err(|_| anyhow::anyhow!("trusted source checkout link differs"))?;
+        match NodeGit::open(path) {
+            Ok(tree) => {
+                ensure!(
+                    tree.grant.repository_id == source.repository_id
+                        && tree.repository == self.repository(source.repository_id),
+                    "trusted checkout differs from approved source"
+                );
+                self.verified_link(&tree.repository, path)
+                    .map_err(|_| anyhow::anyhow!("trusted source checkout link differs"))?;
+            }
+            // A primary restored from an authenticated bundle: only its own
+            // verified identity (never a grant) stands in for the record.
+            Err(_) => {
+                let bundle = super::load_bundle_primary(path)?
+                    .context("trusted source checkout record unavailable")?;
+                ensure!(
+                    bundle.source == *source,
+                    "trusted checkout differs from approved source"
+                );
+            }
+        }
         let checkout_head = self.inspect_source_git(path, &["rev-parse", "HEAD"], None)?;
         ensure!(oid(&checkout_head), "invalid trusted checkout revision");
         if checkout_head != source.checkout_head {
@@ -678,6 +1081,16 @@ impl NodeGit {
             !self.checkout_features(path)?.contains(LFS_FEATURE),
             "unsupported workspace source hydration (lfs_v1)"
         );
+        self.require_authorized_submodules(path, children)
+    }
+    /// Refuse any gitlink other than exactly the authorized direct `children`
+    /// (literal path and OID) of a parent whose HEAD is their `parent_commit`.
+    /// Callers that allow LFS must still validate `lfs_v1` separately.
+    pub(crate) fn require_authorized_submodules(
+        &self,
+        path: &Path,
+        children: &[&SubmoduleSource],
+    ) -> Result<()> {
         let tree = self.inspect_source_git(path, &["ls-tree", "-r", "-z", "HEAD"], None)?;
         let gitlinks: BTreeSet<&str> = tree
             .split('\0')

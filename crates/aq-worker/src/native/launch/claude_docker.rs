@@ -67,6 +67,12 @@ impl ChannelMode {
         *self == Self::Required
     }
 }
+impl ClaudeDockerHostConfig {
+    /// Where each attempt's agent channel directory lives (`<root>/<attempt>`).
+    pub fn channel_root(&self) -> PathBuf {
+        self.root.join("channels")
+    }
+}
 pub use aq_antigravity_mapper::docker_local::AntigravityDockerHost;
 pub use aq_codex_mapper::docker_local::CodexDockerHost;
 pub use aq_opencode_mapper::docker_local::{OPENCODE_HOME, OpenCodeDockerHost};
@@ -153,8 +159,8 @@ impl ClaudeDockerHostProfile {
             transcript_bound: None,
         };
         profile.verify_installation()?;
-        // Channels die with their node process; drop what a dead one left.
-        aq_agent_channel::sweep(&profile.channel_root())?;
+        // No sweep: a running agent's channel directory waits for re-adoption, and recovery
+        // removes the directory of an attempt it stops (`runner::forget_agent_channel`).
         Ok(profile)
     }
     pub fn verify_installation(&self) -> Result<()> {
@@ -226,7 +232,7 @@ impl ClaudeDockerHostProfile {
         Ok(())
     }
     fn channel_root(&self) -> PathBuf {
-        self.config.root.join("channels")
+        self.config.channel_root()
     }
     /// 0006 §5.4 Launch: credential issued and proxy listening before the
     /// driver (and so the sandbox) exists; any failure refuses the launch.
@@ -299,12 +305,15 @@ fn try_checkpoint(
     author: Option<aq_worker_protocol::git_author::GitAuthor>,
 ) -> aq_agent_channel::Checkpoint {
     use crate::backend::{PlacementBackend as _, SandboxState, docker_local as dl};
-    use aq_agent_channel::CheckpointError::{PushFailed, Refused};
+    use aq_agent_channel::{
+        CheckpointError::{PushFailed, Refused},
+        CommitRecord,
+    };
     let (docker, max) = (
         profile.config.docker_local.clone(),
         source.limit(profile.config.max_workspace_bytes),
     );
-    Arc::new(move |guard, record: Option<String>| {
+    Arc::new(move |guard, record: Option<CommitRecord>| {
         let (docker, source, owner, workspace) = (
             docker.clone(),
             source.clone(),
@@ -349,17 +358,47 @@ fn try_checkpoint(
             if aq_sandbox_archive::workspace::credential_shaped(&entries) {
                 return Err(Refused);
             }
+            // A running sandbox's archive returns a read-only child's mounted
+            // files with /aq/work: they never enter the parent's snapshot, and
+            // the trusted placeholder comes back so its gitlink stays.
+            let entries =
+                crate::sandbox_driver::projects::without_children(&workspace, None, entries)
+                    .map_err(|error| {
+                        if aq_sandbox_archive::workspace::refusal_code(&error).is_some() {
+                            Refused
+                        } else {
+                            failed(error)
+                        }
+                    })?;
             match source {
                 SnapshotSource::Worktree(node) => {
                     let fill = move |tree: &Path| {
                         crate::sandbox_driver::sync_tree(tree, &entries).map(drop)
                     };
-                    node.checkpoint(workspace, record, author, fill, guard)
-                        .await
-                        .map_err(failed)
+                    node.checkpoint(
+                        workspace,
+                        record.map(|r| (r.message, r.merge)),
+                        author,
+                        fill,
+                        guard,
+                    )
+                    .await
+                    .map_err(|error| {
+                        match error.downcast_ref::<aq_node_git::MergeRefused>() {
+                            Some(reason) => {
+                                aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
+                            }
+                            None => failed(error),
+                        }
+                    })
                 }
                 SnapshotSource::Managed(managed) => managed
-                    .record(entries, record.ok_or(Refused)?, author, guard)
+                    .record(
+                        entries,
+                        record.filter(|r| r.merge.is_none()).ok_or(Refused)?.message,
+                        author,
+                        guard,
+                    )
                     .await
                     .map_err(|error| {
                         if error.is::<managed::Refused>() {
@@ -369,6 +408,32 @@ fn try_checkpoint(
                         }
                     }),
             }
+        })
+    })
+}
+/// `POST /v1/agent/workspace/fetch`: the node fetches `main` or `aq/<task>`
+/// of the attempt's project (aq-node-git) and adds it to the attempt's
+/// `/aq/git-source`.
+#[cfg(feature = "project_environments")]
+fn branch_fetch(node: Arc<aq_node_git::Node>, workspace: PathBuf) -> aq_agent_channel::Fetch {
+    use aq_agent_channel::CheckpointError::{FetchRefused, PushFailed};
+    Arc::new(move |guard, reference| {
+        let (node, workspace) = (node.clone(), workspace.clone());
+        Box::pin(async move {
+            let primary = workspace.clone();
+            let publish = move |alias: &str, commit: &str| {
+                aq_sandbox_archive::git_source::refresh(&primary, alias, commit)
+            };
+            let fetched = node.fetch(workspace, reference, publish, guard).await;
+            fetched.map_err(
+                |error| match error.downcast_ref::<aq_node_git::FetchRefused>() {
+                    Some(reason) => FetchRefused(reason.to_string()),
+                    None => {
+                        tracing::warn!(error = %format!("{error:#}"), "branch fetch failed");
+                        PushFailed
+                    }
+                },
+            )
         })
     })
 }

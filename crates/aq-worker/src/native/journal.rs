@@ -32,6 +32,8 @@ mod source;
 #[cfg(test)]
 pub(crate) use result::salvage_history;
 pub(crate) use result::terminal_stop as result_terminal_stop;
+#[cfg(test)]
+pub(crate) use result::validate_terminal_records;
 mod storage;
 use super::http::{boot_ns, control::Preparation};
 use anyhow::{Context, Result, ensure};
@@ -190,6 +192,7 @@ pub(crate) fn hold_unless(ok: bool, reason: &'static str, why: &'static str) -> 
 }
 pub struct Journal {
     storage: Storage,
+    state_dir: std::path::PathBuf,
     state: State,
     limits: Limits,
     invocation: Uuid,
@@ -283,6 +286,13 @@ impl Reservation {
     }
 }
 impl Attempt {
+    pub(crate) fn reserved_disk_bytes(&self) -> Result<u64> {
+        self.reservation
+            .disk_bytes
+            .checked_add(self.source.as_ref().map_or(0, |s| s.lfs_disk_bytes))
+            .context("LFS disk reservation overflow")
+    }
+
     fn validate_acceptance(&self, state: &State) -> Result<()> {
         let r = &self.reservation;
         if let Some(request) = &self.acceptance {
@@ -391,7 +401,10 @@ impl State {
                 .2
                 .checked_add(resource.cpu_millis)
                 .context("cpu overflow")?;
-            used.3 = used.3.checked_add(r.disk_bytes).context("disk overflow")?;
+            used.3 = used
+                .3
+                .checked_add(attempt.reserved_disk_bytes()?)
+                .context("disk overflow")?;
             self.validate_history(attempt, &mut identities)?;
             download_records += attempt.downloads.len() + attempt.material_downloads.len();
             download_requests += attempt
@@ -517,8 +530,13 @@ impl Journal {
             attempts: BTreeMap::new(),
         };
         let storage = Storage::open(root, true)?;
+        let state_dir = root
+            .parent()
+            .context("journal root has no parent state directory")?
+            .to_path_buf();
         let mut result = Self {
             storage,
+            state_dir,
             state,
             limits,
             invocation: identity.boot_id,
@@ -540,8 +558,13 @@ impl Journal {
             storage.read(c"journal.pending", MAX_BYTES)?;
             storage.remove_pending()?;
         }
+        let state_dir = root
+            .parent()
+            .context("journal root has no parent state directory")?
+            .to_path_buf();
         Ok(Self {
             storage,
+            state_dir,
             state,
             limits,
             invocation: Uuid::new_v4(),
@@ -596,6 +619,9 @@ impl Journal {
     pub fn state(&self) -> &State {
         &self.state
     }
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
     /// Capacity for new polling is available only to this original live owner.
     /// Every retained record holds resources, including expired/unknown requests.
     pub fn available(&self) -> Result<Limits> {
@@ -606,7 +632,7 @@ impl Journal {
             free.slots -= 1;
             free.memory_bytes -= resource.memory_bytes;
             free.cpu_millis -= resource.cpu_millis;
-            free.disk_bytes -= attempt.reservation.disk_bytes;
+            free.disk_bytes -= attempt.reserved_disk_bytes()?;
         }
         Ok(free)
     }

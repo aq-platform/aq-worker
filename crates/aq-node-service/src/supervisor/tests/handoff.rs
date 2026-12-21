@@ -1,37 +1,29 @@
 use super::*;
 
-/// Review M4: a SIGTERM while an attempt prepares (no driver.json yet) marks the slot, so
-/// the restarted node reports the attempt as a service stop, not a crash.
+/// P16/P20: a service stop does not touch a running agent. Its driver gets no handoff
+/// marker, and the slot is told to end at once (its host keeps
+/// running; the next start re-adopts it).
 #[tokio::test(start_paused = true)]
-async fn stop_during_preparation_marks_the_slot_as_service_stop() {
+async fn a_stop_leaves_running_attempts_untouched() {
     let rig = rig(1);
     let backend = Arc::new(FakeBackend::default());
     script(&backend, 1, vec![Step::Hang]);
-    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    let ctl = control(vec![reply(vec![], None)]);
+    let (handle, tx) = start(&rig, &backend, &ctl);
     sleep(Duration::from_secs(1)).await;
-    let (host, current) = (rig.layout.host_root(1), rig.layout.current(1));
-    assert_eq!(recorded_handoff(&host, &current, Uuid::from_u128(9)), None);
-    tx.send_replace(true);
-    sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        recorded_handoff(&host, &current, Uuid::from_u128(9)),
-        Some(HandoffReason::ServiceStop)
-    );
-    handle.await.unwrap().unwrap();
-}
-
-/// A held slot's state is not marked as a service stop: it was not interrupted by this stop.
-#[tokio::test(start_paused = true)]
-async fn held_slot_is_not_marked_on_stop() {
-    let rig = rig(1);
-    journal(&rig, 1);
-    let backend = Arc::new(FakeBackend::default());
-    let held = Ok(RecoverOutcome::Held("sandbox_absent".into()));
-    backend.recovery.lock().unwrap().insert(1, [held].into());
-    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
-    sleep(Duration::from_secs(1)).await;
+    let dir = driver(&rig, 1, Uuid::from_u128(5));
+    let signalled = Instant::now();
     stop(handle, tx).await;
-    assert!(!rig.layout.current(1).join(SERVICE_STOP_MARKER).exists());
+    assert!(!dir.join("handoff").exists(), "no handoff marker");
+    let forced = backend
+        .released
+        .lock()
+        .unwrap()
+        .expect("the slot was told to end");
+    assert!(
+        forced - signalled < Duration::from_millis(rig.config.shutdown_grace_ms),
+        "the stop does not wait for the agent"
+    );
 }
 
 /// Round 2, A: claimed sandboxes are released after every attempt; when that fails the
@@ -86,59 +78,5 @@ async fn stop_during_recovery_backoff_does_not_mark_the_failed_attempt() {
     stop(handle, tx).await;
     let (host, current) = (rig.layout.host_root(1), rig.layout.current(1));
     assert_recoverable_without_marker(&current, &host);
-    assert!(ctl.handoffs.lock().unwrap().is_empty());
-    assert_eq!(recorded_handoff(&host, &current, Uuid::from_u128(42)), None);
-}
-
-/// Round 2, F: a notice post that never answers cannot hold the stop past the grace plus
-/// the stop margin (systemd's TimeoutStopSec).
-#[tokio::test(start_paused = true)]
-async fn a_hanging_handoff_post_stays_inside_the_stop_budget() {
-    let rig = rig(1);
-    let backend = Arc::new(FakeBackend::default());
-    script(&backend, 1, vec![Step::Hang]);
-    let ctl = control(vec![reply(vec![], None)]);
-    *ctl.hang_handoffs.lock().unwrap() = true;
-    let (handle, tx) = start(&rig, &backend, &ctl);
-    sleep(Duration::from_secs(1)).await;
-    driver(&rig, 1, Uuid::from_u128(5));
-    let signalled = Instant::now();
-    stop(handle, tx).await;
-    let budget = Duration::from_millis(rig.config.shutdown_grace_ms) + STOP_MARGIN;
-    assert!(signalled.elapsed() < budget, "{:?}", signalled.elapsed());
-    assert!(
-        backend.released.lock().unwrap().is_some(),
-        "the slot was forced"
-    );
-}
-
-/// Round 3: every running attempt is marked before any notice is posted, so a hung post
-/// for one slot does not delay another slot's marker.
-#[tokio::test(start_paused = true)]
-async fn every_stop_marker_precedes_the_first_post() {
-    let rig = rig(2);
-    let backend = Arc::new(FakeBackend::default());
-    for slot in 1..=2 {
-        script(&backend, slot, vec![Step::Hang]);
-    }
-    let ctl = control(vec![reply(vec![], None)]);
-    *ctl.hang_handoffs.lock().unwrap() = true;
-    let (handle, tx) = start(&rig, &backend, &ctl);
-    sleep(Duration::from_secs(1)).await;
-    let dirs = [
-        driver(&rig, 1, Uuid::from_u128(1)),
-        driver(&rig, 2, Uuid::from_u128(2)),
-    ];
-    tx.send_replace(true);
-    sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        ctl.handoffs.lock().unwrap().len(),
-        1,
-        "the first post hangs"
-    );
-    assert!(
-        dirs.iter().all(|d| d.join("handoff").exists()),
-        "both marked"
-    );
-    handle.await.unwrap().unwrap();
+    assert_eq!(recorded_handoff(&host, Uuid::from_u128(42)), None);
 }

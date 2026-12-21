@@ -21,6 +21,8 @@ pub struct InventoryState {
     deadline: AtomicU64,
     /// Slots between receiving an offer and holding their execution grant.
     in_flight: AtomicU32,
+    /// Boot-clock timestamp of the most recent profiled poll; zero before the first.
+    last_poll_ns: AtomicU64,
 }
 /// While a slot is in flight a report is renewed only this close to its expiry.
 const REFRESH_FLOOR_NS: u64 = 5_000_000_000;
@@ -53,6 +55,16 @@ impl InventoryState {
     pub fn record(&self, sequence: u64, deadline_ns: u64) {
         self.acknowledged.store(sequence, Ordering::SeqCst);
         self.deadline.store(deadline_ns, Ordering::SeqCst);
+    }
+    /// Records a profiled poll timestamp (boot-clock nanoseconds) so node-level keepalive
+    /// knows when `docker_local_bind_paths` freshness needs a capacity-zero refresh.
+    pub fn record_poll(&self, now_ns: u64) {
+        self.last_poll_ns.fetch_max(now_ns, Ordering::SeqCst);
+    }
+    /// True before the first poll or once `now_ns` is at least `max_age_ns` past the last poll.
+    pub fn poll_stale(&self, now_ns: u64, max_age_ns: u64) -> bool {
+        let last = self.last_poll_ns.load(Ordering::SeqCst);
+        last == 0 || now_ns.saturating_sub(last) >= max_age_ns
     }
     pub fn flight(self: &Arc<Self>) -> InFlight {
         self.in_flight.fetch_add(1, Ordering::SeqCst);

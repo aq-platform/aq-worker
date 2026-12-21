@@ -128,21 +128,24 @@ impl Salvage {
         })
     }
 }
-/// Records the salvage (`claim` is None to keep a retained claim), then runs the live stop's source and report steps:
-/// checkpoint, export, bounded transfer and the exact report. Repeated calls
-/// resume from the journal.
+/// Records the salvage (`claim` is None to keep a retained claim; `outcome` is the stop's),
+/// then runs the live stop's source and report steps: checkpoint, export, bounded transfer and
+/// the exact report. Repeated calls resume from the journal.
 pub async fn finish_salvage(
     mut journal: Journal,
     id: Uuid,
-    claim: Option<aq_agent_result_local::Submission>,
+    (claim, outcome): (
+        Option<aq_agent_result_local::Submission>,
+        aq_admission::transport::ProcessOutcome,
+    ),
     roots: SalvageRoots,
     git: GitClient,
     transfer: &TransferClient,
     client: &NativeClient,
 ) -> Result<aq_admission::result_record::Receipt> {
-    journal.salvage_result(id, claim)?;
+    journal.salvage_result(id, claim, outcome)?;
     let owner = Salvage::new(journal, id, roots, git)?;
-    super::source::retain(&owner, transfer).await?;
+    super::source::retain(&owner, transfer, client).await?;
     let receipt = super::report::record_report(&owner, client).await?;
     super::source::cleanup(&owner).await;
     Ok(receipt)
@@ -164,7 +167,7 @@ pub async fn resume_frozen_output(
     );
     let transfer_id = h.scope.operations.transfer;
     if h.source.receipt.is_none() && h.salvaged.is_none() {
-        journal.salvage_result(id, None)?;
+        journal.salvage_result(id, None, aq_admission::transport::ProcessOutcome::Failed)?;
     }
     let owner = Salvage::new(journal, id, roots, git)?;
     reconcile_upload(&owner, transfer).await.with_context(|| {

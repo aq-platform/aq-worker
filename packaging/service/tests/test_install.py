@@ -105,27 +105,9 @@ import json, os, pathlib, sys
 root = pathlib.Path(__file__).parent
 if sys.argv[2:] == ["diagnose-hold", "--help"]:
     sys.exit(2 if (root / "unsupported").exists() else 0)
-if sys.argv[2:] == ["receipt-recovery-contract", "--features"]:
-    if not (root / "ack-supported").exists():
-        sys.exit(2)
-    print("receipt-inventory-v2")
-    print("receipt_recovery_ack_v1")
-    sys.exit(0)
-if sys.argv[2:] == ["receipt-recovery-contract"]:
-    if not (root / "recovery-supported").exists():
-        sys.exit(2)
-    print("receipt-inventory-v2")
-    sys.exit(0)
 with (root / "calls").open("a") as calls:
     calls.write(json.dumps([os.environ["XDG_CONFIG_HOME"], sys.argv[1:]]) + "\\n")
 assert sys.stdin.read() == ""
-if sys.argv[2] == "recover-receipts":
-    if (root / "interrupt-recovery").exists():
-        (root / "interrupt-recovery").unlink()
-        os.kill(os.getpid(), 15)
-    answer = json.loads((root / "answer.json").read_text())
-    print(json.dumps(answer))
-    sys.exit(0 if answer["reason"] == "verified" else 1)
 if (root / "unsupported").exists():
     print("error: unrecognized subcommand 'diagnose-hold'", file=sys.stderr)
     sys.exit(2)
@@ -160,12 +142,6 @@ print((root / "answer.json").read_text())
             elif endpoint == "/v1/worker/diagnostics" and body == {}:
                 server["polls"].append(headers)
                 reply = server["job"] if headers["authorization"] == "Bearer node-2" else {}
-                if reply.get("kind") in ("receipt_recovery_v1", "receipt_recovery_cached_v1") and server.get("filter_recovery", True):
-                    features = headers.get("x-aq-receiver-features", "").split(",")
-                    if (headers.get("x-aq-receiver-version") != "2"
-                            or headers.get("x-aq-receiver-id") not in ("hosted", "local_diagnosis")
-                            or reply["kind"] not in features):
-                        reply = {}
                 if reply:
                     server["claims"].append(reply["operation_id"])
             else:
@@ -173,8 +149,6 @@ print((root / "answer.json").read_text())
                 assert set(body) == {"operation_id", "report"}
                 for header in ("x-aq-receiver-id", "x-aq-receiver-version", "x-aq-receiver-features"):
                     assert headers[header] == server["polls"][-1][header]
-                if body["report"]["phase"] == "receipt_recovery":
-                    assert "receipt_recovery_v1" in headers["x-aq-receiver-features"].split(",")
                 server["reports"].append(body)
                 if server["lose_ack"]:
                     server["lose_ack"] = False
@@ -277,177 +251,15 @@ print((root / "answer.json").read_text())
     return server, job, diagnosis, worker, poll, calls
 
 
-def recovery_fixture(job, worker, *, enable=True):
-    if enable:
-        (worker.parent / "recovery-supported").touch()
-    job["kind"] = "receipt_recovery_v1"
-    return {
-        "binding": {
-            "machine_key": "fixture-machine", "node_id": job["node_id"], "boot_id": job["boot_id"],
-            "slot": job["slot"], "attempt_id": job["expected_attempt_id"], "generation": job["expected_generation"],
-        },
-        "reason": "verified", "refusal": None, "receipts_verified": True, "replayed": ["stopped", "result"],
-        "release": {"state": "released", "at_ms": 531},
-        "handoff": {"state": "delivered", "report_id": str(uuid.uuid4())},
-        "journal_digest": "b" * 64, "local_path": str(worker),
-    }
-
-
-def test_receipt_recovery_enrolled_receiver_replays_ack_after_worker_restart(held_slot_receiver, tmp_path):
-    server, job, _, worker, poll, calls = held_slot_receiver
-    answer = recovery_fixture(job, worker)
-    server["lose_ack"] = True
-    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
-        poll(answer)
-    receipt_dir = server["config"] / "receipt-recovery-operations"
-    receipt = receipt_dir / f'{job["operation_id"]}.json'
-    assert receipt.stat().st_mode & 0o777 == 0o600
-    assert receipt_dir.stat().st_mode & 0o777 == 0o700
-    first = server["reports"][0]
-    assert first == {
-        "operation_id": job["operation_id"],
-        "report": {"ok": True, "phase": "receipt_recovery", "details": {
-            "status": "recovered", "refusal": None,
-            "replayed": {"stopped": True, "result": True, "outbox_kinds": ["stopped", "result"]},
-            "release": answer["release"], "handoff": answer["handoff"],
-            "inventory_contract": "receipt-inventory-v2",
-        }},
-    }
-    assert calls() == [[str(tmp_path / "config"), [
-        "service", "recover-receipts", "--profile", server["config"].name, "--node", "2",
-        "--machine-key", "fixture-machine", "--node-id", job["node_id"], "--boot-id", job["boot_id"],
-        "--slot", "4", "--generation", "3", "--attempt-id", job["expected_attempt_id"],
-    ]]]
-    server["restart_worker"]()
-    server["job"] = {**job, "kind": "receipt_recovery_cached_v1"}
-    assert poll({"invalid": "hold already cleared"}) == first
-    server["job"] = {**server["job"], "operation_id": str(uuid.uuid4())}
-    assert poll(answer)["report"]["details"]["status"] == "unavailable"
-    assert len(calls()) == 1
-    another_operation = str(uuid.uuid4())
-    server["job"] = {**job, "operation_id": another_operation}
-    assert poll({**answer, "replayed": []})["report"]["details"]["status"] == "already_complete"
-    server["job"] = job
-    assert poll({"invalid": "a duplicate must use the durable report"}) == first
-    server["job"] = {**job, "slot": 5}
-    assert poll(answer)["report"]["details"]["status"] == "invalid_scope"
-    assert len(calls()) == 2
-
-
-@pytest.mark.parametrize("supported", [False, True])
-def test_receipt_recovery_ack_feature_requires_pinned_support(held_slot_receiver, supported):
-    server, job, _, worker, poll, calls = held_slot_receiver
-    answer = recovery_fixture(job, worker)
-    if supported:
-        (worker.parent / "ack-supported").touch()
-    assert poll(answer)["report"]["ok"]
-    features = server["polls"][-1]["x-aq-receiver-features"].split(",")
-    assert "receipt_recovery_v1" in features
-    assert ("receipt_recovery_ack_v1" in features) == supported
-    assert len(calls()) == 1
-
-
-def test_receipt_recovery_receiver_accepts_skipped_archive_audit(held_slot_receiver):
-    server, job, _, worker, poll, calls = held_slot_receiver
-    answer = recovery_fixture(job, worker)
-    answer["skipped_archives"] = [
-        {"path": str(worker.parent / "archive" / f"older-{index}"), "reason": "history_unreadable"}
-        for index in range(256)
-    ]
-    assert len(json.dumps(answer)) > 4096
-    report = poll(answer)["report"]
-    assert report["ok"] is True
-    assert report["details"]["status"] == "recovered"
-    # Local archive paths stay in the CLI audit, outside the server projection.
-    assert "skipped_archives" not in report["details"]
-    assert len(calls()) == 1
-
-
-def test_receipt_recovery_claim_requires_enrolled_receiver_capability(held_slot_receiver):
+def test_local_hold_receiver_refuses_a_worker_from_another_profile(held_slot_receiver):
     server, job, diagnosis, worker, poll, calls = held_slot_receiver
-    recovery_fixture(job, worker, enable=False)
-    assert poll(diagnosis) is None
-    assert not server["claims"] and not calls()
-    server["filter_recovery"] = False
-    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
-        poll(diagnosis)
-    assert not server["reports"] and not calls()
-    assert not (server["config"] / "receipt-recovery-operations").exists()
-    server["claims"].clear()
-    (worker.parent / "recovery-supported").touch()
-    server.update(filter_recovery=True, legacy_receiver=True)
-    assert poll(diagnosis) == {}
-    assert not server["claims"] and not calls()
-    (worker.parent / "recovery-supported").unlink()
-    server["legacy_receiver"] = False
-    job["kind"] = "held_slot_diagnosis_v1"
-    assert poll(diagnosis)["report"]["details"]["status"] == "observed"
-    assert "receipt_recovery_v1" not in server["polls"][-1]["x-aq-receiver-features"]
-
-
-def test_receipt_recovery_cannot_use_a_worker_from_another_profile(held_slot_receiver):
-    server, job, diagnosis, worker, poll, calls = held_slot_receiver
-    recovery_fixture(job, worker)
+    if server["config"].name != "ms1":
+        pytest.skip("only the local hold receiver pins the running worker")
     server["service_config"] = server["config"].with_name("other") / "service.toml"
     server["restart_worker"]()
-    if server["config"].name == "ms1":
-        with pytest.raises(ValueError, match="different service configuration"):
-            poll(diagnosis)
-        assert not server["polls"]
-    else:
-        assert poll(diagnosis) is None
-        assert "receipt_recovery_v1" not in server["polls"][-1]["x-aq-receiver-features"]
-    assert not server["claims"] and not server["reports"] and not calls()
-
-
-@pytest.mark.parametrize(("case", "status"), [
-    ("wrong_node", "stale_node"),
-    ("wrong_boot", "stale_boot"),
-    ("wrong_generation", "wrong_generation"),
-    ("wrong_attempt", "stale_attempt"),
-    ("reused_slot", "slot_occupied"),
-    ("unknown_fields", "invalid_scope"),
-    ("wrong_output_scope", "invalid_scope"),
-])
-def test_receipt_recovery_typed_refusals(held_slot_receiver, case, status):
-    server, job, _, worker, poll, calls = held_slot_receiver
-    answer = recovery_fixture(job, worker)
-    refusal = None
-    if case == "wrong_node":
-        job["node_id"] = str(uuid.uuid4())
-    elif case == "wrong_boot":
-        answer["reason"] = "local_boot_mismatch"
-    elif case == "wrong_generation":
-        answer["reason"] = "local_generation_mismatch"
-    elif case == "wrong_attempt":
-        answer["reason"] = "archived_attempt_missing"
-    elif case == "reused_slot":
-        answer.update(reason="server_slot_reassigned", refusal="slot_reassigned")
-        refusal = "slot_reassigned"
-    elif case == "unknown_fields":
-        job["machine_id"] = "another-machine"
-    else:
-        answer["binding"]["attempt_id"] = str(uuid.uuid4())
-    answer.update(replayed=[], release=None, handoff=None, receipts_verified=False)
-    report = poll(answer)["report"]
-    assert report["phase"] == "receipt_recovery" and report["ok"] is False
-    assert report["details"]["status"] == status
-    assert report["details"]["refusal"] == refusal
-    assert report["details"]["replayed"]["outbox_kinds"] == []
-    assert len(calls()) == (0 if case in ("unknown_fields", "wrong_node") else 1)
-
-
-def test_receipt_recovery_redelivers_an_interrupted_invocation(held_slot_receiver):
-    server, job, _, worker, poll, calls = held_slot_receiver
-    answer = recovery_fixture(job, worker)
-    (worker.parent / "interrupt-recovery").touch()
-    with pytest.raises(ValueError, match="Worker controls|diagnostic delivery failed"):
-        poll(answer)
-    assert not server["reports"]
-    assert not list((server["config"] / "receipt-recovery-operations").glob("*.json"))
-    outcome = poll({**answer, "replayed": []})
-    assert outcome["report"]["details"]["status"] == "already_complete"
-    assert len(calls()) == 2
+    with pytest.raises(ValueError, match="different service configuration"):
+        poll(diagnosis)
+    assert not server["polls"] and not server["claims"] and not server["reports"] and not calls()
 
 
 @pytest.mark.parametrize("gap", [None, "exact_output_retention_receipt_missing", "unknown_gap"])
@@ -1396,7 +1208,11 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     monkeypatch.setattr(helper, "__file__", str(target))
     commands.clear()
     installed_worker = (newer / "aq-worker").read_text()
+    # A sibling profile can be running from this inode during the second install.
+    installed = (runtime / "aq-worker").stat()
     again = helper.run_diagnostic(config, job)["details"]["worker"]
+    assert os.path.samestat(installed, (runtime / "aq-worker").stat())
+    assert any(c[:3] == ["systemctl", "--user", "restart"] and c[-1] == "aq-node@config.service" for c in commands)
     assert again["image_pulled"] is False
     assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
     assert not any("pull" in c for c in commands)
@@ -2083,8 +1899,8 @@ def test_receipt_identifies_the_receiver_that_polled(tmp_path, monkeypatch):
     sent = []
 
     def send(enrollment, url, body, endpoint, timeout=12, *, announce_receiver,
-             local_diagnostics=False, receipt_recovery=False):
-        sent.append((body, announce_receiver, local_diagnostics, receipt_recovery))
+             local_diagnostics=False):
+        sent.append((body, announce_receiver, local_diagnostics))
         return {}
 
     monkeypatch.setattr(helper, "enrolled_request", send)
@@ -2094,17 +1910,14 @@ def test_receipt_identifies_the_receiver_that_polled(tmp_path, monkeypatch):
     monkeypatch.setattr(helper, "local_hold_profile", lambda _: ("local", [1]))
     monkeypatch.setattr(helper, "supported_service_worker", lambda *_: os.open(os.devnull, os.O_RDONLY))
 
-    monkeypatch.setattr(helper, "recovery_capable", lambda *_: True)
-
-    def sync(config, slot, request, worker_fd, *, recovery_worker_fd):
-        assert recovery_worker_fd == worker_fd
+    def sync(config, slot, request, worker_fd):
         request({})
         request(receipt)
 
     monkeypatch.setattr(helper, "sync_diagnostic", sync)
     helper.sync_hold_receiver(tmp_path)
-    assert sent == [({}, True, False, False), (receipt, True, False, False),
-                    ({}, True, True, True), (receipt, True, True, True)]
+    assert sent == [({}, True, False), (receipt, True, False),
+                    ({}, True, True), (receipt, True, True)]
 
 
 def test_unknown_hosted_delivery_is_not_acknowledged_or_cached(tmp_path):

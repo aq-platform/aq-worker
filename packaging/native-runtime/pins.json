@@ -12,9 +12,10 @@
   },
   "inputs": {
     "aq-git-source.tar.gz": {
-      "version": "0.1.0",
-      "source_revision": "f3660a89cbeac0e068105af2926dfdcb06a1daad",
-      "sha256": "8f6a2f8ce04361c3cabaff5de7274505e28a042235da18cc346086f47e4c6cd5"
+      "version": "0.2.0",
+      "repository": "https://github.com/aq-platform/aq-git",
+      "source_revision": "71a9f7bd3edf807403d548492361b75c4c70a89e",
+      "sha256": "711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225"
     },
     "git-2.56.0.tar.xz": {
       "version": "2.56.0",

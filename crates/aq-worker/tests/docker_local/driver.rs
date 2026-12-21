@@ -59,7 +59,7 @@ async fn sibling_upload_failure_after_home_staging_cannot_start_or_copy_back() {
                 git: aq_node_git::Grant {
                     endpoint: format!("/v1/git/workspaces/{project_id}/{repository_id}"),
                     repository_id, base, task_ref: "refs/heads/aq/staging-fixture".into(),
-                    lease: None, update_from_main: false,
+                    lease: None, update_from_main: false, allow_merge: false, optional_history: false, branches: Default::default(),
                 },
             }],
             ..Workspaces::default()
@@ -350,38 +350,34 @@ async fn fixture_terminal(
     (screen, typed, attach, code)
 }
 
+// The driver consumes ordinary files already verified by native preparation.
+// LFS descriptors are requirements, not a reason to reject prepared sources.
 #[tokio::test]
-async fn extended_sources_refuse_before_sandbox_start_including_primary_only_lfs() {
-    use aq_node_git::workspaces::{Access, LfsSource, Project, SubmoduleSource, Workspaces};
+async fn prepared_primary_only_lfs_uploads_bytes_before_sandbox_start() {
+    use aq_node_git::workspaces::{LfsSource, Workspaces};
     use uuid::Uuid;
-    // Read-only submodule children alone are placed since M4 (see below).
-    for (lfs, child) in [(true, false), (true, true)] {
-        let result = run_driver_with_expected_refusal("must never run", &[], (b"", b""), |config, _| {
-            let repository = Uuid::from_u128(1);
-            let descriptor = LfsSource { repository_id:repository, binding_generation:1,
-                checkout_head:"a".repeat(40), manifest_sha256:"b".repeat(64), manifest_size:100_000 };
-            let mut plan = Workspaces { primary_lfs_v1:lfs.then_some(descriptor), ..Workspaces::default() };
-            if child {
-                let project = Uuid::from_u128(2);
-                let repository_id = Uuid::from_u128(22);
-                plan.workspaces.push(Project {
-                    project_id:project, project_revision:1, binding_generation:1,
-                    access:Access::Read, checkout_head:"c".repeat(40), lfs_v1:None,
-                    submodule_v1:Some(SubmoduleSource { parent_repository_id:repository,
-                        parent_commit:"a".repeat(40), modules_blob_oid:"d".repeat(40),
-                        path:"deps/shared".into(), gitlink_oid:"c".repeat(40) }),
-                    git:aq_node_git::Grant { repository_id,
-                        endpoint:format!("/v1/git/workspaces/{project}/{repository_id}"),
-                        base:"c".repeat(40), task_ref:"refs/heads/aq/extended".into(), lease:None, update_from_main:false },
-                });
-            }
-            std::fs::write(config.workspace.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
-        }, Some("unsupported workspace source hydration")).await;
-        assert_eq!(result.code, 3);
-        assert!(result.attach.is_empty());
-        assert!(result.docker.requests().iter().all(|(_, path)| !path.ends_with("/start")));
-        assert_eq!(std::fs::read(result.dir.path().join("work/README.md")).unwrap(), b"# scratch\n");
-    }
+    let payload: Vec<u8> = (0..=255).cycle().take(1 << 20).collect();
+    let result = run_driver(DONE, &[], (b"", b""), |config| {
+        config.max_workspace_bytes = 4 << 20;
+        let plan = Workspaces {
+            primary_lfs_v1: Some(LfsSource {
+                repository_id: Uuid::from_u128(1), binding_generation: 1,
+                checkout_head: "a".repeat(40), manifest_sha256: "b".repeat(64),
+                manifest_size: 100_000,
+            }),
+            ..Workspaces::default()
+        };
+        std::fs::write(config.workspace.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        std::fs::write(config.workspace.join("brand logo.bin"), &payload).unwrap();
+    }).await;
+    assert_eq!(result.code, 0);
+    assert!(!result.attach.is_empty());
+    let name = result.docker.container_names().remove(0);
+    let container = result.docker.container(&name).unwrap();
+    let work = result.docker.volume(&format!("{name}-work")).unwrap();
+    assert_eq!(work.files["/brand logo.bin"].data, payload);
+    assert!(!container.layer.keys().chain(work.files.keys()).any(|path| path.contains(".git") || path.contains("workspaces.json")));
+    assert_eq!(std::fs::read(result.dir.path().join("work/brand logo.bin")).unwrap(), payload);
 }
 
 /// M4 through the node driver and the Docker API double: the child snapshot
@@ -422,7 +418,7 @@ async fn submodule_child_mounts_read_only_at_the_parent_gitlink_and_never_copies
                 path: "deps/shared".into(), gitlink_oid: gitlink.clone() }),
             git: aq_node_git::Grant { repository_id: repository,
                 endpoint: format!("/v1/git/workspaces/{project}/{repository}"),
-                base: gitlink, task_ref: "refs/heads/aq/child".into(), lease: None, update_from_main: false },
+                base: gitlink, task_ref: "refs/heads/aq/child".into(), lease: None, update_from_main: false, allow_merge: false, optional_history: false, branches: Default::default(), },
         }], ..Workspaces::default() };
         std::fs::write(work.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
         let root = work.parent().unwrap().to_path_buf();
@@ -450,4 +446,176 @@ async fn submodule_child_mounts_read_only_at_the_parent_gitlink_and_never_copies
     assert!(placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none());
     let prompt = std::str::from_utf8(&container.layer["/aq/in/prompt"].data).unwrap();
     assert!(prompt.contains("/aq/work/deps/shared (read-only submodule"), "{prompt}");
+}
+
+/// M6 through the node driver and Docker API double: an authorized pin update
+/// refuses launch until the trusted index edit is journaled (`IndexUpdated`),
+/// then mounts delivered commit C read-only at `deps/shared` alongside an
+/// unchanged second pin at `deps/other`, and never copies child files back.
+#[tokio::test]
+async fn m6_pin_update_mounts_delivered_c_read_only_only_after_index_journal_and_preserves_second_pin() {
+    use aq_node_git::workspaces::{
+        Access, PinSourceReceipt, PinUpdateEnvelope, PinUpdateJournal, PinUpdatePhase, Project,
+        SUBMODULE_PIN_UPDATE_OPERATION, SubmodulePinUpdatePayload, SubmoduleSource, Workspaces,
+        checkout_path, readonly_path,
+    };
+    use uuid::Uuid;
+
+    let (parent_repo, child_project, child_repo, second_project, second_repo) = (
+        Uuid::from_u128(7),
+        Uuid::from_u128(31),
+        Uuid::from_u128(32),
+        Uuid::from_u128(41),
+        Uuid::from_u128(42),
+    );
+    let head = "a".repeat(40);
+    let old_a = "1".repeat(40);
+    let delivered_c = "2".repeat(40);
+    let second_pin = "3".repeat(40);
+    let modules_blob = "d".repeat(40);
+
+    let setup_work = |config: &mut aq_worker::sandbox_driver::DriverConfig, phase: Option<PinUpdatePhase>| {
+        let work = config.workspace.clone();
+        std::fs::create_dir_all(work.join("deps/shared")).unwrap();
+        std::fs::create_dir_all(work.join("deps/other")).unwrap();
+        let record = json!({
+            "attempt": config.owner.attempt_id, "repository": work.with_extension("cache"),
+            "path": work, "grant": {
+                "endpoint": format!("/v1/git/{parent_repo}"),
+                "repository_id": parent_repo, "base": head,
+                "task_ref": "refs/heads/aq/fixture", "lease": null, "update_from_main": false
+            }, "start": head, "synced": "Fetched"
+        });
+        std::fs::write(work.with_extension("grant.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        let child = checkout_path(&work, child_project);
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("shared.txt"), b"delivered C bytes").unwrap();
+        std::fs::write(child.join(".git"), b"gitdir: /node/repositories/child").unwrap();
+        let second = checkout_path(&work, second_project);
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("other.txt"), b"second pin bytes").unwrap();
+        let envelope = PinUpdateEnvelope {
+            schema_version: 1,
+            operation: SUBMODULE_PIN_UPDATE_OPERATION.into(),
+            operation_id: Uuid::from_u128(8601),
+            attempt_id: config.owner.attempt_id,
+            parent_binding_generation: 1,
+            payload: SubmodulePinUpdatePayload {
+                parent_repository_id: parent_repo,
+                parent_commit: head.clone(),
+                modules_blob_oid: modules_blob.clone(),
+                path: "deps/shared".into(),
+                old_oid: old_a.clone(),
+                child_repository_id: child_repo,
+                child_binding_generation: 2,
+                delivered_oid: delivered_c.clone(),
+                delivery_receipt_id: Uuid::from_u128(9601),
+            },
+        };
+        let plan = Workspaces {
+            workspaces: vec![
+                Project {
+                    project_id: child_project, project_revision: 1, binding_generation: 2,
+                    access: Access::Read, checkout_head: delivered_c.clone(), lfs_v1: None,
+                    submodule_v1: Some(SubmoduleSource {
+                        parent_repository_id: parent_repo, parent_commit: head.clone(),
+                        modules_blob_oid: modules_blob.clone(), path: "deps/shared".into(),
+                        gitlink_oid: old_a.clone(),
+                    }),
+                    git: aq_node_git::Grant {
+                        repository_id: child_repo,
+                        endpoint: format!("/v1/git/workspaces/{child_project}/{child_repo}"),
+                        base: delivered_c.clone(), task_ref: "refs/heads/aq/child".into(),
+                        lease: None, update_from_main: false, allow_merge: false, optional_history: false, branches: Default::default(),
+                    },
+                },
+                Project {
+                    project_id: second_project, project_revision: 1, binding_generation: 1,
+                    access: Access::Read, checkout_head: second_pin.clone(), lfs_v1: None,
+                    submodule_v1: Some(SubmoduleSource {
+                        parent_repository_id: parent_repo, parent_commit: head.clone(),
+                        modules_blob_oid: modules_blob.clone(), path: "deps/other".into(),
+                        gitlink_oid: second_pin.clone(),
+                    }),
+                    git: aq_node_git::Grant {
+                        repository_id: second_repo,
+                        endpoint: format!("/v1/git/workspaces/{second_project}/{second_repo}"),
+                        base: second_pin.clone(), task_ref: "refs/heads/aq/second".into(),
+                        lease: None, update_from_main: false, allow_merge: false, optional_history: false, branches: Default::default(),
+                    },
+                },
+            ],
+            submodule_pin_update_v1: Some(envelope.clone()),
+            ..Workspaces::default()
+        };
+        std::fs::write(work.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        if let Some(phase) = phase {
+            let journal = PinUpdateJournal {
+                envelope,
+                child_project_id: child_project,
+                phase,
+                original_pin_receipt: PinSourceReceipt {
+                    repository_id: child_repo, binding_generation: 2,
+                    commit_oid: old_a.clone(), delivery_receipt_id: None,
+                },
+                delivered_pin_receipt: PinSourceReceipt {
+                    repository_id: child_repo, binding_generation: 2,
+                    commit_oid: delivered_c.clone(), delivery_receipt_id: Some(Uuid::from_u128(9601)),
+                },
+            };
+            std::fs::write(
+                aq_node_git::pin_update::journal_path(&work),
+                serde_json::to_vec(&journal).unwrap(),
+            ).unwrap();
+        }
+        let root = work.parent().unwrap().to_path_buf();
+        config.docker_local.workspace_bind_paths = Some(
+            aq_sandbox_archive::docker_engine::WorkspaceBindPaths { worker_root: root.clone(), daemon_root: root },
+        );
+    };
+
+    // Interrupted before index edit: driver refuses before starting container.
+    let refused = run_driver_with_expected_refusal(
+        "must not start before index update",
+        &[],
+        (b"", b""),
+        |config, _| setup_work(config, Some(PinUpdatePhase::ChildFetched)),
+        Some("incomplete"),
+    ).await;
+    assert_eq!(refused.code, 3);
+    assert!(refused.docker.requests().iter().all(|(_, path)| !path.ends_with("/start")));
+
+    // Completed index edit: driver mounts C read-only at deps/shared and second pin at deps/other.
+    let output = ("/aq/work/out.txt", b"rebuilt against C".to_vec());
+    let mounted_c = ("/aq/work/deps/shared/shared.txt", b"delivered C bytes".to_vec());
+    let mounted_second = ("/aq/work/deps/other/other.txt", b"second pin bytes".to_vec());
+    let edit = ("/aq/work/README.md", b"# parent rebuilt\n".to_vec());
+    let result = run_driver(DONE, &[output, mounted_c, mounted_second, edit], (b"", b""), |config| {
+        setup_work(config, Some(PinUpdatePhase::IndexUpdated));
+    }).await;
+    assert_eq!(result.code, 0);
+    let work = result.dir.path().join("work");
+    let name = result.docker.container_names().remove(0);
+    let container = result.docker.container(&name).unwrap();
+    let mounts = container.body["HostConfig"]["Mounts"].as_array().unwrap();
+    let snap_c = readonly_path(&work, child_project);
+    let snap_second = readonly_path(&work, second_project);
+    assert_eq!(
+        *mounts.iter().find(|m| m["Target"] == "/aq/work/deps/shared").unwrap(),
+        json!({"Type": "bind", "Source": snap_c.to_str().unwrap(), "Target": "/aq/work/deps/shared", "ReadOnly": true})
+    );
+    assert_eq!(
+        *mounts.iter().find(|m| m["Target"] == "/aq/work/deps/other").unwrap(),
+        json!({"Type": "bind", "Source": snap_second.to_str().unwrap(), "Target": "/aq/work/deps/other", "ReadOnly": true})
+    );
+    assert_eq!(std::fs::read(snap_c.join("shared.txt")).unwrap(), b"delivered C bytes");
+    assert_eq!(std::fs::read(snap_second.join("other.txt")).unwrap(), b"second pin bytes");
+    assert_eq!(std::fs::read(work.join("README.md")).unwrap(), b"# parent rebuilt\n");
+    assert_eq!(std::fs::read(work.join("out.txt")).unwrap(), b"rebuilt against C");
+    for rel in ["deps/shared", "deps/other"] {
+        let placeholder = work.join(rel);
+        assert!(placeholder.is_dir() && std::fs::read_dir(&placeholder).unwrap().next().is_none());
+    }
+    let prompt = std::str::from_utf8(&container.layer["/aq/in/prompt"].data).unwrap();
+    assert!(prompt.contains(&format!("/aq/work/deps/shared (read-only submodule, revision {delivered_c})")), "{prompt}");
 }

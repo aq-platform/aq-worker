@@ -39,6 +39,7 @@ use crate::native::journal::launch::{LaunchFailure, NativeHostHistory, NativeLau
 pub use control_relay::PhaseControlRelay;
 use execution::LaunchExecutionScope;
 pub use native::NativeCodexHostProfile;
+pub(crate) use output_relay::adopted_registration;
 pub use output_relay::{PhaseOutputRelay, PhaseOutputStatus};
 use root::RootGuard;
 #[cfg(any(test, feature = "test-support"))]
@@ -202,7 +203,10 @@ pub enum NativeStopOutcome {
 }
 mod host;
 pub use aq_handoff_note::driver_exit_success;
-pub use host::{claude_driver_dir, wipe_claude_driver_secrets};
+pub use host::{
+    agent_turns, claude_driver_dir, driver_transcript_dir, host_stop_text, local_permit,
+    record_permit_renewal, renewal_interval, wipe_claude_driver_secrets,
+};
 mod entry;
 impl InputPipeline {
     pub fn phase_host_history(&self, id: Uuid) -> Result<Option<NativeHostHistory>> {

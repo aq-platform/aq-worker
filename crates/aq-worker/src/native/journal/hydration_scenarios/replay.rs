@@ -258,7 +258,7 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
     let original = aq_node_git::Grant {
         repository_id:primary.repository_id, endpoint:format!("/v1/git/{}", primary.repository_id),
         base:primary.resolved_object.hex.clone(), task_ref:format!("refs/heads/aq/{}", source.spec.task.task_id),
-        lease:None, update_from_main:false,
+        lease:None, update_from_main:false, allow_merge: false, optional_history: false, branches: Default::default(),
     };
     let child_repository = Uuid::from_u128(22);
     let child_project = Uuid::from_u128(2);
@@ -280,8 +280,9 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
                 path:"deps/shared".into(), gitlink_oid:"b".repeat(40) }),
             git:aq_node_git::Grant { repository_id:child_repository,
                 endpoint:format!("/v1/git/workspaces/{child_project}/{child_repository}"),
-                base:"b".repeat(40), task_ref:"refs/heads/aq/child".into(), lease:None, update_from_main:false },
+                base:"b".repeat(40), task_ref:"refs/heads/aq/child".into(), lease:None, update_from_main:false, allow_merge: false, optional_history: false, branches: Default::default(), },
         }],
+        submodule_pin_update_v1: None,
     };
     drop(h.pipeline.take());
     super::rewrite(&h.root, |state| {
@@ -316,5 +317,80 @@ async fn extended_workspace_journal_restart_keeps_typed_identities_without_renew
         source.workspace_grant = Some(plan.clone());
         source.workspace_grant.as_mut().unwrap().primary_lfs_v1.as_mut().unwrap().binding_generation += 1;
     });
+    assert!(Journal::open(&h.root, identity().node_id, cap.clone()).is_err());
+    // M6: durable workspace_grant preserves an authorized submodule pin update
+    // and rejects a mismatched attempt_id on journal reopen.
+    let pin_update = aq_node_git::workspaces::PinUpdateEnvelope {
+        schema_version: 1,
+        operation: aq_node_git::workspaces::SUBMODULE_PIN_UPDATE_OPERATION.into(),
+        operation_id: Uuid::from_u128(9101),
+        attempt_id: h.id,
+        parent_binding_generation: primary.repository_binding_generation,
+        payload: aq_node_git::workspaces::SubmodulePinUpdatePayload {
+            parent_repository_id: primary.repository_id,
+            parent_commit: primary.resolved_object.hex.clone(),
+            modules_blob_oid: "c".repeat(40),
+            path: "deps/shared".into(),
+            old_oid: "b".repeat(40),
+            child_repository_id: child_repository,
+            child_binding_generation: 7,
+            delivered_oid: "e".repeat(40),
+            delivery_receipt_id: Uuid::from_u128(9102),
+        },
+    };
+    let mut pin_plan = plan.clone();
+    pin_plan.primary_lfs_v1 = None;
+    pin_plan.workspaces[0].lfs_v1 = None;
+    pin_plan.workspaces[0].checkout_head = "e".repeat(40);
+    pin_plan.workspaces[0].git.base = "e".repeat(40);
+    pin_plan.submodule_pin_update_v1 = Some(pin_update);
+    super::rewrite(&h.root, |state| {
+        let source = state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap();
+        source.workspace_grant = Some(pin_plan.clone());
+    });
+    let reopened = Journal::open(&h.root, identity().node_id, cap.clone()).unwrap();
+    assert_eq!(
+        reopened.state().attempts[&h.id]
+            .source
+            .as_ref()
+            .unwrap()
+            .workspace_grant
+            .as_ref(),
+        Some(&pin_plan)
+    );
+    drop(reopened);
+    super::rewrite(&h.root, |state| {
+        let source = state.attempts.get_mut(&h.id).unwrap().source.as_mut().unwrap();
+        source
+            .workspace_grant
+            .as_mut()
+            .unwrap()
+            .submodule_pin_update_v1
+            .as_mut()
+            .unwrap()
+            .attempt_id = Uuid::from_u128(99999);
+    });
     assert!(Journal::open(&h.root, identity().node_id, cap).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lfs_capacity_reservation_survives_restart_without_becoming_authority() {
+    let (mut h, git) = checkout_fixture().await;
+    hydrate(&h, &git.client).await.unwrap();
+    let state = h.pipeline().snapshot().await.unwrap();
+    let baseline = state.attempts[&h.id].reservation.disk_bytes;
+    let extra = 3_145_728;
+    h.pipeline().test_reserve_lfs_bytes(h.id,extra).await.unwrap();
+    h.pipeline().test_reserve_lfs_bytes(h.id,extra).await.unwrap();
+    assert!(h.pipeline().test_reserve_lfs_bytes(h.id,u64::MAX).await.is_err());
+    let state = h.pipeline().snapshot().await.unwrap();
+    assert_eq!(state.attempts[&h.id].reservation.disk_bytes,baseline);
+    assert_eq!(state.attempts[&h.id].reserved_disk_bytes().unwrap(),baseline+extra);
+    drop(h.pipeline.take());
+    let mut capacity = limits();
+    capacity.disk_bytes = 64 << 30;
+    let mut reopened = Journal::open(&h.root, identity().node_id, capacity).unwrap();
+    assert_eq!(reopened.state().attempts[&h.id].reserved_disk_bytes().unwrap(), baseline + 3_145_728);
+    assert!(reopened.reserve_lfs_bytes(h.id, 0).is_err());
+    assert_eq!(reopened.state().attempts[&h.id].reserved_disk_bytes().unwrap(), baseline + 3_145_728);
 }

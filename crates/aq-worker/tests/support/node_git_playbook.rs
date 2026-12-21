@@ -167,6 +167,117 @@ async fn check_restarted_push(
 }
 
 #[test]
+fn leased_repair_recovers_and_publishes_only_to_the_original_task_ref() {
+    let remote = central::Central::start();
+    let config = tempfile::tempdir().unwrap();
+    let node = Arc::new(central::config(config.path()).node(central::remote(&remote)));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (mut central, git, mut grant) = granted_inputs(&remote).await;
+            let repair_ref = grant.task_ref.clone();
+            let original = Uuid::new_v4();
+            grant.task_ref = format!("refs/heads/aq/{original}");
+            let lease = remote.commit(&grant.task_ref, &grant.base, "pr.txt", "original\n");
+            grant.lease = Some(lease);
+            grant.update_from_main = true;
+            let mut local = git.client.clone();
+            local.node = Some(node);
+            let hydrate = |spec| {
+                central.pipeline().hydrate_source(
+                    central.id,
+                    central.preparation().clone(),
+                    spec,
+                    local.clone(),
+                )
+            };
+            let set = |g| {
+                remote.grants.lock().unwrap().insert(central.id, g);
+            };
+            let other_repo = Uuid::new_v4();
+            for invalid in [
+                aq_node_git::Grant {
+                    lease: None,
+                    ..grant.clone()
+                },
+                aq_node_git::Grant {
+                    lease: Some("0".repeat(40)),
+                    ..grant.clone()
+                },
+                aq_node_git::Grant {
+                    update_from_main: false,
+                    ..grant.clone()
+                },
+                aq_node_git::Grant {
+                    task_ref: format!("refs/heads/aq/{}", Uuid::nil()),
+                    ..grant.clone()
+                },
+                aq_node_git::Grant {
+                    task_ref: format!("refs/heads/aq/{}", original.simple()),
+                    ..grant.clone()
+                },
+                aq_node_git::Grant {
+                    base: "b".repeat(40),
+                    ..grant.clone()
+                },
+                aq_node_git::Grant {
+                    repository_id: other_repo,
+                    endpoint: format!("/v1/git/{other_repo}"),
+                    ..grant.clone()
+                },
+            ] {
+                set(invalid);
+                let error = hydrate(central.spec().await).await.err().unwrap();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("git grant differs from source plan")
+                );
+            }
+            assert_eq!(remote.requests("git-upload-pack"), 0);
+            set(grant.clone());
+            let proof = hydrate(central.spec().await).await.unwrap();
+            let path = proof.workspace().path.clone();
+            assert_eq!(
+                fs::read_to_string(path.join("pr.txt")).unwrap(),
+                "original\n"
+            );
+            // A different well-formed leased grant cannot supersede a journaled one.
+            let mut changed = grant.clone();
+            changed.task_ref = format!("refs/heads/aq/{}", Uuid::new_v4());
+            set(changed);
+            let error = hydrate(central.spec().await).await.err().unwrap();
+            assert!(error.to_string().contains("matching the original"));
+            drop(proof);
+            drop(central.pipeline.take());
+            let journal = assert_recovered_checkout(&central, &path);
+            let source = journal.state().attempts[&central.id]
+                .source
+                .as_ref()
+                .unwrap();
+            assert_eq!(source.git_grant.as_ref(), Some(&grant));
+            assert_eq!(
+                format!("refs/heads/aq/{}", source.spec.task.task_id),
+                repair_ref
+            );
+            assert_eq!(source.checkout_task(central.id).unwrap(), original);
+            assert!(source.checkout_task(Uuid::new_v4()).is_err());
+            let mut missing = source.clone();
+            missing.git_grant = None;
+            assert!(missing.checkout_task(central.id).is_err());
+            let mut changed = source.clone();
+            changed.git_grant.as_mut().unwrap().lease = Some("d".repeat(40));
+            assert!(changed.checkout_task(central.id).is_err());
+            set(grant.clone());
+            check_restarted_push(&remote, config.path(), path, &grant).await;
+            assert!(remote.head(&repair_ref).is_none());
+        });
+}
+
+#[test]
 fn source_router_keeps_bundle_untouched_when_grant_lookup_is_refused() {
     let remote = central::Central::start();
     let config = tempfile::tempdir().unwrap();

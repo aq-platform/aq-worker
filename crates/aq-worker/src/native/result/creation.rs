@@ -103,7 +103,7 @@ impl ChannelIntent {
             git_author: a.reservation.git_author.clone(),
             workspace: workspace.clone(),
             managed_root: git.root().into(),
-            reserved_disk_bytes: a.reservation.disk_bytes,
+            reserved_disk_bytes: a.reserved_disk_bytes()?,
             workspace_limit_bytes: git.workspace_byte_limit(),
             artifact_limit_bytes: git.transfer_byte_limit(),
             operations: SourceOperations {

@@ -9,11 +9,17 @@ fn pinned_hydration_git() -> (PathBuf, String) {
     assert_eq!(pin.len(), 64);
     (exe, pin)
 }
+fn fixture_git() -> PathBuf {
+    std::env::var_os("AQ_TEST_GIT_RUNTIME")
+        .map(|root| PathBuf::from(root).join("bin/git"))
+        .unwrap_or_else(|| PathBuf::from(aq_node_git::test_support::git_executable()))
+}
 fn committed_fixture(repository: &Path) -> Value {
     use std::process::Command;
+    let git = fixture_git();
     fs::create_dir(repository).unwrap();
     assert!(
-        Command::new(aq_node_git::test_support::git_executable())
+        Command::new(&git)
             .args(["init", "-q", "--initial-branch=main"])
             .arg(repository)
             .status()
@@ -26,7 +32,7 @@ fn committed_fixture(repository: &Path) -> Value {
     )
     .unwrap();
     assert!(
-        Command::new(aq_node_git::test_support::git_executable())
+        Command::new(&git)
             .arg("-C")
             .arg(repository)
             .args(["add", "native-input.txt"])
@@ -35,7 +41,7 @@ fn committed_fixture(repository: &Path) -> Value {
             .success()
     );
     assert!(
-        Command::new(aq_node_git::test_support::git_executable())
+        Command::new(&git)
             .arg("-C")
             .arg(repository)
             .args([
@@ -53,7 +59,7 @@ fn committed_fixture(repository: &Path) -> Value {
             .success()
     );
     let hex = String::from_utf8(
-        Command::new(aq_node_git::test_support::git_executable())
+        Command::new(&git)
             .arg("-C")
             .arg(repository)
             .args(["rev-parse", "HEAD"])
@@ -76,7 +82,7 @@ impl CentralRepository<'_> {
         use std::process::{Command, Stdio};
         let mut child = Command::new(self.exe)
             .arg("--git-executable")
-            .arg(aq_node_git::test_support::git_executable())
+            .arg(fixture_git())
             .arg("--state-dir")
             .arg(self.root)
             .args(["request", "--json"])
