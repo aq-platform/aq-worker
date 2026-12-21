@@ -533,6 +533,8 @@ impl HeldWatch {
 
 /// Waits for a recorded handoff, a server release, or the next recovery pass (true),
 /// or for the service to stop (false). Transfer retries use the fault backoff timer.
+/// A release order the slot already had when it was held (an owed push keeps a released
+/// slot held) does not end the wait again, or it would cut every backoff to one interval.
 async fn await_recheck<B: SlotBackend>(
     recorded: &Path,
     watch: &mut HeldWatch,
@@ -541,6 +543,7 @@ async fn await_recheck<B: SlotBackend>(
     retry_delay: Option<Duration>,
 ) -> bool {
     let released = ctx.state_dir.join(SERVER_RELEASED);
+    let already_released = released.exists();
     let retry = async {
         match retry_delay {
             Some(delay) => tokio::time::sleep(delay).await,
@@ -555,7 +558,7 @@ async fn await_recheck<B: SlotBackend>(
             () = tokio::time::sleep(CONTROL_INTERVAL) => {}
         }
         if std::fs::remove_file(recorded).is_ok()
-            || released.exists()
+            || (!already_released && released.exists())
             || (retry_delay.is_none() && watch.pass(backend.runtime_available(ctx).await))
         {
             return true;
@@ -722,6 +725,11 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
         }
         if current.exists() {
+            // Whatever released the slot (a settled journal, the server's order, a release
+            // recovery found, a lost attempt), never before an owed push has landed.
+            if let Some(held) = self.settle_owed_push(&ctx).await {
+                return Ok(held);
+            }
             self.archive(&ctx);
         }
         let _ = layout.prune_empty(slot);
@@ -918,7 +926,16 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 Some(Uuid::nil())
             }
         };
-        let uncertain = result.is_err() || released.is_err() || unconfirmed.is_some();
+        // A stopped attempt whose work is not on its task branch yet keeps `current`: settle
+        // pushes it before the slot is freed (aq-server dd06277d).
+        let owed = match self.sup.backend.owed_push(&ctx).await {
+            Ok(owed) => owed.is_some(),
+            Err(e) => {
+                tracing::warn!(slot, "check for an owed source push: {e:#}");
+                true
+            }
+        };
+        let uncertain = result.is_err() || released.is_err() || unconfirmed.is_some() || owed;
         self.archive_finished(&ctx, uncertain);
         if let Some(attempt) = unconfirmed {
             let cause = match &result {
@@ -973,6 +990,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
 
 mod control;
 mod handoff;
+mod owed_push;
 mod slots;
 
 #[cfg(test)]

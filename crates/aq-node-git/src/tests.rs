@@ -2212,3 +2212,72 @@ fn start_strips_group_and_other_write_bits_on_worktree_directory() {
         node.end(wt.path).await.unwrap();
     });
 }
+
+/// aq-server dd06277d: a stopped attempt's worktree owes its task ref a push while it holds
+/// commits beyond its start (or a claimed, uncommitted tree) that no settled push left there.
+/// A refused push changes nothing and is retried; a landed one is recorded, so nothing more
+/// is owed, and a claimed tree is committed as the result push commits it.
+#[test]
+fn an_owed_push_is_found_retried_and_settled_on_the_task_ref() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = node(&state.path().join("repositories"));
+    let remote = remote(&central);
+    let (attempt, path) = (Uuid::from_u128(61), at(state.path(), 61));
+    let task_ref = "refs/heads/aq/c61";
+    let wt = node
+        .start(&remote, &central.grant("c61", None), attempt, &path)
+        .unwrap();
+    assert!(!node.owes_push(&path, attempt, true).unwrap(), "fresh");
+    assert!(node.owes_push(&path, Uuid::from_u128(62), false).is_err());
+
+    // A recorded commit whose background push never landed.
+    std::fs::write(path.join("t.txt"), "test\n").unwrap();
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "Add failing test"]);
+    let recorded = git(&path, &["rev-parse", "HEAD"]);
+    assert!(node.owes_push(&path, attempt, false).unwrap());
+
+    central.refuse_push.store(true, Ordering::SeqCst);
+    let refused = node.push_owed(&remote, &path, attempt, false, None);
+    assert!(refused.is_err());
+    assert_eq!(central.head(task_ref), None);
+    assert!(node.owes_push(&path, attempt, false).unwrap(), "still owed");
+
+    central.refuse_push.store(false, Ordering::SeqCst);
+    let pushed = node
+        .push_owed(&remote, &path, attempt, false, None)
+        .unwrap();
+    assert_eq!(
+        pushed,
+        Pushed::Pushed {
+            task_ref: task_ref.into(),
+            commit: recorded.clone()
+        }
+    );
+    assert_eq!(central.head(task_ref).as_ref(), Some(&recorded));
+    assert!(!node.owes_push(&path, attempt, true).unwrap(), "settled");
+
+    // The copied-back tree of a claimed result is owed only once claimed, and is committed
+    // on the pushed commit.
+    std::fs::write(path.join("a.txt"), "fixed\n").unwrap();
+    assert!(!node.owes_push(&path, attempt, false).unwrap());
+    assert!(node.owes_push(&path, attempt, true).unwrap());
+    let Pushed::Pushed { commit, .. } =
+        node.push_owed(&remote, &path, attempt, true, None).unwrap()
+    else {
+        panic!("the owed push conflicted")
+    };
+    assert_eq!(central.head(task_ref).as_ref(), Some(&commit));
+    assert_eq!(git(&path, &["rev-parse", &format!("{commit}^")]), recorded);
+    assert_eq!(
+        git(&path, &["log", "-1", "--format=%s"]),
+        format!("AQ attempt {attempt}")
+    );
+    assert!(!node.owes_push(&path, attempt, true).unwrap());
+
+    // An ended worktree owes nothing; its record goes with it.
+    node.end(&wt).unwrap();
+    assert!(!path.with_extension(OWED_PUSHED).exists());
+    assert!(!node.owes_push(&path, attempt, true).unwrap());
+}

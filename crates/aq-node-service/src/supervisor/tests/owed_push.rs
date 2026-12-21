@@ -74,7 +74,11 @@ async fn a_stopped_attempt_keeps_its_slot_and_workspace_until_its_owed_push_land
         ]
     );
     assert_eq!(rig.layout.held_reason(1), None);
-    assert_eq!(count(rig.layout.archive_dir(1)), 1, "archived after the push");
+    assert_eq!(
+        count(rig.layout.archive_dir(1)),
+        1,
+        "archived after the push"
+    );
     stop(handle, tx).await;
 }
 
