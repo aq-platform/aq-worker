@@ -158,3 +158,26 @@ fn claude_recipe_refuses_unsupported_settings_and_paths() {
         );
     }
 }
+
+#[test]
+fn the_fixture_harness_runs_the_claude_recipe_and_nothing_else_is_renamed() {
+    use aq_handoff_note::harness::{DriverHarness, FIXTURE_HARNESS, select_harness};
+    let (harness, model) = settings(aq_session_protocol::CONTAINER_CONFINEMENT_CAPABILITY);
+    let mut fixture = harness.clone();
+    fixture.harness = Text::new(FIXTURE_HARNESS).unwrap();
+    let (claude, scripted) = (
+        map(&harness, &model, paths(), ConfinementMode::Container).unwrap(),
+        map(&fixture, &model, paths(), ConfinementMode::Container).unwrap(),
+    );
+    assert_eq!(scripted.arguments, claude.arguments);
+    assert_eq!(scripted.environment, claude.environment);
+    assert_eq!(
+        select_harness(FIXTURE_HARNESS, false, false, false).unwrap(),
+        DriverHarness::Claude
+    );
+    for name in ["gemini", "fixture2", "Fixture"] {
+        fixture.harness = Text::new(name).unwrap();
+        assert!(map(&fixture, &model, paths(), ConfinementMode::Container).is_err());
+        assert!(select_harness(name, true, true, true).is_err());
+    }
+}
