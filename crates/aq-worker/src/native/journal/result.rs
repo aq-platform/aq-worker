@@ -135,7 +135,8 @@ pub(crate) fn validate_terminal_records(
 /// Restart salvage (W4): records the claim (unless one is retained), the actual stop anchor
 /// as Failed (unless the live owner recorded one) and the marker that lets the source and
 /// report steps continue. Needs the retained stop proof and an acknowledged Stopped;
-/// refused once a report intent exists. A salvaged history is returned unchanged.
+/// An existing worktree report is preserved while its source custody is repaired.
+/// A salvaged history is returned unchanged.
 pub(crate) fn salvage_history(
     a: &Attempt,
     h: &mut ResultHistory,
@@ -146,7 +147,15 @@ pub(crate) fn salvage_history(
     if h.salvaged.is_some() {
         return Ok(());
     }
-    ensure!(h.report.is_none(), "salvage after a result report intent");
+    ensure!(
+        h.report.is_none()
+            || (a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+                && !h.source.has_confirmed_retention()
+                && h.claim.is_some()
+                && claim.is_none()
+                && h.stop.is_some()),
+        "salvage after a result report intent"
+    );
     let stopped = a.native_host.as_ref().and_then(|h| h.stopped.clone());
     let stopped = stopped.context("salvage requires a retained stop proof")?;
     let (_, receipt) = terminal_stop(a)?;
