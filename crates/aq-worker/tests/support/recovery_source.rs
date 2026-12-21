@@ -1728,3 +1728,225 @@ async fn an_unclaimed_stop_whose_retention_receipt_is_lost_stays_held_and_recove
     );
     slot.shutdown().await;
 }
+
+/// The shared no-claim completion used by RunningHost (both native runners):
+/// real checkpoint/push/receipt before the bounded comment, and source remains
+/// releasable regardless of comment delivery. A restart replays the operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unclaimed_native_stop_posts_final_text_after_retention_and_replays_without_a_second_comment()
+ {
+    use crate::native::result::{ResultStopCause, retain_unclaimed_after_restart, salvage_roots};
+    use crate::native::runner::{codex::UnclaimedStopReport, final_message::complete_report};
+    use aq_handoff_note::final_message::{PostStatus, comment_body, comment_operation};
+    use std::io::Read;
+    for harness in ["claude_docker", "codex"] {
+        for (trigger, cause) in [
+            ("natural", ResultStopCause::Natural),
+            ("slot_freed", ResultStopCause::Failure),
+        ] {
+            let slot = WorktreeSlot::new().await;
+            slot.leave_unpushed_and_uncommitted_work();
+            let (attempt, stopped_receipt) = slot.unclaimed_attempt();
+            slot.write_unclaimed_journal(attempt, stopped_receipt);
+            let root = slot._dir.path().join("comments");
+            let channel = root.join(slot.id.to_string());
+            std::fs::create_dir_all(&channel).unwrap();
+            let listener =
+                std::os::unix::net::UnixListener::bind(channel.join(aq_agent_channel::SOCKET_NAME))
+                    .unwrap();
+            let transcript = slot._dir.path().join("transcript");
+            std::fs::create_dir(&transcript).unwrap();
+            let text = format!(
+                "{harness} {trigger}: done\u{7}\n```\n{}",
+                "é".repeat(20_000)
+            );
+            let record = if harness == "claude_docker" {
+                serde_json::json!({"type":"assistant","message":{"model":"claude","content":[{"type":"text","text":text}]}})
+            } else {
+                serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":text}]}}})
+            };
+            std::fs::write(transcript.join("session.jsonl"), format!("{record}\n")).unwrap();
+            let receipt = crate::native::result::terminal_retention::path(
+                &slot.config.state_dir,
+                slot.id,
+                "receipt",
+            );
+            let id = slot.id;
+            let expected = comment_body(id, &text);
+            let server = std::thread::spawn(move || {
+                let mut comments = BTreeMap::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    assert!(
+                        receipt.is_file(),
+                        "source receipt must precede comment delivery"
+                    );
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) = line.strip_prefix("Content-Length: ") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    let value: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(value["body"], expected);
+                    assert_eq!(value["operation_id"], comment_operation(id).to_string());
+                    comments.insert(value["operation_id"].to_string(), value);
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                }
+                comments.len()
+            });
+            for _restart in 0..2 {
+                let journal = Journal::open(
+                    &slot.config.state_dir.join("journal"),
+                    slot.worker.node_id,
+                    slot.config.capacity.clone(),
+                )
+                .unwrap();
+                let roots =
+                    salvage_roots(journal.state().result_history(slot.id).unwrap()).unwrap();
+                let client = NativeClient::from_config(&slot.worker).unwrap();
+                let retained = retain_unclaimed_after_restart(
+                    journal,
+                    slot.id,
+                    roots,
+                    slot.config.git_client(&slot.worker).unwrap(),
+                    &client,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let mut report = UnclaimedStopReport {
+                    outcome: cause.unclaimed_outcome(),
+                    retained,
+                    final_message: PostStatus::NoChannel,
+                };
+                complete_report(&mut report, Some(root.clone()), Some(transcript.clone())).await;
+                assert_eq!(report.final_message, PostStatus::Posted);
+                assert_eq!(
+                    serde_json::to_value(report.outcome).unwrap(),
+                    serde_json::to_value(cause.unclaimed_outcome()).unwrap()
+                );
+                assert!(slot.history().claim.is_none() && slot.history().report.is_none());
+                assert_eq!(
+                    crate::native::runner::unconfirmed_retention_attempt(
+                        &slot.config,
+                        slot.worker.node_id
+                    )
+                    .unwrap(),
+                    None
+                );
+                slot.assert_retained_commit_holds_the_work(&report.retained.head.hex);
+            }
+            assert_eq!(server.join().unwrap(), 1);
+            slot.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unclaimed_final_message_failures_never_hold_retained_source_or_change_the_stop() {
+    use crate::native::result::{retain_unclaimed_after_restart, salvage_roots};
+    use crate::native::runner::{codex::UnclaimedStopReport, final_message::complete_report};
+    use aq_handoff_note::final_message::{POST_BUDGET, PostStatus};
+    for mode in ["no_channel", "no_text", "failed_channel", "silent_channel"] {
+        let slot = WorktreeSlot::new().await;
+        slot.leave_unpushed_and_uncommitted_work();
+        let (attempt, stopped_receipt) = slot.unclaimed_attempt();
+        slot.write_unclaimed_journal(attempt, stopped_receipt);
+        let transcript = slot._dir.path().join("transcript");
+        std::fs::create_dir(&transcript).unwrap();
+        if mode != "no_text" {
+            std::fs::write(
+                transcript.join("session.jsonl"),
+                "{\"type\":\"result\",\"result\":\"Final answer\"}\n",
+            )
+            .unwrap();
+        }
+        let root = slot._dir.path().join("comments");
+        let channel = root.join(slot.id.to_string());
+        std::fs::create_dir_all(&channel).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let server = if mode == "silent_channel" {
+            let listener =
+                std::os::unix::net::UnixListener::bind(channel.join(aq_agent_channel::SOCKET_NAME))
+                    .unwrap();
+            Some(std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = wait.recv();
+                drop(stream);
+            }))
+        } else {
+            None
+        };
+        let journal = Journal::open(
+            &slot.config.state_dir.join("journal"),
+            slot.worker.node_id,
+            slot.config.capacity.clone(),
+        )
+        .unwrap();
+        let roots = salvage_roots(journal.state().result_history(slot.id).unwrap()).unwrap();
+        let client = NativeClient::from_config(&slot.worker).unwrap();
+        let retained = retain_unclaimed_after_restart(
+            journal,
+            slot.id,
+            roots,
+            slot.config.git_client(&slot.worker).unwrap(),
+            &client,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut report = UnclaimedStopReport {
+            outcome: aq_admission::transport::ProcessOutcome::Failed,
+            retained,
+            final_message: PostStatus::NoChannel,
+        };
+        let start = std::time::Instant::now();
+        complete_report(
+            &mut report,
+            (mode != "no_channel").then_some(root),
+            Some(transcript),
+        )
+        .await;
+        if let Some(server) = server {
+            release.send(()).unwrap();
+            server.join().unwrap();
+        }
+        assert!(start.elapsed() < POST_BUDGET + std::time::Duration::from_millis(500));
+        match mode {
+            "no_channel" => assert_eq!(report.final_message, PostStatus::NoChannel),
+            "no_text" => assert_eq!(report.final_message, PostStatus::NoFinalText),
+            "failed_channel" => assert_eq!(report.final_message, PostStatus::ChannelFailed),
+            _ => assert!(matches!(
+                report.final_message,
+                PostStatus::BudgetSpent | PostStatus::ChannelFailed
+            )),
+        }
+        assert!(matches!(
+            report.outcome,
+            aq_admission::transport::ProcessOutcome::Failed
+        ));
+        let history = slot.history();
+        assert!(
+            history.claim.is_none()
+                && history.report.is_none()
+                && history.source.has_confirmed_retention()
+        );
+        assert_eq!(
+            crate::native::runner::unconfirmed_retention_attempt(&slot.config, slot.worker.node_id)
+                .unwrap(),
+            None
+        );
+        slot.shutdown().await;
+    }
+}
