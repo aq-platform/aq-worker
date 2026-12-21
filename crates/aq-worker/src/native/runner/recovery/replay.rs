@@ -6,6 +6,7 @@ pub(super) enum Receipt {
     RefreshStarted(aq_phase_terminal_protocol::refresh_v1::StartedReceipt),
     RefreshStopped(aq_phase_terminal_protocol::refresh_v1::StoppedReceipt),
     Result(aq_session_protocol::Digest, result_record::Receipt),
+    ReportUploadPending(aq_session_protocol::Digest),
 }
 impl Receipt {
     pub(super) fn retain(self, journal: &mut Journal, id: Uuid) -> Result<()> {
@@ -15,6 +16,7 @@ impl Receipt {
             Self::RefreshStarted(r) => journal.refresh_started_receipt(id, r),
             Self::RefreshStopped(r) => journal.refresh_stopped_receipt(id, r),
             Self::Result(digest, r) => journal.retain_result_receipt(id, &digest, r),
+            Self::ReportUploadPending(digest) => journal.result_report_upload_pending(id, &digest),
         }
     }
 }
@@ -121,7 +123,23 @@ pub(super) async fn replay_result(
     if history.report.is_none() {
         return Ok(ReconcileDisposition::StopReported);
     }
-    let (digest, receipt) = crate::native::result::send_report(client, history).await?;
+    let (digest, receipt) = match crate::native::result::send_report(client, history).await {
+        Ok(sent) => sent,
+        Err(error) => {
+            if crate::native::result::report_failure_code(&error)
+                == local::RecoveryCode::ReportUploadPending
+            {
+                let digest = history.report.as_ref().unwrap().digest.clone();
+                match retain(Receipt::ReportUploadPending(digest)) {
+                    Ok(()) => tracing::warn!(%error,
+                        "report_upload_pending: retained report will be resent on recovery or restart"),
+                    Err(mark_error) => tracing::warn!(%error, %mark_error,
+                        "report_upload_pending not journaled; the report intent is retained"),
+                }
+            }
+            return Err(error);
+        }
+    };
     retain(Receipt::Result(digest, receipt))?;
     Ok(ReconcileDisposition::ResultRecorded)
 }

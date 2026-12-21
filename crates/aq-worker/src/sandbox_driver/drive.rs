@@ -124,8 +124,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         if let Some(final_msg) = retained_final {
             claim = format!("{claim}\n\nFinal message:\n{final_msg}");
         }
-        submit_claim(self.config, claim);
-        Ok(3)
+        Ok(submit_claim(self.config, claim).exit_code(3))
     }
     fn retain_ended_stream(&mut self, config_path: &Path) -> Option<String> {
         let stream = self.ended_stream.take()?;
