@@ -168,7 +168,7 @@ impl SourceHistory {
         // The driver already labels copy-back separately. Keep its original
         // summary visible without a second authoritative Changes field.
         let narrative = match narrative.strip_prefix("Changes:") {
-            Some(original) => format!("Agent reported changes:{original}"),
+            Some(original) => format!("Agent change summary:{original}"),
             None => format!("Agent report: {narrative}"),
         };
         aq_handoff_note::fold_claim(format!("{outcome}Changes: {changes}; {narrative}"))

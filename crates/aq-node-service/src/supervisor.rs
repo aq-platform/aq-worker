@@ -184,13 +184,11 @@ pub trait SlotBackend: Send + Sync + 'static {
     fn unconfirmed_retention(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(None)
     }
-<<<<<<< HEAD
     /// A claimed worktree whose source receipt is pending. A release disposition
     /// alone cannot allow this checkout to be archived or pruned.
     fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(None)
     }
-=======
     /// An attempt in `ctx.state_dir` whose stopped work still owes its task branch a source
     /// push: committed (or claimed, copied-back) work in its worktree that is neither on its
     /// task ref nor durably retained by its result. While this returns `Some(_)` or `Err(_)`
@@ -204,7 +202,6 @@ pub trait SlotBackend: Send + Sync + 'static {
     async fn push_owed(&self, _ctx: &SlotContext, _attempt: Uuid) -> Result<()> {
         Ok(())
     }
->>>>>>> refs/remotes/central/main
     /// Destroys the leftover stopped sandboxes of the slot's claimed attempts (their work is in
     /// the worktree): the driver can be killed between its claim and the node's destroy.
     async fn release_claimed(&self, ctx: SlotContext) -> Result<usize>;
@@ -552,13 +549,7 @@ async fn await_recheck<B: SlotBackend>(
     retry_delay: Option<Duration>,
 ) -> bool {
     let released = ctx.state_dir.join(SERVER_RELEASED);
-<<<<<<< HEAD
-    // A release racing the transition to Held must still wake that slot.
-    // A slot retrying source custody after release uses its normal backoff.
-    let already_released = retry_delay.is_some() && released.exists();
-=======
     let already_released = released.exists();
->>>>>>> refs/remotes/central/main
     let retry = async {
         match retry_delay {
             Some(delay) => tokio::time::sleep(delay).await,
@@ -790,47 +781,25 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             other => other,
         };
-        match recovered {
+        match &recovered {
             RecoverOutcome::Held(why) => {
-                self.mark_held(slot, &why);
+                self.mark_held(slot, why);
                 return Ok(Settlement::Held);
             }
             RecoverOutcome::RetryHeld(why) => {
-                self.mark_held(slot, &why);
+                self.mark_held(slot, why);
                 return Ok(Settlement::RetryHeld);
             }
             RecoverOutcome::Released => {
                 tracing::warn!(slot, "the server released this attempt");
             }
-            RecoverOutcome::TerminalRetained {
-                attempt,
-                generation,
-                managed,
-            } => {
-                let layout = layout.clone();
-                let detached = tokio::task::spawn_blocking(move || {
-                    layout.detach_terminal(slot, attempt, generation, managed)
-                })
-                .await
-                .context("wait for terminal detach")
-                .and_then(|result| result);
-                match detached {
-                    Ok(custody) => {
-                        tracing::info!(slot, %attempt, generation, path = %custody.display(), "stopped attempt detached");
-                        return Ok(Settlement::Ready);
-                    }
-                    Err(e) => {
-                        self.mark_held(
-                            slot,
-                            &format!("terminal_detach_failed: attempt {attempt}: {e:#}"),
-                        );
-                        return Ok(Settlement::Held);
-                    }
-                }
-            }
             _ => {}
         }
-        let unconfirmed = if released || matches!(recovered, RecoverOutcome::Lost) {
+        let unconfirmed = if released
+            || matches!(
+                recovered,
+                RecoverOutcome::Lost | RecoverOutcome::TerminalRetained { .. }
+            ) {
             self.sup.backend.unconfirmed_worktree_claim(ctx)
         } else {
             self.sup.backend.unconfirmed_retention(ctx)
@@ -849,6 +818,33 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         if let Some(why) = why {
             self.mark_held(slot, &why);
             return Ok(Settlement::RetryHeld);
+        }
+        if let RecoverOutcome::TerminalRetained {
+            attempt,
+            generation,
+            managed,
+        } = recovered
+        {
+            let layout = layout.clone();
+            let detached = tokio::task::spawn_blocking(move || {
+                layout.detach_terminal(slot, attempt, generation, managed)
+            })
+            .await
+            .context("wait for terminal detach")
+            .and_then(|result| result);
+            return match detached {
+                Ok(custody) => {
+                    tracing::info!(slot, %attempt, generation, path = %custody.display(), "stopped attempt detached");
+                    Ok(Settlement::Ready)
+                }
+                Err(e) => {
+                    self.mark_held(
+                        slot,
+                        &format!("terminal_detach_failed: attempt {attempt}: {e:#}"),
+                    );
+                    Ok(Settlement::Held)
+                }
+            };
         }
         // Which claims preserved their sandbox is read from the journal (durable), so this
         // holds after a reboot emptied the runtime dir and its driver markers.

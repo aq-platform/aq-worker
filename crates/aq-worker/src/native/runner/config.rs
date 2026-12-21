@@ -323,26 +323,8 @@ impl NativeConfig {
     /// The slot's aq-git and, when `node_git` is configured, the node's git with its remote.
     pub fn git_client(&self, worker: &crate::config::WorkerConfig) -> Result<GitClient> {
         let mut git = GitClient::new(&self.git_socket, &self.git_root)?;
-<<<<<<< HEAD
-        git.node = self.node_git_client(worker).map(Into::into);
-        Ok(git)
-    }
-    pub(super) fn node_git_client(
-        &self,
-        worker: &crate::config::WorkerConfig,
-    ) -> Option<aq_node_git::Node> {
-        self.node_git.as_ref().map(|node| {
-            let cf = worker
-                .cf_client_id
-                .as_deref()
-                .zip(worker.cf_client_secret.as_deref());
-            let remote = aq_node_git::Remote::new(&worker.server_url, &worker.credential, cf);
-            node.node(remote)
-        })
-=======
         git.node = self.git_node(worker);
         Ok(git)
->>>>>>> refs/remotes/central/main
     }
     /// Node Git remains available after the slot's aq-git service has stopped.
     pub fn git_node(&self, worker: &crate::config::WorkerConfig) -> Option<Arc<aq_node_git::Node>> {

@@ -6,7 +6,9 @@ use aq_admission::{
 use aq_worker::native::{
     http::NativeClient,
     journal::canonical_digest,
-    runner::{claimed_worktree_needs_retention, source_retention_unknown},
+    runner::{
+        claimed_worktree_needs_retention, source_retention_unknown, unconfirmed_worktree_claim,
+    },
 };
 use recover_checkout::detach;
 
@@ -40,7 +42,9 @@ impl NativeSlotBackend {
             return Ok(RecoverOutcome::Held(why));
         }
         let link = ServerLink::from_enrollment(&enrollment)?;
-        if let Some(binding) = pending {
+        if let Some(binding) = pending
+            && unconfirmed_worktree_claim(&cfg, worker.node_id)?.is_none()
+        {
             return Ok(Box::pin(detach::confirm(&cfg, &worker, &link, binding.attempt_id)).await);
         }
         let recovery = Recovery {
@@ -415,10 +419,7 @@ impl Recovery<'_> {
             // The retained checkout must survive a refused publication, and an old
             // source-retry hold must not prevent the new source reconciliation path.
             // The supervisor retries under the slot's normal recovery backoff.
-            return disposition(
-                attempt,
-                Box::pin(salvage_interrupted(&self.worker, &self.cfg, attempt)).await,
-            );
+            return self.recover(attempt, false, false).await;
         }
         // R4: keep the salvage future small when the retry state owns it.
         let recover = Box::pin(async {
@@ -430,7 +431,7 @@ impl Recovery<'_> {
                 .await?
                 .with_context(|| format!("register the repository of attempt {attempt}"))?;
             }
-            self.recover(attempt, frozen_output, source_unknown).await
+            self.recover(attempt, frozen_output, !source_unknown).await
         });
         // Missing provider telemetry does not change a retained physical stop. Apply
         // the same durable retry policy to interrupted salvage as to failed live capture.
@@ -497,7 +498,7 @@ impl Recovery<'_> {
         &self,
         attempt: Uuid,
         frozen_output: bool,
-        source_unknown: bool,
+        allow_terminal_detach: bool,
     ) -> Result<RecoverOutcome> {
         if frozen_output {
             return Ok(Box::pin(detach::confirm(
@@ -510,7 +511,7 @@ impl Recovery<'_> {
         }
         // R4: boxed (as are the recovery futures inside): about 78 KiB inline.
         let salvaged = Box::pin(salvage_interrupted(&self.worker, &self.cfg, attempt)).await;
-        if !source_unknown
+        if allow_terminal_detach
             && let Some(refusal) = salvaged
                 .as_ref()
                 .err()
@@ -594,7 +595,7 @@ pub(super) fn disposition(
             .is_some_and(|s| s.0 == reqwest::StatusCode::GONE)
     };
     if salvaged.as_ref().err().is_some_and(released) {
-        tracing::warn!(%attempt, "the server released this attempt; its unreported result is archived, not retried");
+        tracing::warn!(%attempt, "the server released this attempt and will no longer accept its result");
         return Ok(RecoverOutcome::Released);
     }
     // The server granted this execution and the worker closed it before any launch

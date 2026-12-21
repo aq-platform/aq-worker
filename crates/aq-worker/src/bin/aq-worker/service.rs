@@ -529,19 +529,17 @@ impl SlotBackend for NativeSlotBackend {
     fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         unconfirmed_retention_attempt(&self.native_config(ctx)?, ctx.node_id)
     }
-<<<<<<< HEAD
     fn unconfirmed_worktree_claim(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         aq_worker::native::runner::unconfirmed_worktree_claim(
             &self.native_config(ctx)?,
             ctx.node_id,
         )
-=======
+    }
     async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         self.owed_source_push(ctx).await
     }
     async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
         self.push_owed_source(ctx, attempt).await
->>>>>>> refs/remotes/central/main
     }
 }
 

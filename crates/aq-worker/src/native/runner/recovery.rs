@@ -426,7 +426,7 @@ async fn recover_retained_conflict(
         .clone();
     let expected = h.digest()?;
     let node = config
-        .node_git_client(worker)
+        .git_node(worker)
         .context("node Git required for retained result")?;
     check_root(config, held)?;
     let (pushed, tree_changed) = node.push_retained_result(id, grant, head.clone()).await?;

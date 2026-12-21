@@ -1334,6 +1334,15 @@ impl WorktreeSlot {
             "{}",
             report.conclusion.as_str()
         );
+        if tree_changed {
+            assert!(
+                !report
+                    .conclusion
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains("changes: none")
+            );
+        }
         assert_eq!(
             unconfirmed_retention_attempt(&self.config, self.worker.node_id).unwrap(),
             None
