@@ -168,6 +168,8 @@ struct Central {
     terminal_retentions: Vec<Vec<u8>>,
     recorded: BTreeMap<Uuid, aq_admission::result_record::Receipt>,
     lose: Vec<&'static str>,
+    /// How many result reports are still refused with `500 handler_error` (not applied).
+    refuse_reports: u32,
     down: bool,
     terminal_retention_down: bool,
     stopped_receipt: Option<aq_session_protocol::ArtifactRef>,
@@ -251,6 +253,11 @@ async fn result(State(c): Shared, bytes: Bytes) -> Response {
     let report: aq_admission::transport::ResultReport = serde_json::from_slice(&bytes).unwrap();
     c.calls.push(("report".into(), report.operation_id));
     c.reports.push(bytes.to_vec());
+    if c.refuse_reports > 0 {
+        c.refuse_reports -= 1;
+        let body = r#"{"error":"handler_error","message":"result upload failed"}"#;
+        return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
+    }
     let receipt = aq_admission::result_record::Receipt {
         schema_version: 1,
         operation_id: report.operation_id,
@@ -736,6 +743,63 @@ async fn a_missing_or_moved_workspace_holds_its_attempt_and_the_slot_recovers_th
         slot.git.operations("workspace.checkpoint"),
         [json(&checkpoint), json(&checkpoint)]
     );
+}
+
+/// 5b7e2c1a: a result report the server refuses with `500 handler_error` is resent with
+/// bounded backoff. When the refusals outlast the resends, the exact report stays in the node's
+/// journal, the attempt is `report_upload_pending` (not `ReportUnknown`) and stays owed, and
+/// the next recovery from a reopened journal (as after a worker restart) sends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_refused_with_a_handler_error_is_kept_and_resent_after_restart() {
+    use aq_node_service::native_transport::{ResendsExhausted, SERVER_FAILURE_TRIES};
+    let slot = Slot::new().await;
+    let id = Uuid::from_u128(0x5ea);
+    slot.journal(vec![(
+        id,
+        source_unknown(&slot.config.git_root, "one", true),
+    )]);
+    slot.central.lock().unwrap().refuse_reports = u32::MAX;
+    let failed = slot.reconcile(id).await.unwrap_err();
+    let exhausted = failed.downcast_ref::<ResendsExhausted>();
+    assert_eq!(
+        exhausted.map(|e| e.tries),
+        Some(SERVER_FAILURE_TRIES),
+        "{failed:#}"
+    );
+    assert_eq!(
+        crate::native::result::report_failure_code(&failed),
+        local::RecoveryCode::ReportUploadPending
+    );
+    let h = slot.history(id);
+    assert_eq!(h.failure, Some(local::RecoveryCode::ReportUploadPending));
+    assert!(h.receipt.is_none());
+    let kept = h
+        .report
+        .as_ref()
+        .expect("the report stays on the node")
+        .bytes
+        .clone();
+    {
+        let central = slot.central.lock().unwrap();
+        assert_eq!(central.reports.len(), SERVER_FAILURE_TRIES as usize);
+        assert!(
+            central.reports.iter().all(|r| *r == kept),
+            "the same report is resent"
+        );
+    }
+    let owed = unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap();
+    assert_eq!(owed, Some(id), "a restarted worker still owes the report");
+
+    // After a restart: one more refusal is resent in place and the kept report is recorded.
+    slot.central.lock().unwrap().refuse_reports = 1;
+    let recorded = slot.reconcile(id).await.unwrap();
+    assert_eq!(recorded, ReconcileDisposition::ResultRecorded);
+    let h = slot.history(id);
+    assert!(h.receipt.is_some());
+    assert_eq!(h.report.as_ref().unwrap().bytes, kept);
+    let central = slot.central.lock().unwrap();
+    assert_eq!(central.reports.len(), SERVER_FAILURE_TRIES as usize + 2);
+    assert!(central.reports.iter().all(|r| *r == kept));
 }
 
 /// Criterion 5: a result with a report intent (or `ReportUnknown`) is replayed as before; one

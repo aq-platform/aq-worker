@@ -204,6 +204,10 @@ pub enum RecoveryCode {
     StopUnknown,
     SourceRetentionUnknown,
     ReportUnknown,
+    /// The server refused the report upload with a retryable failure (e.g. `500
+    /// handler_error`) until the resends ran out. The exact report stays in the node's
+    /// journal and is sent again on the next recovery or restart.
+    ReportUploadPending,
     ScopeChanged,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
