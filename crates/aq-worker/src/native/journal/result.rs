@@ -252,9 +252,19 @@ impl Journal {
         expected: &Digest,
         update: impl FnOnce(&mut ResultHistory, u64) -> Result<()>,
     ) -> Result<ResultHistory> {
-        // After a restart only a salvaged history (salvage_result) may continue.
-        let salvaged = self.state.attempts.get(&id).and_then(|a| a.result.as_ref());
-        if salvaged.is_some_and(|h| h.salvaged.is_some()) && self.recovery_required() {
+        // After a restart only a salvaged history (salvage_result) may continue, or a
+        // physically stopped history without a claim may retain its worktree push and
+        // terminal-retention receipt (nothing else).
+        let recorded = self.state.attempts.get(&id);
+        let salvaged = recorded.and_then(|a| a.result.as_ref());
+        let unclaimed = recorded.is_some_and(|a| {
+            a.native_host.as_ref().is_some_and(|n| n.stopped.is_some())
+                && a.result
+                    .as_ref()
+                    .is_some_and(|h| h.claim.is_none() && h.salvaged.is_none())
+        });
+        let restarted = self.recovery_required();
+        if (salvaged.is_some_and(|h| h.salvaged.is_some()) || unclaimed) && restarted {
             self.storage.check_owner()?;
         } else {
             self.live()?;
@@ -265,6 +275,17 @@ impl Journal {
         let h = next.attempts.get_mut(&id).unwrap().result.as_mut().unwrap();
         update(h, self.state.revision)?;
         let result = h.clone();
+        if unclaimed && restarted {
+            let mut only_retention = old.clone();
+            only_retention.source.head = result.source.head.clone();
+            only_retention.source.pushed = result.source.pushed.clone();
+            only_retention.source.terminal_retention_receipt =
+                result.source.terminal_retention_receipt.clone();
+            ensure!(
+                only_retention.digest()? == result.digest()?,
+                "an unclaimed stopped result may only retain its worktree push after a restart"
+            );
+        }
         self.persist(next)?;
         ensure!(
             self.state.attempts[&id].result.as_ref().unwrap().digest()? == result.digest()?,

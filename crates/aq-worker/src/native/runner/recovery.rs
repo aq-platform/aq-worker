@@ -31,6 +31,9 @@ pub enum ReconcileDisposition {
     /// R1: it failed in preparation before its Prepare was journaled. Nothing ran and nothing
     /// is owed: the server closes its pre-grant claim itself.
     NeverExecuted,
+    /// The stop is acknowledged and the attempt had no result claim: its worktree source is
+    /// pushed to its task branch with a durable terminal-retention receipt. No report is owed.
+    UnclaimedSourceRetained,
 }
 
 mod closure;
@@ -77,6 +80,23 @@ pub fn unconfirmed_worktree_claim(config: &NativeConfig, node: Uuid) -> Result<O
     )
 }
 
+/// A physically stopped worktree attempt without a result claim (and without a pending
+/// submission or salvage) whose source is not yet centrally retained.
+pub fn unclaimed_source_unretained(a: &Attempt) -> bool {
+    a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+        && a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
+        && a.result.as_ref().is_some_and(|h| {
+            h.claim.is_none()
+                && h.salvaged.is_none()
+                && h.report.is_none()
+                && !h.source.has_confirmed_retention()
+                && matches!(
+                    crate::native::result::retained_submission(&h.scope),
+                    Ok(None)
+                )
+        })
+}
+
 /// The state-dir lock, so a running node never shares the scope with recovery.
 pub fn lock_recovery_scope(config: &NativeConfig) -> Result<std::fs::File> {
     aq_node_service::session::lock_state_root(&config.state_dir)
@@ -107,15 +127,17 @@ pub fn settled_claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec
     })
 }
 /// Returns the first stopped attempt in `config.state_dir`'s journal whose result scope
-/// lacks a confirmed server source-retention receipt or recorded result receipt. Returns
+/// lacks a confirmed server source-retention receipt or (with a result claim) a recorded
+/// result receipt. Returns
 /// `Ok(None)` when no journal exists, an attempt is still running (e.g. detached for
 /// re-adoption), or every stopped attempt with a result scope is durably retained and reported.
 pub fn unconfirmed_retention_attempt(config: &NativeConfig, node: Uuid) -> Result<Option<Uuid>> {
     Ok(attempts_where(config, node, |a| {
         a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
-            && a.result
-                .as_ref()
-                .is_some_and(|h| !h.source.has_confirmed_retention() || h.receipt.is_none())
+            && a.result.as_ref().is_some_and(|h| {
+                // A stop without a claim owes no report: its confirmed retention settles it.
+                !h.source.has_confirmed_retention() || (h.receipt.is_none() && h.claim.is_some())
+            })
     })?
     .into_iter()
     .next())
@@ -211,6 +233,7 @@ pub async fn reconcile_native(
     let mut retain = |receipt: replay::Receipt| {
         check_root(config, &held)?;
         receipt.retain(&mut journal, attempt_id)
+<<<<<<< HEAD
     };
     replay::replay_stop(&client, &attempt, &mut retain).await?;
     // Even an acknowledged historical report can still owe source. Repair
@@ -222,6 +245,50 @@ pub async fn reconcile_native(
         });
     if !(resume_worktree || source_retention_unknown(&attempt)) {
         return replay::replay_result(&client, &attempt, retain).await;
+=======
+    })
+    .await?;
+    // A stop without a result claim: retain its worktree (checkpoint, push, receipt) before
+    // the slot may be released. A docker-local attempt's work may still be in its stopped
+    // sandbox: unless the live owner already pushed it, salvage copies it back first.
+    let sandboxed = matches!(
+        config.executor,
+        Some(ExecutorConfig::ClaudeDockerLocalResultLocal { .. })
+    );
+    if replayed == ReconcileDisposition::StopReported
+        && unclaimed_source_unretained(&attempt)
+        && (!sandboxed
+            || attempt
+                .result
+                .as_ref()
+                .is_some_and(|h| h.source.pushed.is_some()))
+    {
+        let roots = salvage_roots(journal.state().result_history(attempt_id)?)?;
+        check_root(config, &held)?;
+        let git = config.git_client(worker)?;
+        let retained = Box::pin(crate::native::result::retain_unclaimed_after_restart(
+            journal, attempt_id, roots, git, &client,
+        ))
+        .await
+        .map_err(|e| {
+            if e.is::<aq_node_git::client::WorkspaceChanged>() {
+                RecoveryHold("result_source_workspace_changed", e).into()
+            } else {
+                e
+            }
+        })?;
+        if let Some(retained) = retained {
+            tracing::warn!(%attempt_id, head = %retained.head.hex,
+                "attempt without a result claim: worktree source pushed and retained after restart");
+            return Ok(ReconcileDisposition::UnclaimedSourceRetained);
+        }
+        return Ok(replayed);
+    }
+    if replayed != ReconcileDisposition::StopReported
+        || !(source_retention_unknown(&attempt) || needs_pushed_retention_or_report(&attempt))
+    {
+        return Ok(replayed);
+>>>>>>> refs/remotes/central/main
     }
     let history = journal.state().result_history(attempt_id)?;
     let roots = match salvage_roots(history) {
@@ -322,6 +389,8 @@ async fn recover_retained_conflict(
 #[derive(Debug, PartialEq, Eq)]
 pub enum SalvageDisposition {
     AlreadyReported,
+    /// No result claim: the worktree source is retained centrally, no report is owed.
+    SourceRetained,
     NotStarted,
     Salvaged,
     Unsalvageable(&'static str, Option<String>),
@@ -486,10 +555,59 @@ async fn finish_stopped(
     .await
     .map(drop)
 }
+/// A stop without a result claim on a docker-local executor: before the worktree is
+/// retained, copy the attempt's single stopped sandbox `/aq/work` (and returned sibling
+/// projects) back into the attempt workspace, with the same checks as restart salvage
+/// (one recorded sandbox, the same container, no credentials, no followed install links).
+/// A sandbox that failed in preparation copies nothing. Any refusal is an error, so the
+/// worktree is not retained without the sandbox's work and the slot stays held for salvage.
+pub(crate) async fn copy_back_stopped_sandbox(
+    docker: crate::backend::docker_local::DockerLocalConfig,
+    node: Uuid,
+    attempt: Uuid,
+    workspace: &std::path::Path,
+    node_git: Option<&aq_node_git::Config>,
+) -> Result<Vec<String>> {
+    let mut backend = DockerLocalBackend::connect_unix(docker).await?;
+    let sandboxes = stopped_sandboxes(&mut backend, node, attempt).await?;
+    let container_id = match sandboxes.as_slice() {
+        [sandbox] => backend.container_id(sandbox).await?,
+        _ => None,
+    };
+    let (sandbox, phase) =
+        driver::staging::recoverable(workspace, &sandboxes, container_id.as_deref())
+            .map_err(|why| anyhow::anyhow!("stopped sandbox not recoverable: {why}"))?;
+    if matches!(phase, driver::staging::Phase::PrepareFailed) {
+        return Ok(Vec::new());
+    }
+    let max = u64::MAX;
+    let entries = backend.stopped_work_tree(sandbox, max).await?;
+    let entries = driver::projects::without_children(workspace, None, entries)?;
+    let backend = &backend;
+    let siblings = driver::projects::returned_trees(
+        workspace,
+        driver::projects::after_tree(max, &entries)?,
+        |project, limit| async move {
+            Ok(backend
+                .stopped_project_tree(sandbox, project, limit)
+                .await?)
+        },
+    )
+    .await?;
+    driver::projects::refuse_credentials(&entries, &siblings)?;
+    ensure!(
+        container_id.is_some() && backend.container_id(sandbox).await? == container_id,
+        "sandbox container changed during copy-back"
+    );
+    let entries = salvage_tree(workspace, entries, node_git)?;
+    driver::projects::apply(&siblings)?;
+    driver::sync_tree(workspace, &entries)
+}
 /// A reconciled attempt that needs no salvage: its report is recorded, or it never started.
 fn settled(reconciled: ReconcileDisposition) -> Option<SalvageDisposition> {
     match reconciled {
         ReconcileDisposition::ResultRecorded => Some(SalvageDisposition::AlreadyReported),
+        ReconcileDisposition::UnclaimedSourceRetained => Some(SalvageDisposition::SourceRetained),
         ReconcileDisposition::LaunchClosed | ReconcileDisposition::NeverExecuted => {
             Some(SalvageDisposition::NotStarted)
         }

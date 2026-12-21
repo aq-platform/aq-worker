@@ -350,6 +350,11 @@ impl NativeExecutor for CodexExecutor {
                     },
                 )
                 .await
+                .map(|report| {
+                    if let Some(report) = report {
+                        report.record();
+                    }
+                })
         })
     }
 }

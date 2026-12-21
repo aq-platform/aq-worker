@@ -310,22 +310,41 @@ pub fn channel_ready(config: &DriverConfig) -> Result<()> {
     Ok(())
 }
 
+/// Submits the final message as the attempt's result claim. A claim the local result
+/// owner did not accept (no channel, a refusal, or a client exit other than 0 recorded or
+/// 10 pending) is never reported as submitted: the pane and the worker log name it, and the
+/// node then retains the stopped attempt's worktree source as an attempt without a claim.
 fn submit_claim(config: &DriverConfig, text: String) {
     let Some(dir) = &config.result_dir else {
+        say!("aq-sandbox-harness: result claim NOT submitted: no local result channel");
+        tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not submitted: no local result channel");
         return;
     };
     let text = fold_claim(text);
-    let result = (|| -> Result<u8> {
+    let result = (|| -> Result<(u8, serde_json::Value)> {
         let input = aq_agent_result_local::SubmissionInput {
             schema_version: 1,
             conclusion: aq_agent_result_local::Conclusion::new(text)?,
         };
         let client = aq_agent_client::completion::ResultClient::open(dir)?;
-        Ok(client.submit(input)?.exit_code)
+        let outcome = client.submit(input)?;
+        Ok((outcome.exit_code, outcome.value))
     })();
-    match result {
+    match claim_disposition(result) {
         Ok(code) => say!("aq-sandbox-harness: result claim submitted (exit {code})"),
-        Err(error) => say!("aq-sandbox-harness: result claim refused: {error:#}"),
+        Err(why) => {
+            say!("aq-sandbox-harness: result claim NOT accepted: {why}");
+            tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not accepted: {why}");
+        }
+    }
+}
+/// Exit 0 (recorded) and 10 (published, pending the worker's acknowledgment) leave a
+/// claim the worker takes; any other exit or error left none it can take.
+fn claim_disposition(result: Result<(u8, serde_json::Value)>) -> Result<u8, String> {
+    match result {
+        Ok((code @ (0 | 10), _)) => Ok(code),
+        Ok((code, value)) => Err(format!("client exit {code}: {value}")),
+        Err(error) => Err(format!("{error:#}")),
     }
 }
 
@@ -503,5 +522,22 @@ impl DriverConfig {
         let cache = (self.build_cache.as_ref()).and_then(|c| c.open(&self.workspace));
         docker.cache_binds = cache.iter().flat_map(|c| c.binds()).collect();
         (request, cache)
+    }
+}
+
+#[cfg(test)]
+mod claim_disposition_tests {
+    #[test]
+    fn only_a_recorded_or_pending_claim_counts_as_submitted() {
+        use super::claim_disposition;
+        assert_eq!(claim_disposition(Ok((0, serde_json::Value::Null))), Ok(0));
+        assert_eq!(claim_disposition(Ok((10, serde_json::Value::Null))), Ok(10));
+        let unavailable =
+            serde_json::json!({"phase":{"kind":"needs_reconciliation","code":"owner_unavailable"}});
+        for code in [11, 13] {
+            let why = claim_disposition(Ok((code, unavailable.clone()))).unwrap_err();
+            assert!(why.contains(&format!("client exit {code}")), "{why}");
+        }
+        assert!(claim_disposition(Err(anyhow::anyhow!("intake closed"))).is_err());
     }
 }

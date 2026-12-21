@@ -25,10 +25,17 @@ mod recovery;
 #[cfg(test)]
 pub(crate) use recovery::StoppedArchive as TestStoppedArchive;
 pub use recovery::{
+<<<<<<< HEAD
     ReconcileDisposition, SalvageDisposition, claimed_attempts, claimed_worktree_needs_retention,
     lock_recovery_scope, reconcile_native, retained_attempts, salvage_interrupted,
     settled_claimed_attempts, source_retention_unknown, unconfirmed_retention_attempt,
     unconfirmed_worktree_claim,
+=======
+    ReconcileDisposition, SalvageDisposition, claimed_attempts, lock_recovery_scope,
+    needs_pushed_retention_or_report, reconcile_native, retained_attempts, salvage_interrupted,
+    settled_claimed_attempts, source_retention_unknown, unclaimed_source_unretained,
+    unconfirmed_retention_attempt,
+>>>>>>> refs/remotes/central/main
 };
 pub(super) mod publish_output;
 use super::{
