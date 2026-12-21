@@ -43,9 +43,18 @@ impl Node {
 
 impl NodeGit {
     pub fn owes_push(&self, path: &Path, attempt: Uuid, claimed: bool) -> Result<bool> {
-        // Ended (or never started): no grant is left to push under.
-        if std::fs::symlink_metadata(record(path)).is_err() {
-            return Ok(false);
+        // An ended worktree is gone along with its grant. A remaining worktree
+        // without a readable grant must stay available for recovery.
+        match std::fs::symlink_metadata(record(path)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e).context("check worktree without a grant"),
+                    Ok(_) => anyhow::bail!("worktree still exists but its grant is missing"),
+                }
+            }
+            Err(e) => return Err(e).context("check worktree grant"),
         }
         let tree = Self::open(path)?;
         ensure!(

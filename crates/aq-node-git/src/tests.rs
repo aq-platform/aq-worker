@@ -2238,6 +2238,12 @@ fn an_owed_push_is_found_retried_and_settled_on_the_task_ref() {
     let recorded = git(&path, &["rev-parse", "HEAD"]);
     assert!(node.owes_push(&path, attempt, false).unwrap());
 
+    let grant = record(&path);
+    let displaced = grant.with_extension("saved");
+    std::fs::rename(&grant, &displaced).unwrap();
+    assert!(node.owes_push(&path, attempt, false).is_err());
+    std::fs::rename(&displaced, &grant).unwrap();
+
     central.refuse_push.store(true, Ordering::SeqCst);
     let refused = node.push_owed(&remote, &path, attempt, false, None);
     assert!(refused.is_err());

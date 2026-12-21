@@ -224,8 +224,8 @@ async fn an_unknown_owed_push_holds_the_slot() {
         async fn recover(&self, ctx: SlotContext) -> Result<RecoverOutcome> {
             self.0.recover(ctx).await
         }
-        fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
-            self.0.retained_attempts(ctx)
+        fn retained_attempts(&self, _: &SlotContext) -> Result<Vec<Uuid>> {
+            Ok(vec![])
         }
         async fn release_claimed(&self, ctx: SlotContext) -> Result<usize> {
             self.0.release_claimed(ctx).await
@@ -235,9 +235,8 @@ async fn an_unknown_owed_push_holds_the_slot() {
         }
     }
     let rig = rig(1);
-    journal(&rig, 1);
     let backend = Arc::new(Unknown(FakeBackend::default()));
-    script(&backend.0, 1, vec![Step::Hang]);
+    script(&backend.0, 1, vec![Step::Finished, Step::Hang]);
     let mut layout = Layout::for_service(&rig.layout.config_dir, &rig.config);
     layout.node = rig.layout.node;
     let sup = Supervisor::new(
@@ -256,6 +255,7 @@ async fn an_unknown_owed_push_holds_the_slot() {
         "{:?}",
         rig.layout.held_reason(1)
     );
-    assert_eq!(runs(&backend.0), 0);
+    assert_eq!(count(rig.layout.archive_dir(1)), 0);
+    assert_eq!(runs(&backend.0), 1);
     stop(handle, tx).await;
 }

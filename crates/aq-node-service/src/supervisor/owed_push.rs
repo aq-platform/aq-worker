@@ -62,7 +62,12 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             .and_then(|n| n.trim().parse::<u32>().ok())
             .unwrap_or(0)
             .saturating_add(1);
-        if let Err(error) = write_private(&file, format!("{failed}\n{e:#}").as_bytes()) {
+        let save = |path: &Path, bytes: &[u8]| -> Result<()> {
+            write_private(path, bytes)?;
+            std::fs::File::open(&ctx.state_dir)?.sync_all()?;
+            Ok(())
+        };
+        if let Err(error) = save(&file, format!("{failed}\n{e:#}").as_bytes()) {
             tracing::warn!(slot, %attempt, "owed push failure not counted: {error:#}");
         }
         if failed < limit {
@@ -81,7 +86,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 "workspace": ctx.state_dir,
                 "note": "the slot stays held and keeps this workspace; each recheck of the held slot tries the push again",
             });
-            match write_private(&record, given_up.to_string().as_bytes()) {
+            match save(&record, given_up.to_string().as_bytes()) {
                 Ok(()) => {
                     tracing::error!(slot, %attempt, %given_up, "owed source push given up; the workspace is kept")
                 }

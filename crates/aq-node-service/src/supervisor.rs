@@ -935,8 +935,10 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 true
             }
         };
-        let uncertain = result.is_err() || released.is_err() || unconfirmed.is_some() || owed;
-        self.archive_finished(&ctx, uncertain);
+        if !owed {
+            let uncertain = result.is_err() || released.is_err() || unconfirmed.is_some();
+            self.archive_finished(&ctx, uncertain);
+        }
         if let Some(attempt) = unconfirmed {
             let cause = match &result {
                 Err(e) => format!("{e:#}"),

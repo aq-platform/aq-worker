@@ -11,7 +11,7 @@ impl NativeSlotBackend {
     }
     fn node_git(&self, ctx: &SlotContext, cfg: &NativeConfig) -> Result<Arc<aq_node_git::Node>> {
         let worker = WorkerConfig::load(&ctx.enrollment)?;
-        (cfg.git_client(&worker)?.node)
+        cfg.git_node(&worker)
             .context("an attempt worktree is retained but node Git is not configured")
     }
     pub(super) async fn owed_source_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {

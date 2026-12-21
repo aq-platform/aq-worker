@@ -990,20 +990,21 @@ async fn capture_failure_retains_pushed_branch_head_and_keeps_sandbox_for_recove
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unpushed_stopped_worktree_is_an_owed_push_until_it_lands() {
     use crate::native::runner::owed_source_candidates;
-    use aq_node_git::test_support::{
-        Central as GitCentral, config as git_config, git as run_git, remote as git_remote,
-    };
+    use aq_node_git::test_support::{Central as GitCentral, config as git_config, git as run_git};
 
-    let mut slot = Slot::new().await;
+    let (dir, mut config) = super::super::super::tests::config();
     let central = GitCentral::start();
-    let repos = slot._dir.path().join("repositories");
-    std::fs::create_dir_all(&repos).unwrap();
-    let node_cfg = git_config(&repos);
-    slot.config.node_git = Some(node_cfg.clone());
-    let node = node_cfg.node(git_remote(&central));
+    std::fs::create_dir(&config.git_root).unwrap();
+    config.node_git = Some(git_config(dir.path()));
+    // Slot settlement runs after the supervisor stops the slot's aq-git service.
+    let worker = WorkerConfig {
+        credential: "node-secret".into(),
+        ..worker(&central.url, Uuid::from_u128(1))
+    };
+    let node = config.git_node(&worker).unwrap();
     let id = Uuid::from_u128(0x5cd7_c5ec);
     let grant = central.grant("t-owed", None);
-    let worktree = slot._dir.path().join("worktrees").join(id.to_string());
+    let worktree = dir.path().join("worktrees").join(id.to_string());
     node.start(id, worktree.clone(), grant.clone())
         .await
         .unwrap();
@@ -1012,21 +1013,20 @@ async fn an_unpushed_stopped_worktree_is_an_owed_push_until_it_lands() {
     run_git(&worktree, &["commit", "-qm", "agent commit"]);
     let head = run_git(&worktree, &["rev-parse", "HEAD"]);
 
-    let mut attempt = source_unknown(&slot.config.git_root, "one", false);
+    let mut attempt = source_unknown(&config.git_root, "one", false);
     attempt.source.as_mut().unwrap().worktree = Some(worktree.clone());
     let history = attempt.result.as_mut().unwrap();
     (history.failure, history.report, history.receipt) = (None, None, None);
     history.source = Default::default();
-    let root = slot.config.state_dir.join("journal");
+    let root = config.state_dir.join("journal");
     let publish = |attempt: Attempt| {
         let _ = std::fs::remove_dir_all(&root);
-        let capacity = slot.config.capacity.clone();
-        let mut journal = Journal::create(&root, slot.worker.node_id, capacity).unwrap();
+        let mut journal = Journal::create(&root, worker.node_id, config.capacity.clone()).unwrap();
         journal.insert_synthetic(10, vec![(id, attempt)]).unwrap();
     };
     publish(attempt.clone());
 
-    let owed = owed_source_candidates(&slot.config, slot.worker.node_id).unwrap();
+    let owed = owed_source_candidates(&config, worker.node_id).unwrap();
     assert_eq!(owed.len(), 1);
     let owed = owed.into_iter().next().unwrap();
     assert_eq!(
@@ -1066,7 +1066,7 @@ async fn an_unpushed_stopped_worktree_is_an_owed_push_until_it_lands() {
     attempt.result.as_mut().unwrap().source.pushed = Some(pushed);
     publish(attempt);
     assert!(
-        owed_source_candidates(&slot.config, slot.worker.node_id)
+        owed_source_candidates(&config, worker.node_id)
             .unwrap()
             .is_empty()
     );
