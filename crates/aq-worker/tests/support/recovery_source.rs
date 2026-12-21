@@ -3,7 +3,11 @@
 //! source transfer and result routes. No live launch made the attempt, so the journal's
 //! whole-state checks are skipped (`Journal::insert_synthetic`); every result check still runs.
 use super::*;
-use crate::native::result::history::{ClaimRecord, StopAnchor};
+use crate::native::result::{
+    StoppedWorkspaceState,
+    history::{ClaimRecord, StopAnchor},
+    observe_stopped_workspace,
+};
 use crate::source::{Checkpoint, GitAction, PendingGitOperation};
 use aq_worker_protocol::{
     CentralRetentionReceipt, ObjectAlgorithm, ObjectId, TransferManifest, TransferStatus,
@@ -636,6 +640,42 @@ fn json(id: &Uuid) -> Value {
     serde_json::to_value(id).unwrap()
 }
 
+#[test]
+fn stopped_workspace_evidence_is_bound_to_the_original_path_and_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let mut attempt = source_unknown(root.path(), "checkout", false);
+    let result = attempt.result.as_ref().unwrap();
+    assert!(result.report.is_none());
+    let path = result.scope.workspace.path.clone();
+    let receipt_digest = result.stop.as_ref().unwrap().stopped_receipt.digest.clone();
+    let observe = |attempt: &Attempt, expected| {
+        let evidence = observe_stopped_workspace(attempt).unwrap();
+        assert_eq!(evidence.state, expected);
+        assert_eq!(evidence.stopped_receipt_digest, receipt_digest);
+    };
+
+    observe(&attempt, StoppedWorkspaceState::Present);
+    let moved = path.with_extension("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    observe(&attempt, StoppedWorkspaceState::RecordedPathMissing);
+    std::os::unix::fs::symlink(path.with_extension("unavailable"), &path).unwrap();
+    observe(&attempt, StoppedWorkspaceState::Unverified);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    observe(&attempt, StoppedWorkspaceState::Unverified);
+
+    let host = attempt.native_host.as_mut().unwrap();
+    host.terminal
+        .as_mut()
+        .unwrap()
+        .stopped
+        .as_mut()
+        .unwrap()
+        .receipt = None;
+    assert!(observe_stopped_workspace(&attempt).is_none());
+    assert!(moved.join("result.txt").is_file());
+}
+
 /// Criterion 3: a stopped workspace that is gone, or whose head moved since its checkpoint was
 /// frozen, holds its attempt with a distinct reason and reports nothing, while another attempt
 /// of the same slot still recovers.
@@ -652,12 +692,22 @@ async fn a_missing_or_moved_workspace_holds_its_attempt_and_the_slot_recovers_th
     ];
     slot.journal(attempts);
     let gone = slot.history(missing).scope.workspace.path;
-    std::fs::remove_dir_all(gone).unwrap();
+    std::fs::remove_dir_all(&gone).unwrap();
     *slot.git.head.lock().unwrap() = "d".repeat(40);
     let hold = |e: anyhow::Error| e.downcast_ref::<RecoveryHold>().map(|h| h.0);
     let before = slot.history(missing).digest().unwrap();
     let e = slot.reconcile(missing).await.unwrap_err();
     assert_eq!(hold(e), Some("result_source_workspace_missing"));
+    std::os::unix::fs::symlink(gone.with_extension("missing"), &gone).unwrap();
+    let e = slot.reconcile(missing).await.unwrap_err();
+    assert_eq!(hold(e), Some("result_source_workspace_changed"));
+    std::fs::remove_file(&gone).unwrap();
+    let parent = gone.parent().unwrap();
+    let moved_parent = parent.with_extension("moved");
+    std::fs::rename(parent, &moved_parent).unwrap();
+    let e = slot.reconcile(missing).await.unwrap_err();
+    assert_eq!(hold(e), Some("result_source_workspace_changed"));
+    std::fs::rename(moved_parent, parent).unwrap();
     let e = slot.reconcile(moved).await.unwrap_err();
     assert_eq!(hold(e), Some("result_source_workspace_changed"));
     assert!(

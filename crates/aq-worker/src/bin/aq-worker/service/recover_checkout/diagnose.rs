@@ -6,7 +6,10 @@ use super::*;
 use aq_admission::Digest;
 use aq_machine_load::{now_ms, slot_availability::public_code};
 use aq_node_service::session::{check_state_root, lock_state_root};
-use aq_worker::native::journal::Limits;
+use aq_worker::native::{
+    journal::{Limits, State},
+    result::{StoppedWorkspaceEvidence, StoppedWorkspaceState, observe_stopped_workspace},
+};
 use serde::Serialize;
 
 #[derive(Args)]
@@ -91,7 +94,9 @@ impl DiagnoseHold {
             recovery_failures: None,
             journal_attempt: None,
             available_slot: None,
+            source_workspace: None,
             missing_evidence: Some(reason),
+            next_action: NextAction::for_gap(reason),
             recovery_owner: "aq_owner",
             observed_at_ms: now_ms(),
         }
@@ -102,15 +107,41 @@ impl DiagnoseHold {
         let mut diagnosis = self.unavailable("inspection_incomplete");
         diagnosis.missing_evidence = self.observe(layout, limits.clone(), &mut diagnosis).err();
         if diagnosis.missing_evidence == Some("hold_absent") {
-            let evidence = available::observe(self, layout, limits);
+            let evidence =
+                available::observe(self, layout, limits, &mut diagnosis.source_workspace);
             diagnosis.missing_evidence = evidence.reason;
             diagnosis.available_slot = Some(evidence);
         }
         diagnosis.observed_at_ms = now_ms();
+        diagnosis.next_action = match (diagnosis.missing_evidence, &diagnosis.source_workspace) {
+            (None | Some("exact_output_retention_receipt_missing"), Some(evidence)) => {
+                match evidence.state {
+                    StoppedWorkspaceState::Present => NextAction::PreserveAndRecoverWorkspace,
+                    StoppedWorkspaceState::RecordedPathMissing => {
+                        NextAction::CheckOtherSourceCustody
+                    }
+                    StoppedWorkspaceState::Unverified => NextAction::VerifyWorkspaceRoute,
+                }
+            }
+            (Some(reason), _) => NextAction::for_gap(reason),
+            (None, None) => NextAction::InspectRetainedHistory,
+        };
         if diagnosis.missing_evidence.is_none() {
             diagnosis.recovery_owner = "enrolled_worker_owner";
         }
         diagnosis
+    }
+
+    fn observe_workspace(&self, journal: &State) -> Option<StoppedWorkspaceEvidence> {
+        if self.expected_boot_id != Some(journal.identity.boot_id) {
+            return None;
+        }
+        let attempt = journal.attempts.get(&self.expected_attempt_id)?;
+        let binding = &attempt.reservation.offer.offered.offer.binding;
+        if self.expected_generation != Some(binding.assignment_generation) {
+            return None;
+        }
+        observe_stopped_workspace(attempt)
     }
 
     fn observe(
@@ -160,6 +191,11 @@ impl DiagnoseHold {
         })?;
         let root = current.join("journal");
         let journal = Journal::inspect(&root, self.node_id, limits);
+        let source_workspace = journal
+            .as_ref()
+            .ok()
+            .filter(|_| diagnosis.hold_attempt_id == Some(self.expected_attempt_id))
+            .and_then(|state| self.observe_workspace(state));
         let unchanged = check_state_root(&current, &held).is_ok()
             && matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes);
         // A concurrent fork can retain this file description after the inspection returns.
@@ -216,6 +252,11 @@ impl DiagnoseHold {
         } else if self.expected_attempt_id != evidence.attempt_id {
             Err("expected_attempt_mismatch")
         } else if self
+            .expected_boot_id
+            .is_some_and(|id| id != evidence.boot_id)
+        {
+            Err("expected_boot_mismatch")
+        } else if self
             .expected_generation
             .is_some_and(|g| g != evidence.generation)
         {
@@ -242,6 +283,7 @@ impl DiagnoseHold {
             }
         };
         diagnosis.journal_attempt = Some(evidence);
+        diagnosis.source_workspace = source_workspace;
         gap
     }
 }
@@ -335,8 +377,45 @@ struct Diagnosis {
     journal_attempt: Option<AttemptEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     available_slot: Option<available::Evidence>,
+    // The enrolled receiver projects the fixed v1 fields. This observation is
+    // local operator evidence until the server has a contract that accepts it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_workspace: Option<StoppedWorkspaceEvidence>,
     missing_evidence: Option<&'static str>,
+    next_action: NextAction,
     recovery_owner: &'static str,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NextAction {
+    CheckAssignment,
+    InspectRetainedHistory,
+    RetryInspection,
+    VerifyWorkerConfiguration,
+    PreserveAndRecoverWorkspace,
+    CheckOtherSourceCustody,
+    VerifyWorkspaceRoute,
+}
+
+impl NextAction {
+    fn for_gap(reason: &str) -> Self {
+        match reason {
+            "invalid_diagnostic_scope"
+            | "node_identity_mismatch"
+            | "expected_attempt_mismatch"
+            | "expected_boot_mismatch"
+            | "expected_generation_mismatch"
+            | "hold_journal_attempt_mismatch" => Self::CheckAssignment,
+            "recovery_in_progress" | "slot_state_changed" => Self::RetryInspection,
+            "profile_unavailable"
+            | "service_configuration_unavailable"
+            | "native_template_unavailable"
+            | "node_not_enrolled"
+            | "node_enrollment_unavailable" => Self::VerifyWorkerConfiguration,
+            _ => Self::InspectRetainedHistory,
+        }
+    }
 }
 
 #[derive(Serialize)]
