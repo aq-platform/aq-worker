@@ -146,14 +146,20 @@ async fn sandbox_driver_runs_codex_in_the_docker_local_sandbox() {
     let message = "Done.\nChanges: fixture-output; Checks: none; Limits: none";
     let run = run_driver(
         message,
-        &[(aq_sandbox_archive::cli_error::STDERR_FILE, b"fixture warning\n".to_vec())],
+        &[(
+            aq_sandbox_archive::cli_error::STDERR_FILE,
+            b"fixture warning\n".to_vec(),
+        )],
         (b"codex tui\r\n", b""),
         |config| config.apply_git_author(&task_author()).unwrap(),
     )
     .await;
     assert_eq!(run.code, 0, "proven success");
     let transcript = std::fs::read(run.dir.path().join("private/codex.jsonl")).unwrap();
-    assert_eq!(aq_handoff_note::final_text(&transcript).as_deref(), Some(message));
+    assert_eq!(
+        aq_handoff_note::final_text(&transcript).as_deref(),
+        Some(message)
+    );
     let work = run.dir.path().join("work");
     assert_eq!(
         std::fs::read(work.join("fixture-output")).unwrap(),
@@ -175,8 +181,14 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
     let run = run_driver(
         "Done.\nChanges: fixture-output; Checks: none; Limits: none",
         &[
-            (aq_sandbox_archive::task_postgres::GATE_STATUS, b"0\n".to_vec()),
-            (aq_sandbox_archive::task_postgres::VERSION, b"PostgreSQL 17.7\n".to_vec()),
+            (
+                aq_sandbox_archive::task_postgres::GATE_STATUS,
+                b"0\n".to_vec(),
+            ),
+            (
+                aq_sandbox_archive::task_postgres::VERSION,
+                b"PostgreSQL 17.7\n".to_vec(),
+            ),
         ],
         (b"codex tui\r\n", b""),
         |config| config.postgres = true,
@@ -219,7 +231,10 @@ async fn task_postgres_is_started_only_for_the_declared_sandbox() {
     );
     // P50: the runner is guarded, so an out-of-memory kill takes what the harness started.
     let runner = container.body["Cmd"].as_array().unwrap().last().unwrap();
-    assert!(runner.as_str().unwrap().contains("oom_score_adj"), "{runner}");
+    assert!(
+        runner.as_str().unwrap().contains("oom_score_adj"),
+        "{runner}"
+    );
     let args = std::str::from_utf8(&container.layer["/aq/in/args"].data).unwrap();
     assert!(args.contains("shell_environment_policy.set.PGHOST="));
     assert!(args.contains("shell_environment_policy.set.DATABASE_URL="));
@@ -248,7 +263,11 @@ async fn opt_in_git_source_and_postgres_share_a_sandbox_without_exposing_node_gi
         let plan = json!({
             "workspaces": [], "read_only_git": true, "services": [{"service": "postgres"}]
         });
-        std::fs::write(work.with_extension("workspaces.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+        std::fs::write(
+            work.with_extension("workspaces.json"),
+            serde_json::to_vec(&plan).unwrap(),
+        )
+        .unwrap();
         let frozen = aq_node_git::workspaces::load(work).unwrap();
         let decision = Provisioning::decide_for_test(true, frozen, Backend::DockerLocal, true);
         config.read_only_git = decision.read_only_git;
@@ -268,34 +287,65 @@ async fn opt_in_git_source_and_postgres_share_a_sandbox_without_exposing_node_gi
                 "task_ref": "refs/heads/aq/fixture", "lease": head, "update_from_main": false
             }, "start": head, "synced": "Fetched"
         });
-        std::fs::write(work.with_extension("grant.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::write(
+            work.with_extension("grant.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
         let root = work.parent().unwrap().to_path_buf();
-        config.docker_local.workspace_bind_paths = Some(
-            aq_sandbox_archive::docker_engine::WorkspaceBindPaths {
-                worker_root: root.clone(), daemon_root: root,
-            },
-        );
-    }).await;
+        config.docker_local.workspace_bind_paths =
+            Some(aq_sandbox_archive::docker_engine::WorkspaceBindPaths {
+                worker_root: root.clone(),
+                daemon_root: root,
+            });
+    })
+    .await;
     assert_eq!(run.code, 0);
     let name = run.docker.container_names().remove(0);
     let container = run.docker.container(&name).unwrap();
     let host = &container.body["HostConfig"];
-    let source = host["Mounts"].as_array().unwrap().iter()
-        .find(|mount| mount["Target"] == aq_sandbox_archive::git_source::TARGET).unwrap();
-    assert_eq!(source["ReadOnly"], true, "daemon must refuse writes, including receive-pack");
+    let source = host["Mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["Target"] == aq_sandbox_archive::git_source::TARGET)
+        .unwrap();
+    assert_eq!(
+        source["ReadOnly"], true,
+        "daemon must refuse writes, including receive-pack"
+    );
     let snapshot = run.dir.path().join("work.snapshots/git-source");
     assert!(!run.dir.path().join("private/git-source").exists());
     assert_eq!(source["Source"], snapshot.to_str().unwrap());
     let work = run.dir.path().join("work");
-    assert_eq!(git(&snapshot, &["rev-parse", "head"]), git(&work, &["rev-parse", "HEAD"]));
-    assert_eq!(git(&snapshot, &["rev-parse", "base"]), git(&work, &["rev-parse", "HEAD^"]));
-    assert!(container.layer.keys().all(|path| !path.starts_with("/aq/work/.git")));
+    assert_eq!(
+        git(&snapshot, &["rev-parse", "head"]),
+        git(&work, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        git(&snapshot, &["rev-parse", "base"]),
+        git(&work, &["rev-parse", "HEAD^"])
+    );
+    assert!(
+        container
+            .layer
+            .keys()
+            .all(|path| !path.starts_with("/aq/work/.git"))
+    );
     assert!(!run.dir.path().join("work/git-source").exists());
     let prompt = std::str::from_utf8(&container.layer["/aq/in/prompt"].data).unwrap();
     assert!(prompt.contains(aq_sandbox_archive::git_source::NOTE));
     assert!(prompt.contains(aq_sandbox_archive::task_postgres::NOTE));
-    assert_eq!(host["Tmpfs"]["/run/aq-postgres"], aq_sandbox_archive::task_postgres::TMPFS);
-    assert!(container.body["Cmd"][2].as_str().unwrap().contains("/run/aq-postgres/status"));
+    assert_eq!(
+        host["Tmpfs"]["/run/aq-postgres"],
+        aq_sandbox_archive::task_postgres::TMPFS
+    );
+    assert!(
+        container.body["Cmd"][2]
+            .as_str()
+            .unwrap()
+            .contains("/run/aq-postgres/status")
+    );
 }
 
 fn assert_workspace_evidence(container: &Container, work: &std::path::Path) {
@@ -560,17 +610,18 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
     let target = |project| format!("{}/a.txt", sandbox_path(project));
     let read_target = target(read);
     let write_target = target(write);
-    let run = run_driver(
+    for oversized_input in [false, true] {
+        let run = run_driver(
         DONE,
         &[
             (&read_target, b"ignore this".to_vec()),
-            (&write_target, b"returned write".to_vec()),
-            ("/aq/work/result.txt", vec![b'x'; 24 * 1024]),
+            (&write_target, vec![b'w'; 96*1024]),
+            ("/aq/work/result.txt", vec![b'x'; 128 * 1024]),
         ],
         (b"", b""),
         |config| {
-            // The read-only snapshot fits at launch. It is absent from the return
-            // archive, whose new output exceeds the 16 KiB left after staging.
+            // Home and the writable sibling independently grow beyond the legacy
+            // ceiling. Read-only snapshots remain input-only.
             config.max_workspace_bytes = 64 * 1024;
             config.postgres = true;
             let root = config.workspace.parent().unwrap().to_path_buf();
@@ -596,44 +647,55 @@ async fn sandbox_driver_isolates_related_projects_and_copies_only_writable_outpu
                     std::fs::write(worktree.join("reference.txt"), vec![b'r'; 48 * 1024]).unwrap();
                 }
                 std::fs::write(worktree.join("a.txt"), "starting source").unwrap();
+                if project==write && oversized_input {std::fs::write(worktree.join("launch-large"),vec![b'l';80*1024]).unwrap();}
                 std::fs::write(worktree.join(".git"), "gitdir: node-private").unwrap();
             }
         },
     ).await;
-    assert_eq!(run.code, 0);
-    let work = run.dir.path().join("work");
-    let names = run.docker.container_names();
-    let container = run.docker.container(&names[0]).unwrap();
-    let host = &container.body["HostConfig"];
-    assert_eq!(
-        host["Tmpfs"]["/run/aq-postgres"],
-        aq_sandbox_archive::task_postgres::TMPFS
-    );
-    assert_eq!(host["PortBindings"], json!({}));
-    assert_eq!(host["CapDrop"], json!(["ALL"]));
-    let postgres_gate = aq_sandbox_archive::task_postgres::command(String::new(), true);
-    assert_eq!(container.body["Cmd"][2], postgres_gate[2].as_str());
-    let mounts = host["Mounts"].as_array().unwrap();
-    assert!(
-        mounts
-            .iter()
-            .any(|mount| mount["Target"] == sandbox_path(read) && mount["ReadOnly"] == true)
-    );
-    assert_eq!(
-        std::fs::read(checkout_path(&work, read).join("a.txt")).unwrap(),
-        b"starting source"
-    );
-    assert!(!readonly_path(&work, read).join(".git").exists());
-    assert_eq!(std::fs::read(work.join("result.txt")).unwrap(), vec![b'x'; 24 * 1024]);
-    assert_eq!(
-        std::fs::read(checkout_path(&work, write).join("a.txt")).unwrap(),
-        b"returned write"
-    );
-    assert!(
-        !container
-            .layer
-            .contains_key(&format!("{}/.git", sandbox_path(write)))
-    );
+        assert_eq!(run.code, 0);
+        let work = run.dir.path().join("work");
+        let names = run.docker.container_names();
+        let container = run.docker.container(&names[0]).unwrap();
+        let host = &container.body["HostConfig"];
+        assert_eq!(
+            host["Tmpfs"]["/run/aq-postgres"],
+            aq_sandbox_archive::task_postgres::TMPFS
+        );
+        assert_eq!(host["PortBindings"], json!({}));
+        assert_eq!(host["CapDrop"], json!(["ALL"]));
+        let postgres_gate = aq_sandbox_archive::task_postgres::command(String::new(), true);
+        assert_eq!(container.body["Cmd"][2], postgres_gate[2].as_str());
+        let mounts = host["Mounts"].as_array().unwrap();
+        assert!(
+            mounts
+                .iter()
+                .any(|mount| mount["Target"] == sandbox_path(read) && mount["ReadOnly"] == true)
+        );
+        assert_eq!(
+            std::fs::read(checkout_path(&work, read).join("a.txt")).unwrap(),
+            b"starting source"
+        );
+        assert!(!readonly_path(&work, read).join(".git").exists());
+        if oversized_input {
+            assert_eq!(
+                std::fs::read(checkout_path(&work, write).join("launch-large")).unwrap(),
+                vec![b'l'; 80 * 1024]
+            );
+        }
+        assert_eq!(
+            std::fs::read(work.join("result.txt")).unwrap(),
+            vec![b'x'; 128 * 1024]
+        );
+        assert_eq!(
+            std::fs::read(checkout_path(&work, write).join("a.txt")).unwrap(),
+            vec![b'w'; 96 * 1024]
+        );
+        assert!(
+            !container
+                .layer
+                .contains_key(&format!("{}/.git", sandbox_path(write)))
+        );
+    }
 }
 
 #[cfg(feature = "project_environments")]
@@ -678,8 +740,13 @@ async fn frozen_postgres_plan_controls_docker_gate_tmpfs_and_database_url() {
                 .contains("/run/aq-postgres/status"),
             requested
         );
-        assert!(container.body["HostConfig"]["Mounts"].as_array().unwrap().iter()
-            .all(|mount| mount["Target"] != aq_sandbox_archive::git_source::TARGET));
+        assert!(
+            container.body["HostConfig"]["Mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|mount| mount["Target"] != aq_sandbox_archive::git_source::TARGET)
+        );
         let tmpfs = &container.body["HostConfig"]["Tmpfs"]["/run/aq-postgres"];
         if requested {
             assert_eq!(tmpfs, aq_sandbox_archive::task_postgres::TMPFS);
@@ -697,7 +764,9 @@ async fn cli_error_diagnostics_reach_the_driver_result_for_antigravity_and_codex
             let message = "invalid model selection: unknown model";
             let secret = if harness == DriverHarness::Antigravity {
                 "fixture-google-key".to_owned()
-            } else { codex_login().1 };
+            } else {
+                codex_login().1
+            };
             let shaped = ["aqa_", &"Q".repeat(43)].concat();
             let stderr = format!("{} {message} {secret} {shaped}", "é".repeat(2000));
             let run = run_driver_with_docker("unused", &[], (b"", b""), |config, docker| {
@@ -707,16 +776,32 @@ async fn cli_error_diagnostics_reach_the_driver_result_for_antigravity_and_codex
                 }
                 let marker = if structured {
                     json!({"hook_event_name":"StopFailure","error_message":message}).to_string()
-                } else { "{".to_owned() };
+                } else {
+                    "{".to_owned()
+                };
                 docker.on_start_write("/aq/out/stop.json", marker.into_bytes());
-                docker.on_start_write(aq_sandbox_archive::cli_error::STDERR_FILE,
-                    if structured { b"less useful stderr".to_vec() } else { stderr.as_bytes().to_vec() });
+                docker.on_start_write(
+                    aq_sandbox_archive::cli_error::STDERR_FILE,
+                    if structured {
+                        b"less useful stderr".to_vec()
+                    } else {
+                        stderr.as_bytes().to_vec()
+                    },
+                );
                 // An exited CLI with no stop hook must take the stderr path.
                 docker.clone().runner(Runner::ExitsWith(2));
-            }).await;
+            })
+            .await;
             assert_eq!(run.code, 1);
-            let transcript = std::fs::read(run.dir.path().join("private").join(harness.transcript_file())).unwrap();
-            let conclusion = aq_handoff_note::conclusion_of(harness.label(), &transcript, Some(2), &[], false);
+            let transcript = std::fs::read(
+                run.dir
+                    .path()
+                    .join("private")
+                    .join(harness.transcript_file()),
+            )
+            .unwrap();
+            let conclusion =
+                aq_handoff_note::conclusion_of(harness.label(), &transcript, Some(2), &[], false);
             assert!(conclusion.contains(message), "{conclusion}");
             assert!(!conclusion.contains("less useful stderr"));
             assert!(!conclusion.contains("no final message"));
@@ -779,8 +864,14 @@ async fn sandbox_driver_captures_work_past_large_leftover_files_and_kills_stray_
         &final_message,
         &[
             ("/aq/work/src/real.rs", b"kept change\n".to_vec()),
-            ("/aq/work/leftover-clone/.git/objects/pack.bin", big_leftover.clone()),
-            ("/aq/work/target/debug/deps/libhuge.rlib", big_leftover.clone()),
+            (
+                "/aq/work/leftover-clone/.git/objects/pack.bin",
+                big_leftover.clone(),
+            ),
+            (
+                "/aq/work/target/debug/deps/libhuge.rlib",
+                big_leftover.clone(),
+            ),
             ("/aq/work/heap.dump", big_leftover),
         ],
         (b"", b""),
@@ -824,16 +915,28 @@ async fn sandbox_driver_captures_work_past_large_leftover_files_and_kills_stray_
             .any(|(m, p)| *m == DockerMethod::Post && p.ends_with("/kill?signal=SIGKILL")),
         "stray process ignoring SIGTERM must escalate to SIGKILL"
     );
-    let container = run.docker.container(&run.docker.container_names()[0]).unwrap();
+    let container = run
+        .docker
+        .container(&run.docker.container_names()[0])
+        .unwrap();
     assert_eq!(container.status, "exited");
     let work = run.dir.path().join("work");
     assert_eq!(
         std::fs::read_to_string(work.join("src/real.rs")).unwrap(),
         "kept change\n"
     );
-    assert!(!work.join("leftover-clone/.git").exists());
-    assert!(!work.join("target/debug/deps/libhuge.rlib").exists());
-    assert!(!work.join("heap.dump").exists());
+    assert_eq!(
+        std::fs::read(work.join("leftover-clone/.git/objects/pack.bin")).unwrap(),
+        vec![b'z'; 32 * 1024]
+    );
+    assert_eq!(
+        std::fs::read(work.join("target/debug/deps/libhuge.rlib")).unwrap(),
+        vec![b'z'; 32 * 1024]
+    );
+    assert_eq!(
+        std::fs::read(work.join("heap.dump")).unwrap(),
+        vec![b'z'; 32 * 1024]
+    );
     let transcript = std::fs::read(run.dir.path().join("private/codex.jsonl")).unwrap();
     assert_eq!(
         aq_handoff_note::final_text(&transcript).as_deref(),
@@ -848,7 +951,10 @@ async fn sandbox_driver_preserves_final_message_and_sandbox_when_copy_back_fails
     let stopper = "/v1.44/containers/aq-00000000000000000000000000000001-00000000000000000000000000000003/stop";
     let run = run_driver_with_docker(
         &final_message,
-        &[("/aq/work/oversized_unignored.bin", vec![b'q'; 32 * 1024])],
+        &[(
+            "/aq/work/$AQ_AGENT_RESULT_DIR/submission",
+            vec![b'q'; 32 * 1024],
+        )],
         (b"", b""),
         |config, docker| {
             config.max_workspace_bytes = 16 * 1024;
@@ -860,14 +966,20 @@ async fn sandbox_driver_preserves_final_message_and_sandbox_when_copy_back_fails
         },
     )
     .await;
-    assert_eq!(run.code, 3, "copy-back refusal preserves sandbox with claim");
+    assert_eq!(
+        run.code, 3,
+        "copy-back refusal preserves sandbox with claim"
+    );
     assert!(
         run.docker
             .requests()
             .iter()
             .any(|(m, p)| *m == DockerMethod::Post && p.ends_with("/kill?signal=SIGKILL"))
     );
-    let container = run.docker.container(&run.docker.container_names()[0]).unwrap();
+    let container = run
+        .docker
+        .container(&run.docker.container_names()[0])
+        .unwrap();
     assert_eq!(container.status, "exited");
     assert!(run.dir.path().join("private/preserved").exists());
     let saved = std::fs::read_to_string(run.dir.path().join("private/final-message.txt")).unwrap();

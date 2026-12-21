@@ -204,8 +204,7 @@ pub async fn reconcile_native(
     {
         return Ok(replayed);
     }
-    let roots = salvage_roots(journal.state().result_history(attempt_id)?)
-        .map_err(|e| RecoveryHold("result_source_workspace_missing", e))?;
+    let roots = salvage_roots(journal.state().result_history(attempt_id)?)?;
     check_root(config, &held)?;
     Box::pin(finish_stopped(
         (worker, config),
@@ -296,7 +295,7 @@ pub async fn salvage_interrupted(
         {
             return Ok(Unsalvageable(reason, None));
         }
-        let max = settings.host.max_workspace_bytes;
+        let max = u64::MAX;
         let backend = &backend;
         let archive = async |s: &SandboxIdentity| {
             let entries = backend.stopped_work_tree(s, max).await?;

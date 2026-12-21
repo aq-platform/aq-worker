@@ -294,7 +294,7 @@ fn an_early_exit_or_incomplete_planner_step_is_not_success() -> Result<()> {
         match case {
             "unfinished"=>f.add(json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"ACTIVE","model":MODEL,"content":"unverified"})),
             "blank"=>f.add(json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","model":MODEL,"content":" "})),
-            "error"=>hook.error=Some("private-canary".into()),
+            "error"=>hook.error=Some("provider refused".into()),
             _=>hook.termination_reason=Some("INTERRUPTED".into())
         }
         let event = receive(hook)?.unwrap();
@@ -425,6 +425,113 @@ fn read_step() -> Value {
 }
 fn final_step(index: u64) -> Value {
     json!({"step_index":index,"type":"PLANNER_RESPONSE","model":MODEL,"status":"DONE","content":"Final reply"})
+}
+
+#[tokio::test]
+async fn fake_cli_failed_stop_preserves_reason_in_the_failure_marker() -> Result<()> {
+    for (patch, expected) in [
+        (
+            json!({"terminationReason":"ERROR", "error":"PERMISSION_DENIED: model access refused"}),
+            "termination_reason=ERROR; error=PERMISSION_DENIED: model access refused",
+        ),
+        (
+            json!({"error":"UNAVAILABLE: provider unavailable"}),
+            "termination_reason=NO_TOOL_CALL; error=UNAVAILABLE: provider unavailable",
+        ),
+        (
+            json!({"terminationReason":"INTERRUPTED", "error":""}),
+            "termination_reason=INTERRUPTED; error=empty",
+        ),
+        (
+            json!({"terminationReason":null, "error":null}),
+            "termination_reason=absent; error=absent",
+        ),
+    ] {
+        let f = Fixture::new();
+        // A launch/provider failure can occur before any task-file read.
+        let (event, marker) = fake_cli(
+            &f,
+            vec![
+                Act::Hook("SessionStart", json!({})),
+                Act::Hook("Stop", patch),
+            ],
+        )
+        .await?;
+        assert_eq!(event["result"]["status"], "ERROR");
+        assert_eq!(marker["is_error"], true);
+        assert_eq!(marker["subtype"], "error_antigravity_result");
+        let message = marker["result"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("task_file_not_read"));
+        assert!(marker.get("last_assistant_message").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_stop_redacts_original_and_refreshed_login_before_publication() -> Result<()> {
+    let f = Fixture::new();
+    let material = |label: &str| {
+        serde_json::to_vec(&json!({
+            "auth_method":"consumer", "id_token_email":format!("{label}@example.invalid"),
+            "token":{
+                "access_token":format!("{label}-access-{}", "x".repeat(32)),
+                "refresh_token":format!("{label}-refresh-{}", "y".repeat(32)),
+                "token_type":"Bearer", "expiry":"2099-01-01T00:00:00Z"
+            }
+        }))
+        .unwrap()
+    };
+    let original = login::Login::parse(&material("original"))?;
+    let refreshed = material("refreshed");
+    let current = login::Login::parse(&refreshed)?;
+    let file = f.home.join(login::RELATIVE_FILE);
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&file)?
+        .write_all(&refreshed)?;
+    let mut stream = Transcript::new(&f.home, &f.home, Some(&original))?;
+    let mut session = Session::default();
+    session.receive(f.hook("SessionStart"), f.paths(), MODEL, &mut stream)?;
+    let markers = [original.markers(), current.markers()].concat();
+    let mut stop = f.hook("Stop");
+    stop.termination_reason = Some("ERROR".into());
+    stop.error = Some(format!("PERMISSION_DENIED: {}", markers.join(" ")));
+    let event = session
+        .receive(stop, f.paths(), MODEL, &mut stream)?
+        .unwrap();
+    // A refresh can temporarily leave the login unreadable.
+    let saved = f.home.join("saved-login");
+    fs::rename(&file, &saved)?;
+    assert_eq!(
+        stream.diagnostic(markers.join(" ")),
+        "Antigravity Stop diagnostic withheld: cannot verify current login"
+    );
+    fs::rename(saved, &file)?;
+    assert_eq!(
+        super::super::finish(&f.home, &f.home, stream, 1, Some(event))?,
+        1
+    );
+    let marker = fs::read_to_string(f.home.join("stop.json"))?;
+    assert!(marker.contains("PERMISSION_DENIED"));
+    assert!(marker.contains("[redacted]"));
+    for name in [
+        "stop.json",
+        super::super::TRANSCRIPT_FILE,
+        super::super::ANTIGRAVITY_LOGIN_OBSERVATIONS,
+    ] {
+        let bytes = fs::read_to_string(f.home.join(name))?;
+        assert!(
+            markers.iter().all(|marker| !bytes.contains(marker)),
+            "{name}"
+        );
+    }
+    let observations =
+        fs::read_to_string(f.home.join(super::super::ANTIGRAVITY_LOGIN_OBSERVATIONS))?;
+    assert!(!observations.contains("PERMISSION_DENIED"));
+    Ok(())
 }
 
 #[tokio::test]

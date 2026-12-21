@@ -61,9 +61,9 @@ Each inventory report carries `aq-task-postgres: 1` only when the worker has
 measured that the node can run task PostgreSQL. That requires a
 `project_environments` build and a daemon whose Podman user namespace maps both
 accounts. A single-UID node reports `0` even when it holds a PostgreSQL
-environment image. The same report carries `aq-sandbox-copy-bound`, the node's
-`max_workspace_bytes`. The server's router must use both headers to keep these
-tasks off a node that cannot run them. See
+environment image. Older workers also report `aq-sandbox-copy-bound`; streaming
+workers report the representable maximum in that compatibility field. PostgreSQL capability remains an
+independent placement requirement. See
 [install-service.md](install-service.md) for the header details.
 
 ## Operator steps (production; the host operator owns each one)
