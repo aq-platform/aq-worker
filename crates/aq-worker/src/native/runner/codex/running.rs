@@ -29,6 +29,7 @@ impl std::error::Error for Detached {}
 pub struct UnclaimedStopReport {
     pub outcome: aq_admission::transport::ProcessOutcome,
     pub retained: UnclaimedRetention,
+    pub final_message: aq_handoff_note::final_message::PostStatus,
 }
 /// The unclaimed stop's worktree source could not be retained. The attempt keeps its
 /// stopped state (and any sandbox), so the slot stays held and recovery retries.
@@ -41,6 +42,7 @@ impl UnclaimedStopReport {
             attempt_id = %self.retained.attempt_id,
             outcome = ?self.outcome,
             head = %self.retained.head.hex,
+            final_message = ?self.final_message,
             pushed = ?self.retained.pushed,
             terminal_retention = %self.retained.terminal_retention.id.as_str(),
             "stopped without a result claim; retained head reported"
@@ -139,6 +141,9 @@ impl RunningHost {
         {
             cause = driver_proven_cause(cause, self.host.claude_driver_succeeded());
         }
+        // Physical stop normally closes the channel. Keep its existing owner until
+        // retention and the best-effort comment have finished; no new authority.
+        let comment_channel = self.host.take_stopped_comment_channel()?;
         let intake = self.stop(options.pre_stop).await?;
         // Flush even after an operation error. Preserve the earliest error if the flush also fails.
         let flush = match state.control {
@@ -147,7 +152,7 @@ impl RunningHost {
         };
         let operation = operation.and(flush);
         let stopped = self.report_stopped(state.gate_pending).await;
-        let unclaimed = if let Some(transfer) = options.transfer {
+        let mut unclaimed = if let Some(transfer) = options.transfer {
             self.record_result(
                 cause,
                 &transfer,
@@ -160,6 +165,19 @@ impl RunningHost {
             stopped?;
             None
         };
+        if let Some(report) = &mut unclaimed {
+            let root = comment_channel
+                .as_ref()
+                .and_then(|c| c.directory().parent())
+                .map(|p| p.to_owned());
+            super::super::final_message::complete_report(
+                report,
+                root,
+                self.host.stopped_comment_transcript(),
+            )
+            .await;
+        }
+        drop(comment_channel);
         operation.map(|()| unclaimed)
     }
     async fn observe(
@@ -404,7 +422,11 @@ impl RunningHost {
                     head = %retained.head.hex,
                     "attempt ended without a result claim; its worktree source is pushed and retained"
                 );
-                Ok(UnclaimedStopReport { outcome, retained })
+                Ok(UnclaimedStopReport {
+                    outcome,
+                    retained,
+                    final_message: aq_handoff_note::final_message::PostStatus::NoChannel,
+                })
             }
             // No linked worktree: a bundle capture needs a claim (unchanged).
             Ok(None) => {
