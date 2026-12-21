@@ -94,41 +94,50 @@ credential-free claim is made for those unavailable artifacts.
 The environment model name demonstrates the selected Ollama route. It does
 not prove AQ's event/usage attribution or gap-free ingestion. The permitted
 commands expose retained results and comments, but no observation-event,
-usage or node-log query. Criteria 2 and 4 remain unverified.
+usage or node-log query. Criteria 2 and 4 remain unverified; see the deferred gaps below.
 
-## Outstanding records and delivery
+## Global supervisor scan summary
 
-The supervisor was asked for the following evidence in message
-`00984348-fa87-4d7c-92aa-d84e938574e1`:
+Owner comment `975e0741-19ba-435f-a573-05e245137556` (2026-12-21T04:18:53Z),
+posted by the global supervisor for follow-up
+`84a0156f-0000-4000-8000-0000000001c1`, reports counts only; no raw values
+are reproduced here:
 
-1. The deployed worker artifact digest, source revision and confirmation that
-   the result-path fix was installed on the enrolled node.
-2. AQ session/event and usage records for the successful attempt, identifying
-   provider `ollama`, the model, and an explicit observation-gap assessment.
-3. A redacted credential-scan attestation covering the live workspace,
-   published result and worker/session logs, identifying the artifacts scanned
-   and distinguishing fixture matches from live secrets.
+- Retained result `355c3e09` patch (4,985 bytes, SHA-256 `8da6f8cf...`):
+  1 API-key-shaped string in the added `opencode-probe-1.md`.
+- Full source scan at `e20ac30a`: 38 credential-shaped matches across 17 files
+  (AQ 5, API-key 21, JWT 8, private-key header 4), mostly fixtures, evidence
+  and docs. Authenticity was not established and no clean-result claim is made.
+- Worker log sets for attempts `2cb3257a` and `34bd7acb` are unavailable and
+  **unscanned**.
 
-Attempt/result IDs and the stop receipt are recorded here and on the task;
-criterion 5 remains incomplete until the worker release digest is supplied.
-Criterion 1 has successful probe/publication evidence, but its deployment
-artifact provenance remains unverified.
+## Unverified gaps deferred to follow-up
 
-AQ supplied retained head `ff7415a21e74157f0f4ac234a3d418717777fab0` and
-explicitly did not merge current main into this checkout.
-`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main head`
-exited 1. AQ must integrate supplied main before publication and rerun affected
-checks; this consolidation does not resolve or overwrite unrelated source
-differences. No local commit, push, production operation or claim release was
-performed.
+Neither this sandbox nor the global supervisor (2026-12-21) has host access to
+the enrolled node. The following are listed as unverified and deferred to
+follow-up task `84a0156f-0000-4000-8000-0000000001c1` (which tracks the
+operator-only records in `84a0156f-0000-4000-8000-0000000001c9` and the
+credential-match classification in `84a0156f-0000-4000-8000-0000000001d0`):
 
-Local validation: `python3 /tmp/check-opencode-evidence.py` exited 0, verifying
-the retained patch size/hash and path, the workspace credential-shape scan,
-relative document links, and absence of conflict markers. The temporary script
-is outside the retained workspace. With `CARGO_HOME=/tmp/aq-cargo` and
-`CARGO_TARGET_DIR=/tmp/aq-target`, `cargo fmt --check` exited 0 and
-`python3 scripts/build-budget.py --base-dir /aq/main` exited 0 (full comparison
-against supplied main above, 105 integration test binaries, limit 105).
-The budget command initially failed because the Cargo wrapper had neither
-`HOME` nor `CARGO_HOME`; setting the task-specific Cargo paths resolved it.
-No Rust implementation was changed and no build or Rust test suite was run.
+1. Criterion 2: AQ session/event and usage records for attempt `2cb3257a`
+   attributing provider `ollama`, and an observation-gap assessment. No
+   permitted command exposes observation events or usage.
+2. Criterion 4: credential scans of the worker/session logs for attempts
+   `2cb3257a` and `34bd7acb` (unscanned), and classification of the
+   historical result's credential-shaped match. The new evidence document and
+   this task's workspace changes contain no credential material (see above).
+3. Criterion 5: the deployed worker release artifact digest and its ancestry
+   with respect to the result-path leak fix. Only the reported version
+   `0.5.1+aa5f20fd` is known.
+
+The supervisor was earlier asked for these records in message
+`00984348-fa87-4d7c-92aa-d84e938574e1`; no reply arrived before this update.
+
+## Delivery
+
+Attempt/result IDs, the stop receipt and the gaps above are recorded here and
+on the task. Supplied main `4ac1f5f2586fb47b79a38f7d5bb575a906e352a5` was
+merged into the task branch (recorded merge commit
+`473686fe340bc18dd0a2a9896c4351182df2d9bf`, clean, no conflicts), so this
+document reaches main when AQ publishes the task branch. No production
+operation, deployment or new live probe was performed by this attempt.
