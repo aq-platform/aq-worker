@@ -151,14 +151,13 @@ async fn upload_pending<J: ResultJournal>(j: &J, id: Uuid, error: &anyhow::Error
     let marked = j
         .journal(move |journal| {
             let h = journal.state().result_history(id)?;
-            if h.receipt.is_some() || h.failure.as_ref() == Some(&code) {
-                return Ok(());
-            }
-            journal.update_result(id, &h.digest()?, |h, _| {
-                h.failure = Some(code);
-                Ok(())
-            })?;
-            Ok(())
+            let digest = h
+                .report
+                .as_ref()
+                .context("result report intent absent")?
+                .digest
+                .clone();
+            journal.result_report_upload_pending(id, &digest)
         })
         .await;
     match marked {

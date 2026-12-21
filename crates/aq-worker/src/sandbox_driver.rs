@@ -311,7 +311,6 @@ pub fn channel_ready(config: &DriverConfig) -> Result<()> {
     Ok(())
 }
 
-<<<<<<< HEAD
 /// What became of the driver's result claim.
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,22 +336,22 @@ impl ClaimOutcome {
 }
 
 fn submit_claim(config: &DriverConfig, text: String) -> ClaimOutcome {
-    submit_claim_to(config.result_dir.as_deref(), text)
+    let outcome = submit_claim_to(config.result_dir.as_deref(), text);
+    match &outcome {
+        ClaimOutcome::NoResultChannel => {
+            tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not submitted: no local result channel");
+        }
+        ClaimOutcome::Refused(why) => {
+            tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not accepted: {why}");
+        }
+        ClaimOutcome::Submitted { .. } => {}
+    }
+    outcome
 }
 fn submit_claim_to(dir: Option<&Path>, text: String) -> ClaimOutcome {
     let Some(dir) = dir else {
-        return ClaimOutcome::NoResultChannel;
-=======
-/// Submits the final message as the attempt's result claim. A claim the local result
-/// owner did not accept (no channel, a refusal, or a client exit other than 0 recorded or
-/// 10 pending) is never reported as submitted: the pane and the worker log name it, and the
-/// node then retains the stopped attempt's worktree source as an attempt without a claim.
-fn submit_claim(config: &DriverConfig, text: String) {
-    let Some(dir) = &config.result_dir else {
         say!("aq-sandbox-harness: result claim NOT submitted: no local result channel");
-        tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not submitted: no local result channel");
-        return;
->>>>>>> refs/remotes/central/main
+        return ClaimOutcome::NoResultChannel;
     };
     let text = fold_claim(text);
     let result = (|| -> Result<(u8, serde_json::Value)> {
@@ -364,22 +363,14 @@ fn submit_claim(config: &DriverConfig, text: String) {
         let outcome = client.submit(input)?;
         Ok((outcome.exit_code, outcome.value))
     })();
-<<<<<<< HEAD
-    match result {
+    match claim_disposition(result) {
         Ok(exit_code) => {
             say!("aq-sandbox-harness: result claim submitted (exit {exit_code})");
             ClaimOutcome::Submitted { exit_code }
         }
-        Err(error) => {
-            say!("aq-sandbox-harness: result claim refused: {error:#}");
-            ClaimOutcome::Refused(format!("{error:#}"))
-        }
-=======
-    match claim_disposition(result) {
-        Ok(code) => say!("aq-sandbox-harness: result claim submitted (exit {code})"),
         Err(why) => {
             say!("aq-sandbox-harness: result claim NOT accepted: {why}");
-            tracing::error!(attempt_id = %config.owner.attempt_id, "result claim not accepted: {why}");
+            ClaimOutcome::Refused(why)
         }
     }
 }
@@ -390,7 +381,6 @@ fn claim_disposition(result: Result<(u8, serde_json::Value)>) -> Result<u8, Stri
         Ok((code @ (0 | 10), _)) => Ok(code),
         Ok((code, value)) => Err(format!("client exit {code}: {value}")),
         Err(error) => Err(format!("{error:#}")),
->>>>>>> refs/remotes/central/main
     }
 }
 
@@ -572,7 +562,6 @@ impl DriverConfig {
 }
 
 #[cfg(test)]
-<<<<<<< HEAD
 mod claim_tests {
     use super::*;
     /// A claim the result client refuses is a typed outcome and changes the driver's exit
@@ -592,7 +581,10 @@ mod claim_tests {
         assert_eq!(refused.exit_code(0), CLAIM_REFUSED_EXIT);
         assert_eq!(refused.exit_code(3), CLAIM_REFUSED_EXIT);
         assert_eq!(ClaimOutcome::Submitted { exit_code: 0 }.exit_code(4), 4);
-=======
+    }
+}
+
+#[cfg(test)]
 mod claim_disposition_tests {
     #[test]
     fn only_a_recorded_or_pending_claim_counts_as_submitted() {
@@ -606,6 +598,5 @@ mod claim_disposition_tests {
             assert!(why.contains(&format!("client exit {code}")), "{why}");
         }
         assert!(claim_disposition(Err(anyhow::anyhow!("intake closed"))).is_err());
->>>>>>> refs/remotes/central/main
     }
 }

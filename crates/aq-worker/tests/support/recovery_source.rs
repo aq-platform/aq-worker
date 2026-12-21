@@ -790,6 +790,32 @@ async fn a_report_refused_with_a_handler_error_is_kept_and_resent_after_restart(
     let owed = unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap();
     assert_eq!(owed, Some(id), "a restarted worker still owes the report");
 
+    // A live attempt's saved report has no salvage custody. History-only recovery must
+    // still persist the pending diagnostic when another bounded resend is refused.
+    {
+        let mut journal = Journal::open(
+            &slot.config.state_dir.join("journal"),
+            slot.worker.node_id,
+            slot.config.capacity.clone(),
+        )
+        .unwrap();
+        journal
+            .update_result(id, &h.digest().unwrap(), |h, _| {
+                h.salvaged = None;
+                h.failure = Some(local::RecoveryCode::ReportUnknown);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let failed = slot.reconcile(id).await.unwrap_err();
+    assert!(failed.is::<ResendsExhausted>(), "{failed:#}");
+    let h = slot.history(id);
+    assert!(h.salvaged.is_none());
+    assert_eq!(h.failure, Some(local::RecoveryCode::ReportUploadPending));
+    let ack = serde_json::to_value(h.acknowledgment().unwrap().unwrap()).unwrap();
+    assert_eq!(ack["phase"]["code"], "report_upload_pending");
+    assert_eq!(h.report.as_ref().unwrap().bytes, kept);
+
     // After a restart: one more refusal is resent in place and the kept report is recorded.
     slot.central.lock().unwrap().refuse_reports = 1;
     let recorded = slot.reconcile(id).await.unwrap();
@@ -798,7 +824,7 @@ async fn a_report_refused_with_a_handler_error_is_kept_and_resent_after_restart(
     assert!(h.receipt.is_some());
     assert_eq!(h.report.as_ref().unwrap().bytes, kept);
     let central = slot.central.lock().unwrap();
-    assert_eq!(central.reports.len(), SERVER_FAILURE_TRIES as usize + 2);
+    assert_eq!(central.reports.len(), 2 * SERVER_FAILURE_TRIES as usize + 2);
     assert!(central.reports.iter().all(|r| *r == kept));
 }
 
