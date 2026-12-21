@@ -251,6 +251,7 @@ pub async fn reconcile_native(
     // A stop without a result claim: retain its worktree (checkpoint, push, receipt) before
     // the slot may be released. A docker-local attempt's work may still be in its stopped
     // sandbox: unless the live owner already pushed it, salvage copies it back first.
+<<<<<<< HEAD
     let sandboxed = matches!(
         config.executor,
         Some(ExecutorConfig::ClaudeDockerLocalResultLocal { .. })
@@ -258,10 +259,35 @@ pub async fn reconcile_native(
     if unclaimed_source_unretained(&attempt)
         && (!sandboxed
             || attempt
+=======
+    if replayed == ReconcileDisposition::StopReported && unclaimed_source_unretained(&attempt) {
+        // Route the stopped sandbox through the existing no-claim retention
+        // path too: falling through to salvage would synthesize a handoff claim
+        // and skip the final-message evidence of this unclaimed stop.
+        if let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &config.executor
+            && attempt
+>>>>>>> refs/remotes/central/main
                 .result
                 .as_ref()
-                .is_some_and(|h| h.source.pushed.is_some()))
-    {
+                .is_some_and(|h| h.source.pushed.is_none())
+        {
+            let workspace = &attempt
+                .result
+                .as_ref()
+                .context("result history absent")?
+                .scope
+                .workspace
+                .path;
+            copy_back_stopped_sandbox(
+                settings.host.docker_local.clone(),
+                worker.node_id,
+                attempt_id,
+                workspace,
+                config.node_git.as_ref(),
+            )
+            .await?;
+        }
         let roots = salvage_roots(journal.state().result_history(attempt_id)?)?;
         check_root(config, &held)?;
         let git = config.git_client(worker)?;
@@ -279,10 +305,14 @@ pub async fn reconcile_native(
         if let Some(retained) = retained {
             tracing::warn!(%attempt_id, head = %retained.head.hex,
                 "attempt without a result claim: worktree source pushed and retained after restart");
+            let final_message = super::final_message::after_restart(worker, config, &attempt).await;
+            tracing::warn!(%attempt_id, head = %retained.head.hex, outcome = ?aq_admission::transport::ProcessOutcome::Unknown,
+                ?final_message, "stopped without a result claim; retained head reported after restart");
             return Ok(ReconcileDisposition::UnclaimedSourceRetained);
         }
         return Ok(ReconcileDisposition::StopReported);
     }
+<<<<<<< HEAD
     // An acknowledged historical report can still owe source. Repair custody
     // before replaying a report that still needs an ACK.
     let resume_worktree = needs_pushed_retention_or_report(&attempt)
@@ -297,6 +327,21 @@ pub async fn reconcile_native(
             receipt.retain(&mut journal, attempt_id)
         })
         .await;
+=======
+    if replayed == ReconcileDisposition::StopReported
+        && attempt
+            .result
+            .as_ref()
+            .is_some_and(|h| h.claim.is_none() && h.source.has_confirmed_retention())
+    {
+        let final_message = super::final_message::after_restart(worker, config, &attempt).await;
+        tracing::warn!(%attempt_id, ?final_message, "unclaimed retained stop final message replay");
+    }
+    if replayed != ReconcileDisposition::StopReported
+        || !(source_retention_unknown(&attempt) || needs_pushed_retention_or_report(&attempt))
+    {
+        return Ok(replayed);
+>>>>>>> refs/remotes/central/main
     }
     let history = journal.state().result_history(attempt_id)?;
     let roots = match salvage_roots(history) {

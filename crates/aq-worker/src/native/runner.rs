@@ -14,6 +14,7 @@ pub use claude_docker::{
 pub use codex::{CodexExecutor, CodexSettings, Detached, ExecutorConfig};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use codex::{DriveOptions, PreStop, RunningHost};
+pub(in crate::native) mod final_message;
 mod heartbeat;
 mod prepare;
 #[cfg(test)]
