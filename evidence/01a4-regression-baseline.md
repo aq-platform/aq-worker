@@ -241,3 +241,86 @@ This failed hosted run is not evidence of green CI. Merge/publication of the
 test strengthening and required CI passing on the exact delivered revision
 remain **pending** for AQ. No new hosted run was requested against an older
 published tree, and no result was submitted manually.
+
+## Revalidation after the second hosted failure
+
+The supplied retained task commit is
+`b3301f7b8da63ef3c612b94b685ef41913829e70`. AQ cleanly integrated main
+`bbf1594d953e47dc7cd784ed95a6b5a20912d6d8` into prepared commit
+`9764e53f55288d77c4c9f80d4c66c2b8d0f9fbed` before this attempt.
+The following commands both exited **0**:
+
+```sh
+git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor 364131c962c04ff91bd147f29eaf544a0781fccd main
+git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared
+```
+
+Thus main still contains PR #359 and the supplied task tree includes main.
+`diff -qr --exclude=.git /aq/main /aq/work` exited **1**, listing only
+`recovery_source.rs`, `recovery_final_message.rs`, and `evidence/`.
+Production code matches supplied main. The full task diff was reviewed;
+`git -c safe.directory=/aq/git-source --git-dir=/aq/git-source diff --check main prepared`
+exited **0**, and no conflict markers were found in the three task paths.
+No unresolved paths were identified. No commits, pushes, or publication were
+performed; AQ must integrate any later main movement before delivery.
+
+Required hosted CI on `b3301f7b8da63ef3c612b94b685ef41913829e70`
+**failed**, run **50901699610**, job **157123678027**:
+<https://github.com/aq-platform/aq-worker/actions/runs/50901699610/job/157123678027>.
+The test
+`service::recover_checkout::terminal_retention::tests::service_loop::terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations`
+timed out at `service_loop.rs:345` (`Elapsed(())`); cargo exited **101**.
+That test's source is byte-identical to supplied main (`cmp` exited **0**).
+It is outside this task's regression coverage and has not been edited.
+
+Current local checks use `CARGO_HOME=/tmp/aq-cargo` and
+`CARGO_TARGET_DIR=/tmp/aq-target` in `/aq/work`:
+
+| Command | Outcome |
+| --- | --- |
+| `cargo test -p aq-worker --locked --all-features --lib unclaimed` | Exit 0; 9 passed, 0 failed; test execution 15.91 s |
+| `cargo test -p aq-worker --locked --all-features --test native_source` | Exit 0; 8 passed, 0 failed |
+| `cargo test -p aq-worker --locked --all-features --bin aq-worker terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations` | Exit 0; 1 passed, 0 failed; test execution 2.52 s |
+| `cargo clippy -p aq-worker --locked --all-features --tests -- -D warnings` | Exit 0 |
+| `cargo fmt --all -- --check` | Exit 0 |
+| `python3 scripts/build-budget.py --base-dir /aq/main` | Exit 0; full comparison with main `bbf1594d`, 105 binaries, limit/ceiling 105 |
+
+All four strengthened tests listed in the behavioral-comparison table passed
+in the nine-test run, along with both original final-message tests. This run
+tests supplied main production code with only this task's test additions.
+The regression file remains unchanged, SHA-256
+`7c0a26f678d95059105b65166c327319e75367853d4ae94d8302897ad8cfd81c`.
+
+The terminal-retention timeout was **not reproduced locally**. This does not
+supersede the failed hosted run or claim that its cause was fixed.
+
+### Fresh test-only baseline comparison
+
+A new checkout at `/tmp/01a4-baseline` was created with
+`git -c safe.directory=/aq/git-source clone --no-local /aq/git-source /tmp/01a4-baseline`
+and `git -C /tmp/01a4-baseline checkout --detach 4ac1f5f2` (both exit **0**).
+Its exact revision is `4ac1f5f2586fb47b79a38f7d5bb575a906e352a5`.
+The overlay was again limited to the fixture route/module hook, the unchanged
+regression file, and an additional test-only `impl WorktreeSlot` containing
+`leave_unpushed_and_uncommitted_work`. No production code was copied.
+`git -C /tmp/01a4-baseline diff --check` and `cmp` of the regression file
+against `/aq/work` both exited **0**. The baseline overlay diff was reviewed.
+
+With `CARGO_HOME=/tmp/aq-cargo` and the separate
+`CARGO_TARGET_DIR=/tmp/aq-target-baseline`, this command ran:
+
+```sh
+cargo test --manifest-path /tmp/01a4-baseline/Cargo.toml -p aq-worker --locked --all-features --lib unclaimed_recovery_
+```
+
+It exited **101**, with **0 passed, 4 failed** (test execution 2.37 s after
+compilation). All four names in the behavioral-comparison table failed at
+`recovery_final_message.rs:175:9`: `recovery must post the final message`,
+`left: 0`, `right: 1`. Thus all four current regressions fail behaviorally on
+the baseline and pass with the supplied main production implementation.
+
+The retained test strengthening still requires AQ publication/merge and green
+required hosted CI on the exact delivered revision. Run **50901699610** remains
+failed; no later green run or delivery SHA is claimed. This attempt changes only
+this evidence file; the two retained test source changes are unchanged. The
+synthetic recovery and mock-server limitations above still apply.
