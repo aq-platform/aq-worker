@@ -150,10 +150,10 @@ pub fn owed_source_candidates(config: &NativeConfig, node: Uuid) -> Result<Vec<O
     let journal = Journal::open(&root, node, config.capacity.clone())?;
     let owed = journal.state().attempts.iter().filter_map(|(id, a)| {
         let worktree = a.source.as_ref()?.worktree.clone()?;
-        let retained = a
-            .result
-            .as_ref()
-            .is_some_and(|h| h.source.pushed.is_some() || h.source.has_confirmed_retention());
+        let retained = a.result.as_ref().is_some_and(|h| {
+            h.source.receipt.is_some()
+                || matches!(h.source.pushed, Some(aq_node_git::Pushed::Pushed { .. }))
+        });
         let claimed = (a.result.as_ref().and_then(|h| h.claim.as_ref()))
             .is_some_and(|c| !preserved(&c.bytes));
         (!retained).then(|| OwedSource {

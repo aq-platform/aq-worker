@@ -1045,6 +1045,13 @@ async fn an_unpushed_stopped_worktree_is_an_owed_push_until_it_lands() {
         "the work is not on the task ref"
     );
 
+    // Older journals could record a push conflict. It leaves the same work owed.
+    attempt.result.as_mut().unwrap().source.pushed = Some(aq_node_git::Pushed::Conflict);
+    publish(attempt.clone());
+    let candidates = owed_source_candidates(&config, worker.node_id).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].attempt, id);
+
     let pushed = node
         .push_owed(path.clone(), id, owed.claimed, owed.author)
         .await
