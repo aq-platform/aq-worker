@@ -245,6 +245,41 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn stopped_podman_and_docker_archives_read_as_the_same_tree() {
+        // `GET /containers/{id}/archive?path=/aq/work`: Docker (and a running Podman
+        // container) name members "work/...", a stopped Podman container "/...".
+        fn shaped(root: &str, dir: &str, names: &[&str]) -> Vec<u8> {
+            let mut out = Vec::new();
+            member(&mut out, root, Member::directory(0o755)).unwrap();
+            member(&mut out, &format!("{dir}notes/"), Member::directory(0o700)).unwrap();
+            for name in names {
+                member(&mut out, &format!("{dir}{name}"), Member::file(0o600, 3, 0)).unwrap();
+                out.extend_from_slice(b"hi\n");
+                out.extend_from_slice(&[0; BLOCK - 3]);
+            }
+            out.extend_from_slice(&[0; 2 * BLOCK]);
+            out
+        }
+        let names = ["notes/a.txt", "value.txt"];
+        let docker = read(&shaped("work/", "work/", &names)[..], true, Some("work")).unwrap();
+        let podman = read(&shaped("/", "/", &names)[..], true, Some("work")).unwrap();
+        let paths = |t: &[TreeEntry]| t.iter().map(|e| e.path().to_owned()).collect::<Vec<_>>();
+        assert_eq!(paths(&podman), ["notes", "notes/a.txt", "value.txt"]);
+        assert_eq!(paths(&podman), paths(&docker));
+        for (a, b) in docker.iter().zip(&podman) {
+            assert!(same(a, b));
+        }
+        // The same checks still apply: no escape, no second root.
+        for names in [&["../escape"][..], &["notes/../../escape"]] {
+            assert!(read(&shaped("/", "/", names)[..], true, Some("work")).is_err());
+        }
+        let mut twice = shaped("work/", "work/", &names);
+        twice.truncate(twice.len() - 2 * BLOCK);
+        twice.extend(shaped("/", "/", &names));
+        assert!(read(&twice[..], true, Some("work")).is_err());
+    }
+
+    #[test]
     fn streamed_copy_back_checks_all_entries_before_writing_and_retries_idempotently() {
         let source = tempfile::tempdir().unwrap();
         std::fs::create_dir(source.path().join("tree")).unwrap();
