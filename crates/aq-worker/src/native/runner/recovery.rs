@@ -67,17 +67,16 @@ pub fn needs_pushed_retention_or_report(a: &Attempt) -> bool {
         })
 }
 
-fn stopped_worktree_claim(a: &Attempt) -> bool {
-    a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
-        && a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+fn worktree_claim(a: &Attempt) -> bool {
+    a.source.as_ref().is_some_and(|s| s.worktree.is_some())
         && a.result
             .as_ref()
             .is_some_and(|h| h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes)))
 }
 
-/// Source custody can be pending even when the result itself is already recorded.
+/// A claim protects its source before a stop proof is journaled and after a result is recorded.
 pub fn claimed_worktree_needs_retention(a: &Attempt) -> bool {
-    stopped_worktree_claim(a)
+    worktree_claim(a)
         && a.result
             .as_ref()
             .is_some_and(|h| !h.source.has_confirmed_retention())
@@ -251,23 +250,13 @@ pub async fn reconcile_native(
     // A stop without a result claim: retain its worktree (checkpoint, push, receipt) before
     // the slot may be released. A docker-local attempt's work may still be in its stopped
     // sandbox: unless the live owner already pushed it, salvage copies it back first.
-<<<<<<< HEAD
-    let sandboxed = matches!(
-        config.executor,
-        Some(ExecutorConfig::ClaudeDockerLocalResultLocal { .. })
-    );
-    if unclaimed_source_unretained(&attempt)
-        && (!sandboxed
-            || attempt
-=======
-    if replayed == ReconcileDisposition::StopReported && unclaimed_source_unretained(&attempt) {
+    if unclaimed_source_unretained(&attempt) {
         // Route the stopped sandbox through the existing no-claim retention
         // path too: falling through to salvage would synthesize a handoff claim
         // and skip the final-message evidence of this unclaimed stop.
         if let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
             &config.executor
             && attempt
->>>>>>> refs/remotes/central/main
                 .result
                 .as_ref()
                 .is_some_and(|h| h.source.pushed.is_none())
@@ -312,11 +301,16 @@ pub async fn reconcile_native(
         }
         return Ok(ReconcileDisposition::StopReported);
     }
-<<<<<<< HEAD
+    if attempt.result.as_ref().is_some_and(|h| {
+        h.claim.is_none() && h.report.is_none() && h.source.has_confirmed_retention()
+    }) {
+        let final_message = super::final_message::after_restart(worker, config, &attempt).await;
+        tracing::warn!(%attempt_id, ?final_message, "unclaimed retained stop final message replay");
+    }
     // An acknowledged historical report can still owe source. Repair custody
     // before replaying a report that still needs an ACK.
     let resume_worktree = needs_pushed_retention_or_report(&attempt)
-        || (stopped_worktree_claim(&attempt)
+        || (worktree_claim(&attempt)
             && attempt.result.as_ref().is_some_and(|h| {
                 (!needs_staging_evidence(h) || h.source.head.is_some() || h.report.is_some())
                     && (!h.source.has_confirmed_retention() || h.report.is_none())
@@ -327,21 +321,6 @@ pub async fn reconcile_native(
             receipt.retain(&mut journal, attempt_id)
         })
         .await;
-=======
-    if replayed == ReconcileDisposition::StopReported
-        && attempt
-            .result
-            .as_ref()
-            .is_some_and(|h| h.claim.is_none() && h.source.has_confirmed_retention())
-    {
-        let final_message = super::final_message::after_restart(worker, config, &attempt).await;
-        tracing::warn!(%attempt_id, ?final_message, "unclaimed retained stop final message replay");
-    }
-    if replayed != ReconcileDisposition::StopReported
-        || !(source_retention_unknown(&attempt) || needs_pushed_retention_or_report(&attempt))
-    {
-        return Ok(replayed);
->>>>>>> refs/remotes/central/main
     }
     let history = journal.state().result_history(attempt_id)?;
     let roots = match salvage_roots(history) {

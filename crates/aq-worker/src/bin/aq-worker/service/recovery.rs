@@ -34,7 +34,7 @@ impl NativeSlotBackend {
         // its original hold. A normal pushed worktree attempt that crashed while obtaining
         // its terminal-retention receipt or reporting its result must continue recovery.
         if pending.is_none()
-            && !pushed_attempt_resuming(&cfg, worker.node_id)
+            && !claimed_worktree_resuming(&cfg, worker.node_id)
             && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
         {
             return Ok(RecoverOutcome::Held(why));
@@ -315,10 +315,9 @@ pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> 
     Ok(Some(why))
 }
 
-/// True when `cfg.state_dir`'s journal holds a pushed worktree attempt whose normal-end
-/// terminal-retention receipt or result report was interrupted (crash-safe recovery must
-/// resume and complete it rather than freezing it under an operator hold).
-fn pushed_attempt_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
+/// A worktree claim can resume recovery even if the terminal-retention outbox
+/// predates its final push. An already pushed claim can resume its report.
+fn claimed_worktree_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
     let Ok(_held) = lock_recovery_scope(cfg) else {
         return false;
     };
@@ -330,10 +329,11 @@ fn pushed_attempt_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
         return false;
     };
     journal.state().attempts.values().any(|a| {
-        a.source.as_ref().is_some_and(|s| s.worktree.is_some())
-            && a.result
-                .as_ref()
-                .is_some_and(|h| h.source.pushed.is_some() && h.claim.is_some())
+        claimed_worktree_needs_retention(a)
+            || (a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+                && a.result
+                    .as_ref()
+                    .is_some_and(|h| h.source.pushed.is_some() && h.claim.is_some()))
     })
 }
 impl Recovery<'_> {

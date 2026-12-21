@@ -166,6 +166,7 @@ struct Central {
     calls: Vec<(String, Uuid)>,
     reports: Vec<Vec<u8>>,
     reported_source: Option<(String, String)>,
+    expected_git_head: Option<(PathBuf, String, String)>,
     terminal_retentions: Vec<Vec<u8>>,
     recorded: BTreeMap<Uuid, aq_admission::result_record::Receipt>,
     lose: Vec<&'static str>,
@@ -293,6 +294,13 @@ async fn terminal_retention(State(c): Shared, bytes: Bytes) -> Response {
     let mut c = c.lock().unwrap();
     let req: tr::Request = serde_json::from_slice(&bytes).unwrap();
     req.validate().unwrap();
+    if let Some((repository, task_ref, head)) = &c.expected_git_head {
+        assert_eq!(
+            aq_node_git::test_support::git(repository, &["rev-parse", "--verify", task_ref]),
+            *head,
+            "the exact result head must be published before requesting retention"
+        );
+    }
     c.calls
         .push(("terminal_retention".into(), req.operation_id));
     c.terminal_retentions.push(bytes.to_vec());
@@ -1169,7 +1177,7 @@ impl WorktreeSlot {
         attempt
     }
 
-    fn commit_after_claim(&self, changed: bool) -> String {
+    fn commit_locally(&self, changed: bool) -> String {
         use aq_node_git::test_support::git;
         if changed {
             std::fs::write(self.worktree.join("work.txt"), "committed result\n").unwrap();
@@ -1182,6 +1190,11 @@ impl WorktreeSlot {
         let head = git(&self.worktree, &["rev-parse", "HEAD"]);
         assert_ne!(head, self.grant.base);
         assert!(self.git_head().is_none());
+        self.central.lock().unwrap().expected_git_head = Some((
+            self.git_central.as_ref().unwrap().remote(),
+            self.grant.task_ref.clone(),
+            head.clone(),
+        ));
         head
     }
 
@@ -1243,7 +1256,7 @@ async fn worktree_claim_no_changes_is_corrected_after_a_changed_commit() {
     let slot = WorktreeSlot::new().await;
     let attempt = slot.claim("Outcome: done; Changes: none; Copied: none", true);
     slot.write_journal(attempt);
-    let head = slot.commit_after_claim(true);
+    let head = slot.commit_locally(true);
     assert_eq!(
         slot.reconcile().await.unwrap(),
         ReconcileDisposition::ResultRecorded
@@ -1261,7 +1274,7 @@ async fn worktree_claim_with_tree_identical_commit_records_no_source_changes() {
     let slot = WorktreeSlot::new().await;
     let attempt = slot.claim("Outcome: done; Changes: none; Copied: none", true);
     slot.write_journal(attempt);
-    let head = slot.commit_after_claim(false);
+    let head = slot.commit_locally(false);
     assert_eq!(
         slot.reconcile().await.unwrap(),
         ReconcileDisposition::ResultRecorded
@@ -1276,12 +1289,15 @@ async fn worktree_claim_with_tree_identical_commit_records_no_source_changes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_claim_accurate_changed_head_recovers_without_failure_marker() {
-    use crate::native::runner::unconfirmed_worktree_claim;
+    use crate::native::runner::{claimed_worktree_needs_retention, unconfirmed_worktree_claim};
 
     let slot = WorktreeSlot::new().await;
-    let attempt = slot.claim("Outcome: done; Changes: work.txt", false);
+    let head = slot.commit_locally(true);
+    let mut attempt = slot.claim("Outcome: done; Changes: work.txt", false);
+    let stop = attempt.native_host.as_mut().unwrap().stopped.take();
+    assert!(claimed_worktree_needs_retention(&attempt));
+    attempt.native_host.as_mut().unwrap().stopped = stop;
     slot.write_journal(attempt);
-    let head = slot.commit_after_claim(true);
     // A stopped claim with no failure marker must recover all the way to the push,
     // and an unavailable receipt must keep the slot held and the report unsent.
     slot.central.lock().unwrap().lose.push("terminal_retention");
@@ -1329,7 +1345,7 @@ async fn recover_legacy_claim(archived: bool) {
 
     let mut slot = WorktreeSlot::new().await;
     let mut attempt = slot.claim("Outcome: done; Changes: work.txt", false);
-    let head = slot.commit_after_claim(true);
+    let head = slot.commit_locally(true);
     let (stop, stopped_receipt) = crate::native::journal::result_terminal_stop(&attempt).unwrap();
     let stop = stop.clone();
     let h = attempt.result.as_mut().unwrap();

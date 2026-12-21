@@ -184,8 +184,8 @@ pub trait SlotBackend: Send + Sync + 'static {
     fn unconfirmed_retention(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(None)
     }
-    /// A stopped, claimed worktree whose source receipt is pending. A release
-    /// disposition alone cannot allow this checkout to be archived or pruned.
+    /// A claimed worktree whose source receipt is pending. A release disposition
+    /// alone cannot allow this checkout to be archived or pruned.
     fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(None)
     }
@@ -534,7 +534,9 @@ async fn await_recheck<B: SlotBackend>(
     retry_delay: Option<Duration>,
 ) -> bool {
     let released = ctx.state_dir.join(SERVER_RELEASED);
-    let already_released = released.exists();
+    // A release racing the transition to Held must still wake that slot.
+    // A slot retrying source custody after release uses its normal backoff.
+    let already_released = retry_delay.is_some() && released.exists();
     let retry = async {
         match retry_delay {
             Some(delay) => tokio::time::sleep(delay).await,
