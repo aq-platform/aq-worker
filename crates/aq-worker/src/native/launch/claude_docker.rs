@@ -124,6 +124,23 @@ impl ClaudeDockerHostConfig {
 impl ClaudeDockerHostProfile {
     pub fn new(config: ClaudeDockerHostConfig) -> Result<Self> {
         config.validate_dimensions()?;
+        if config.agent_channel.is_required() {
+            tracing::info!(
+                worker_version = env!("AQ_WORKER_VERSION"),
+                project_environments = cfg!(feature = "project_environments"),
+                channel_environment_try = aq_agent_channel::COMMIT_RECORDING_ENABLED,
+                commit_route = aq_agent_channel::COMMIT_PATH,
+                "worker-local commit capabilities"
+            );
+            ensure!(
+                cfg!(feature = "project_environments"),
+                "upgrade_required: {} needs a worker built with project_environments; upgrade the worker image (project_environments={}, channel_environment_try={})",
+                aq_agent_channel::COMMIT_PATH,
+                cfg!(feature = "project_environments"),
+                aq_agent_channel::COMMIT_RECORDING_ENABLED,
+            );
+            aq_agent_channel::require_commit_support()?;
+        }
         for pin in [&config.helper, &config.tmux] {
             pin.artifact.id.validate()?;
             pin.artifact.version.validate()?;

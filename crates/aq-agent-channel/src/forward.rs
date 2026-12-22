@@ -188,6 +188,11 @@ pub(crate) enum Failure {
     Framing,
     /// The upstream failed, redirected, encoded or echoed protected material.
     Upstream,
+    /// A commit route is unavailable locally or explicitly refused upstream.
+    CommitRouteRefused {
+        code: &'static str,
+        replacement_route: Option<String>,
+    },
     /// The `aq environment try` checkpoint failed; nothing was forwarded.
     #[cfg(feature = "environment-try")]
     Checkpoint(crate::CheckpointError),
@@ -426,12 +431,17 @@ impl Forwarder<'_> {
             request
         };
         // The channel answers a recorded commit itself: aq-server never sees it.
-        #[cfg(feature = "environment-try")]
         if self.rules.agent_paths
             && request.method == reqwest::Method::POST
             && request.url.path() == crate::COMMIT_PATH
         {
+            #[cfg(feature = "environment-try")]
             return crate::checkpoint::record(&request.body, self.credentials).await;
+            #[cfg(not(feature = "environment-try"))]
+            return Err(Failure::CommitRouteRefused {
+                code: "upgrade_required",
+                replacement_route: None,
+            });
         }
         #[cfg(feature = "environment-try")]
         if self.rules.agent_paths
@@ -630,7 +640,9 @@ impl Request {
             .await
             .map_err(|_| Failure::Upstream)?;
         let protected: Vec<&[u8]> = taken.protected.iter().map(|v| v.as_slice()).collect();
-        let mut done = respond(response, &protected).await?;
+        let commit_request =
+            self.method == reqwest::Method::POST && self.url.path() == crate::COMMIT_PATH;
+        let mut done = respond(response, &protected, commit_request).await?;
         done.version = taken.version;
         done.foreign_version = self
             .headers
@@ -658,6 +670,7 @@ fn forward_response_header(name: &str, connection: &[String]) -> bool {
 async fn respond(
     mut response: reqwest::Response,
     protected: &[&[u8]],
+    commit_request: bool,
 ) -> Result<Forwarded, Failure> {
     check(!response.status().is_redirection(), Failure::Upstream)?;
     check(
@@ -695,6 +708,38 @@ async fn respond(
     }
     check(!holds(&body, protected), Failure::Upstream)?;
     let parsed = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+    // The legacy loopback adapter still forwards HTTP rather than recording
+    // locally. A known route refusal means no commit effect, never an uncertain
+    // push failure. It must not participate in credential-rotation retries.
+    let route_code = match parsed["code"].as_str() {
+        Some("route_retired") => Some("route_retired"),
+        Some("upgrade_required") => Some("upgrade_required"),
+        _ if status == 404
+            && (parsed.is_null()
+                || parsed["code"] == "not_found"
+                || parsed["error"] == "not_found") =>
+        {
+            Some("upgrade_required")
+        }
+        _ => None,
+    };
+    if commit_request
+        && (400..500).contains(&status)
+        && let Some(code) = route_code
+    {
+        let request_id = parsed["request_id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .unwrap_or_else(uuid::Uuid::new_v4);
+        return Ok(crate::channel::failure_response(
+            Failure::CommitRouteRefused {
+                code,
+                replacement_route: parsed["replacement_route"].as_str().map(str::to_owned),
+            },
+            crate::COMMIT_PATH,
+            request_id,
+        ));
+    }
     let refused = (status == 401)
         .then(|| parsed["code"].as_str())
         .flatten()
