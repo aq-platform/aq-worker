@@ -405,7 +405,6 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         transfer: Some(self.transfer.clone()),
                         local_renewal: true,
                         pre_stop: Some(pre_stop),
-<<<<<<< HEAD
                         parking: self
                             .lifecycle
                             .clone()
@@ -418,9 +417,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
                                 binding,
                                 docker: docker.clone(),
                             }),
-=======
                         before_unclaimed_retention: Some(before_unclaimed_retention),
->>>>>>> refs/remotes/central/main
                         ..Default::default()
                     },
                 )
@@ -433,8 +430,8 @@ impl NativeExecutor for ClaudeDockerExecutor {
             }
             // Without a claim the stopped sandbox is kept for the operator, even once its
             // work is retained centrally: only a reported claim releases it here.
-            let claimed = matches!(driven, Ok(None));
-            if let Ok(Some(report)) = &driven {
+            let claimed = matches!(driven, Ok(super::codex::DriveOutcome::Reported));
+            if let Ok(super::codex::DriveOutcome::Unclaimed(report)) = &driven {
                 report.record();
             }
             let driven = driven.map(drop);

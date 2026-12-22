@@ -60,19 +60,24 @@ impl std::fmt::Display for UnclaimedRetentionFailed {
 }
 impl std::error::Error for UnclaimedRetentionFailed {}
 
+/// Parking retains separate custody and must never authorize result-claim cleanup.
+#[derive(Debug)]
+pub(crate) enum DriveOutcome {
+    Reported,
+    Unclaimed(Box<UnclaimedStopReport>),
+    Parked,
+}
+
 #[derive(Default)]
 pub(crate) struct DriveOptions {
     pub(crate) transfer: Option<TransferClient>,
     pub(crate) clock: Option<QualifiedClock>,
     pub(crate) local_renewal: bool,
     pub(crate) pre_stop: Option<PreStop>,
-<<<<<<< HEAD
     pub(crate) parking: Option<crate::native::runner::parking::Parking>,
-=======
     /// After the physical stop of an attempt without a result claim and before its worktree
     /// is retained (docker-local: copy the stopped sandbox's work back).
     pub(crate) before_unclaimed_retention: Option<PreStop>,
->>>>>>> refs/remotes/central/main
 }
 pub(crate) struct RunningHost {
     pipeline: Arc<InputPipeline>,
@@ -107,7 +112,7 @@ impl RunningHost {
         relay: RelayHttp,
         mut shutdown: watch::Receiver<bool>,
         options: DriveOptions,
-    ) -> Result<Option<UnclaimedStopReport>> {
+    ) -> Result<DriveOutcome> {
         let mut state = Observation {
             control: None,
             clock: options.clock,
@@ -132,7 +137,7 @@ impl RunningHost {
             }), if options.local_renewal => unreachable!(),
         };
         let operation = match operation {
-            Ok(Observed::Parking(result)) => return result,
+            Ok(Observed::Parking(result)) => return result.map(|()| DriveOutcome::Parked),
             Ok(Observed::Stopping(cause)) => Ok(cause),
             Err(error) => Err(error),
         };
@@ -191,7 +196,10 @@ impl RunningHost {
             .await;
         }
         drop(comment_channel);
-        operation.map(|()| unclaimed)
+        operation.map(|()| match unclaimed {
+            Some(report) => DriveOutcome::Unclaimed(Box::new(report)),
+            None => DriveOutcome::Reported,
+        })
     }
     async fn observe(
         &self,
