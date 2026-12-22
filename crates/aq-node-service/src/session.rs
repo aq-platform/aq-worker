@@ -222,7 +222,8 @@ impl NodeSession {
         if *reported.borrow() == 0 {
             return;
         }
-        let listed = reported.wait_for(|at| *at >= now);
+        // Strictly newer: a report observed in the same millisecond may predate the listing.
+        let listed = reported.wait_for(|at| *at > now);
         if tokio::time::timeout(SLOT_REPORT_FRESHNESS, listed)
             .await
             .is_err()
