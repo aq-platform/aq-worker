@@ -26,7 +26,7 @@ pub use owed_push::OWED_PUSHED;
 #[cfg(feature = "environment-try")]
 mod record_merge;
 #[cfg(feature = "environment-try")]
-pub use record_merge::MergeRefused;
+pub use record_merge::{MergeRefused, RecordFailure};
 pub mod pin_update;
 mod retention;
 pub mod seed;
@@ -877,7 +877,19 @@ impl Node {
             let author = author.as_ref().map(GitAuthor::identity);
             match record {
                 Some((message, merge)) => {
-                    git.record_snapshot(&worktree, &message, merge.as_deref(), author, fill)
+                    let via = git.via(
+                        &worktree.repository,
+                        &remote,
+                        Scope::Attempt(worktree.attempt),
+                        &worktree.grant.endpoint,
+                    )?;
+                    git.record_snapshot(
+                        &worktree,
+                        (&message, merge.as_deref()),
+                        author,
+                        Some(via),
+                        fill,
+                    )
                 }
                 None => {
                     let message = format!("AQ attempt {}", worktree.attempt);
@@ -885,11 +897,18 @@ impl Node {
                 }
             }
         })
-        .await?;
-        if recorded {
+        .await;
+        if recorded
+            && (commit.is_ok()
+                || commit
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<RecordFailure>())
+                    .is_some_and(|failure| failure.landed == Some(true)))
+        {
             self.push_recorded(at);
         }
-        Ok(commit)
+        commit
     }
 
     /// [`NodeGit::fetch_ref`] for the attempt's worktree at `path`. `held`
@@ -1676,16 +1695,16 @@ impl NodeGit {
         author: Option<(&str, &str)>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
-        self.record_snapshot(worktree, message, None, author, fill)
+        self.record_snapshot(worktree, (message, None), author, None, fill)
     }
 
     #[cfg(feature = "environment-try")]
     fn record_snapshot(
         &self,
         worktree: &Worktree,
-        message: &str,
-        merge: Option<&str>,
+        (message, merge): (&str, Option<&str>),
         author: Option<(&str, &str)>,
+        via: Option<Via<'_>>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
         let target = merge
@@ -1697,9 +1716,28 @@ impl NodeGit {
             .transpose()?;
         self.snapshot(worktree, message, author, fill, |head, commit| {
             let commit = match target {
-                Some(target) => {
-                    self.merged_snapshot(&worktree.path, head, target, &commit, message, author)?
-                }
+                Some(target) => self
+                    .merged_snapshot(
+                        &worktree.path,
+                        (head, target),
+                        &commit,
+                        message,
+                        author,
+                        via,
+                    )
+                    .map_err(|error| {
+                        if error.is::<MergeRefused>() || error.is::<RecordFailure>() {
+                            error
+                        } else {
+                            anyhow::Error::from(RecordFailure {
+                                cause: "merge_verification_failed",
+                                commit: None,
+                                head: Some(head.into()),
+                                landed: Some(false),
+                            })
+                            .context(error)
+                        }
+                    })?,
                 None => commit,
             };
             if commit != head {
@@ -1710,9 +1748,23 @@ impl NodeGit {
                     lfs::objects::pin_pending(&worktree.repository, worktree.attempt, &digests)?;
                 }
                 let set = ["update-ref", "--no-deref", "HEAD", &commit, head];
-                self.ok(&worktree.path, &set, None)?;
+                if let Err(error) = self.ok(&worktree.path, &set, None) {
+                    return Err(anyhow::Error::from(self.record_failure(
+                        &worktree.path,
+                        "record_ref_update_failed",
+                        Some(&commit),
+                    ))
+                    .context(error));
+                }
             }
             Ok(commit)
+        })
+        .map_err(|error| {
+            if error.is::<MergeRefused>() || error.is::<RecordFailure>() {
+                error
+            } else {
+                anyhow::Error::from(RecordFailure::before_ref("snapshot_failed")).context(error)
+            }
         })
     }
 
@@ -1747,8 +1799,21 @@ impl NodeGit {
             .verify_pin_for_snapshot(&worktree.path, &tree, worktree.grant.repository_id)
             .and_then(|()| fill(&tree))
             .and_then(|()| keep(&head, self.commit(&tree, &children, message, author)?));
-        let _lock = self.lock(worktree.grant.repository_id)?;
-        self.remove_worktree(repo, &tree)?;
+        let cleanup = || -> Result<()> {
+            let _lock = self.lock(worktree.grant.repository_id)?;
+            self.remove_worktree(repo, &tree)
+        };
+        if let Err(error) = cleanup() {
+            // Cleanup can fail after update-ref. Preserve the recording outcome.
+            if let Ok(commit) = &kept {
+                return Err(anyhow::Error::from(self.record_failure(
+                    &worktree.path,
+                    "snapshot_cleanup_failed",
+                    Some(commit),
+                ))
+                .context(error));
+            }
+        }
         kept
     }
 

@@ -27,6 +27,16 @@ pub enum CheckpointError {
     Refused,
     /// The snapshot, commit or push failed, or outran the request timeout.
     PushFailed,
+    /// A known failing stage, without exposing host paths or credentials.
+    Failed(&'static str),
+    /// A recording failed at a known stage, with ref confirmation if an update
+    /// may have taken effect. An absent `landed` means confirmation failed.
+    RecordFailed {
+        cause: &'static str,
+        commit: Option<String>,
+        head: Option<String>,
+        landed: Option<bool>,
+    },
     /// Another try of this attempt still holds its [`CheckpointGuard`].
     Busy,
     /// The trusted node refused to merge this snapshot before recording any commit.

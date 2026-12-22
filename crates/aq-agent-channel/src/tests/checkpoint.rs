@@ -535,6 +535,12 @@ async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
             "commit_failed",
             "unknown",
         ),
+        (
+            Err(CheckpointError::Failed("snapshot_bound_exceeded")),
+            502,
+            "commit_failed",
+            "not_applied",
+        ),
         (Ok("HEAD"), 502, "commit_failed", "unknown"),
     ] {
         channel.set_checkpoint(fake(outcome).0);
@@ -543,6 +549,39 @@ async fn a_commit_request_is_refused_without_a_node_or_with_a_bad_message() {
         assert_eq!(
             (got, answer["code"].as_str(), answer["effect"].as_str()),
             (status, Some(code), Some(effect))
+        );
+        assert!(Uuid::parse_str(answer["request_id"].as_str().unwrap()).is_ok());
+        assert!(answer["cause_code"].as_str().is_some());
+    }
+    for landed in [Some(true), Some(false), None] {
+        channel.set_checkpoint(
+            fake(Err(CheckpointError::RecordFailed {
+                cause: "record_ref_update_failed",
+                commit: Some(PUSHED.into()),
+                head: landed.map(|applied| {
+                    if applied {
+                        PUSHED.into()
+                    } else {
+                        "0".repeat(40)
+                    }
+                }),
+                landed,
+            }))
+            .0,
+        );
+        let (status, answer) = send(&socket, "POST", path, r#"{"message":"m"}"#).await;
+        let answer = json(answer.as_bytes());
+        assert_eq!(status, 502);
+        assert!(Uuid::parse_str(answer["request_id"].as_str().unwrap()).is_ok());
+        assert_eq!(answer["cause_code"], "record_ref_update_failed");
+        assert_eq!(answer["landed"], serde_json::json!(landed));
+        assert_eq!(
+            answer["effect"],
+            match landed {
+                Some(true) => "applied",
+                Some(false) => "not_applied",
+                None => "unknown",
+            }
         );
     }
     assert!(seen.lock().unwrap().is_empty(), "nothing was forwarded");
@@ -658,4 +697,223 @@ fn a_fetch_request_moves_main_to_central_main_and_reports_refusals() {
     let socket = crate::AQ_CHANNEL.trim_start_matches("unix:");
     assert!(note.contains(crate::FETCH_PATH) && note.contains(socket));
     assert!(aq_node_git::COMMIT_NOTE.contains(crate::COMMIT_PATH));
+}
+
+/// A task behind main records the merged snapshot on its own branch. Main's
+/// new tracked file is included. A lost ref-update reply must be confirmed
+/// before reporting effect.
+#[test]
+fn clean_merge_checkpoint_includes_migrations_and_both_parents() {
+    use aq_node_git::test_support::{self as git, Central};
+    use std::os::unix::fs::PermissionsExt;
+    for fault in ["none", "reply_lost", "confirmation_lost"] {
+        let lose_reply = fault != "none";
+        let central = Central::start();
+        let base = central.head("refs/heads/main").unwrap();
+        let base = central.commit(
+            "refs/heads/main",
+            &base,
+            "a.txt",
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n",
+        );
+        let base_blob = git::git(&central.remote(), &["rev-parse", &format!("{base}:a.txt")]);
+        let task = central.commit(
+            "refs/heads/aq/merge-route",
+            &base,
+            "a.txt",
+            "TASK\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n",
+        );
+        let main = central.commit(
+            "refs/heads/main",
+            &base,
+            "a.txt",
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\nMAIN\n",
+        );
+        let main = central.commit(
+            "refs/heads/main",
+            &main,
+            "migration.sql",
+            "-- new migration\n",
+        );
+        let state = tempfile::tempdir().unwrap();
+        let seeded = git::node(state.path());
+        seeded
+            .seed(&git::remote(&central), Uuid::from_u128(7), &|| false)
+            .unwrap();
+        let repo = seeded.repository(Uuid::from_u128(7));
+        let mut config = git::config(state.path());
+        let marker = state.path().join("confirmation-lost");
+        if lose_reply {
+            let wrapper = state.path().join("git-wrapper");
+            let real = git::git_executable();
+            std::fs::write(
+                &wrapper,
+                format!(
+                    r#"#!/bin/sh
+case " $* " in
+  *" update-ref --no-deref HEAD "*)
+    '{real}' "$@" || exit
+    if [ '{fault}' = confirmation_lost ]; then touch '{marker}'; fi
+    exit 1;;
+  *" rev-parse --verify HEAD "*) if [ -f '{marker}' ]; then exit 1; fi;;
+esac
+exec '{real}' "$@"
+"#,
+                    marker = marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            config.git = wrapper;
+        }
+        let node = Arc::new(config.node(git::remote(&central)));
+        let path = git::at(state.path(), 201);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut grant = central.grant("merge-route", Some(task.clone()));
+            grant.base = base.clone();
+            grant.allow_merge = true;
+            node.start(Uuid::from_u128(201), path.clone(), grant)
+                .await
+                .unwrap();
+            // Both tips have been checked out, but the common ancestor's
+            // content is still absent. merge-tree must fetch it with the grant.
+            let present = std::process::Command::new(git::git_executable())
+                .arg("-C")
+                .arg(&repo)
+                .args(["cat-file", "-e", &base_blob])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(
+                !present.success(),
+                "ancestor blob was unexpectedly hydrated"
+            );
+            central.seen.lock().unwrap().clear();
+            let (origin, seen) = recorder().await;
+            let root = tempfile::tempdir().unwrap();
+            let channel = open(&origin, root.path()).await;
+            let (recorder, workspace) = (node.clone(), path.clone());
+            channel.set_checkpoint(Arc::new(move |guard, record| {
+                let (node, path) = (recorder.clone(), workspace.clone());
+                Box::pin(async move {
+                    node.checkpoint(
+                        path,
+                        record.map(|r| (r.message, r.merge)),
+                        None,
+                        |tree| {
+                            std::fs::write(
+                                tree.join("a.txt"),
+                                "TASK\ntwo\nthree\nfour\nfive\nsix\nseven\nMAIN\n",
+                            )?;
+                            std::fs::write(tree.join("migration.sql"), "-- new migration\n")?;
+                            Ok(())
+                        },
+                        guard,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if let Some(failure) = error.downcast_ref::<aq_node_git::RecordFailure>() {
+                            CheckpointError::RecordFailed {
+                                cause: failure.cause,
+                                commit: failure.commit.clone(),
+                                head: failure.head.clone(),
+                                landed: failure.landed,
+                            }
+                        } else {
+                            panic!("unexpected checkpoint error: {error:#}")
+                        }
+                    })
+                })
+            }));
+            let socket = channel.socket_path();
+            let body = r#"{"message":"Merge main","merge":"main"}"#;
+            if lose_reply {
+                central.drop_push.store(true, Ordering::SeqCst);
+            }
+            let (status, answer) = send(&socket, "POST", crate::COMMIT_PATH, body).await;
+            let answer = json(answer.as_bytes());
+            assert_eq!(status, if lose_reply { 502 } else { 200 }, "{answer}");
+            let commit = answer["commit"].as_str().unwrap().to_owned();
+            assert_eq!(
+                answer["effect"],
+                if fault == "confirmation_lost" {
+                    "unknown"
+                } else {
+                    "applied"
+                }
+            );
+            if lose_reply {
+                assert!(Uuid::parse_str(answer["request_id"].as_str().unwrap()).is_ok());
+                assert_eq!(answer["cause_code"], "record_ref_update_failed");
+                assert_eq!(answer["observed_ref"], "HEAD");
+                if fault == "confirmation_lost" {
+                    assert!(answer["observed_head"].is_null());
+                    assert!(answer["landed"].is_null());
+                    std::fs::remove_file(&marker).unwrap();
+                } else {
+                    assert_eq!(answer["observed_head"], commit);
+                    assert_eq!(answer["landed"], true);
+                }
+            }
+            let (status, again) = send(&socket, "POST", crate::COMMIT_PATH, body).await;
+            assert_eq!(status, 200, "{again}");
+            assert_eq!(json(again.as_bytes())["commit"], commit);
+            assert_eq!(json(again.as_bytes())["effect"], "applied");
+            assert_eq!(
+                git::git(&path, &["log", "-1", "--format=%P"]),
+                format!("{task} {main}")
+            );
+            assert_eq!(
+                git::git(
+                    &path,
+                    &[
+                        "rev-list",
+                        "--count",
+                        &format!("{task}..HEAD"),
+                        "--first-parent"
+                    ]
+                ),
+                "1"
+            );
+            node.pushed(&path).await;
+            assert_eq!(central.head("refs/heads/aq/merge-route"), Some(commit));
+            assert!(!central.drop_push.load(Ordering::SeqCst));
+            assert_eq!(
+                git::git(
+                    &central.remote(),
+                    &[
+                        "rev-list",
+                        "--count",
+                        "--first-parent",
+                        &format!("{task}..refs/heads/aq/merge-route")
+                    ]
+                ),
+                "1",
+                "push recovery preserves exactly one merge commit on the task branch"
+            );
+            assert_eq!(
+                git::git(&path, &["show", "HEAD:migration.sql"]),
+                "-- new migration"
+            );
+            let requests = central.seen.lock().unwrap().clone();
+            assert!(
+                requests
+                    .iter()
+                    .any(|line| line.starts_with("POST git-upload-pack")),
+                "{requests:?}"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .all(|line| line
+                        .ends_with(&format!("Bearer node-secret {}", Uuid::from_u128(201)))),
+                "{requests:?}"
+            );
+            assert!(seen.lock().unwrap().is_empty());
+            channel.stop().await.unwrap();
+            node.end(path.clone()).await.unwrap();
+        });
+    }
 }
