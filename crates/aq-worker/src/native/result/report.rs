@@ -75,6 +75,11 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         h.source.has_confirmed_retention(),
         "confirmed source retention receipt required before result report"
     );
+    ensure!(
+        a.source.as_ref().is_none_or(|s| s.worktree.is_none())
+            || h.source.commit_tree_changed.is_some(),
+        "final worktree tree comparison required before result report"
+    );
     let receipts = h.source.receipt_ids()?;
     let stop = h.stop.as_ref().context("actual result stop required")?;
     let (stopped, _) = crate::native::journal::result_terminal_stop(a)?;
@@ -97,7 +102,7 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         // This producer owns no complete effect ledger. Empty is an
         // honest known-ID claim, never proof of effect quiescence.
         pending_effect_ids: vec![],
-        conclusion: Label::new(claim.conclusion.as_str())?,
+        conclusion: Label::new(h.source.result_conclusion(claim.conclusion.as_str()))?,
         agent_turns: stopped.agent_turns,
     };
     result_record::validate_report(&report)?;
@@ -115,11 +120,59 @@ async fn replay_report<J: ResultJournal>(
     if let Some(receipt) = history.receipt {
         return Ok(receipt);
     }
-    let (expected, receipt) = send_report(client, &history).await?;
+    let (expected, receipt) = match send_report(client, &history).await {
+        Ok(sent) => sent,
+        Err(error) => {
+            upload_pending(j, id, &error).await;
+            return Err(error);
+        }
+    };
     let saved = receipt.clone();
     j.journal(move |journal| journal.retain_result_receipt(id, &expected, saved))
         .await?;
     Ok(receipt)
+}
+
+/// The recovery state of a result report that was not delivered: `ReportUploadPending` when the
+/// server kept refusing it with a retryable failure until the resends ran out (the report was
+/// journaled before the first send and is resent on recovery), else `ReportUnknown`.
+pub(crate) fn report_failure_code(error: &anyhow::Error) -> wire::RecoveryCode {
+    use aq_node_service::native_transport::{ResendsExhausted, server_failure};
+    if error.downcast_ref::<ResendsExhausted>().is_some() || server_failure(error) {
+        wire::RecoveryCode::ReportUploadPending
+    } else {
+        wire::RecoveryCode::ReportUnknown
+    }
+}
+
+/// A report the server kept refusing with a retryable failure stays journaled, marked
+/// `report_upload_pending`, and is sent again by the next recovery or restart. Best effort:
+/// the exact report intent is already durable, so a failed mark loses nothing.
+async fn upload_pending<J: ResultJournal>(j: &J, id: Uuid, error: &anyhow::Error) {
+    let code = report_failure_code(error);
+    if code != wire::RecoveryCode::ReportUploadPending {
+        return;
+    }
+    let marked = j
+        .journal(move |journal| {
+            let h = journal.state().result_history(id)?;
+            let digest = h
+                .report
+                .as_ref()
+                .context("result report intent absent")?
+                .digest
+                .clone();
+            journal.result_report_upload_pending(id, &digest)
+        })
+        .await;
+    match marked {
+        Ok(()) => {
+            tracing::warn!(attempt_id=%id, %error, "report_upload_pending: result report kept on the node; resent on the next recovery or restart")
+        }
+        Err(e) => {
+            tracing::warn!(attempt_id=%id, %error, mark_error=%e, "report_upload_pending not journaled; the report intent is retained")
+        }
+    }
 }
 
 pub(in crate::native) async fn send_report(

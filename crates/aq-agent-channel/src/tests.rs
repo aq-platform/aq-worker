@@ -107,6 +107,161 @@ async fn call(socket: &std::path::Path, method: &str, path: &str, extra: &str) -
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[tokio::test]
+async fn legacy_commit_route_refusals_are_non_retriable_with_no_effect() {
+    let request_id = Uuid::from_u128(54);
+    for (status, code, normalize) in [
+        (StatusCode::GONE, Some("route_retired"), true),
+        (StatusCode::UPGRADE_REQUIRED, Some("upgrade_required"), true),
+        (StatusCode::NOT_FOUND, None, true),
+        (StatusCode::NOT_FOUND, Some("workspace_missing"), false),
+        (StatusCode::BAD_GATEWAY, Some("route_retired"), false),
+    ] {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = calls.clone();
+        let app = Router::new().fallback(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if let Some(code) = code {
+                    (
+                        status,
+                        Json(serde_json::json!({
+                            "code": code, "effect": "none", "request_id": request_id,
+                            "message": "upgrade required", "replacement_route": "worker-local"
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    status.into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let proxy = LoopbackProxy::development_loopback(
+            &origin,
+            AccessHeaders::new("access-id".into(), "access-secret".into()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let response = reqwest::Client::new()
+            .post(format!("{}{COMMIT_PATH}", proxy.origin()))
+            .json(&serde_json::json!({"message": "record work"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if normalize {
+                StatusCode::UPGRADE_REQUIRED
+            } else {
+                status
+            }
+        );
+        let answer: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(answer["code"], code.unwrap_or("upgrade_required"));
+        assert_eq!(answer["effect"], "none");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no upstream retry");
+        if !normalize {
+            assert!(answer["retryable"].is_null());
+            proxy.stop().await.unwrap();
+            server.abort();
+            continue;
+        }
+        assert_eq!(answer["retryable"], false);
+        assert_eq!(answer["route"], COMMIT_PATH);
+        assert!(answer["message"].as_str().unwrap().contains(COMMIT_PATH));
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("upgrade the worker")
+        );
+        if code.is_some() {
+            assert_eq!(answer["request_id"], request_id.to_string());
+            assert_eq!(answer["replacement_route"], "worker-local");
+        }
+        proxy.stop().await.unwrap();
+        server.abort();
+    }
+}
+
+#[test]
+fn commit_support_is_checked_before_starting_a_host() {
+    let result = require_commit_support();
+    if cfg!(feature = "environment-try") {
+        result.unwrap();
+    } else {
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(COMMIT_PATH));
+        assert!(message.contains("upgrade the worker"));
+        assert!(message.contains("project_environments"));
+    }
+}
+
+/// Images without checkpoint support must never send this local operation to
+/// aq-server, whether that server has a retired-route refusal or an unmatched 404.
+#[cfg(not(feature = "environment-try"))]
+#[tokio::test]
+async fn commit_without_checkpoint_support_requires_upgrade_without_forwarding_or_retry() {
+    for (status, body) in [
+        (StatusCode::NOT_FOUND, serde_json::Value::Null),
+        (
+            StatusCode::GONE,
+            serde_json::json!({
+                "code": "route_retired", "effect": "none",
+                "message": "upgrade the worker", "replacement_route": "worker-local"
+            }),
+        ),
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            serde_json::json!({
+                "code": "upgrade_required", "effect": "none",
+                "message": "upgrade the worker", "replacement_route": "worker-local"
+            }),
+        ),
+    ] {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = calls.clone();
+        let app = Router::new().fallback(move || {
+            let (counted, body) = (counted.clone(), body.clone());
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                (status, Json(body))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let channel = AgentChannel::open(
+            config(root.path(), &origin, now() + 600_000),
+            scripted(600_000, u64::MAX),
+        )
+        .await
+        .unwrap();
+        let (got, answer) = call(
+            &channel.socket_path(),
+            "POST",
+            "/v1/agent/workspace/commits",
+            "",
+        )
+        .await;
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(got, 426);
+        assert_eq!(answer["code"], "upgrade_required");
+        assert_eq!(answer["effect"], "none");
+        assert_eq!(answer["retryable"], false);
+        assert_eq!(answer["route"], "/v1/agent/workspace/commits");
+        assert!(answer["message"].as_str().unwrap().contains("upgrade"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no upstream call or retry");
+        channel.close();
+        server.abort();
+    }
+}
+
 #[test]
 fn credential_guard_matches_issued_shapes_not_source_text() {
     assert!(holds_agent_credential(token(1).as_bytes()));

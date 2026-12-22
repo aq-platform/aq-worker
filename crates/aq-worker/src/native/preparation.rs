@@ -70,6 +70,8 @@ pub struct InputPipeline {
     /// Sequence of this node's last acknowledged inventory (0 = none yet);
     /// the server refuses a poll that names any other sequence.
     pub(crate) inventory: Arc<aq_node_service::session::InventoryState>,
+    /// The service node and slot this pipeline's attempt runs in (none outside the service).
+    node_slot: Option<(Arc<aq_node_service::session::NodeSession>, u32)>,
 }
 impl InputPipeline {
     /// Reserve through the original live journal and install its process-local
@@ -134,6 +136,22 @@ impl InputPipeline {
             results: result::Registry::default(),
             scoped_presence_owned: std::sync::atomic::AtomicBool::new(false),
             inventory: Arc::default(),
+            node_slot: None,
+        }
+    }
+    pub(crate) fn with_node_slot(
+        mut self,
+        node: Arc<aq_node_service::session::NodeSession>,
+        slot: u32,
+    ) -> Self {
+        self.node_slot = Some((node, slot));
+        self
+    }
+    /// Lists the attempt's slot as finishing before its stop is reported (see
+    /// `NodeSession::finishing`).
+    pub(crate) async fn finishing(&self) {
+        if let Some((node, slot)) = &self.node_slot {
+            node.finishing(*slot).await;
         }
     }
     pub(crate) fn with_inventory(

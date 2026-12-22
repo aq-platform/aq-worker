@@ -18,6 +18,7 @@
 use super::recipe;
 use crate::native::runner::sandbox::confinement::ConfinementMode;
 use anyhow::{Context, Result, ensure};
+use aq_handoff_note::harness::runs_claude_recipe;
 use aq_session_protocol::{
     CONTAINER_CONFINEMENT_CAPABILITY, HarnessSettings, ModelSettings, NATIVE_CONFINEMENT_CAPABILITY,
 };
@@ -88,7 +89,7 @@ pub(crate) fn map(
     mode: ConfinementMode,
 ) -> Result<ClaudeRecipe> {
     ensure!(
-        harness.harness.as_str() == "claude"
+        runs_claude_recipe(harness.harness.as_str())
             && harness.cli_version.as_str() == CLAUDE_CLI_VERSION
             && model.provider.as_str() == "anthropic"
             && model.spending_budget.is_none(),
@@ -229,7 +230,7 @@ pub fn docker_local_recipe_artifact() -> aq_session_protocol::ArtifactRef {
 pub fn validate_docker_local_manifest(m: &aq_session_protocol::LaunchManifest) -> Result<()> {
     let declares = |id| recipe::declares(&m.harness, id);
     ensure!(
-        m.harness.harness.as_str() == "claude"
+        runs_claude_recipe(m.harness.harness.as_str())
             && m.harness.cli_version.as_str() == CLAUDE_CLI_VERSION
             && m.model.provider.as_str() == "anthropic"
             && m.model.spending_budget.is_none()

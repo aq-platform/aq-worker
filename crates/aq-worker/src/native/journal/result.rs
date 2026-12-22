@@ -55,7 +55,12 @@ fn matches_source_reservation(
     Ok(s.source == *source.binding()?
         && s.git_author == a.reservation.git_author
         && s.managed_root == source.root
-        && s.reserved_disk_bytes == a.reservation.disk_bytes)
+        && reservation_matches(s.reserved_disk_bytes, a)?)
+}
+/// Result creation records the accepted reservation plus the attempt's LFS
+/// charge (`Attempt::reserved_disk_bytes`), so compare against the same sum.
+pub(super) fn reservation_matches(recorded: u64, a: &Attempt) -> Result<bool> {
+    Ok(recorded == a.reserved_disk_bytes()?)
 }
 fn matches_execution_history(
     s: &ScopeRecord,
@@ -135,7 +140,8 @@ pub(crate) fn validate_terminal_records(
 /// Restart salvage (W4): records the claim (unless one is retained), the actual stop anchor
 /// as Failed (unless the live owner recorded one) and the marker that lets the source and
 /// report steps continue. Needs the retained stop proof and an acknowledged Stopped;
-/// refused once a report intent exists. A salvaged history is returned unchanged.
+/// An existing worktree report is preserved while its source custody is repaired.
+/// A salvaged history is returned unchanged.
 pub(crate) fn salvage_history(
     a: &Attempt,
     h: &mut ResultHistory,
@@ -146,7 +152,15 @@ pub(crate) fn salvage_history(
     if h.salvaged.is_some() {
         return Ok(());
     }
-    ensure!(h.report.is_none(), "salvage after a result report intent");
+    ensure!(
+        h.report.is_none()
+            || (a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+                && !h.source.has_confirmed_retention()
+                && h.claim.is_some()
+                && claim.is_none()
+                && h.stop.is_some()),
+        "salvage after a result report intent"
+    );
     let stopped = a.native_host.as_ref().and_then(|h| h.stopped.clone());
     let stopped = stopped.context("salvage requires a retained stop proof")?;
     let (_, receipt) = terminal_stop(a)?;
@@ -313,6 +327,35 @@ impl Journal {
         a.result = Some(h.clone());
         self.persist(next)?;
         Ok(h)
+    }
+    /// History-only upload failure for the exact saved report; no live or salvage custody.
+    pub(crate) fn result_report_upload_pending(
+        &mut self,
+        id: Uuid,
+        expected: &Digest,
+    ) -> Result<()> {
+        self.storage.check_owner()?;
+        ensure!(!self.poisoned, "native result writer poisoned");
+        let h = self.state.result_history(id)?;
+        let report = h.report.as_ref().context("result report intent absent")?;
+        ensure!(
+            &report.digest == expected,
+            "changed result report reconciliation"
+        );
+        let code = aq_agent_result_local::RecoveryCode::ReportUploadPending;
+        if h.receipt.is_some() || h.failure.as_ref() == Some(&code) {
+            return Ok(());
+        }
+        let mut state = self.next()?;
+        state
+            .attempts
+            .get_mut(&id)
+            .unwrap()
+            .result
+            .as_mut()
+            .unwrap()
+            .failure = Some(code);
+        self.persist(state)
     }
     /// Safety/history-only reconciliation: does not refresh clocks, inputs,
     /// intake, execution or source custody after this invocation is gone.

@@ -11,18 +11,64 @@ impl std::fmt::Display for MergeRefused {
 }
 impl std::error::Error for MergeRefused {}
 
+/// A recording failed. If an update may have taken effect, includes the result
+/// of re-reading the local recording ref. `landed` is absent only when that
+/// confirmation failed. Publication to the
+/// task branch remains the background pusher's responsibility.
+#[derive(Debug)]
+pub struct RecordFailure {
+    pub cause: &'static str,
+    pub commit: Option<String>,
+    pub head: Option<String>,
+    pub landed: Option<bool>,
+}
+impl RecordFailure {
+    pub(super) fn before_ref(cause: &'static str) -> Self {
+        Self {
+            cause,
+            commit: None,
+            head: None,
+            landed: Some(false),
+        }
+    }
+}
+impl std::fmt::Display for RecordFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "workspace recording failed: {}", self.cause)
+    }
+}
+impl std::error::Error for RecordFailure {}
+
 impl NodeGit {
+    pub(super) fn record_failure(
+        &self,
+        path: &Path,
+        cause: &'static str,
+        commit: Option<&str>,
+    ) -> RecordFailure {
+        let head = self
+            .ok(path, &["rev-parse", "--verify", "HEAD"], None)
+            .ok()
+            .filter(|head| oid(head));
+        RecordFailure {
+            cause,
+            landed: commit.and_then(|commit| head.as_deref().map(|head| head == commit)),
+            commit: commit.map(str::to_owned),
+            head,
+        }
+    }
+
     pub(super) fn merged_snapshot(
         &self,
         path: &Path,
-        head: &str,
-        target: &str,
+        (head, target): (&str, &str),
         snapshot: &str,
         message: &str,
         author: Option<(&str, &str)>,
+        via: Option<Via<'_>>,
     ) -> Result<String> {
         // The first call can succeed before the channel loses its reply.
-        let ancestor = self.run(path, &["merge-base", "--is-ancestor", target, head], None)?;
+        let ancestor = self.run(path, &["merge-base", "--is-ancestor", target, head], via)?;
         if ancestor.ok {
             if snapshot != head {
                 return Err(MergeRefused(
@@ -33,26 +79,32 @@ impl NodeGit {
             return Ok(head.to_owned());
         }
         ensure!(ancestor.code == Some(1), "could not verify merge ancestry");
-        let plan = self.run(
-            path,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "--no-messages",
-                "-z",
-                head,
-                target,
-            ],
-            None,
-        )?;
+        // merge-tree may need an ancestor blob absent from a blobless cache.
+        // Lazy fetches must carry the same grant and endpoint as the attempt.
+        let plan = self
+            .run(
+                path,
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--name-only",
+                    "--no-messages",
+                    "-z",
+                    head,
+                    target,
+                ],
+                via,
+            )
+            .context(RecordFailure::before_ref("merge_tree_failed"))?;
         let mut records = plan.stdout.split_terminator('\0');
-        let expected = records.next().context("missing merge tree")?;
+        let expected = records
+            .next()
+            .filter(|tree| oid(tree))
+            .ok_or_else(|| RecordFailure::before_ref("merge_tree_failed"))?;
         let conflicts: Vec<_> = records.collect();
-        ensure!(
-            oid(expected) && plan.code == Some(i32::from(!conflicts.is_empty())),
-            "cannot calculate merge tree"
-        );
+        if plan.code != Some(i32::from(!conflicts.is_empty())) {
+            return Err(RecordFailure::before_ref("merge_tree_failed").into());
+        }
 
         // Clean paths must exactly match the merge. Only a resolution of a
         // conflicted path can differ. Literal exclusions keep paths as data.
@@ -70,7 +122,7 @@ impl NodeGit {
             "--",
         ];
         diff.extend(omit.iter().map(String::as_str));
-        let changed = self.run(path, &diff, None)?;
+        let changed = self.run(path, &diff, via)?;
         if changed.code == Some(1) {
             return Err(MergeRefused(format!("Copy the resolved merge to /aq/work and commit other edits separately. Unexpected changes in {}",changed.stdout.trim_end())).into());
         }
@@ -87,7 +139,7 @@ impl NodeGit {
                     head,
                     snapshot,
                 ],
-                None,
+                via,
             )?;
             if !markers.ok {
                 return Err(MergeRefused(format!(
@@ -97,7 +149,7 @@ impl NodeGit {
             }
         }
 
-        let tree = self.ok(path, &["rev-parse", &format!("{snapshot}^{{tree}}")], None)?;
+        let tree = self.ok(path, &["rev-parse", &format!("{snapshot}^{{tree}}")], via)?;
         self.ok_as(
             path,
             &[
@@ -112,7 +164,7 @@ impl NodeGit {
                 "-m",
                 message,
             ],
-            None,
+            via,
             author,
         )
     }

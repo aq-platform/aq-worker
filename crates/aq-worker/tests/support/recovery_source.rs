@@ -13,7 +13,7 @@ use aq_worker_protocol::{
     CentralRetentionReceipt, ObjectAlgorithm, ObjectId, TransferManifest, TransferStatus,
     TransferStatusRequest,
 };
-use axum::{body::Bytes, extract::Query, routing::put};
+use axum::{body::Bytes, extract::Query, http::HeaderMap, routing::put};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -165,9 +165,13 @@ struct Central {
     receipts_created: u32,
     calls: Vec<(String, Uuid)>,
     reports: Vec<Vec<u8>>,
+    reported_source: Option<(String, String)>,
+    expected_git_head: Option<(PathBuf, String, String)>,
     terminal_retentions: Vec<Vec<u8>>,
     recorded: BTreeMap<Uuid, aq_admission::result_record::Receipt>,
     lose: Vec<&'static str>,
+    /// How many result reports are still refused with `500 handler_error` (not applied).
+    refuse_reports: u32,
     down: bool,
     terminal_retention_down: bool,
     stopped_receipt: Option<aq_session_protocol::ArtifactRef>,
@@ -246,11 +250,27 @@ async fn finalize(State(c): Shared, Json(r): Json<TransferStatusRequest>) -> Res
     }
     Json(status).into_response()
 }
-async fn result(State(c): Shared, bytes: Bytes) -> Response {
+async fn result(State(c): Shared, headers: HeaderMap, bytes: Bytes) -> Response {
+    use aq_node_git::transport::{PUSHED_HEAD_HEADER, PUSHED_REF_HEADER};
+
     let mut c = c.lock().unwrap();
     let report: aq_admission::transport::ResultReport = serde_json::from_slice(&bytes).unwrap();
     c.calls.push(("report".into(), report.operation_id));
     c.reports.push(bytes.to_vec());
+    if c.refuse_reports > 0 {
+        c.refuse_reports -= 1;
+        let body = r#"{"error":"handler_error","message":"result upload failed"}"#;
+        return (StatusCode::INTERNAL_SERVER_ERROR, body).into_response();
+    }
+    c.reported_source = headers
+        .get(PUSHED_REF_HEADER)
+        .zip(headers.get(PUSHED_HEAD_HEADER))
+        .map(|(task_ref, head)| {
+            (
+                task_ref.to_str().unwrap().to_owned(),
+                head.to_str().unwrap().to_owned(),
+            )
+        });
     let receipt = aq_admission::result_record::Receipt {
         schema_version: 1,
         operation_id: report.operation_id,
@@ -281,6 +301,13 @@ async fn terminal_retention(State(c): Shared, bytes: Bytes) -> Response {
     let mut c = c.lock().unwrap();
     let req: tr::Request = serde_json::from_slice(&bytes).unwrap();
     req.validate().unwrap();
+    if let Some((repository, task_ref, head)) = &c.expected_git_head {
+        assert_eq!(
+            aq_node_git::test_support::git(repository, &["rev-parse", "--verify", task_ref]),
+            *head,
+            "the exact result head must be published before requesting retention"
+        );
+    }
     c.calls
         .push(("terminal_retention".into(), req.operation_id));
     c.terminal_retentions.push(bytes.to_vec());
@@ -738,6 +765,89 @@ async fn a_missing_or_moved_workspace_holds_its_attempt_and_the_slot_recovers_th
     );
 }
 
+/// 5b7e2c1a: a result report the server refuses with `500 handler_error` is resent with
+/// bounded backoff. When the refusals outlast the resends, the exact report stays in the node's
+/// journal, the attempt is `report_upload_pending` (not `ReportUnknown`) and stays owed, and
+/// the next recovery from a reopened journal (as after a worker restart) sends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_refused_with_a_handler_error_is_kept_and_resent_after_restart() {
+    use aq_node_service::native_transport::{ResendsExhausted, SERVER_FAILURE_TRIES};
+    let slot = Slot::new().await;
+    let id = Uuid::from_u128(0x5ea);
+    slot.journal(vec![(
+        id,
+        source_unknown(&slot.config.git_root, "one", true),
+    )]);
+    slot.central.lock().unwrap().refuse_reports = u32::MAX;
+    let failed = slot.reconcile(id).await.unwrap_err();
+    let exhausted = failed.downcast_ref::<ResendsExhausted>();
+    assert_eq!(
+        exhausted.map(|e| e.tries),
+        Some(SERVER_FAILURE_TRIES),
+        "{failed:#}"
+    );
+    assert_eq!(
+        crate::native::result::report_failure_code(&failed),
+        local::RecoveryCode::ReportUploadPending
+    );
+    let h = slot.history(id);
+    assert_eq!(h.failure, Some(local::RecoveryCode::ReportUploadPending));
+    assert!(h.receipt.is_none());
+    let kept = h
+        .report
+        .as_ref()
+        .expect("the report stays on the node")
+        .bytes
+        .clone();
+    {
+        let central = slot.central.lock().unwrap();
+        assert_eq!(central.reports.len(), SERVER_FAILURE_TRIES as usize);
+        assert!(
+            central.reports.iter().all(|r| *r == kept),
+            "the same report is resent"
+        );
+    }
+    let owed = unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap();
+    assert_eq!(owed, Some(id), "a restarted worker still owes the report");
+
+    // A live attempt's saved report has no salvage custody. History-only recovery must
+    // still persist the pending diagnostic when another bounded resend is refused.
+    {
+        let mut journal = Journal::open(
+            &slot.config.state_dir.join("journal"),
+            slot.worker.node_id,
+            slot.config.capacity.clone(),
+        )
+        .unwrap();
+        journal
+            .update_result(id, &h.digest().unwrap(), |h, _| {
+                h.salvaged = None;
+                h.failure = Some(local::RecoveryCode::ReportUnknown);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let failed = slot.reconcile(id).await.unwrap_err();
+    assert!(failed.is::<ResendsExhausted>(), "{failed:#}");
+    let h = slot.history(id);
+    assert!(h.salvaged.is_none());
+    assert_eq!(h.failure, Some(local::RecoveryCode::ReportUploadPending));
+    let ack = serde_json::to_value(h.acknowledgment().unwrap().unwrap()).unwrap();
+    assert_eq!(ack["phase"]["code"], "report_upload_pending");
+    assert_eq!(h.report.as_ref().unwrap().bytes, kept);
+
+    // After a restart: one more refusal is resent in place and the kept report is recorded.
+    slot.central.lock().unwrap().refuse_reports = 1;
+    let recorded = slot.reconcile(id).await.unwrap();
+    assert_eq!(recorded, ReconcileDisposition::ResultRecorded);
+    let h = slot.history(id);
+    assert!(h.receipt.is_some());
+    assert_eq!(h.report.as_ref().unwrap().bytes, kept);
+    let central = slot.central.lock().unwrap();
+    assert_eq!(central.reports.len(), 2 * SERVER_FAILURE_TRIES as usize + 2);
+    assert!(central.reports.iter().all(|r| *r == kept));
+}
+
 /// Criterion 5: a result with a report intent (or `ReportUnknown`) is replayed as before; one
 /// without a failed source, or with a preserved claim, is not re-captured.
 #[test]
@@ -984,6 +1094,104 @@ async fn capture_failure_retains_pushed_branch_head_and_keeps_sandbox_for_recove
         .unwrap();
 }
 
+/// aq-server dd06277d (5cd7c5ec): a stopped attempt's committed work that never reached its
+/// task ref is an owed push the slot reports (so the node service keeps the slot and the
+/// workspace) until the push lands; a result that pushed or retained its source owes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unpushed_stopped_worktree_is_an_owed_push_until_it_lands() {
+    use crate::native::runner::owed_source_candidates;
+    use aq_node_git::test_support::{Central as GitCentral, config as git_config, git as run_git};
+
+    let (dir, mut config) = super::super::super::tests::config();
+    let central = GitCentral::start();
+    std::fs::create_dir(&config.git_root).unwrap();
+    config.node_git = Some(git_config(dir.path()));
+    // Slot settlement runs after the supervisor stops the slot's aq-git service.
+    let worker = WorkerConfig {
+        credential: "node-secret".into(),
+        ..worker(&central.url, Uuid::from_u128(1))
+    };
+    let node = config.git_node(&worker).unwrap();
+    let id = Uuid::from_u128(0x5cd7_c5ec);
+    let grant = central.grant("t-owed", None);
+    let worktree = dir.path().join("worktrees").join(id.to_string());
+    node.start(id, worktree.clone(), grant.clone())
+        .await
+        .unwrap();
+    std::fs::write(worktree.join("done.txt"), "verified work\n").unwrap();
+    run_git(&worktree, &["add", "done.txt"]);
+    run_git(&worktree, &["commit", "-qm", "agent commit"]);
+    let head = run_git(&worktree, &["rev-parse", "HEAD"]);
+
+    let mut attempt = source_unknown(&config.git_root, "one", false);
+    attempt.source.as_mut().unwrap().worktree = Some(worktree.clone());
+    let history = attempt.result.as_mut().unwrap();
+    (history.failure, history.report, history.receipt) = (None, None, None);
+    history.source = Default::default();
+    let root = config.state_dir.join("journal");
+    let publish = |attempt: Attempt| {
+        let _ = std::fs::remove_dir_all(&root);
+        let mut journal = Journal::create(&root, worker.node_id, config.capacity.clone()).unwrap();
+        journal.insert_synthetic(10, vec![(id, attempt)]).unwrap();
+    };
+    publish(attempt.clone());
+
+    let owed = owed_source_candidates(&config, worker.node_id).unwrap();
+    assert_eq!(owed.len(), 1);
+    let owed = owed.into_iter().next().unwrap();
+    assert_eq!(
+        (owed.attempt, &owed.worktree, owed.claimed),
+        (id, &worktree, true)
+    );
+    let path = owed.worktree.clone();
+    assert!(
+        node.owes_push(path.clone(), id, owed.claimed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        central.head(&grant.task_ref),
+        None,
+        "the work is not on the task ref"
+    );
+
+    // Older journals could record a push conflict. It leaves the same work owed.
+    attempt.result.as_mut().unwrap().source.pushed = Some(aq_node_git::Pushed::Conflict);
+    publish(attempt.clone());
+    let candidates = owed_source_candidates(&config, worker.node_id).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].attempt, id);
+
+    let pushed = node
+        .push_owed(path.clone(), id, owed.claimed, owed.author)
+        .await
+        .unwrap();
+    assert_eq!(
+        pushed,
+        aq_node_git::Pushed::Pushed {
+            task_ref: grant.task_ref.clone(),
+            commit: head.clone()
+        }
+    );
+    assert_eq!(
+        central.head(&grant.task_ref).as_deref(),
+        Some(head.as_str())
+    );
+    assert!(!node.owes_push(path, id, true).await.unwrap(), "settled");
+
+    // A result whose source push is journaled owes nothing, whatever its receipts.
+    attempt.result.as_mut().unwrap().source.pushed = Some(pushed);
+    publish(attempt);
+    assert!(
+        owed_source_candidates(&config, worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    tokio::task::spawn_blocking(move || drop(central))
+        .await
+        .unwrap();
+}
+
 /// Starts a slot backed by `aq_node_git::test_support::Central::start_with`, sharing one HTTP
 /// endpoint for both central `aq-git` (`/v1/git/...`) and AQ worker routes
 /// (`/v1/worker/profiled/terminal-retention`, `/v1/worker/profiled/results`).
@@ -1002,6 +1210,10 @@ struct WorktreeSlot {
 
 impl WorktreeSlot {
     async fn new() -> Self {
+        Self::with_routes(Router::new()).await
+    }
+
+    async fn with_routes(routes: Router) -> Self {
         use aq_node_git::test_support::{
             Central as GitCentral, config as git_config, remote as git_remote,
         };
@@ -1021,7 +1233,8 @@ impl WorktreeSlot {
                 "/v1/worker/profiled/terminal-retention",
                 post(terminal_retention),
             )
-            .with_state(central.clone());
+            .with_state(central.clone())
+            .merge(routes);
         let git_central = GitCentral::start_with(extra);
         let repos = dir.path().join("repositories");
         std::fs::create_dir_all(&repos).unwrap();
@@ -1138,6 +1351,99 @@ impl WorktreeSlot {
             .head(&self.grant.task_ref)
     }
 
+    fn claim(&self, conclusion: &str, mark_failure: bool) -> Attempt {
+        let mut attempt = self.build_attempt(mark_failure);
+        let h = attempt.result.as_mut().unwrap();
+        let submission = local::Submission::new(
+            h.scope.binding.clone(),
+            local::SubmissionInput {
+                schema_version: 1,
+                conclusion: local::Conclusion::new(conclusion).unwrap(),
+            },
+        )
+        .unwrap();
+        let bytes = local::encode(&submission).unwrap();
+        let claim = h.claim.as_mut().unwrap();
+        claim.bytes_digest = aq_session_protocol::Digest::of(&bytes);
+        claim.submission_digest = submission.digest().unwrap();
+        claim.bytes = bytes;
+        attempt
+    }
+
+    fn commit_locally(&self, changed: bool) -> String {
+        use aq_node_git::test_support::git;
+        if changed {
+            std::fs::write(self.worktree.join("work.txt"), "committed result\n").unwrap();
+            git(&self.worktree, &["add", "work.txt"]);
+        }
+        git(
+            &self.worktree,
+            &["commit", "--allow-empty", "-qm", "Result"],
+        );
+        let head = git(&self.worktree, &["rev-parse", "HEAD"]);
+        assert_ne!(head, self.grant.base);
+        assert!(self.git_head().is_none());
+        self.central.lock().unwrap().expected_git_head = Some((
+            self.git_central.as_ref().unwrap().remote(),
+            self.grant.task_ref.clone(),
+            head.clone(),
+        ));
+        head
+    }
+
+    async fn reconcile(&self) -> Result<ReconcileDisposition> {
+        reconcile_native(&self.worker, &self.config, self.id).await
+    }
+
+    fn assert_retained_result(&self, head: &str, tree_changed: bool, changes: &str) {
+        use crate::native::runner::unconfirmed_retention_attempt;
+        let h = self.history();
+        assert_eq!(self.git_head().as_deref(), Some(head));
+        assert_eq!(h.source.head.unwrap().hex, head);
+        assert_eq!(h.source.commit_tree_changed, Some(tree_changed));
+        assert!(h.source.terminal_retention_receipt.is_some());
+        assert!(h.receipt.is_some());
+        let c = self.central.lock().unwrap();
+        assert!(c.calls.len() >= 2);
+        let (report_call, retention_calls) = c.calls.split_last().unwrap();
+        assert_eq!(report_call.0, "report");
+        assert!(
+            retention_calls
+                .iter()
+                .all(|call| call.0 == "terminal_retention")
+        );
+        assert_eq!(
+            c.reported_source,
+            Some((self.grant.task_ref.clone(), head.to_owned()))
+        );
+        let report = aq_admission::result_record::decode_report(&c.reports[0]).unwrap();
+        assert!(matches!(
+            report.outcome,
+            aq_admission::transport::ProcessOutcome::Success
+        ));
+        assert!(
+            report
+                .conclusion
+                .as_str()
+                .starts_with(&format!("Outcome: done; {changes}")),
+            "{}",
+            report.conclusion.as_str()
+        );
+        if tree_changed {
+            assert!(
+                !report
+                    .conclusion
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains("changes: none")
+            );
+        }
+        assert_eq!(
+            unconfirmed_retention_attempt(&self.config, self.worker.node_id).unwrap(),
+            None
+        );
+    }
+
     async fn shutdown(mut self) {
         if let Some(central) = self.git_central.take() {
             tokio::task::spawn_blocking(move || drop(central))
@@ -1145,6 +1451,240 @@ impl WorktreeSlot {
                 .unwrap();
         }
     }
+}
+
+#[path = "recovery_final_message.rs"]
+mod recovery_final_message;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_claim_no_changes_is_corrected_after_a_changed_commit() {
+    let slot = WorktreeSlot::new().await;
+    let attempt = slot.claim("Outcome: done; Changes: none; Copied: none", true);
+    slot.write_journal(attempt);
+    let head = slot.commit_locally(true);
+    assert_eq!(
+        slot.reconcile().await.unwrap(),
+        ReconcileDisposition::ResultRecorded
+    );
+    slot.assert_retained_result(
+        &head,
+        true,
+        "Changes: committed tree differs from attempt base;",
+    );
+    slot.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_claim_with_tree_identical_commit_records_no_source_changes() {
+    let slot = WorktreeSlot::new().await;
+    let attempt = slot.claim("Outcome: done; Changes: none; Copied: none", true);
+    slot.write_journal(attempt);
+    let head = slot.commit_locally(false);
+    assert_eq!(
+        slot.reconcile().await.unwrap(),
+        ReconcileDisposition::ResultRecorded
+    );
+    slot.assert_retained_result(
+        &head,
+        false,
+        "Changes: none; Final tree matches attempt base;",
+    );
+    slot.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_claim_accurate_changed_head_recovers_without_failure_marker() {
+    use crate::native::runner::{claimed_worktree_needs_retention, unconfirmed_worktree_claim};
+
+    let slot = WorktreeSlot::new().await;
+    let head = slot.commit_locally(true);
+    let mut attempt = slot.claim("Outcome: done; Changes: work.txt", false);
+    let stop = attempt.native_host.as_mut().unwrap().stopped.take();
+    assert!(claimed_worktree_needs_retention(&attempt));
+    attempt.native_host.as_mut().unwrap().stopped = stop;
+    slot.write_journal(attempt);
+    // A stopped claim with no failure marker must recover all the way to the push,
+    // and an unavailable receipt must keep the slot held and the report unsent.
+    slot.central.lock().unwrap().lose.push("terminal_retention");
+    let error = slot.reconcile().await.unwrap_err();
+    assert!(format!("{error:#}").contains("502"), "{error:#}");
+    assert_eq!(slot.git_head().as_deref(), Some(head.as_str()));
+    assert_eq!(slot.history().source.commit_tree_changed, Some(true));
+    assert!(slot.central.lock().unwrap().reports.is_empty());
+    assert_eq!(
+        unconfirmed_worktree_claim(&slot.config, slot.worker.node_id).unwrap(),
+        Some(slot.id)
+    );
+    assert_eq!(
+        slot.reconcile().await.unwrap(),
+        ReconcileDisposition::ResultRecorded
+    );
+    slot.assert_retained_result(
+        &head,
+        true,
+        "Changes: committed tree differs from attempt base;",
+    );
+    assert_eq!(
+        unconfirmed_worktree_claim(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    slot.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_claim_recorded_before_push_recovers_the_exact_head_after_restart() {
+    recover_legacy_claim(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_claim_in_an_archived_journal_recovers_the_retained_ref() {
+    recover_legacy_claim(true).await;
+}
+
+async fn recover_legacy_claim(archived: bool) {
+    use crate::native::runner::unconfirmed_retention_attempt;
+    use aq_admission::{
+        Label, result_record,
+        transport::{ResultReport, WorkerIdentity},
+    };
+
+    let mut slot = WorktreeSlot::new().await;
+    let mut attempt = slot.claim("Outcome: done; Changes: work.txt", false);
+    let head = slot.commit_locally(true);
+    let (stop, stopped_receipt) = crate::native::journal::result_terminal_stop(&attempt).unwrap();
+    let stop = stop.clone();
+    let h = attempt.result.as_mut().unwrap();
+    let binding = &h.scope.binding;
+    let (node_id, boot_id) = match binding.launch.session {
+        aq_session_protocol::SessionIdentity::Remote {
+            node_id, boot_id, ..
+        } => (node_id, boot_id),
+        _ => unreachable!(),
+    };
+    // Older workers could send a result with AQ-Push-Conflict and no source
+    // receipt. The result receipt only acknowledges that immutable report.
+    h.source.head = Some(ObjectId {
+        algorithm: ObjectAlgorithm::Sha1,
+        hex: head.clone(),
+    });
+    h.source.pushed = Some(aq_node_git::Pushed::Conflict);
+    let report = ResultReport {
+        schema_version: 1,
+        operation_id: binding.operation_id,
+        identity: WorkerIdentity { node_id, boot_id },
+        binding: binding.launch.clone(),
+        report_id: binding.report_id,
+        supersedes: None,
+        outcome: h.stop.as_ref().unwrap().outcome,
+        stop: stop.evidence,
+        source_receipt_ids: vec![],
+        pending_effect_ids: vec![],
+        conclusion: Label::new(
+            h.claim
+                .as_ref()
+                .unwrap()
+                .submission()
+                .unwrap()
+                .conclusion
+                .as_str(),
+        )
+        .unwrap(),
+        agent_turns: stop.agent_turns,
+    };
+    let digest = result_record::report_digest(&report).unwrap();
+    let bytes = serde_json::to_vec(&report).unwrap();
+    h.receipt = Some(result_record::Receipt {
+        schema_version: 1,
+        operation_id: report.operation_id,
+        report_id: report.report_id,
+        binding: report.binding.clone(),
+        report_digest: digest.clone(),
+        expected_outcome: binding.expected_outcome.clone(),
+        stopped_receipt,
+        recorded_at_ms: 1,
+        disposition: result_record::Disposition::Recorded,
+    });
+    h.report = Some(crate::native::result::history::ReportIntent {
+        request: report,
+        bytes: bytes.clone(),
+        digest,
+        recorded_revision: 6,
+    });
+    slot.write_journal(attempt);
+    let retained_ref = format!("refs/aq/unpushed/{}", slot.id);
+    let repository = aq_node_git::NodeGit::open(&slot.worktree)
+        .unwrap()
+        .repository;
+    if archived {
+        aq_node_git::test_support::git(&slot.worktree, &["update-ref", &retained_ref, &head]);
+        slot.node.end(slot.worktree.clone()).await.unwrap();
+        let archive = slot.config.state_dir.join("archive");
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&archive)
+            .unwrap();
+        std::fs::rename(
+            slot.config.state_dir.join("journal"),
+            archive.join("journal"),
+        )
+        .unwrap();
+        std::fs::rename(&slot.config.git_root, archive.join("git")).unwrap();
+        slot.config.state_dir = archive;
+        slot.config.git_root = slot.config.state_dir.join("git");
+        slot.config.git_socket = slot.config.state_dir.join("retired-aq-git.sock");
+    }
+    let local_head = || {
+        let (path, name) = if archived {
+            (&repository, retained_ref.as_str())
+        } else {
+            (&slot.worktree, "HEAD")
+        };
+        aq_node_git::test_support::git(path, &["rev-parse", name])
+    };
+
+    let refuse = &slot.git_central.as_ref().unwrap().refuse;
+    refuse.store(true, Ordering::SeqCst);
+    let error = slot.reconcile().await.unwrap_err();
+    assert!(error.is::<aq_node_git::PublicationRefused>(), "{error:#}");
+    assert!(slot.git_head().is_none());
+    assert_eq!(local_head(), head);
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        Some(slot.id)
+    );
+    refuse.store(false, Ordering::SeqCst);
+
+    slot.central.lock().unwrap().lose.push("terminal_retention");
+    assert!(slot.reconcile().await.is_err());
+    assert_eq!(slot.git_head().as_deref(), Some(head.as_str()));
+    assert_eq!(local_head(), head);
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        Some(slot.id)
+    );
+
+    // The next invocation reopens the journal after the first owner exits.
+    assert_eq!(
+        slot.reconcile().await.unwrap(),
+        ReconcileDisposition::ResultRecorded
+    );
+    let h = slot.history();
+    assert_eq!(h.source.head.unwrap().hex, head);
+    assert_eq!(h.report.unwrap().bytes, bytes);
+    assert!(h.source.terminal_retention_receipt.is_some());
+    assert_eq!(slot.git_head().as_deref(), Some(head.as_str()));
+    if archived {
+        assert_eq!(
+            local_head(),
+            head,
+            "keep the original local ref after recovery"
+        );
+    }
+    assert!(slot.central.lock().unwrap().reports.is_empty());
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    slot.shutdown().await;
 }
 
 /// Criterion 2 & 4: normal worktree attempt end enforces the strict sequence:

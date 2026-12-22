@@ -1,6 +1,7 @@
 mod capacity;
 mod control;
 mod handoff;
+mod owed_push;
 mod recovery;
 mod retry;
 use super::*;
@@ -28,6 +29,9 @@ enum Step {
     Observe,
     /// Admitted and running (journal and driver.json written) until the task is aborted.
     Running,
+    /// Admitted, then stopped: lists its slot as finishing (as the native runner does before
+    /// it reports the stop) and reports its result when the receiver turns `true`.
+    Finishing(watch::Receiver<bool>),
 }
 #[derive(Default)]
 struct FakeBackend {
@@ -57,6 +61,11 @@ struct FakeBackend {
     runtime_down: std::sync::atomic::AtomicBool,
     /// Attempts whose retention receipt is not yet confirmed per slot.
     unconfirmed: Mutex<HashMap<u32, VecDeque<Option<Uuid>>>>,
+    pending_worktree_claim: Mutex<Option<Uuid>>,
+    /// The attempt whose source push each slot owes, until a push lands.
+    owed: Mutex<HashMap<u32, Uuid>>,
+    /// The owed pushes fail this many times before one lands.
+    push_failures: Mutex<u32>,
 }
 impl FakeBackend {
     async fn report_until_ready(
@@ -179,6 +188,12 @@ impl SlotBackend for FakeBackend {
                 std::fs::write(dir.join("driver.json"), owner.to_string()).unwrap();
                 std::future::pending().await
             }
+            Some(Step::Finishing(mut reported)) => {
+                std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
+                self.session.finishing(ctx.slot).await;
+                let _ = reported.wait_for(|v| *v).await;
+                Ok(AttemptOutcome::AttemptStopped)
+            }
             Some(Step::Observe) => {
                 *self.observed.lock().unwrap() = Some(pause.clone());
                 let _ = pause.wait_for(|v| *v).await;
@@ -229,6 +244,24 @@ impl SlotBackend for FakeBackend {
         } else {
             Ok(queue.front().copied().flatten())
         }
+    }
+    fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
+        Ok(*self.pending_worktree_claim.lock().unwrap())
+    }
+    async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        let owed = self.owed.lock().unwrap().get(&ctx.slot).copied();
+        // As the real backend: only the work in this slot's `current` is owed.
+        Ok(owed.filter(|_| ctx.state_dir.join("journal").exists()))
+    }
+    async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
+        (self.calls.lock().unwrap()).push(format!("push:{}", ctx.slot));
+        let mut failures = self.push_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            anyhow::bail!("push to refs/heads/aq/task failed 3 times: connection reset");
+        }
+        assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        Ok(())
     }
 }
 struct FakeControl {

@@ -98,7 +98,14 @@ pub struct NodeSession {
     /// The node's limits from the last control reply (the server's Settings); every slot's
     /// sandbox configuration shares this cell.
     pub limits: Arc<std::sync::RwLock<Option<aq_protocol::NodeLimits>>>,
+    /// `observed_at_ms` of the last slot availability report the server accepted (0: none yet).
+    slot_reported: tokio::sync::watch::Sender<u64>,
 }
+/// The server's freshness window for a slot report (worker-machine/v1): after it, a report
+/// sent before a slot was listed no longer counts.
+const SLOT_REPORT_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(60);
+/// The code a slot carries from its attempt's stop until the attempt is settled.
+pub const FINISHING_ATTEMPT: &str = "finishing_attempt";
 /// The Register being sent (its operation id and count are kept across retries).
 #[derive(Default)]
 struct Registration {
@@ -131,6 +138,7 @@ impl Default for NodeSession {
             freed: tokio::sync::Notify::new(),
             retired: AtomicBool::new(false),
             limits: Arc::default(),
+            slot_reported: tokio::sync::watch::channel(0).0,
         }
     }
 }
@@ -192,6 +200,38 @@ impl NodeSession {
         match self.advertised.load(Ordering::SeqCst) {
             0 => self.slots().max(1),
             n => n,
+        }
+    }
+    /// Records that the server accepted a slot report observed at `observed_at_ms`.
+    pub fn slot_report_accepted(&self, observed_at_ms: u64) {
+        self.slot_reported
+            .send_if_modified(|at| std::mem::replace(at, observed_at_ms.max(*at)) != *at);
+    }
+    /// Lists `slot` as finishing its attempt before the attempt's stop reaches the server, so
+    /// the server never reads the slot as freed while the worker still owes the attempt's
+    /// source and result. The supervisor clears it when the slot settles. Returns once a
+    /// report listing it was accepted or, if none is, once any earlier report has expired;
+    /// at once when this boot reports no slot availability.
+    pub async fn finishing(&self, slot: u32) {
+        let now = aq_machine_load::now_ms();
+        self.recovery_slots
+            .lock()
+            .unwrap()
+            .observe(slot, Some(FINISHING_ATTEMPT), now);
+        let mut reported = self.slot_reported.subscribe();
+        if *reported.borrow() == 0 {
+            return;
+        }
+        // Strictly newer: a report observed in the same millisecond may predate the listing.
+        let listed = reported.wait_for(|at| *at > now);
+        if tokio::time::timeout(SLOT_REPORT_FRESHNESS, listed)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                slot,
+                "no slot report listing the finishing attempt was accepted"
+            );
         }
     }
     pub fn slot_availability(
@@ -524,5 +564,43 @@ mod tests {
         assert_eq!(state.next(0).unwrap(), 2);
         assert_eq!(state.next(5).unwrap(), 6);
         assert!(state.next(i64::MAX as u64).is_err());
+    }
+
+    /// A finishing slot's stop waits until the server has a report listing it: until then the
+    /// server's latest fresh report may predate the listing and read the slot as free.
+    #[tokio::test(start_paused = true)]
+    async fn finishing_waits_for_an_accepted_report_that_lists_the_slot() {
+        let node = Arc::new(NodeSession::default());
+        // No slot report accepted yet in this boot: nothing to wait for.
+        tokio::time::timeout(std::time::Duration::from_millis(1), node.finishing(1))
+            .await
+            .expect("no wait without slot reports");
+        assert!(!node.recovery_slots.lock().unwrap().observed_available(1));
+
+        node.slot_report_accepted(1);
+        // No listing report accepted: the earlier report expires after the freshness window.
+        let expiring = tokio::spawn({
+            let node = node.clone();
+            async move { node.finishing(2).await }
+        });
+        tokio::time::sleep(SLOT_REPORT_FRESHNESS - std::time::Duration::from_secs(1)).await;
+        assert!(
+            !expiring.is_finished(),
+            "an earlier report does not list it"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(expiring.is_finished());
+
+        let waiting = tokio::spawn({
+            let node = node.clone();
+            async move { node.finishing(3).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(!waiting.is_finished());
+        node.slot_report_accepted(aq_machine_load::now_ms() + 1);
+        tokio::time::timeout(std::time::Duration::from_millis(1), waiting)
+            .await
+            .expect("a report listing it ends the wait")
+            .unwrap();
     }
 }
