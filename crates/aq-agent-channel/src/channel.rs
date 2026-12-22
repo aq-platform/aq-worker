@@ -599,7 +599,7 @@ async fn drain_refused_input(stream: &mut UnixStream) {
     .await;
 }
 
-fn failure_response(
+pub(crate) fn failure_response(
     failure: Failure,
     path: &str,
     request_id: uuid::Uuid,
@@ -653,6 +653,9 @@ fn failure_response(
             "the request framing was refused",
             "not_applied",
         ),
+        Failure::CommitRouteRefused { code, .. } => {
+            (426, *code, crate::COMMIT_UPGRADE_MESSAGE, "none")
+        }
         #[cfg(feature = "environment-try")]
         Failure::Checkpoint(crate::CheckpointError::Refused) => (
             422,
@@ -713,6 +716,16 @@ fn failure_response(
     // reads only that shape. An upstream failure is not a refusal.
     let mut body = serde_json::json!({"code": code, "message": message, "effect": effect});
     body["request_id"] = serde_json::json!(request_id);
+    if let Failure::CommitRouteRefused {
+        replacement_route, ..
+    } = &failure
+    {
+        body["route"] = serde_json::json!(crate::COMMIT_PATH);
+        body["retryable"] = serde_json::json!(false);
+        if let Some(route) = replacement_route {
+            body["replacement_route"] = serde_json::json!(route);
+        }
+    }
     #[cfg(feature = "environment-try")]
     if path == crate::COMMIT_PATH {
         body["cause_code"] = serde_json::json!(code);
