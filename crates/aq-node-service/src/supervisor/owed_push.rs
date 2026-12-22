@@ -8,8 +8,7 @@
 //! `result_source_retention_failed` and is retried with the fault backoff. After
 //! `recovery_pass_limit` failed pushes the give-up is recorded (the hold reason and
 //! `owed-push-<attempt>.given-up.json` beside the journal) and the workspace stays in
-//! `current`: the slot stays held, so nothing archives or prunes it, and each recheck of the
-//! held slot tries the push once more. The slot is freed only after a push lands.
+//! a reconciliation archive. The supervisor may retry the archived generation after a fix.
 use super::*;
 
 /// Owed pushes one settle pass works through before it gives the slot back to its backoff.
@@ -84,7 +83,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 "failed_pushes": failed,
                 "reason": format!("{e:#}"),
                 "workspace": ctx.state_dir,
-                "note": "the slot stays held and keeps this workspace; each recheck of the held slot tries the push again",
+                "note": "the slot archives this workspace for a later recovery request",
             });
             match save(&record, given_up.to_string().as_bytes()) {
                 Ok(()) => {
@@ -98,7 +97,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let cause = format!(
             "owed source push given up after {failed} failed pushes; workspace kept for recovery: {e:#}"
         );
-        self.mark_held(slot, &retention_failure_reason(attempt, &cause));
-        Settlement::Held
+        let reason = retention_failure_reason(attempt, &cause);
+        match self.archive_reconciliation(ctx, &reason) {
+            Ok(()) => Settlement::Archived,
+            Err(error) => {
+                tracing::warn!(slot, %error, "could not archive owed source");
+                self.mark_held(slot, &reason);
+                Settlement::Held
+            }
+        }
     }
 }

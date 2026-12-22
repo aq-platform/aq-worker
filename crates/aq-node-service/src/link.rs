@@ -37,6 +37,10 @@ pub struct LinkError {
 #[derive(Debug, thiserror::Error)]
 #[error("older machine schema does not recognize slot_availability")]
 pub struct UnknownSlotAvailability;
+
+#[derive(Debug, thiserror::Error)]
+#[error("server does not accept recovery incidents")]
+pub struct UnknownRecoveryIncidents;
 impl LinkError {
     /// AQ itself refused the credential: 401 or 403 in AQ's own error schema.
     pub fn revoked(&self) -> bool {
@@ -383,12 +387,19 @@ impl ServerLink {
                 && error
                     .as_ref()
                     .is_some_and(|e| e.message.contains("unknown field `slot_availability`"));
+            let unknown_recovery = path == "/v1/worker/machine"
+                && status.as_u16() == 400
+                && error
+                    .as_ref()
+                    .is_some_and(|e| e.message.contains("unknown field `recovery_incidents`"));
             let refusal = anyhow::Error::new(LinkError {
                 status: status.as_u16(),
                 code: error.map(|e| e.error),
             });
             return Err(if unknown_slots {
                 refusal.context(UnknownSlotAvailability)
+            } else if unknown_recovery {
+                refusal.context(UnknownRecoveryIncidents)
             } else {
                 refusal
             });

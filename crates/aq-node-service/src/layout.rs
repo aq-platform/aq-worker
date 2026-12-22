@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod reconciliation;
 mod terminal;
 pub use terminal::ManagedCheckout;
 

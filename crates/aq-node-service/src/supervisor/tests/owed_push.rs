@@ -148,61 +148,32 @@ async fn a_lost_attempt_with_an_owed_push_keeps_its_slot_until_the_push() {
     stop(handle, tx).await;
 }
 
-/// Bounded give-up: after the pass limit the reason is recorded (hold and record beside the
-/// journal) and the workspace stays in `current` for recovery. The held slot's rechecks still
-/// try the push, and the slot is freed once one lands.
+/// Exhausted source push recovery keeps custody separately and resumes admission.
 #[tokio::test(start_paused = true)]
-async fn a_given_up_push_is_recorded_and_keeps_the_workspace() {
+async fn a_given_up_push_is_archived_and_frees_the_slot() {
     let mut rig = rig(1);
     rig.config.retry.recovery_pass_limit = 2;
     let backend = owing(u32::MAX);
     script(&backend, 1, vec![Step::Finished, Step::Hang]);
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
-    let pushes = || calls(&backend).iter().filter(|c| *c == "push:1").count();
-
-    // The first failure at once, the second after the 30 s backoff: the bound.
     sleep(Duration::from_secs(40)).await;
-    assert_eq!(pushes(), 2);
-    let current = rig.layout.current(1);
-    assert!(current.join("journal").exists(), "the workspace is kept");
-    assert_eq!(count(rig.layout.archive_dir(1)), 0);
-    let held = rig.layout.held_reason(1).expect("a recorded hold");
-    assert!(
-        held.starts_with(&format!(
-            "result_source_retention_failed: attempt {ATTEMPT}: owed source push given up after 2 failed pushes"
-        )) && held.contains("connection reset"),
-        "{held}"
-    );
+    assert_eq!(calls(&backend).iter().filter(|c| *c == "push:1").count(), 2);
+    let archives = rig.layout.slot_state(1).join("reconciliation");
+    let archived = archives.read_dir().unwrap().next().unwrap().unwrap().path();
+    assert!(archived.join("journal").exists());
+    assert_eq!(rig.layout.held_reason(1), None);
+    assert_eq!(runs(&backend), 2);
     let record: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(current.join(format!("owed-push-{ATTEMPT}.given-up.json"))).unwrap(),
+        &std::fs::read(archived.join(format!("owed-push-{ATTEMPT}.given-up.json"))).unwrap(),
     )
     .unwrap();
     assert_eq!(record["attempt_id"], ATTEMPT.to_string());
     assert_eq!(record["failed_pushes"], 2);
     assert!(
-        (record["reason"].as_str()).is_some_and(|r| r.contains("connection reset")),
-        "{record}"
-    );
-    assert_eq!(record["workspace"], current.display().to_string());
-    assert_eq!(runs(&backend), 1);
-
-    // Held, not freed: the recheck (every minute) tries again and frees it once a push lands.
-    *backend.push_failures.lock().unwrap() = 0;
-    sleep(Duration::from_secs(70)).await;
-    assert_eq!(pushes(), 3);
-    assert_eq!(runs(&backend), 2, "{:?}", calls(&backend));
-    assert_eq!(rig.layout.held_reason(1), None);
-    assert_eq!(count(rig.layout.archive_dir(1)), 1);
-    let archived = (rig.layout.archive_dir(1).read_dir().unwrap())
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert!(
-        archived
-            .join(format!("owed-push-{ATTEMPT}.given-up.json"))
-            .exists(),
-        "the give-up record stays with the archived workspace"
+        record["reason"]
+            .as_str()
+            .unwrap()
+            .contains("connection reset")
     );
     stop(handle, tx).await;
 }

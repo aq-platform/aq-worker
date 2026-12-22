@@ -73,6 +73,17 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
+    /// Queue a retained reconciliation archive after its recovery failure is fixed.
+    RecoverArchive {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        node: u32,
+        #[arg(long)]
+        slot: u32,
+        #[arg(long)]
+        archive_id: Uuid,
+    },
     /// Verify this worker's digest and checkpoint command in a pinned sandbox image.
     #[cfg(feature = "provider_records")]
     CheckSandboxWorker {
@@ -122,6 +133,22 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
+        ServiceCmd::RecoverArchive {
+            profile,
+            node,
+            slot,
+            archive_id,
+        } => {
+            let (machine, _) = loaded(&profile)?;
+            ensure!(
+                machine.enrolled_nodes().contains(&node)
+                    && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&slot),
+                "unknown node or slot"
+            );
+            machine
+                .for_node(node)
+                .request_archived_recovery(slot, archive_id)
+        }
         #[cfg(feature = "provider_records")]
         ServiceCmd::CheckSandboxWorker { socket, image } => {
             use aq_sandbox_archive::docker_engine::{Api, UnixSocketTransport, validate_socket};

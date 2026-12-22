@@ -18,6 +18,7 @@ struct SlotRun {
     holds: bool,
     /// Failed recoveries in a row.
     recovery_failures: u32,
+    hold_deadline: Option<tokio::time::Instant>,
 }
 
 impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
@@ -93,6 +94,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let Some(node_id) = self.await_enrollment(slot, &mut stopping).await else {
             return false;
         };
+        self.observe_archived_recovery(slot);
         let mut run = SlotRun {
             slot,
             node_id,
@@ -102,6 +104,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             resume,
             holds: true,
             recovery_failures: 0,
+            hold_deadline: None,
         };
         run.run(&self).await
     }
@@ -155,17 +158,41 @@ impl SlotRun {
         let retry = &shared.sup.config.retry;
         let max = Duration::from_millis(retry.fault_backoff_max_ms);
         match shared.settle(slot, self.node_id).await {
-            Ok(Settlement::Ready) => {
+            Ok(Settlement::Ready | Settlement::Archived) => {
                 self.recovery_failures = 0;
+                self.hold_deadline = None;
                 shared.observe_slot(slot, None);
                 SlotAction::Attempt
             }
             Ok(Settlement::Held) => {
                 self.recovery_failures = 0;
+                let now = tokio::time::Instant::now();
+                let deadline = *self.hold_deadline.get_or_insert_with(|| {
+                    now + Duration::from_millis(retry.recovery_hold_max_ms)
+                });
+                if now >= deadline {
+                    if let Some(why) = shared.sup.layout.held_reason(slot)
+                        && self.archive_failed_recovery(shared, &why).is_ok()
+                    {
+                        return SlotAction::Attempt;
+                    }
+                    // An archive I/O failure must retain custody. Recheck after the
+                    // ordinary fault delay before trying the already-expired limit again.
+                    self.hold_deadline = None;
+                    let next = self.await_held(shared, Some(max)).await;
+                    self.hold_deadline = Some(deadline);
+                    return next;
+                }
                 self.await_held(shared, None).await
             }
             Ok(Settlement::RetryHeld) => {
-                self.recovery_failures = 0;
+                self.recovery_failures = self.recovery_failures.saturating_add(1);
+                if self.recovery_failures >= retry.recovery_pass_limit
+                    && let Some(why) = shared.sup.layout.held_reason(slot)
+                    && let Ok(()) = self.archive_failed_recovery(shared, &why)
+                {
+                    return SlotAction::Attempt;
+                }
                 let delay = advance_backoff(&mut self.failures.fault, max);
                 self.await_held(shared, Some(delay)).await
             }
@@ -184,9 +211,6 @@ impl SlotRun {
                     .held_reason(slot)
                     .filter(|why| why.starts_with("result_source_retention_failed"));
                 if self.recovery_failures >= retry.recovery_pass_limit {
-                    // Bounded: a specific, recorded reason instead of `recovery_retry` for
-                    // good. Like any hold it keeps the slot's state and the attempt's
-                    // sandbox (settle archived and released nothing), and is rechecked.
                     let why = if let Some(attempt) = unconfirmed {
                         retention_failure_reason(
                             attempt,
@@ -207,8 +231,10 @@ impl SlotRun {
                     } else {
                         exhausted_reason(&e, self.recovery_failures)
                     };
-                    shared.mark_held(slot, &why);
-                    return self.await_held(shared, None).await;
+                    return match self.archive_failed_recovery(shared, &why) {
+                        Ok(()) => SlotAction::Attempt,
+                        Err(_) => self.await_held(shared, None).await,
+                    };
                 }
                 if let Some(attempt) = unconfirmed {
                     let why = retention_failure_reason(attempt, &format!("{e:#}"));
@@ -233,6 +259,27 @@ impl SlotRun {
         }
     }
 
+    fn archive_failed_recovery<B: SlotBackend, C: ControlSource>(
+        &mut self,
+        shared: &Shared<B, C>,
+        reason: &str,
+    ) -> Result<()> {
+        let ctx = shared.ctx(
+            self.slot,
+            self.node_id,
+            shared.sup.layout.current(self.slot),
+        );
+        if let Err(error) = shared.archive_reconciliation(&ctx, reason) {
+            tracing::warn!(slot = self.slot, %error, "could not archive attempt for reconciliation");
+            shared.mark_held(self.slot, reason);
+            return Err(error);
+        }
+        self.recovery_failures = 0;
+        self.hold_deadline = None;
+        shared.observe_slot(self.slot, None);
+        Ok(())
+    }
+
     /// A held slot waits for its recheck: an operator's recorded handoff, the sandbox runtime
     /// reconnecting, or the timer. Recovery then decides again whether it can take work.
     async fn await_held<B: SlotBackend, C: ControlSource>(
@@ -254,6 +301,7 @@ impl SlotRun {
             (backend, &ctx),
             &mut self.stopping,
             retry_delay,
+            self.hold_deadline,
         )
         .await
         {

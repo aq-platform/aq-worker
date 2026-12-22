@@ -21,6 +21,7 @@ from install_fixtures import BINARIES, CODE, ROOT, SCRIPT, downloadable_bundle, 
 # Keep the installer suite and its individual scenarios selectable from this module.
 from install_service_scenarios import (
     login_helper,
+    test_archive_recovery_queues_only_the_named_generation,
     test_server_login_enables_manual_sessions_and_remains_private,
     test_invalid_delivery_writes_no_secrets,
     test_receipt_retry_does_not_restart_twice,
@@ -314,8 +315,8 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
         "--expected-boot-id", job["boot_id"],
     ]]]
     assert len(server["polls"]) == 4
-    features = ("held_slot_diagnosis_v1,slot_release_v1" if config.name == "ms1" else
-                                  "held_slot_diagnosis_v1,slot_release_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
+    features = ("held_slot_diagnosis_v1,slot_release_v1,slot_recover_archive_v1" if config.name == "ms1" else
+                                  "held_slot_diagnosis_v1,slot_release_v1,slot_recover_archive_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
     assert all(headers["x-aq-receiver-version"] == "2" and
                headers["x-aq-receiver-features"] == features and
                headers["x-aq-receiver-id"] == ("local_diagnosis" if config.name == "ms1" else "hosted")

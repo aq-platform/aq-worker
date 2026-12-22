@@ -259,7 +259,9 @@ async fn a_saved_git_403_releases_only_an_attempt_aq_confirms_released() {
         format!("{:#}", refused.unwrap_err()).contains("RecoveryRequired"),
         "a refused reconciliation is an error, not a silent no"
     );
-    assert!(matches!(check().await.unwrap(), RecoverOutcome::Held(why) if why.contains("403")));
+    assert!(
+        matches!(check().await.unwrap(), RecoverOutcome::Exhausted(why) if why.contains("403"))
+    );
     assert_eq!(check().await.unwrap(), RecoverOutcome::Released);
     server.abort();
 }
@@ -274,10 +276,10 @@ fn layout(dir: &Path) -> Layout {
 }
 
 /// Criterion 4: failed passes are retried (with the supervisor's back-off) up to a bound kept
-/// in the slot's state, then held as `result_source_retention_failed`, which `service status`
-/// shows with the attempt and its cause; a pass that recovers is never held.
+/// in the slot's state, then exhausted as `result_source_retention_failed`
+/// with the attempt and its cause.
 #[tokio::test]
-async fn a_failed_source_recovery_is_retried_up_to_its_bound_then_held_with_its_own_reason() {
+async fn a_failed_source_recovery_is_retried_up_to_its_bound_then_exhausted_with_its_own_reason() {
     const {
         assert!(
             SOURCE_RETRY_BOUND > 1 && SOURCE_RETRY_BOUND < aq_node_service::RECOVERY_RETRY_BOUND
@@ -299,9 +301,10 @@ async fn a_failed_source_recovery_is_retried_up_to_its_bound_then_held_with_its_
         source_retries(dir.path(), other, failed()).await.is_err(),
         "counted per attempt"
     );
-    let RecoverOutcome::Held(why) = source_retries(dir.path(), attempt, failed()).await.unwrap()
+    let RecoverOutcome::Exhausted(why) =
+        source_retries(dir.path(), attempt, failed()).await.unwrap()
     else {
-        panic!("held at the bound")
+        panic!("exhausted at the bound")
     };
     assert_eq!(
         why,
@@ -316,7 +319,7 @@ async fn a_failed_source_recovery_is_retried_up_to_its_bound_then_held_with_its_
     })
     .await
     .unwrap();
-    assert_eq!(rechecked, RecoverOutcome::Held(why.clone()));
+    assert_eq!(rechecked, RecoverOutcome::Exhausted(why.clone()));
 
     let layout = layout(dir.path());
     write_private(&layout.slot_held(1), why.as_bytes()).unwrap();
@@ -462,8 +465,8 @@ async fn lfs_checkpoint_transfer_errors_classify_transient_vs_refused_for_recove
     .await
     .unwrap();
     assert!(
-        matches!(outcome, RecoverOutcome::RetryHeld(_)),
-        "transient LFS failures must stay retryable: {outcome:?}"
+        matches!(outcome, RecoverOutcome::Exhausted(_)),
+        "transient LFS failures are bounded: {outcome:?}"
     );
     let refused = Uuid::from_u128(0x702);
     let released = recovery::source_retries(

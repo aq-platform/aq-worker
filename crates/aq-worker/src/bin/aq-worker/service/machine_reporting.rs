@@ -41,6 +41,7 @@ pub(super) async fn report_node(
     mut samples: watch::Receiver<Option<aq_machine_load::MachineReport>>,
 ) {
     let mut legacy_until = None;
+    let mut legacy_recovery_until = None;
     while samples.changed().await.is_ok() {
         let Some(mut report) = samples.borrow_and_update().clone() else {
             continue;
@@ -53,7 +54,21 @@ pub(super) async fn report_node(
         if report.slot_availability.is_none() && !primary {
             continue;
         }
+        if legacy_recovery_until.is_some_and(|until| now < until)
+            && let Some(snapshot) = report.slot_availability.as_mut()
+        {
+            snapshot.recovery_incidents.clear();
+        }
         let mut result = link.machine_report(&report).await;
+        if result
+            .as_ref()
+            .is_err_and(|e| e.is::<aq_node_service::link::UnknownRecoveryIncidents>())
+            && let Some(snapshot) = report.slot_availability.as_mut()
+        {
+            legacy_recovery_until = Some(now + std::time::Duration::from_secs(60));
+            snapshot.recovery_incidents.clear();
+            result = link.machine_report(&report).await;
+        }
         if report.slot_availability.is_some()
             && result
                 .as_ref()

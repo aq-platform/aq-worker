@@ -25,8 +25,9 @@ DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
 RECEIVER_VERSION = "2"
 HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
 SLOT_RELEASE = "slot_release_v1"
-LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE)
-HOSTED_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
+SLOT_RECOVER = "slot_recover_archive_v1"
+LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE, SLOT_RECOVER)
+HOSTED_RECEIVER_KINDS = (*LOCAL_RECEIVER_KINDS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
 MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
 TEMPLATE_ALLOWLIST = "template-allowlist.json"
@@ -1314,6 +1315,22 @@ def slot_release(config, node, slot, operation):
     return {"ok": True, "phase": "slot_release", "details": {"slot": slot, "hold_code": code}}
 
 
+def recover_archive(config, node, slot, archive):
+    if not diagnostic_uint(slot, 1, MAX_NODE_SLOTS) or not diagnostic_uuid(archive):
+        raise ValueError("Archive recovery requires a slot and archive ID.")
+    state = profile_state_root(config)
+    if state is None:
+        raise ValueError("The profile's state root is not usable.")
+    directory = state / "slots" / str(node) if slot == 1 else state / "nodes" / str(node) / "slots" / str(slot)
+    retained = directory / "reconciliation" / archive
+    record = json.loads((retained / "reconciliation.json").read_text())
+    if record.get("id") != archive:
+        raise ValueError("Reconciliation archive identity changed.")
+    # The slot supervisor owns the move back to current.
+    atomic_text(retained / "reconciliation-retry", "", durable=True)
+    return {"ok": True, "phase": "archive_recovery_queued", "details": {"slot": slot, "archive_id": archive}}
+
+
 def run_diagnostic(config, job, slot=1):
     try:
         if job.get("kind") == "sandbox_startup_v1":
@@ -1329,6 +1346,8 @@ def run_diagnostic(config, job, slot=1):
             report = service_restart(config, job.get("force", False), slot)
         elif job.get("kind") == SLOT_RELEASE:
             report = slot_release(config, slot, job.get("slot"), job.get("operation_id"))
+        elif job.get("kind") == SLOT_RECOVER:
+            report = recover_archive(config, slot, job.get("slot"), job.get("archive_id"))
         else:
             raise ValueError("This receiver does not support the requested check.")
     except (ValueError, OSError, KeyError, TypeError) as error:

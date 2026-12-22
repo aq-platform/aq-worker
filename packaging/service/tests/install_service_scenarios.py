@@ -523,3 +523,29 @@ def test_slot_release_leaves_the_order_for_the_worker(tmp_path, monkeypatch):
     assert helper.run_diagnostic(config, {**job, 'slot': 1}, 2)['ok']
     assert (state / 'slots/2/current/server-released').exists()
     assert helper.run_diagnostic(config, {**job, 'slot': 0}, 2)['phase'] == 'receiver'
+
+
+def test_archive_recovery_queues_only_the_named_generation(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    helper = login_helper()
+    state = tmp_path / "state"
+    monkeypatch.setattr(helper, "profile_state_root", lambda _: state)
+    archive = "e1d71380-4b83-4877-801d-21a1dea48aae"
+    slot = state / "nodes" / "2" / "slots" / "3"
+    retained = slot / "reconciliation" / archive
+    retained.mkdir(parents=True)
+    (retained / "reconciliation.json").write_text(json.dumps({"id": archive}))
+    current = slot / "current"
+    current.mkdir()
+    (current / "journal").write_text("new assignment")
+    job = {"kind": "slot_recover_archive_v1", "slot": 3, "archive_id": archive}
+
+    for _ in range(2):
+        assert helper.run_diagnostic(config, job, 2) == {
+            "ok": True, "phase": "archive_recovery_queued",
+            "details": {"slot": 3, "archive_id": archive},
+        }
+    assert (retained / "reconciliation-retry").is_file()
+    assert (current / "journal").read_text() == "new assignment"
+    assert not helper.run_diagnostic(config, {**job, "slot": 1}, 2)["ok"]
+    assert not helper.run_diagnostic(config, {**job, "archive_id": ".."}, 2)["ok"]
