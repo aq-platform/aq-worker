@@ -351,8 +351,14 @@ fn try_checkpoint(
                 tracing::warn!(attempt_id = %owner.attempt_id, error = %format!("{error:#}"), "workspace snapshot failed");
                 PushFailed
             };
-            let entries = read.await.map_err(failed)?;
-            if aq_sandbox_archive::workspace::try_credential_shaped(&entries).map_err(failed)? {
+            let entries = read.await.map_err(|error| {
+                failed(error);
+                aq_agent_channel::CheckpointError::Failed("snapshot_read_failed")
+            })?;
+            if aq_sandbox_archive::workspace::try_credential_shaped(&entries).map_err(|error| {
+                failed(error);
+                aq_agent_channel::CheckpointError::Failed("snapshot_scan_failed")
+            })? {
                 return Err(Refused);
             }
             // A running sandbox's archive returns a read-only child's mounted
@@ -364,12 +370,17 @@ fn try_checkpoint(
                         if aq_sandbox_archive::workspace::refusal_code(&error).is_some() {
                             Refused
                         } else {
-                            failed(error)
+                            failed(error);
+                            aq_agent_channel::CheckpointError::Failed(
+                                "snapshot_project_filter_failed",
+                            )
                         }
                     })?;
             // Read-only children never consume the independent managed source
             // allowance on return. The legacy worker copy setting is ignored.
-            aq_sandbox_archive::projects::after_tree(source_profile, &entries).map_err(failed)?;
+            aq_sandbox_archive::projects::after_tree(source_profile, &entries).map_err(|_| {
+                aq_agent_channel::CheckpointError::Failed("snapshot_bound_exceeded")
+            })?;
             match source {
                 SnapshotSource::Worktree(node) => {
                     let fill = move |tree: &Path| {
@@ -388,7 +399,15 @@ fn try_checkpoint(
                             Some(reason) => {
                                 aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
                             }
-                            None => failed(error),
+                            None => match error.downcast_ref::<aq_node_git::RecordFailure>() {
+                                Some(failure) => aq_agent_channel::CheckpointError::RecordFailed {
+                                    cause: failure.cause,
+                                    commit: failure.commit.clone(),
+                                    head: failure.head.clone(),
+                                    landed: failure.landed,
+                                },
+                                None => failed(error),
+                            },
                         }
                     })
                 }
