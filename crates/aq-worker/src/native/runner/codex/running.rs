@@ -340,6 +340,9 @@ impl RunningHost {
         {
             tracing::warn!(%id, %error, "could not replay retained PostgreSQL evidence");
         }
+        // Until it is settled the slot is listed, so the server cannot settle the stopped
+        // attempt as if its slot were freed before its source push and result.
+        pipeline.finishing().await;
         terminal_profile.report_stopped(pipeline, id).await
     }
     async fn record_result(

@@ -108,8 +108,10 @@ impl Admission {
         let materials =
             MaterialStore::open(&config.state_dir.join("materials"), identity.clone(), 32)?;
         let mut pipeline = InputPipeline::new(journal, materials, client.clone());
-        if let Some((node, _)) = &node {
-            pipeline = pipeline.with_inventory(node.inventory.clone());
+        if let Some((node, slot)) = &node {
+            pipeline = pipeline
+                .with_inventory(node.inventory.clone())
+                .with_node_slot(node.clone(), *slot);
         }
         let pipeline = Arc::new(pipeline);
         check_root(&config, &held)?;
