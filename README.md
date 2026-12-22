@@ -25,6 +25,7 @@ Per-change evidence is in [docs/implementation](docs/implementation/README.md). 
 - [Installing the worker as a service](docs/operations/install-service.md)
 - [Enabling OpenCode on a docker-local node](docs/operations/opencode-node.md)
 - [Terminal stream resize policy and emoji widths](docs/operations/terminal-stream.md)
+- [Streaming sandbox workspace transfers](docs/operations/workspace-transfers.md)
 - [Local source workspaces](docs/source-workspaces.md)
 - [Resumable source transfer candidate](docs/source-transfers.md)
 - [Scoped agent client and protected provisioning](crates/aq-agent-client/README.md)

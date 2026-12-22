@@ -144,6 +144,8 @@ pub struct ClaudeDockerExecutor {
     opencode_pins: Option<ResultInstallationPins>,
     antigravity_pins: Option<ResultInstallationPins>,
     result_root: Option<PathBuf>,
+    /// The node's Git configuration (install-link checks of a sandbox copy-back).
+    node_git: Option<aq_node_git::Config>,
     conversation_outbox: Option<PathBuf>,
     /// The node's enrollment (origin, credential, Access), for the agent channel.
     issuance: aq_agent_channel::NodeLink,
@@ -165,6 +167,7 @@ impl ClaudeDockerExecutor {
             opencode_pins: None,
             antigravity_pins: None,
             result_root: None,
+            node_git: None,
             conversation_outbox: None,
             observations: None,
             transcript_bound: None,
@@ -308,6 +311,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
         self.opencode_pins = opencode_pins;
         self.antigravity_pins = antigravity_pins;
         self.result_root = Some(config.state_dir.join("result"));
+        self.node_git = config.node_git.clone();
         Ok(())
     }
     fn execute<'a>(
@@ -370,6 +374,29 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 driver_dir.clone(),
                 self.issuance.clone(),
             );
+            // A stop without a result claim: the driver may not have copied the sandbox's
+            // work back. Copy it from the stopped sandbox before the worktree is retained.
+            let workspace = {
+                let state = pipeline.snapshot().await?;
+                let attempt = state.attempts.get(&id).context("native attempt absent")?;
+                let history = attempt.result.as_ref().context("result history absent")?;
+                history.scope.workspace.path.clone()
+            };
+            let (copy_docker, node_git) = (docker.clone(), self.node_git.clone());
+            let before_unclaimed_retention: super::codex::PreStop = Box::new(move || {
+                Box::pin(async move {
+                    let copied = super::recovery::copy_back_stopped_sandbox(
+                        copy_docker,
+                        node,
+                        id,
+                        &workspace,
+                        node_git.as_ref(),
+                    )
+                    .await?;
+                    tracing::warn!(attempt_id = %id, changed = copied.len(), "stopped sandbox work copied back before unclaimed retention");
+                    Ok(())
+                })
+            });
             let driven = super::codex::RunningHost::new(pipeline, host, grant.deadline_ns())
                 .drive(
                     self.relay.clone(),
@@ -378,6 +405,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         transfer: Some(self.transfer.clone()),
                         local_renewal: true,
                         pre_stop: Some(pre_stop),
+<<<<<<< HEAD
                         parking: self
                             .lifecycle
                             .clone()
@@ -390,6 +418,9 @@ impl NativeExecutor for ClaudeDockerExecutor {
                                 binding,
                                 docker: docker.clone(),
                             }),
+=======
+                        before_unclaimed_retention: Some(before_unclaimed_retention),
+>>>>>>> refs/remotes/central/main
                         ..Default::default()
                     },
                 )
@@ -398,8 +429,15 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 .as_ref()
                 .is_err_and(|e| e.is::<super::codex::Detached>())
             {
-                return driven; // still running: its driver keeps its files
+                return driven.map(drop); // still running: its driver keeps its files
             }
+            // Without a claim the stopped sandbox is kept for the operator, even once its
+            // work is retained centrally: only a reported claim releases it here.
+            let claimed = matches!(driven, Ok(None));
+            if let Ok(Some(report)) = &driven {
+                report.record();
+            }
+            let driven = driven.map(drop);
             if let Some(dir) = &driver_dir {
                 crate::native::launch::wipe_claude_driver_secrets(dir);
             }
@@ -407,7 +445,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
             // preserved it (work never copied back). One retry; a service slot's settle
             // (release_claimed_sandboxes) or the operator releases what is left.
             let host_root = driver_dir.as_deref().and_then(std::path::Path::parent);
-            if let (Ok(()), Some(root)) = (&driven, host_root) {
+            if let (Ok(()), Some(root), true) = (&driven, host_root, claimed) {
                 sandbox::release_reported_sandbox(&docker, root, node, id).await;
             }
             driven

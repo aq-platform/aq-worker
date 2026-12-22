@@ -74,6 +74,12 @@ fn file(entries: &[aq_sandbox_archive::tar::TreeEntry], path: &str) -> Option<Ve
         aq_sandbox_archive::tar::TreeEntry::File { path: p, data, .. } if p == path => {
             Some(data.clone())
         }
+        aq_sandbox_archive::tar::TreeEntry::SpoolFile { path: p, data, .. } if p == path => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            data.reader().unwrap().read_to_end(&mut bytes).unwrap();
+            Some(bytes)
+        }
         _ => None,
     })
 }
@@ -104,6 +110,71 @@ if rm -f deps/shared/shared.txt 2>/dev/null && test ! -e deps/shared/shared.txt;
 echo built
 "#;
 
+// Staging reports the remainder of the streaming allowance, independently of
+// the legacy configured ceiling. Keep the same accounting in daemon-free tests.
+fn stage_launch(primary: &Path, root: &Path, legacy_limit: u64) -> (Vec<Value>, u64, LaunchTrees) {
+    let mut sources = ReadOnlySources::default();
+    let mapping = WorkspaceBindPaths {
+        worker_root: root.to_owned(),
+        daemon_root: root.canonicalize().unwrap(),
+    };
+    let left = sources
+        .stage(primary, legacy_limit, Some(&mapping), None)
+        .unwrap();
+    let mounts: Vec<Value> = sources.mounts().collect();
+    let launch = LaunchTrees::collect(primary, left).unwrap();
+    (mounts, u64::MAX - left, launch)
+}
+
+#[test]
+fn staged_snapshot_bytes_use_streaming_allowance_with_spooled_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path().join("work");
+    std::fs::create_dir(&primary).unwrap();
+    std::fs::write(primary.join("home"), b"home").unwrap();
+    let (_, bytes, _) = stage_launch(&primary, dir.path(), 1);
+    assert_eq!(bytes, 0);
+
+    let project = Uuid::from_u128(42);
+    let repository = Uuid::from_u128(43);
+    let head = "a".repeat(40);
+    let plan = json!({"workspaces": [{
+        "project_id": project, "project_revision": 1, "binding_generation": 1,
+        "access": "read", "checkout_head": head,
+        "endpoint": format!("/v1/git/workspaces/{project}/{repository}"),
+        "repository_id": repository, "base": head,
+        "task_ref": "refs/heads/aq/staging", "lease": null,
+        "update_from_main": false
+    }]});
+    std::fs::write(
+        primary.with_extension("workspaces.json"),
+        serde_json::to_vec(&plan).unwrap(),
+    )
+    .unwrap();
+    let checkout = checkout_path(&primary, project);
+    std::fs::create_dir_all(&checkout).unwrap();
+    let payload = vec![7; 32 * 1024];
+    std::fs::write(checkout.join("dependency"), &payload).unwrap();
+    let (mounts, bytes, launch) = stage_launch(&primary, dir.path(), 1);
+    assert_eq!(bytes, payload.len() as u64);
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0]["ReadOnly"], true);
+    assert!(
+        launch.siblings.is_empty(),
+        "read-only projects are input-only"
+    );
+    assert_eq!(
+        std::fs::read(readonly_path(&primary, project).join("dependency")).unwrap(),
+        payload
+    );
+    assert!(
+        launch
+            .home
+            .iter()
+            .any(|entry| matches!(entry, aq_sandbox_archive::tar::TreeEntry::SpoolFile { .. }))
+    );
+}
+
 struct Sandbox {
     name: String,
     volume: String,
@@ -132,16 +203,7 @@ impl Sandbox {
         image: &str,
     ) -> (Self, Value, u64, LaunchTrees) {
         let budget = 1 << 23;
-        let mut sources = ReadOnlySources::default();
-        let mapping = WorkspaceBindPaths {
-            worker_root: root.to_owned(),
-            daemon_root: root.canonicalize().unwrap(),
-        };
-        let left = sources
-            .stage(primary, budget, Some(&mapping), None)
-            .unwrap();
-        let mounts: Vec<Value> = sources.mounts().collect();
-        let launch = LaunchTrees::collect(primary, left).unwrap();
+        let (mounts, snapshot_bytes, launch) = stage_launch(primary, root, budget);
         let volume = format!("{name}-work");
         let sandbox = Self {
             name: name.into(),
@@ -180,7 +242,7 @@ impl Sandbox {
         let archive =
             aq_sandbox_archive::tar::tree_archive("aq/work", &launch.upload_home()).unwrap();
         docker_stdin(&["cp", "-", &format!("{name}:/")], &archive);
-        (sandbox, json!(mounts), budget - left, launch)
+        (sandbox, json!(mounts), snapshot_bytes, launch)
     }
     fn run(&self) -> String {
         docker(&["start", "--attach", &self.name])

@@ -264,11 +264,14 @@ async fn keep_node_presence_renews_inventory_and_bind_paths_poll_while_all_slots
         "expected repeated inventory-v2 refreshes while saturated, got {:?}",
         seen.inventories
     );
-    // The node-level report carries the node's sandbox capacity like every slot's report; the
-    // offline Docker socket here cannot run a task PostgreSQL, so it is reported as "0".
+    // The node-level report carries the node's sandbox capacity like every slot's report. A
+    // streaming executor has no aggregate copy ceiling, so it reports the representable maximum
+    // whatever its legacy `max_workspace_bytes` says (docs/operations/workspace-transfers.md);
+    // the offline Docker socket here cannot run a task PostgreSQL, so it is reported as "0".
+    let streaming_bound = u64::MAX.to_string();
     assert!(
         seen.inventories.iter().all(|(_, bound, postgres)| {
-            bound.as_deref() == Some("268435456") && postgres.as_deref() == Some("0")
+            bound.as_deref() == Some(streaming_bound.as_str()) && postgres.as_deref() == Some("0")
         }),
         "expected sandbox capacity headers on every node inventory, got {:?}",
         seen.inventories

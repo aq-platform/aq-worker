@@ -20,11 +20,13 @@ mod fetch_ref;
 pub mod gitlinks;
 pub mod lfs;
 pub mod managed;
+mod owed_push;
 pub use fetch_ref::{FetchRefused, fetched_alias};
+pub use owed_push::OWED_PUSHED;
 #[cfg(feature = "environment-try")]
 mod record_merge;
 #[cfg(feature = "environment-try")]
-pub use record_merge::MergeRefused;
+pub use record_merge::{MergeRefused, RecordFailure};
 pub mod pin_update;
 mod retention;
 pub mod seed;
@@ -259,6 +261,25 @@ pub struct Worktree {
     /// `requested/aq/<task>` alias (`main` moves [`Worktree::main`] instead).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub fetched: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+struct PushTarget<'a> {
+    path: &'a Path,
+    repository: &'a Path,
+    grant: &'a Grant,
+    attempt: Uuid,
+}
+
+impl<'a> From<&'a Worktree> for PushTarget<'a> {
+    fn from(tree: &'a Worktree) -> Self {
+        Self {
+            path: &tree.path,
+            repository: &tree.repository,
+            grant: &tree.grant,
+            attempt: tree.attempt,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -767,6 +788,33 @@ impl Node {
         .await
     }
 
+    /// Compare the published result's tree with the base from its original grant.
+    pub async fn result_tree_changed(
+        &self,
+        path: PathBuf,
+        attempt: Uuid,
+        base: String,
+        pushed: &Pushed,
+    ) -> Result<bool> {
+        let Pushed::Pushed { task_ref, commit } = pushed else {
+            bail!("result tree comparison requires a pushed commit");
+        };
+        let (task_ref, commit) = (task_ref.clone(), commit.clone());
+        let git = self.git.clone();
+        blocking(move || {
+            let tree = NodeGit::open(&path)?;
+            ensure!(
+                tree.attempt == attempt
+                    && tree.grant.base == base
+                    && tree.grant.task_ref == task_ref
+                    && git.ok(&path, &["rev-parse", "HEAD"], None)? == commit,
+                "pushed result differs from its original worktree or grant"
+            );
+            git.result_tree_changed(&path, &base, &commit)
+        })
+        .await
+    }
+
     /// Inspects `path`'s current worktree HEAD after waiting for any in-flight agent push,
     /// returning whether new commits exist beyond the attempt's start and whether remote
     /// `task_ref` already holds that commit.
@@ -829,7 +877,19 @@ impl Node {
             let author = author.as_ref().map(GitAuthor::identity);
             match record {
                 Some((message, merge)) => {
-                    git.record_snapshot(&worktree, &message, merge.as_deref(), author, fill)
+                    let via = git.via(
+                        &worktree.repository,
+                        &remote,
+                        Scope::Attempt(worktree.attempt),
+                        &worktree.grant.endpoint,
+                    )?;
+                    git.record_snapshot(
+                        &worktree,
+                        (&message, merge.as_deref()),
+                        author,
+                        Some(via),
+                        fill,
+                    )
                 }
                 None => {
                     let message = format!("AQ attempt {}", worktree.attempt);
@@ -837,11 +897,18 @@ impl Node {
                 }
             }
         })
-        .await?;
-        if recorded {
+        .await;
+        if recorded
+            && (commit.is_ok()
+                || commit
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<RecordFailure>())
+                    .is_some_and(|failure| failure.landed == Some(true)))
+        {
             self.push_recorded(at);
         }
-        Ok(commit)
+        commit
     }
 
     /// [`NodeGit::fetch_ref`] for the attempt's worktree at `path`. `held`
@@ -926,6 +993,11 @@ impl Node {
 }
 
 impl NodeGit {
+    fn result_tree_changed(&self, path: &Path, base: &str, commit: &str) -> Result<bool> {
+        let tree = |oid: &str| self.ok(path, &["rev-parse", &format!("{oid}^{{tree}}")], None);
+        Ok(tree(base)? != tree(commit)?)
+    }
+
     pub fn new(
         git: PathBuf,
         repositories: PathBuf,
@@ -1373,12 +1445,26 @@ impl NodeGit {
         worktree: &Worktree,
         commit: String,
     ) -> Result<Pushed> {
-        let grant = &worktree.grant;
-        let head = self.task_ref_head(remote, worktree)?;
+        let pushed = self.push_task_commit(remote, worktree.into(), commit)?;
+        let failed = worktree.path.with_extension(PUSH_FAILED);
+        if failed.exists() {
+            std::fs::remove_file(failed)?;
+        }
+        Ok(pushed)
+    }
+
+    fn push_task_commit(
+        &self,
+        remote: &Remote,
+        target: PushTarget<'_>,
+        commit: String,
+    ) -> Result<Pushed> {
+        let grant = target.grant;
+        let head = self.task_ref_head(remote, target)?;
         let ours = head == grant.lease
             || head.as_deref().is_some_and(|head| {
                 let ancestry = ["merge-base", "--is-ancestor", head, &commit];
-                self.run(&worktree.path, &ancestry, None)
+                self.run(target.path, &ancestry, None)
                     .is_ok_and(|out| out.ok)
             });
         let moved = || {
@@ -1398,15 +1484,9 @@ impl NodeGit {
             grant.task_ref,
             head.as_deref().unwrap_or_default()
         );
-        match self.push(remote, worktree, &lease, &grant.task_ref, commit.clone())? {
+        match self.push(remote, target, &lease, &grant.task_ref, commit.clone())? {
             Pushed::Conflict => Err(moved()),
-            pushed => {
-                let failed = worktree.path.with_extension(PUSH_FAILED);
-                if failed.exists() {
-                    std::fs::remove_file(failed)?;
-                }
-                Ok(pushed)
-            }
+            pushed => Ok(pushed),
         }
     }
 
@@ -1443,27 +1523,27 @@ impl NodeGit {
     }
 
     fn task_ref_at(&self, remote: &Remote, worktree: &Worktree, commit: &str) -> Result<bool> {
-        Ok(self.task_ref_head(remote, worktree)?.as_deref() == Some(commit))
+        Ok(self.task_ref_head(remote, worktree.into())?.as_deref() == Some(commit))
     }
 
     /// The task ref's head in central aq-git, if the branch exists.
-    fn task_ref_head(&self, remote: &Remote, worktree: &Worktree) -> Result<Option<String>> {
-        let grant = &worktree.grant;
+    fn task_ref_head(&self, remote: &Remote, target: PushTarget<'_>) -> Result<Option<String>> {
+        let grant = target.grant;
         let url = remote.url(&grant.endpoint);
         let via = self.via(
-            &worktree.repository,
+            target.repository,
             remote,
-            Scope::Attempt(worktree.attempt),
+            Scope::Attempt(target.attempt),
             &grant.endpoint,
         )?;
         let out = self.run(
-            &worktree.path,
+            target.path,
             &["ls-remote", "--refs", &url, &grant.task_ref],
             Some(via),
         )?;
         if forbidden(&out) {
             return Err(PublicationRefused {
-                attempt: worktree.attempt,
+                attempt: target.attempt,
                 target: grant.task_ref.clone(),
             }
             .into());
@@ -1527,12 +1607,12 @@ impl NodeGit {
     fn push(
         &self,
         remote: &Remote,
-        worktree: &Worktree,
+        owner: PushTarget<'_>,
         force: &str,
         target: &str,
         commit: String,
     ) -> Result<Pushed> {
-        let url = remote.url(&worktree.grant.endpoint);
+        let url = remote.url(&owner.grant.endpoint);
         let refspec = format!("{commit}:{target}");
         let args = ["push", "--porcelain", "--no-verify", force, &url, &refspec];
         let mut last = None;
@@ -1540,14 +1620,9 @@ impl NodeGit {
             if n > 0 {
                 std::thread::sleep(self.limits.retry_delay);
             }
-            let scope = Scope::Attempt(worktree.attempt);
-            let via = self.via(
-                &worktree.repository,
-                remote,
-                scope,
-                &worktree.grant.endpoint,
-            )?;
-            let out = self.run(&worktree.path, &args, Some(via))?;
+            let scope = Scope::Attempt(owner.attempt);
+            let via = self.via(owner.repository, remote, scope, &owner.grant.endpoint)?;
+            let out = self.run(owner.path, &args, Some(via))?;
             // Porcelain: `<flag>\t<from>:<to>\t<summary>`; `=` is "up to date",
             // which is what a retry sees after a push whose reply was lost.
             let ours = |l: &&str| l.split('\t').nth(1).is_some_and(|r| r.ends_with(target));
@@ -1566,7 +1641,7 @@ impl NodeGit {
         }
         if last.as_ref().is_some_and(forbidden) {
             return Err(PublicationRefused {
-                attempt: worktree.attempt,
+                attempt: owner.attempt,
                 target: target.to_owned(),
             }
             .into());
@@ -1596,7 +1671,7 @@ impl NodeGit {
     ) -> Result<String> {
         self.snapshot(worktree, message, author, fill, |_, commit| {
             let target = try_ref(worktree.attempt);
-            match self.push(remote, worktree, "--force", &target, commit)? {
+            match self.push(remote, worktree.into(), "--force", &target, commit)? {
                 Pushed::Pushed { commit, .. } => Ok(commit),
                 Pushed::Conflict => bail!("a forced push met a lease"),
             }
@@ -1620,16 +1695,16 @@ impl NodeGit {
         author: Option<(&str, &str)>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
-        self.record_snapshot(worktree, message, None, author, fill)
+        self.record_snapshot(worktree, (message, None), author, None, fill)
     }
 
     #[cfg(feature = "environment-try")]
     fn record_snapshot(
         &self,
         worktree: &Worktree,
-        message: &str,
-        merge: Option<&str>,
+        (message, merge): (&str, Option<&str>),
         author: Option<(&str, &str)>,
+        via: Option<Via<'_>>,
         fill: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<String> {
         let target = merge
@@ -1641,9 +1716,28 @@ impl NodeGit {
             .transpose()?;
         self.snapshot(worktree, message, author, fill, |head, commit| {
             let commit = match target {
-                Some(target) => {
-                    self.merged_snapshot(&worktree.path, head, target, &commit, message, author)?
-                }
+                Some(target) => self
+                    .merged_snapshot(
+                        &worktree.path,
+                        (head, target),
+                        &commit,
+                        message,
+                        author,
+                        via,
+                    )
+                    .map_err(|error| {
+                        if error.is::<MergeRefused>() || error.is::<RecordFailure>() {
+                            error
+                        } else {
+                            anyhow::Error::from(RecordFailure {
+                                cause: "merge_verification_failed",
+                                commit: None,
+                                head: Some(head.into()),
+                                landed: Some(false),
+                            })
+                            .context(error)
+                        }
+                    })?,
                 None => commit,
             };
             if commit != head {
@@ -1654,9 +1748,23 @@ impl NodeGit {
                     lfs::objects::pin_pending(&worktree.repository, worktree.attempt, &digests)?;
                 }
                 let set = ["update-ref", "--no-deref", "HEAD", &commit, head];
-                self.ok(&worktree.path, &set, None)?;
+                if let Err(error) = self.ok(&worktree.path, &set, None) {
+                    return Err(anyhow::Error::from(self.record_failure(
+                        &worktree.path,
+                        "record_ref_update_failed",
+                        Some(&commit),
+                    ))
+                    .context(error));
+                }
             }
             Ok(commit)
+        })
+        .map_err(|error| {
+            if error.is::<MergeRefused>() || error.is::<RecordFailure>() {
+                error
+            } else {
+                anyhow::Error::from(RecordFailure::before_ref("snapshot_failed")).context(error)
+            }
         })
     }
 
@@ -1691,8 +1799,21 @@ impl NodeGit {
             .verify_pin_for_snapshot(&worktree.path, &tree, worktree.grant.repository_id)
             .and_then(|()| fill(&tree))
             .and_then(|()| keep(&head, self.commit(&tree, &children, message, author)?));
-        let _lock = self.lock(worktree.grant.repository_id)?;
-        self.remove_worktree(repo, &tree)?;
+        let cleanup = || -> Result<()> {
+            let _lock = self.lock(worktree.grant.repository_id)?;
+            self.remove_worktree(repo, &tree)
+        };
+        if let Err(error) = cleanup() {
+            // Cleanup can fail after update-ref. Preserve the recording outcome.
+            if let Ok(commit) = &kept {
+                return Err(anyhow::Error::from(self.record_failure(
+                    &worktree.path,
+                    "snapshot_cleanup_failed",
+                    Some(commit),
+                ))
+                .context(error));
+            }
+        }
         kept
     }
 
@@ -1707,7 +1828,7 @@ impl NodeGit {
         self.discard(worktree.grant.repository_id, &main_view(&worktree.path))?;
         self.discard(worktree.grant.repository_id, &worktree.path)?;
         std::fs::remove_file(record(&worktree.path))?;
-        for kept in [PUSH_FAILED, PUSH_LFS] {
+        for kept in [PUSH_FAILED, PUSH_LFS, OWED_PUSHED] {
             let kept = worktree.path.with_extension(kept);
             if kept.exists() {
                 std::fs::remove_file(kept)?;
@@ -2010,8 +2131,15 @@ impl NodeGit {
     /// timeout, or, under `watch`, only once nothing arrived for its window.
     fn exec(&self, mut command: Command, mut watch: Option<&mut seed::Watch>) -> Result<Output> {
         let mut child = command.spawn().context("git could not start")?;
-        let (out, err) = (seed::Pipe::default(), seed::Pipe::default());
-        let stdout = out.drain(child.stdout.take().context("git stdout")?);
+        let err = seed::Pipe::default();
+        // stdout is data (tree listings, object ids): read all of it. Only stderr, git's
+        // progress, is cut to its tail; a cut listing failed as "invalid candidate Git tree".
+        let mut out = child.stdout.take().context("git stdout")?;
+        let stdout = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut out, &mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
         let stderr = err.drain(child.stderr.take().context("git stderr")?);
         let started = self.clock.now();
         let arrived = |w: &seed::Watch| err.bytes().wrapping_add(seed::stored(&w.repo));

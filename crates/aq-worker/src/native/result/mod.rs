@@ -15,6 +15,7 @@ mod creation;
 pub mod history;
 mod pins;
 mod report;
+pub(crate) use report::report_failure_code;
 mod roots;
 mod salvage;
 mod source;
@@ -25,10 +26,16 @@ use creation::{ChannelIntent, RecordedChannel};
 use history::*;
 pub use pins::ResultInstallationPins;
 pub(in crate::native) use report::send_report;
-use salvage::{Live, ResultJournal, StoppedOwner};
-pub use salvage::{SalvageRoots, finish_salvage, resume_frozen_output, salvage_roots};
+use salvage::{Live, ResultJournal, StoppedOwner, UnclaimedLive};
+pub use salvage::{
+    SalvageRoots, StoppedWorkspaceEvidence, StoppedWorkspaceState, finish_salvage,
+    observe_stopped_workspace, resume_frozen_output, retain_unclaimed_after_restart, salvage_roots,
+};
+pub use source::UnclaimedRetention;
 use source::snapshot;
-pub use stopped::{DurableStoppedResult, ResultStopCause, StoppedSubmissionPending};
+pub use stopped::{
+    DurableStoppedResult, ResultStopCause, StoppedCustody, StoppedSubmissionPending, UnclaimedStop,
+};
 use storage::{ChannelStorage, RetainedSubmissionError};
 pub(in crate::native) fn retained_submission(
     scope: &ScopeRecord,

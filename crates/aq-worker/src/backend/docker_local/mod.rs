@@ -27,7 +27,6 @@ use policy::{
     node_filter, volume_body, volume_name,
 };
 use serde_json::Value;
-use std::path::Path;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -36,6 +35,30 @@ use std::{
 use transport::{Api, CallError, MAX_JSON_BYTES, image_path};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+fn workspace_read_error(error: anyhow::Error) -> BackendError {
+    tracing::warn!(cause=%format!("{error:#}"),"workspace staging failed; source sandbox preserved");
+    match error.downcast_ref::<std::io::Error>() {
+        Some(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+            BackendError::Uncertain(UnconfirmedReason::BackendFailure)
+        }
+        _ => BackendError::ArchiveRefused("workspace archive malformed or truncated"),
+    }
+}
+
+// Disk I/O, hashing and archive validation must not hold up runtime heartbeats.
+async fn decode_workspace(
+    raw: tempfile::NamedTempFile,
+    container: bool,
+    directory: Option<String>,
+) -> Result<Vec<tar::TreeEntry>, BackendError> {
+    tokio::task::spawn_blocking(move || {
+        aq_sandbox_archive::tar::spool::read(raw.as_file(), container, directory.as_deref())
+            .map_err(workspace_read_error)
+    })
+    .await
+    .map_err(|_| BackendError::Uncertain(UnconfirmedReason::BackendFailure))?
+}
 
 /// Docker Engine API version; Podman's compat API and Docker 25+ both serve it.
 pub const API_VERSION: &str = "/v1.44";
@@ -428,6 +451,69 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         .await
     }
 
+    /// Upload a worker workspace archive without buffering it in the HTTP client.
+    pub async fn put_workspace(
+        &self,
+        sandbox: &SandboxIdentity,
+        archive: tempfile::NamedTempFile,
+    ) -> Result<(), BackendError> {
+        let observed = self.observe_preparation(sandbox).await?;
+        if !observed.container || observed.entry.state != SandboxState::Created {
+            return Err(BackendError::InvalidState);
+        }
+        let response = self
+            .api
+            .workspace(transport::WorkspaceRequest {
+                path: format!(
+                    "{API_VERSION}/containers/{}/archive?path=%2F",
+                    sandbox.backend_id
+                ),
+                upload: Some(archive),
+            })
+            .await?;
+        if response.status == 200 {
+            Ok(())
+        } else {
+            Err(BackendError::Uncertain(UnconfirmedReason::BackendFailure))
+        }
+    }
+    /// Used by running checkpoints and stopped recovery. The caller checks state
+    /// and container identity before and after this transfer.
+    pub async fn workspace_tree(
+        &self,
+        sandbox: &SandboxIdentity,
+        target: &str,
+    ) -> Result<Vec<tar::TreeEntry>, BackendError> {
+        if !self.observe(sandbox).await?.container {
+            return Err(BackendError::NotFound);
+        }
+        let raw = self
+            .download_workspace(format!(
+                "{API_VERSION}/containers/{}/archive?path={}",
+                sandbox.backend_id,
+                encode(target)
+            ))
+            .await?;
+        let directory = target
+            .rsplit('/')
+            .next()
+            .ok_or(BackendError::InvalidState)?;
+        decode_workspace(raw, true, Some(directory.to_owned())).await
+    }
+    async fn download_workspace(
+        &self,
+        path: String,
+    ) -> Result<tempfile::NamedTempFile, BackendError> {
+        let response = self
+            .api
+            .workspace(transport::WorkspaceRequest { path, upload: None })
+            .await?;
+        match response.status {
+            200 => Ok(response.archive),
+            404 => Err(BackendError::NotFound),
+            _ => Err(BackendError::Uncertain(UnconfirmedReason::BackendFailure)),
+        }
+    }
     async fn observe_preparation(
         &self,
         sandbox: &SandboxIdentity,
@@ -491,7 +577,7 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         &self,
         sandbox: &SandboxIdentity,
         project: uuid::Uuid,
-        max: u64,
+        _max: u64,
     ) -> Result<Vec<tar::TreeEntry>, BackendError> {
         let observed = self.observe(sandbox).await?;
         if observed.entry.state != SandboxState::Stopped || !observed.container {
@@ -503,28 +589,18 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             sandbox.backend_id,
             encode(&target)
         );
-        let raw = self
-            .download_archive(
-                path,
-                max.saturating_mul(2)
-                    .saturating_add(65_536)
-                    .try_into()
-                    .unwrap_or(usize::MAX),
-            )
-            .await?
-            .ok_or(BackendError::NotFound)?;
+        let raw = self.download_workspace(path).await?;
         let after = self.observe(sandbox).await?;
         if after.entry.state != SandboxState::Stopped || !after.container {
             return Err(BackendError::InvalidState);
         }
-        aq_sandbox_archive::tar::read_named_tree(&raw, max, &project.to_string())
-            .map_err(|error| BackendError::ArchiveRefused(error.0))
+        decode_workspace(raw, true, Some(project.to_string())).await
     }
 
     pub async fn stopped_work_tree(
         &self,
         sandbox: &SandboxIdentity,
-        max: u64,
+        _max: u64,
     ) -> Result<Vec<tar::TreeEntry>, BackendError> {
         let observed = self.observe(sandbox).await?;
         if observed.entry.state != SandboxState::Stopped {
@@ -537,72 +613,17 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             &volume_name(id),
             observed.container,
         );
-        let raw = self
-            .download_archive(path, max.saturating_mul(2).try_into().unwrap_or(usize::MAX))
-            .await?
-            .ok_or(BackendError::NotFound)?;
+        let raw = self.download_workspace(path).await?;
         let after = self.observe(sandbox).await?;
         if after.entry.state != SandboxState::Stopped || after.container != observed.container {
             return Err(BackendError::InvalidState);
         }
-        aq_sandbox_archive::tar::read_workspace_tree(&raw, max, observed.container)
-            .map_err(|error| BackendError::ArchiveRefused(error.0))
-    }
-
-    /// Captures `/aq/work` from a stopped sandbox while skipping leftover `.git` directories,
-    /// untracked build/cache artifact trees absent from `original_paths`, and Git-ignored paths
-    /// of `worktree_root` before charging against `max`. Heavy archive parsing runs off the
-    /// async runtime via `spawn_blocking` so worker heartbeats/peers stay responsive.
-    pub async fn capture_work_tree(
-        &self,
-        sandbox: &SandboxIdentity,
-        max: u64,
-        worktree_root: Option<&Path>,
-        original_paths: &[String],
-    ) -> Result<Vec<tar::TreeEntry>, BackendError> {
-        let observed = self.observe(sandbox).await?;
-        if observed.entry.state != SandboxState::Stopped {
-            return Err(BackendError::InvalidState);
-        }
-        let id = &sandbox.backend_id;
-        let path = transport::workspace_archive_path(
-            API_VERSION,
-            id,
-            &volume_name(id),
+        decode_workspace(
+            raw,
             observed.container,
-        );
-        let wire_limit = max
-            .saturating_mul(32)
-            .clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
-            .min(usize::MAX as u64) as usize;
-        let raw = self
-            .download_archive(path, wire_limit)
-            .await?
-            .ok_or(BackendError::NotFound)?;
-        let after = self.observe(sandbox).await?;
-        if after.entry.state != SandboxState::Stopped || after.container != observed.container {
-            return Err(BackendError::InvalidState);
-        }
-        let root = worktree_root.map(Path::to_path_buf);
-        let original = original_paths.to_vec();
-        let container_root = observed.container;
-        tokio::task::spawn_blocking(move || {
-            let candidates = aq_sandbox_archive::tar::list_workspace_paths(&raw, container_root)
-                .map_err(|error| BackendError::ArchiveRefused(error.0))?;
-            let ignored = root
-                .as_deref()
-                .map(|r| aq_sandbox_archive::ignored_paths::ignored_capture_paths(r, &candidates))
-                .unwrap_or_default();
-            aq_sandbox_archive::tar::read_workspace_tree_skipping(
-                &raw,
-                max,
-                container_root,
-                |rel| should_skip_capture_path(rel, &original, &ignored),
-            )
-            .map_err(|error| BackendError::ArchiveRefused(error.0))
-        })
+            Some("work".to_owned()).filter(|_| observed.container),
+        )
         .await
-        .map_err(|_| BackendError::Uncertain(UnconfirmedReason::BackendFailure))?
     }
 
     async fn download_archive(
@@ -1059,59 +1080,21 @@ impl<T: DockerTransport> PlacementBackend for DockerLocalBackend<T> {
     }
 }
 
-fn should_skip_capture_path(
-    rel: &str,
-    original: &[String],
-    ignored: &std::collections::BTreeSet<String>,
-) -> bool {
-    if rel == ".git" || rel.starts_with(".git/") || rel.ends_with("/.git") || rel.contains("/.git/")
-    {
-        return true;
+#[cfg(test)]
+mod workspace_transfer_tests {
+    use super::*;
+    #[test]
+    fn storage_failures_remain_retryable_and_truncation_is_a_content_refusal() {
+        let disk = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        assert!(matches!(
+            workspace_read_error(disk),
+            BackendError::Uncertain(_)
+        ));
+        let truncated =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        assert!(matches!(
+            workspace_read_error(truncated),
+            BackendError::ArchiveRefused(_)
+        ));
     }
-    if ignored.contains(rel) || has_parent_in(rel, ignored) {
-        return true;
-    }
-    is_leftover_build_path(rel, original)
-}
-
-fn has_parent_in(rel: &str, parents: &std::collections::BTreeSet<String>) -> bool {
-    let mut cursor = rel;
-    while let Some((prefix, _)) = cursor.rsplit_once('/') {
-        if parents.contains(prefix) {
-            return true;
-        }
-        cursor = prefix;
-    }
-    false
-}
-
-fn is_leftover_build_path(rel: &str, original: &[String]) -> bool {
-    const BUILD_DIRS: &[&str] = &[
-        "target",
-        "node_modules",
-        ".venv",
-        "venv",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".next",
-        ".turbo",
-        ".gradle",
-        ".cache",
-    ];
-    let mut end = 0;
-    for part in rel.split('/') {
-        let dir_prefix = &rel[..end + part.len()];
-        if BUILD_DIRS.contains(&part) && !tracked_prefix(dir_prefix, original) {
-            return true;
-        }
-        end += part.len() + 1;
-    }
-    false
-}
-
-fn tracked_prefix(prefix: &str, original: &[String]) -> bool {
-    let sub = format!("{prefix}/");
-    original.iter().any(|p| p == prefix || p.starts_with(&sub))
 }

@@ -46,6 +46,7 @@ pub struct ClaudeDockerHostConfig {
     pub template: TemplateDigest,
     /// Claude Code inside the template image.
     pub claude_executable: PathBuf,
+    /// Legacy configuration compatibility; streamed workspace transfers ignore this value.
     pub max_workspace_bytes: u64,
     /// Spec 0006 §5.4: every attempt gets an agent channel or does not
     /// launch. Only an explicit `"disabled"` runs agents with no path back.
@@ -114,8 +115,7 @@ impl ClaudeDockerHostConfig {
                 && self.rows > 0
                 && self.rows <= 120
                 && u32::from(self.columns) * u32::from(self.rows) <= 12000
-                && self.claude_executable.is_absolute()
-                && self.max_workspace_bytes > 0,
+                && self.claude_executable.is_absolute(),
             "closed Claude docker-local host profile"
         );
         Ok(())
@@ -124,6 +124,23 @@ impl ClaudeDockerHostConfig {
 impl ClaudeDockerHostProfile {
     pub fn new(config: ClaudeDockerHostConfig) -> Result<Self> {
         config.validate_dimensions()?;
+        if config.agent_channel.is_required() {
+            tracing::info!(
+                worker_version = env!("AQ_WORKER_VERSION"),
+                project_environments = cfg!(feature = "project_environments"),
+                channel_environment_try = aq_agent_channel::COMMIT_RECORDING_ENABLED,
+                commit_route = aq_agent_channel::COMMIT_PATH,
+                "worker-local commit capabilities"
+            );
+            ensure!(
+                cfg!(feature = "project_environments"),
+                "upgrade_required: {} needs a worker built with project_environments; upgrade the worker image (project_environments={}, channel_environment_try={})",
+                aq_agent_channel::COMMIT_PATH,
+                cfg!(feature = "project_environments"),
+                aq_agent_channel::COMMIT_RECORDING_ENABLED,
+            );
+            aq_agent_channel::require_commit_support()?;
+        }
         for pin in [&config.helper, &config.tmux] {
             pin.artifact.id.validate()?;
             pin.artifact.version.validate()?;
@@ -309,10 +326,8 @@ fn try_checkpoint(
         CheckpointError::{PushFailed, Refused},
         CommitRecord,
     };
-    let (docker, max) = (
-        profile.config.docker_local.clone(),
-        source.limit(profile.config.max_workspace_bytes),
-    );
+    let docker = profile.config.docker_local.clone();
+    let source_profile = source.limit(u64::MAX);
     Arc::new(move |guard, record: Option<CommitRecord>| {
         let (docker, source, owner, workspace) = (
             docker.clone(),
@@ -339,23 +354,28 @@ fn try_checkpoint(
                     &sandbox.sandbox,
                     &container_id,
                 )?;
-                let bound = usize::try_from(max)?.saturating_mul(2);
-                let archive = backend
-                    .get_archive(&sandbox.sandbox, dl::WORK_TARGET, bound)
+                let entries = backend
+                    .workspace_tree(&sandbox.sandbox, dl::WORK_TARGET)
                     .await?;
                 ensure!(
                     backend.container_id(&sandbox.sandbox).await?.as_deref()
                         == Some(container_id.as_str()),
                     "sandbox container changed during checkpoint"
                 );
-                anyhow::Ok(dl::tar::read_tree(&archive, max)?)
+                anyhow::Ok(entries)
             };
             let failed = |error: anyhow::Error| {
                 tracing::warn!(attempt_id = %owner.attempt_id, error = %format!("{error:#}"), "workspace snapshot failed");
                 PushFailed
             };
-            let entries = read.await.map_err(failed)?;
-            if aq_sandbox_archive::workspace::credential_shaped(&entries) {
+            let entries = read.await.map_err(|error| {
+                failed(error);
+                aq_agent_channel::CheckpointError::Failed("snapshot_read_failed")
+            })?;
+            if aq_sandbox_archive::workspace::try_credential_shaped(&entries).map_err(|error| {
+                failed(error);
+                aq_agent_channel::CheckpointError::Failed("snapshot_scan_failed")
+            })? {
                 return Err(Refused);
             }
             // A running sandbox's archive returns a read-only child's mounted
@@ -367,9 +387,17 @@ fn try_checkpoint(
                         if aq_sandbox_archive::workspace::refusal_code(&error).is_some() {
                             Refused
                         } else {
-                            failed(error)
+                            failed(error);
+                            aq_agent_channel::CheckpointError::Failed(
+                                "snapshot_project_filter_failed",
+                            )
                         }
                     })?;
+            // Read-only children never consume the independent managed source
+            // allowance on return. The legacy worker copy setting is ignored.
+            aq_sandbox_archive::projects::after_tree(source_profile, &entries).map_err(|_| {
+                aq_agent_channel::CheckpointError::Failed("snapshot_bound_exceeded")
+            })?;
             match source {
                 SnapshotSource::Worktree(node) => {
                     let fill = move |tree: &Path| {
@@ -388,7 +416,15 @@ fn try_checkpoint(
                             Some(reason) => {
                                 aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
                             }
-                            None => failed(error),
+                            None => match error.downcast_ref::<aq_node_git::RecordFailure>() {
+                                Some(failure) => aq_agent_channel::CheckpointError::RecordFailed {
+                                    cause: failure.cause,
+                                    commit: failure.commit.clone(),
+                                    head: failure.head.clone(),
+                                    landed: failure.landed,
+                                },
+                                None => failed(error),
+                            },
                         }
                     })
                 }

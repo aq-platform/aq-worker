@@ -98,7 +98,12 @@ fn checkpoint_fixture(
 }
 
 fn checkpoint_host_worker() -> CheckpointWorker {
-    let source = PathBuf::from(env!("CARGO_BIN_EXE_aq-worker"));
+    // Some rustc wrappers run through a shell, which drops the hyphenated
+    // Cargo variable at compile time. Cargo also supplies it to the test.
+    let source = PathBuf::from(
+        std::env::var_os("CARGO_BIN_EXE_aq-worker")
+            .expect("Cargo did not provide CARGO_BIN_EXE_aq-worker; run this test with cargo test"),
+    );
     let output = std::process::Command::new("sha256sum")
         .arg(&source)
         .output()

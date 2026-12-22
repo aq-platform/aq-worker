@@ -158,8 +158,14 @@ fn disposable(
         "the source checkout's .gitignore does not ignore {link}"
     );
     let mut ignores_files = entries.iter().filter(|entry| entry.path() == ".gitignore");
-    let Some(TreeEntry::File { data, .. }) = ignores_files.next() else {
-        bail!("the returned tree has no regular .gitignore");
+    let bytes;
+    let data = match ignores_files.next() {
+        Some(TreeEntry::File { data, .. }) => data.as_slice(),
+        Some(TreeEntry::SpoolFile { data, .. }) if data.len() <= IGNORE_FILE_BOUND => {
+            bytes = std::io::read_to_string(data.reader()?)?.into_bytes();
+            bytes.as_slice()
+        }
+        _ => bail!("the returned tree has no bounded regular .gitignore"),
     };
     ensure!(
         ignores_files.next().is_none()

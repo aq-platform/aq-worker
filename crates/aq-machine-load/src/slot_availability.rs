@@ -99,6 +99,7 @@ pub fn public_code(reason: &str) -> &'static str {
         Some("result_scope_absent") => "result_scope_absent",
         Some("sandbox_ambiguous") => "sandbox_ambiguous",
         Some("sandbox_staging_unproven") => "sandbox_staging_unproven",
+        Some("finishing_attempt") => "finishing_attempt",
         _ => "local_recovery",
     }
 }

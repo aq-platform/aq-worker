@@ -101,7 +101,9 @@ impl NativeSlotBackend {
             let config = self.native_config(&ctx)?;
             if matches!(
                 Box::pin(salvage_interrupted(&worker, &config, *attempt)).await?,
-                SalvageDisposition::Salvaged | SalvageDisposition::AlreadyReported
+                SalvageDisposition::Salvaged
+                    | SalvageDisposition::AlreadyReported
+                    | SalvageDisposition::SourceRetained
             ) {
                 return Ok(AttemptOutcome::AttemptStopped);
             }

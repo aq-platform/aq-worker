@@ -256,6 +256,41 @@ impl ScriptedDocker {
 }
 
 impl DockerTransport for ScriptedDocker {
+    async fn workspace(
+        &self,
+        request: aq_sandbox_archive::docker_engine::WorkspaceRequest,
+    ) -> Result<aq_sandbox_archive::docker_engine::WorkspaceResponse, TransportError> {
+        use std::io::{Read, Seek, Write};
+        let mut bytes = Vec::new();
+        let method = if let Some(file) = request.upload {
+            file.reopen()
+                .map_err(TransportError::io)?
+                .read_to_end(&mut bytes)
+                .map_err(TransportError::io)?;
+            DockerMethod::Put
+        } else {
+            DockerMethod::Get
+        };
+        let response = self
+            .send(DockerRequest {
+                method,
+                path: request.path,
+                content_type: Some("application/x-tar"),
+                body: zeroize::Zeroizing::new(bytes),
+                max_response_bytes: usize::MAX,
+            })
+            .await?;
+        let mut archive = tempfile::NamedTempFile::new().map_err(TransportError::io)?;
+        archive
+            .write_all(&response.body)
+            .map_err(TransportError::io)?;
+        archive.rewind().map_err(TransportError::io)?;
+        Ok(aq_sandbox_archive::docker_engine::WorkspaceResponse {
+            status: response.status,
+            archive,
+        })
+    }
+
     async fn send(&self, request: DockerRequest) -> Result<DockerResponse, TransportError> {
         self.state
             .lock()

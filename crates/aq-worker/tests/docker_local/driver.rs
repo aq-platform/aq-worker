@@ -29,15 +29,13 @@ async fn run_codex_driver(final_message: &str, extra: &[(&str, Vec<u8>)]) -> Cod
 }
 
 #[tokio::test]
-async fn bound_failure_preserves_primary_source_and_never_starts_or_reads_work() {
-    let result = run_driver("must never run", &[], (b"", b""), |config| {
+async fn legacy_workspace_limit_does_not_reject_launch_or_growth() {
+    let result = run_driver(DONE, &[("/aq/work/grown.bin",vec![b'g';128*1024])], (b"", b""), |config| {
         config.max_workspace_bytes = 1;
     }).await;
-    assert_eq!(result.code, 3);
-    assert_eq!(std::fs::read(result.dir.path().join("work/README.md")).unwrap(), b"# scratch\n");
-    let requests = result.docker.requests();
-    assert!(requests.iter().all(|(_, path)| !path.ends_with("/start")));
-    assert!(requests.iter().all(|(method, path)| *method != DockerMethod::Get || !path.contains("%2Faq%2Fwork")));
+    assert_eq!(result.code, 0);
+    assert_eq!(std::fs::read(result.dir.path().join("work/grown.bin")).unwrap(),vec![b'g';128*1024]);
+    assert!(result.docker.requests().iter().any(|(_,path)|path.ends_with("/start")));
 }
 
 #[tokio::test]

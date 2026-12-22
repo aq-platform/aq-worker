@@ -231,9 +231,9 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
 }
 
 /// The view of main the node checked out goes to `/aq/main`, read-only and
-/// named in the prompt; it is left out when it does not fit the copy bound.
+/// named in the prompt even when it exceeds the legacy copy bound.
 #[test]
-fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
+fn the_main_view_is_uploaded_read_only_at_aq_main_beyond_the_legacy_copy_bound() {
     use aq_sandbox_archive::projects::upload_trees;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worktree");
@@ -277,7 +277,13 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
     assert!(tree.project.is_nil());
     let files: Vec<_> = (tree.entries.iter())
         .filter_map(|entry| match entry {
-            TreeEntry::File { path, mode, data } => Some((path.as_str(), *mode, data.as_slice())),
+            TreeEntry::File { path, mode, data } => Some((path.as_str(), *mode, data.clone())),
+            TreeEntry::SpoolFile { path, mode, data } => {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                data.reader().unwrap().read_to_end(&mut bytes).unwrap();
+                Some((path.as_str(), *mode, bytes))
+            }
             _ => None,
         })
         .collect();
@@ -286,8 +292,8 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
     assert_eq!(files[0].1 & 0o222, 0, "read-only");
     assert_eq!(files[0].2, b"main\n");
     assert!(
-        upload_trees(&path, 2).unwrap().is_empty(),
-        "too large: left out"
+        !upload_trees(&path, 2).unwrap().is_empty(),
+        "legacy bound does not omit the view"
     );
 
     let mut config: DriverConfig = serde_json::from_value(serde_json::json!({

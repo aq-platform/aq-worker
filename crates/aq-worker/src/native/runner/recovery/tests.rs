@@ -119,7 +119,9 @@ fn save_receipt(path: &std::path::Path, receipt: Receipt) -> Result<()> {
                 .unwrap()
                 .receipt = Some(r)
         }
-        Receipt::Result(..) => panic!("no invented result report"),
+        Receipt::Result(..) | Receipt::ReportUploadPending(..) => {
+            panic!("no invented result report")
+        }
     }
     std::fs::write(path, serde_json::to_vec(&a)?)?;
     Ok(())
