@@ -243,7 +243,8 @@ impl NativeConfig {
         };
         let host = &settings.host;
         if !host.agent_channel.is_required()
-            || !matches!(manifest.harness.harness.as_str(), "claude" | "codex")
+            || !(aq_handoff_note::harness::runs_claude_recipe(manifest.harness.harness.as_str())
+                || manifest.harness.harness.as_str() == "codex")
         {
             return Ok(());
         }

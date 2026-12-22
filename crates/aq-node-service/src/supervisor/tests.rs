@@ -58,6 +58,7 @@ struct FakeBackend {
     runtime_down: std::sync::atomic::AtomicBool,
     /// Attempts whose retention receipt is not yet confirmed per slot.
     unconfirmed: Mutex<HashMap<u32, VecDeque<Option<Uuid>>>>,
+    pending_worktree_claim: Mutex<Option<Uuid>>,
     /// The attempt whose source push each slot owes, until a push lands.
     owed: Mutex<HashMap<u32, Uuid>>,
     /// The owed pushes fail this many times before one lands.
@@ -234,6 +235,9 @@ impl SlotBackend for FakeBackend {
         } else {
             Ok(queue.front().copied().flatten())
         }
+    }
+    fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
+        Ok(*self.pending_worktree_claim.lock().unwrap())
     }
     async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         let owed = self.owed.lock().unwrap().get(&ctx.slot).copied();

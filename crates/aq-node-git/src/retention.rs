@@ -2,6 +2,49 @@ use super::*;
 use std::fs::File;
 
 impl Node {
+    /// Older workers removed a conflicted worktree after recording its result,
+    /// but pinned its exact commit in the node's shared repository.
+    pub async fn push_retained_result(
+        &self,
+        attempt: Uuid,
+        grant: Grant,
+        commit: String,
+    ) -> Result<(Pushed, bool)> {
+        let (git, remote) = (self.git.clone(), self.remote.clone());
+        blocking(move || {
+            grant.validate()?;
+            ensure!(
+                grant.endpoint == endpoint(grant.repository_id),
+                "retained result requires the original primary Git grant"
+            );
+            let repository = git.repository(grant.repository_id);
+            let _lock = git.lock(grant.repository_id)?;
+            let retained = format!("refs/aq/unpushed/{attempt}");
+            ensure!(
+                git.ok(
+                    &repository,
+                    &["rev-parse", "--verify", &format!("{retained}^{{commit}}")],
+                    None
+                )? == commit,
+                "retained result ref differs from the recorded commit"
+            );
+            let changed = git.result_tree_changed(&repository, &grant.base, &commit)?;
+            // The old stop path retained LFS objects before attempting the ref push.
+            let pushed = git.push_task_commit(
+                &remote,
+                PushTarget {
+                    path: &repository,
+                    repository: &repository,
+                    grant: &grant,
+                    attempt,
+                },
+                commit,
+            )?;
+            Ok((pushed, changed))
+        })
+        .await
+    }
+
     /// Keep the linked worktrees' Git metadata even after the slot directory
     /// moves. The checkout's .git file still points into the shared repository.
     pub async fn retain_checkouts(
