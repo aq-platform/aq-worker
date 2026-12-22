@@ -121,6 +121,53 @@ mod tests {
     use crate::test_support::{git_executable, node};
 
     #[test]
+    fn a_tree_listing_over_a_mebibyte_is_inspected_whole() {
+        // aq-server's `ls-tree -r -l -z` passed 1 MiB; a stdout cut to its tail failed
+        // every candidate with "invalid candidate Git tree".
+        let temp = tempfile::tempdir().unwrap();
+        let node = node(temp.path());
+        node.ok(temp.path(), &["init", "--bare", "--quiet"], None)
+            .unwrap();
+        let blob = node
+            .run_with_stdin(temp.path(), &["hash-object", "-w", "--stdin"], b"x\n")
+            .unwrap();
+        let blob = blob.stdout.trim();
+        let mut entries = Vec::new();
+        for i in 0..12_000 {
+            entries.extend_from_slice(
+                format!("100644 blob {blob}\ta-long-file-name-that-widens-each-listing-record-{i:08}.txt\0")
+                    .as_bytes(),
+            );
+        }
+        let tree = node
+            .run_with_stdin(temp.path(), &["mktree", "-z"], &entries)
+            .unwrap();
+        assert!(tree.ok, "{}", tree.stderr);
+        let commit = node
+            .ok(
+                temp.path(),
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit-tree",
+                    tree.stdout.trim(),
+                    "-m",
+                    "wide",
+                ],
+                None,
+            )
+            .unwrap();
+        let listing = node
+            .ok(temp.path(), &["ls-tree", "-r", "-l", "-z", &commit], None)
+            .unwrap();
+        assert!(listing.len() > 1 << 20, "{} bytes", listing.len());
+        let manifest = node.inspect_commit_lfs(temp.path(), &commit).unwrap();
+        assert!(manifest.entries.is_empty());
+    }
+
+    #[test]
     fn stripped_environment_ignores_checkout_binaries_and_credentials() {
         let temp = tempfile::tempdir().unwrap();
         let node = node(temp.path());

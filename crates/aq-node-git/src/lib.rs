@@ -2131,8 +2131,15 @@ impl NodeGit {
     /// timeout, or, under `watch`, only once nothing arrived for its window.
     fn exec(&self, mut command: Command, mut watch: Option<&mut seed::Watch>) -> Result<Output> {
         let mut child = command.spawn().context("git could not start")?;
-        let (out, err) = (seed::Pipe::default(), seed::Pipe::default());
-        let stdout = out.drain(child.stdout.take().context("git stdout")?);
+        let err = seed::Pipe::default();
+        // stdout is data (tree listings, object ids): read all of it. Only stderr, git's
+        // progress, is cut to its tail; a cut listing failed as "invalid candidate Git tree".
+        let mut out = child.stdout.take().context("git stdout")?;
+        let stdout = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut out, &mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
         let stderr = err.drain(child.stderr.take().context("git stderr")?);
         let started = self.clock.now();
         let arrived = |w: &seed::Watch| err.bytes().wrapping_add(seed::stored(&w.repo));
