@@ -125,9 +125,14 @@ pub async fn retry_same(response: &Response, tries: &mut u32, deadline_ns: u64, 
         .get(header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok()?.trim().parse().ok())
         .map(Duration::from_secs);
-    let Some(wait) =
-        retry_schedule(response.status(), tries, deadline_ns, now, retry_after, &mut rand::thread_rng())
-    else {
+    let Some(wait) = retry_schedule(
+        response.status(),
+        tries,
+        deadline_ns,
+        now,
+        retry_after,
+        &mut rand::thread_rng(),
+    ) else {
         return false;
     };
     tracing::warn!(path = %response.url().path(), attempt = *tries, "native endpoint answered 503; same operation resent in {wait:?}");
@@ -135,9 +140,9 @@ pub async fn retry_same(response: &Response, tries: &mut u32, deadline_ns: u64, 
     true
 }
 /// The wait before one more 503 resend, or `None`: a non-retryable (non-`503`) status;
-/// `SAME_TRIES` are used up; or a wait would end at or past `deadline_ns`. The wait is within
-/// `SAME_BACKOFF` (doubles across the attempts), or equal to a carried `Retry-After` when it is
-/// longer than the backoff. Pure and deterministic: a seeded `rng` drives the jitter and only the
+/// `SAME_TRIES` are used up; or a wait would end at or past `deadline_ns`. The equal-jitter
+/// ceiling doubles from `SAME_BACKOFF.0` to `SAME_BACKOFF.1`; waits are at least half that
+/// ceiling, or a carried `Retry-After` when longer. A seeded `rng` drives the jitter and only the
 /// supplied clocks (`now_ns`, `deadline_ns`) are read, so a test can read the whole schedule with
 /// no sleep; a production send sleeps the computed wait.
 pub fn retry_schedule(
@@ -156,8 +161,7 @@ pub fn retry_schedule(
     }
     let (base, cap) = SAME_BACKOFF;
     let backoff = crate::backoff::equal_jittered(*tries, base, cap, rng);
-    // The wait is the jittered backoff, or `Retry-After` if it is longer (a longer `Retry-After`
-    // is honoured rather than shortened to the cap, per the AC).
+    // Retry-After is a minimum, even when it exceeds the backoff cap.
     let wait = retry_after.map_or(backoff, |after| after.max(backoff));
     if now_ns.saturating_add(wait.as_nanos() as u64) >= deadline_ns {
         return None;
