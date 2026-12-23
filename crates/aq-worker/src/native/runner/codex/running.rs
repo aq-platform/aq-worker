@@ -1,7 +1,7 @@
 use super::*;
 use crate::native::{
     launch::{LocalPhaseHost, PhaseControlRelay},
-    result::ResultStopCause,
+    result::{ResultStopCause, StoppedCustody, UnclaimedRetention, UnclaimedStop},
     runner::{
         profile::TerminalProfile,
         publish_output::{ControlPublisher, OutputPublisher},
@@ -22,12 +22,53 @@ impl std::fmt::Display for Detached {
 }
 impl std::error::Error for Detached {}
 
+/// A stop without a result claim whose worktree source was retained centrally: the
+/// checkpoint commit pushed to the attempt's task branch and confirmed by the server's
+/// terminal-retention receipt, with the stop's process outcome (never Success).
+#[derive(Debug)]
+pub struct UnclaimedStopReport {
+    pub outcome: aq_admission::transport::ProcessOutcome,
+    pub retained: UnclaimedRetention,
+    pub final_message: aq_handoff_note::final_message::PostStatus,
+}
+/// The unclaimed stop's worktree source could not be retained. The attempt keeps its
+/// stopped state (and any sandbox), so the slot stays held and recovery retries.
+#[derive(Debug)]
+pub struct UnclaimedRetentionFailed(pub Uuid);
+impl UnclaimedStopReport {
+    /// The executor's record of the stop it reports without a claim.
+    pub fn record(&self) {
+        tracing::warn!(
+            attempt_id = %self.retained.attempt_id,
+            outcome = ?self.outcome,
+            head = %self.retained.head.hex,
+            final_message = ?self.final_message,
+            pushed = ?self.retained.pushed,
+            terminal_retention = %self.retained.terminal_retention.id.as_str(),
+            "stopped without a result claim; retained head reported"
+        );
+    }
+}
+impl std::fmt::Display for UnclaimedRetentionFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "result_source_retention_failed: attempt {} ended without a result claim and its worktree source was not retained; the slot stays held for recovery",
+            self.0
+        )
+    }
+}
+impl std::error::Error for UnclaimedRetentionFailed {}
+
 #[derive(Default)]
 pub(crate) struct DriveOptions {
     pub(crate) transfer: Option<TransferClient>,
     pub(crate) clock: Option<QualifiedClock>,
     pub(crate) local_renewal: bool,
     pub(crate) pre_stop: Option<PreStop>,
+    /// After the physical stop of an attempt without a result claim and before its worktree
+    /// is retained (docker-local: copy the stopped sandbox's work back).
+    pub(crate) before_unclaimed_retention: Option<PreStop>,
 }
 pub(crate) struct RunningHost {
     pipeline: Arc<InputPipeline>,
@@ -58,7 +99,7 @@ impl RunningHost {
         relay: RelayHttp,
         mut shutdown: watch::Receiver<bool>,
         options: DriveOptions,
-    ) -> Result<()> {
+    ) -> Result<Option<UnclaimedStopReport>> {
         let mut state = Observation {
             control: None,
             clock: options.clock,
@@ -100,6 +141,9 @@ impl RunningHost {
         {
             cause = driver_proven_cause(cause, self.host.claude_driver_succeeded());
         }
+        // Physical stop normally closes the channel. Keep its existing owner until
+        // retention and the best-effort comment have finished; no new authority.
+        let comment_channel = self.host.take_stopped_comment_channel()?;
         let intake = self.stop(options.pre_stop).await?;
         // Flush even after an operation error. Preserve the earliest error if the flush also fails.
         let flush = match state.control {
@@ -108,14 +152,33 @@ impl RunningHost {
         };
         let operation = operation.and(flush);
         let stopped = self.report_stopped(state.gate_pending).await;
-        if let Some(transfer) = options.transfer {
-            self.record_result(cause, &transfer, (stopped, intake))
-                .await?;
+        let mut unclaimed = if let Some(transfer) = options.transfer {
+            self.record_result(
+                cause,
+                &transfer,
+                (stopped, intake),
+                options.before_unclaimed_retention,
+            )
+            .await?
         } else {
             intake?;
             stopped?;
+            None
+        };
+        if let Some(report) = &mut unclaimed {
+            let root = comment_channel
+                .as_ref()
+                .and_then(|c| c.directory().parent())
+                .map(|p| p.to_owned());
+            super::super::final_message::complete_report(
+                report,
+                root,
+                self.host.stopped_comment_transcript(),
+            )
+            .await;
         }
-        operation
+        drop(comment_channel);
+        operation.map(|()| unclaimed)
     }
     async fn observe(
         &self,
@@ -277,6 +340,9 @@ impl RunningHost {
         {
             tracing::warn!(%id, %error, "could not replay retained PostgreSQL evidence");
         }
+        // Until it is settled the slot is listed, so the server cannot settle the stopped
+        // attempt as if its slot were freed before its source push and result.
+        pipeline.finishing().await;
         terminal_profile.report_stopped(pipeline, id).await
     }
     async fn record_result(
@@ -284,7 +350,8 @@ impl RunningHost {
         cause: ResultStopCause,
         transfer: &TransferClient,
         status: (Result<()>, Result<()>),
-    ) -> Result<()> {
+        before_unclaimed_retention: Option<PreStop>,
+    ) -> Result<Option<UnclaimedStopReport>> {
         let (stopped, intake_closed) = status;
         let (pipeline, id) = (&self.pipeline, self.host.attempt_id());
         if stopped.is_err() {
@@ -294,13 +361,21 @@ impl RunningHost {
         }
         stopped?;
         intake_closed?;
-        let Some(result) = pipeline.retain_stopped_result(id, cause).await? else {
-            let _ = pipeline.retain_branch_head_if_pushed(id).await;
-            anyhow::bail!("explicit local result claim absent; stopped attempt retained");
+        let result = match pipeline.retain_stopped_custody(id, cause).await? {
+            StoppedCustody::Claimed(result) => result,
+            StoppedCustody::Unclaimed(stop) => {
+                return self
+                    .retain_unclaimed(stop, before_unclaimed_retention)
+                    .await
+                    .map(Some);
+            }
+            StoppedCustody::Absent => {
+                let _ = pipeline.retain_branch_head_if_pushed(id).await;
+                anyhow::bail!("explicit local result claim absent; stopped attempt retained");
+            }
         };
         let source = pipeline.retain_result_source(&result, transfer).await;
         if source.is_err() {
-            let _ = pipeline.retain_branch_head_if_pushed(id).await;
             let _ = pipeline
                 .result_needs_reconciliation(
                     id,
@@ -310,14 +385,60 @@ impl RunningHost {
         }
         source?;
         let report = pipeline.record_result_report(&result).await;
-        if report.is_err() {
-            let _ = pipeline
-                .result_needs_reconciliation(id, aq_agent_result_local::RecoveryCode::ReportUnknown)
-                .await;
+        if let Err(error) = &report {
+            // A retryable refusal that outlasted the resends is `ReportUploadPending`: the
+            // journaled report is sent again by the next recovery or restart.
+            let code = crate::native::result::report_failure_code(error);
+            let _ = pipeline.result_needs_reconciliation(id, code).await;
         }
         report?;
         pipeline.end_result_source(&result).await;
-        Ok(())
+        Ok(None)
+    }
+    /// A stop without a result claim (natural exit, failure or kill, expiry, a freed slot):
+    /// after the physical stop and the Stopped report, and before the slot can be released,
+    /// commit the worktree (uncommitted changes included), push it to the attempt's task
+    /// branch and durably journal the server's terminal-retention receipt. No claim and no
+    /// result report are made. A failure keeps the attempt (the slot stays held).
+    async fn retain_unclaimed(
+        &self,
+        stop: UnclaimedStop,
+        before: Option<PreStop>,
+    ) -> Result<UnclaimedStopReport> {
+        let (pipeline, id) = (&self.pipeline, self.host.attempt_id());
+        let outcome = stop.outcome();
+        let retained = async {
+            if let Some(before) = before {
+                before()
+                    .await
+                    .context("restore the stopped attempt's work before retention")?;
+            }
+            pipeline.retain_unclaimed_source(&stop).await
+        }
+        .await;
+        match retained {
+            Ok(Some(retained)) => {
+                tracing::warn!(
+                    attempt_id = %id,
+                    ?outcome,
+                    head = %retained.head.hex,
+                    "attempt ended without a result claim; its worktree source is pushed and retained"
+                );
+                Ok(UnclaimedStopReport {
+                    outcome,
+                    retained,
+                    final_message: aq_handoff_note::final_message::PostStatus::NoChannel,
+                })
+            }
+            // No linked worktree: a bundle capture needs a claim (unchanged).
+            Ok(None) => {
+                anyhow::bail!("explicit local result claim absent; stopped attempt retained")
+            }
+            Err(error) => {
+                tracing::error!(attempt_id = %id, ?outcome, "unclaimed stop source retention failed: {error:#}");
+                Err(error.context(UnclaimedRetentionFailed(id)))
+            }
+        }
     }
 }
 

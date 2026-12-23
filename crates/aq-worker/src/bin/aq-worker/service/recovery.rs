@@ -4,7 +4,11 @@ use aq_admission::{
     transport::{JournalEvidence, Reconcile, ReconcileAttempt},
 };
 use aq_worker::native::{
-    http::NativeClient, journal::canonical_digest, runner::source_retention_unknown,
+    http::NativeClient,
+    journal::canonical_digest,
+    runner::{
+        claimed_worktree_needs_retention, source_retention_unknown, unconfirmed_worktree_claim,
+    },
 };
 use recover_checkout::detach;
 
@@ -32,13 +36,15 @@ impl NativeSlotBackend {
         // its original hold. A normal pushed worktree attempt that crashed while obtaining
         // its terminal-retention receipt or reporting its result must continue recovery.
         if pending.is_none()
-            && !pushed_attempt_resuming(&cfg, worker.node_id)
+            && !claimed_worktree_resuming(&cfg, worker.node_id)
             && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
         {
             return Ok(RecoverOutcome::Held(why));
         }
         let link = ServerLink::from_enrollment(&enrollment)?;
-        if let Some(binding) = pending {
+        if let Some(binding) = pending
+            && unconfirmed_worktree_claim(&cfg, worker.node_id)?.is_none()
+        {
             return Ok(Box::pin(detach::confirm(&cfg, &worker, &link, binding.attempt_id)).await);
         }
         let recovery = Recovery {
@@ -313,10 +319,9 @@ pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> 
     Ok(Some(why))
 }
 
-/// True when `cfg.state_dir`'s journal holds a pushed worktree attempt whose normal-end
-/// terminal-retention receipt or result report was interrupted (crash-safe recovery must
-/// resume and complete it rather than freezing it under an operator hold).
-fn pushed_attempt_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
+/// A worktree claim can resume recovery even if the terminal-retention outbox
+/// predates its final push. An already pushed claim can resume its report.
+fn claimed_worktree_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
     let Ok(_held) = lock_recovery_scope(cfg) else {
         return false;
     };
@@ -328,10 +333,11 @@ fn pushed_attempt_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
         return false;
     };
     journal.state().attempts.values().any(|a| {
-        a.source.as_ref().is_some_and(|s| s.worktree.is_some())
-            && a.result
-                .as_ref()
-                .is_some_and(|h| h.source.pushed.is_some() && h.claim.is_some())
+        claimed_worktree_needs_retention(a)
+            || (a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+                && a.result
+                    .as_ref()
+                    .is_some_and(|h| h.source.pushed.is_some() && h.claim.is_some()))
     })
 }
 impl Recovery<'_> {
@@ -379,7 +385,7 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
-        let (binding, frozen_output, source_unknown, stopped) = {
+        let (binding, frozen_output, source_unknown, stopped, worktree_pending) = {
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
             let capacity = self.cfg.capacity.clone();
@@ -401,8 +407,20 @@ impl Recovery<'_> {
                 .as_ref()
                 .is_some_and(|h| h.stopped.is_some())
                 && recorded.result.as_ref().is_none_or(|h| h.receipt.is_none());
-            (binding, frozen_output, source_unknown, stopped)
+            (
+                binding,
+                frozen_output,
+                source_unknown,
+                stopped,
+                claimed_worktree_needs_retention(recorded),
+            )
         };
+        if worktree_pending {
+            // The retained checkout must survive a refused publication, and an old
+            // source-retry hold must not prevent the new source reconciliation path.
+            // The supervisor retries under the slot's normal recovery backoff.
+            return self.recover(attempt, false, false).await;
+        }
         // R4: keep the salvage future small when the retry state owns it.
         let recover = Box::pin(async {
             if !source_unknown && let Some(binding) = binding {
@@ -413,7 +431,7 @@ impl Recovery<'_> {
                 .await?
                 .with_context(|| format!("register the repository of attempt {attempt}"))?;
             }
-            self.recover(attempt, frozen_output, source_unknown).await
+            self.recover(attempt, frozen_output, !source_unknown).await
         });
         // Missing provider telemetry does not change a retained physical stop. Apply
         // the same durable retry policy to interrupted salvage as to failed live capture.
@@ -480,7 +498,7 @@ impl Recovery<'_> {
         &self,
         attempt: Uuid,
         frozen_output: bool,
-        source_unknown: bool,
+        allow_terminal_detach: bool,
     ) -> Result<RecoverOutcome> {
         if frozen_output {
             return Ok(Box::pin(detach::confirm(
@@ -493,7 +511,7 @@ impl Recovery<'_> {
         }
         // R4: boxed (as are the recovery futures inside): about 78 KiB inline.
         let salvaged = Box::pin(salvage_interrupted(&self.worker, &self.cfg, attempt)).await;
-        if !source_unknown
+        if allow_terminal_detach
             && let Some(refusal) = salvaged
                 .as_ref()
                 .err()
@@ -577,7 +595,7 @@ pub(super) fn disposition(
             .is_some_and(|s| s.0 == reqwest::StatusCode::GONE)
     };
     if salvaged.as_ref().err().is_some_and(released) {
-        tracing::warn!(%attempt, "the server released this attempt; its unreported result is archived, not retried");
+        tracing::warn!(%attempt, "the server released this attempt and will no longer accept its result");
         return Ok(RecoverOutcome::Released);
     }
     // The server granted this execution and the worker closed it before any launch
@@ -603,8 +621,8 @@ pub(super) fn disposition(
             None => held_attempt(why, attempt),
         }),
         SalvageDisposition::Salvaged => RecoverOutcome::Salvaged,
-        SalvageDisposition::AlreadyReported | SalvageDisposition::NotStarted => {
-            RecoverOutcome::Reported
-        }
+        SalvageDisposition::AlreadyReported
+        | SalvageDisposition::NotStarted
+        | SalvageDisposition::SourceRetained => RecoverOutcome::Reported,
     })
 }

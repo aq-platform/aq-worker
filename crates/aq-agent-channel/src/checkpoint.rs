@@ -4,16 +4,13 @@
 //! A `commit` the agent sent is never forwarded.
 //!
 //! The same snapshot records a commit on the attempt's own history for
-//! `POST` [`COMMIT_PATH`] (a failing test before its fix): the channel answers
+//! `POST` [`crate::COMMIT_PATH`] (a failing test before its fix): the channel answers
 //! it itself, and nothing reaches aq-server.
 use crate::forward::{Credentials, Failure, Forwarded};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 /// The one route whose body the channel rewrites.
 pub const TRY_PATH: &str = "/v1/agent/environments/try";
-/// The route the channel answers itself: `{"message": "..."}` records the live
-/// workspace as a commit and answers `{"commit": "<oid>"}`.
-pub const COMMIT_PATH: &str = "/v1/agent/workspace/commits";
 /// The route the channel answers itself: `{"ref": "main"}` or `{"ref":
 /// "aq/<task-id>"}` has the node fetch that branch of the attempt's project
 /// into `/aq/git-source` and answers `{"ref", "commit"}`.
@@ -27,6 +24,16 @@ pub enum CheckpointError {
     Refused,
     /// The snapshot, commit or push failed, or outran the request timeout.
     PushFailed,
+    /// A known failing stage, without exposing host paths or credentials.
+    Failed(&'static str),
+    /// A recording failed at a known stage, with ref confirmation if an update
+    /// may have taken effect. An absent `landed` means confirmation failed.
+    RecordFailed {
+        cause: &'static str,
+        commit: Option<String>,
+        head: Option<String>,
+        landed: Option<bool>,
+    },
     /// Another try of this attempt still holds its [`CheckpointGuard`].
     Busy,
     /// The trusted node refused to merge this snapshot before recording any commit.
@@ -91,7 +98,7 @@ pub(crate) async fn attest(body: &[u8], credentials: &dyn Credentials) -> Result
     serde_json::to_vec(&object).map_err(|_| Failure::Framing)
 }
 
-/// The channel's own answer to `POST` [`COMMIT_PATH`]. The message is one
+/// The channel's own answer to `POST` [`crate::COMMIT_PATH`]. The message is one
 /// bounded text without NUL or a credential shape; without a checkpoint the
 /// attempt records nothing.
 pub(crate) async fn record(

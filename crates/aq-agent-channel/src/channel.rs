@@ -542,6 +542,7 @@ fn remove(directory: &Path) -> Result<()> {
 
 async fn handle(shared: Arc<Shared>, mut stream: UnixStream) {
     let started = Instant::now();
+    let request_id = uuid::Uuid::new_v4();
     let mut seen = Seen::default();
     let rules = Rules {
         host: None,
@@ -559,13 +560,13 @@ async fn handle(shared: Arc<Shared>, mut stream: UnixStream) {
     )
     .await
     .unwrap_or(Err(Failure::Upstream));
-    let done = outcome.unwrap_or_else(|failure| failure_response(failure, &seen.path));
+    let done = outcome.unwrap_or_else(|failure| failure_response(failure, &seen.path, request_id));
     let status = done.status;
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&done.response)).await;
     let _ = stream.shutdown().await;
     drain_refused_input(&mut stream).await;
     tracing::info!(target: "aq_agent_channel", attempt_id = %shared.attempt_id,
-        method = %seen.method, path = %seen.path, status,
+        request_id = %request_id, method = %seen.method, path = %seen.path, status,
         duration_ms = started.elapsed().as_millis() as u64, "agent channel request");
     match done.refused.as_deref() {
         // The server has revoked the verifier (cancel, closure, disposition).
@@ -598,9 +599,31 @@ async fn drain_refused_input(stream: &mut UnixStream) {
     .await;
 }
 
-fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
+pub(crate) fn failure_response(
+    failure: Failure,
+    path: &str,
+    request_id: uuid::Uuid,
+) -> crate::forward::Forwarded {
     let (status, code, message, effect) = match &failure {
         Failure::Refused(why) => (403, "channel_refused", *why, "not_applied"),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::RecordFailed { landed, .. }) => (
+            502,
+            "commit_failed",
+            "workspace recording failed; inspect the cause and recording ref outcome",
+            match landed {
+                Some(true) => "applied",
+                Some(false) => "not_applied",
+                None => "unknown",
+            },
+        ),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::Failed(_)) => (
+            502,
+            "commit_failed",
+            "the node could not prepare the workspace snapshot",
+            "not_applied",
+        ),
         #[cfg(feature = "environment-try")]
         Failure::Record(crate::CheckpointError::MergeRefused(reason))
         | Failure::Checkpoint(crate::CheckpointError::MergeRefused(reason)) => {
@@ -630,6 +653,9 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
             "the request framing was refused",
             "not_applied",
         ),
+        Failure::CommitRouteRefused { code, .. } => {
+            (426, *code, crate::COMMIT_UPGRADE_MESSAGE, "none")
+        }
         #[cfg(feature = "environment-try")]
         Failure::Checkpoint(crate::CheckpointError::Refused) => (
             422,
@@ -639,7 +665,10 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
         ),
         #[cfg(feature = "environment-try")]
         Failure::Checkpoint(
-            crate::CheckpointError::PushFailed | crate::CheckpointError::FetchRefused(_),
+            crate::CheckpointError::PushFailed
+            | crate::CheckpointError::FetchRefused(_)
+            | crate::CheckpointError::Failed(_)
+            | crate::CheckpointError::RecordFailed { .. },
         ) => (
             502,
             "checkpoint_push_failed",
@@ -686,11 +715,47 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
     // A refusal is a commands-1 `Refusal` (spec 0006 §6.8): the CLI
     // reads only that shape. An upstream failure is not a refusal.
     let mut body = serde_json::json!({"code": code, "message": message, "effect": effect});
+    body["request_id"] = serde_json::json!(request_id);
+    if let Failure::CommitRouteRefused {
+        replacement_route, ..
+    } = &failure
+    {
+        body["route"] = serde_json::json!(crate::COMMIT_PATH);
+        body["retryable"] = serde_json::json!(false);
+        if let Some(route) = replacement_route {
+            body["replacement_route"] = serde_json::json!(route);
+        }
+    }
+    #[cfg(feature = "environment-try")]
+    if path == crate::COMMIT_PATH {
+        body["cause_code"] = serde_json::json!(code);
+    }
+    #[cfg(feature = "environment-try")]
+    match &failure {
+        Failure::Record(crate::CheckpointError::RecordFailed {
+            cause,
+            commit,
+            head,
+            landed,
+        }) => {
+            body["cause_code"] = serde_json::json!(cause);
+            body["commit"] = serde_json::json!(commit);
+            body["observed_head"] = serde_json::json!(head);
+            body["landed"] = serde_json::json!(landed);
+            body["observed_ref"] = serde_json::json!("HEAD");
+        }
+        Failure::Record(crate::CheckpointError::Failed(cause)) => {
+            body["cause_code"] = serde_json::json!(cause);
+        }
+        Failure::Record(crate::CheckpointError::PushFailed) => {
+            body["cause_code"] = serde_json::json!("checkpoint_unconfirmed");
+        }
+        _ => {}
+    }
     if effect == "not_applied" {
         body["command"] = serde_json::json!(command_name(path));
         body["grant"] = serde_json::Value::Null;
         body["held"] = serde_json::json!([]);
-        body["request_id"] = serde_json::Value::Null;
     }
     let body = body.to_string();
     let head = format!(

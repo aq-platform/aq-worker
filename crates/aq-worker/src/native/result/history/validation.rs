@@ -78,7 +78,12 @@ impl ResultHistory {
                 && (
                     &report.request.source_receipt_ids,
                     report.request.conclusion.as_str()
-                ) == (&receipts, claim.conclusion.as_str())
+                ) == (
+                    &receipts,
+                    self.source
+                        .result_conclusion(claim.conclusion.as_str())
+                        .as_str()
+                )
                 && serde_json::to_value(report.request.outcome)?
                     == serde_json::to_value(stop.outcome)?
                 && report.recorded_revision > stop.recorded_revision,

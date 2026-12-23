@@ -31,6 +31,9 @@ pub enum ReconcileDisposition {
     /// R1: it failed in preparation before its Prepare was journaled. Nothing ran and nothing
     /// is owed: the server closes its pre-grant claim itself.
     NeverExecuted,
+    /// The stop is acknowledged and the attempt had no result claim: its worktree source is
+    /// pushed to its task branch with a durable terminal-retention receipt. No report is owed.
+    UnclaimedSourceRetained,
 }
 
 mod closure;
@@ -38,6 +41,7 @@ use closure::closure_request;
 mod replay;
 #[cfg(test)]
 use replay::Receipt;
+#[cfg(test)]
 use replay::replay;
 
 /// A stopped result owed its original report after source retention failed.
@@ -60,6 +64,48 @@ pub fn needs_pushed_retention_or_report(a: &Attempt) -> bool {
                 && h.stop.is_some()
                 && h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes))
                 && h.source.pushed.is_some()
+        })
+}
+
+fn worktree_claim(a: &Attempt) -> bool {
+    a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+        && a.result
+            .as_ref()
+            .is_some_and(|h| h.claim.as_ref().is_some_and(|c| !preserved(&c.bytes)))
+}
+
+/// A claim protects its source before a stop proof is journaled and after a result is recorded.
+pub fn claimed_worktree_needs_retention(a: &Attempt) -> bool {
+    worktree_claim(a)
+        && a.result
+            .as_ref()
+            .is_some_and(|h| !h.source.has_confirmed_retention())
+}
+
+/// A claimed linked checkout cannot be archived on a release or lost-attempt
+/// disposition while its source receipt is still missing.
+pub fn unconfirmed_worktree_claim(config: &NativeConfig, node: Uuid) -> Result<Option<Uuid>> {
+    Ok(
+        attempts_where(config, node, claimed_worktree_needs_retention)?
+            .into_iter()
+            .next(),
+    )
+}
+
+/// A physically stopped worktree attempt without a result claim (and without a pending
+/// submission or salvage) whose source is not yet centrally retained.
+pub fn unclaimed_source_unretained(a: &Attempt) -> bool {
+    a.source.as_ref().is_some_and(|s| s.worktree.is_some())
+        && a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
+        && a.result.as_ref().is_some_and(|h| {
+            h.claim.is_none()
+                && h.salvaged.is_none()
+                && h.report.is_none()
+                && !h.source.has_confirmed_retention()
+                && matches!(
+                    crate::native::result::retained_submission(&h.scope),
+                    Ok(None)
+                )
         })
 }
 
@@ -93,18 +139,57 @@ pub fn settled_claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec
     })
 }
 /// Returns the first stopped attempt in `config.state_dir`'s journal whose result scope
-/// lacks a confirmed server source-retention receipt or recorded result receipt. Returns
+/// lacks a confirmed server source-retention receipt or (with a result claim) a recorded
+/// result receipt. Returns
 /// `Ok(None)` when no journal exists, an attempt is still running (e.g. detached for
 /// re-adoption), or every stopped attempt with a result scope is durably retained and reported.
 pub fn unconfirmed_retention_attempt(config: &NativeConfig, node: Uuid) -> Result<Option<Uuid>> {
     Ok(attempts_where(config, node, |a| {
         a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
-            && a.result
-                .as_ref()
-                .is_some_and(|h| !h.source.has_confirmed_retention() || h.receipt.is_none())
+            && a.result.as_ref().is_some_and(|h| {
+                // A stop without a claim owes no report: its confirmed retention settles it.
+                !h.source.has_confirmed_retention() || (h.receipt.is_none() && h.claim.is_some())
+            })
     })?
     .into_iter()
     .next())
+}
+/// A retained attempt's node-git worktree whose work may still owe its task ref a push
+/// (aq-server dd06277d): its result neither pushed it nor durably retained it.
+#[derive(Debug, Clone)]
+pub struct OwedSource {
+    pub attempt: Uuid,
+    pub worktree: std::path::PathBuf,
+    /// Its result claim is recorded (not a preserved sandbox's): the copy-back is in the
+    /// worktree, so an uncommitted tree is owed too.
+    pub claimed: bool,
+    pub author: Option<aq_worker_protocol::git_author::GitAuthor>,
+}
+/// The candidates for an owed source push in `config.state_dir`'s journal (none without a
+/// journal). Whether one is owed is the worktree's to say (`aq_node_git::Node::owes_push`).
+pub fn owed_source_candidates(config: &NativeConfig, node: Uuid) -> Result<Vec<OwedSource>> {
+    let root = config.state_dir.join("journal");
+    if std::fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(vec![]);
+    }
+    let _held = aq_node_service::session::own_state_root(&config.state_dir)?;
+    let journal = Journal::open(&root, node, config.capacity.clone())?;
+    let owed = journal.state().attempts.iter().filter_map(|(id, a)| {
+        let worktree = a.source.as_ref()?.worktree.clone()?;
+        let retained = a.result.as_ref().is_some_and(|h| {
+            h.source.receipt.is_some()
+                || matches!(h.source.pushed, Some(aq_node_git::Pushed::Pushed { .. }))
+        });
+        let claimed = (a.result.as_ref().and_then(|h| h.claim.as_ref()))
+            .is_some_and(|c| !preserved(&c.bytes));
+        (!retained).then(|| OwedSource {
+            attempt: *id,
+            worktree,
+            claimed,
+            author: a.reservation.git_author.clone(),
+        })
+    });
+    Ok(owed.collect())
 }
 fn attempts_where(
     config: &NativeConfig,
@@ -194,23 +279,110 @@ pub async fn reconcile_native(
         );
     }
     let client = NativeClient::from_config(worker)?;
-    let replayed = replay(&client, &attempt, |receipt| {
+    replay::replay_stop(&client, &attempt, &mut |receipt| {
         check_root(config, &held)?;
         receipt.retain(&mut journal, attempt_id)
     })
     .await?;
-    if replayed != ReconcileDisposition::StopReported
-        || !(source_retention_unknown(&attempt) || needs_pushed_retention_or_report(&attempt))
-    {
-        return Ok(replayed);
+    // A stop without a result claim: retain its worktree (checkpoint, push, receipt) before
+    // the slot may be released. A docker-local attempt's work may still be in its stopped
+    // sandbox: unless the live owner already pushed it, salvage copies it back first.
+    if unclaimed_source_unretained(&attempt) {
+        // Route the stopped sandbox through the existing no-claim retention
+        // path too: falling through to salvage would synthesize a handoff claim
+        // and skip the final-message evidence of this unclaimed stop.
+        if let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &config.executor
+            && attempt
+                .result
+                .as_ref()
+                .is_some_and(|h| h.source.pushed.is_none())
+        {
+            let workspace = &attempt
+                .result
+                .as_ref()
+                .context("result history absent")?
+                .scope
+                .workspace
+                .path;
+            copy_back_stopped_sandbox(
+                settings.host.docker_local.clone(),
+                worker.node_id,
+                attempt_id,
+                workspace,
+                config.node_git.as_ref(),
+            )
+            .await?;
+        }
+        let roots = salvage_roots(journal.state().result_history(attempt_id)?)?;
+        check_root(config, &held)?;
+        let git = config.git_client(worker)?;
+        let retained = Box::pin(crate::native::result::retain_unclaimed_after_restart(
+            journal, attempt_id, roots, git, &client,
+        ))
+        .await
+        .map_err(|e| {
+            if e.is::<aq_node_git::client::WorkspaceChanged>() {
+                RecoveryHold("result_source_workspace_changed", e).into()
+            } else {
+                e
+            }
+        })?;
+        if let Some(retained) = retained {
+            tracing::warn!(%attempt_id, head = %retained.head.hex,
+                "attempt without a result claim: worktree source pushed and retained after restart");
+            let final_message = super::final_message::after_restart(worker, config, &attempt).await;
+            tracing::warn!(%attempt_id, head = %retained.head.hex, outcome = ?aq_admission::transport::ProcessOutcome::Unknown,
+                ?final_message, "stopped without a result claim; retained head reported after restart");
+            return Ok(ReconcileDisposition::UnclaimedSourceRetained);
+        }
+        return Ok(ReconcileDisposition::StopReported);
     }
-    let roots = salvage_roots(journal.state().result_history(attempt_id)?)?;
+    if attempt.result.as_ref().is_some_and(|h| {
+        h.claim.is_none() && h.report.is_none() && h.source.has_confirmed_retention()
+    }) {
+        let final_message = super::final_message::after_restart(worker, config, &attempt).await;
+        tracing::warn!(%attempt_id, ?final_message, "unclaimed retained stop final message replay");
+    }
+    // An acknowledged historical report can still owe source. Repair custody
+    // before replaying a report that still needs an ACK.
+    let resume_worktree = needs_pushed_retention_or_report(&attempt)
+        || (worktree_claim(&attempt)
+            && attempt.result.as_ref().is_some_and(|h| {
+                (!needs_staging_evidence(h) || h.source.head.is_some() || h.report.is_some())
+                    && (!h.source.has_confirmed_retention() || h.report.is_none())
+            }));
+    if !(resume_worktree || source_retention_unknown(&attempt)) {
+        return replay::replay_result(&client, &attempt, |receipt| {
+            check_root(config, &held)?;
+            receipt.retain(&mut journal, attempt_id)
+        })
+        .await;
+    }
+    let history = journal.state().result_history(attempt_id)?;
+    let roots = match salvage_roots(history) {
+        Err(_)
+            if resume_worktree
+                && history.report.is_some()
+                && matches!(history.source.pushed, Some(aq_node_git::Pushed::Conflict)) =>
+        {
+            return Box::pin(recover_retained_conflict(
+                (worker, config),
+                (&held, &mut journal),
+                attempt_id,
+                &client,
+            ))
+            .await;
+        }
+        other => other?,
+    };
+    let outcome = stopped_claim_outcome(&attempt, true);
     check_root(config, &held)?;
     Box::pin(finish_stopped(
         (worker, config),
         (journal, attempt_id),
         None,
-        (roots, aq_admission::transport::ProcessOutcome::Failed),
+        (roots, outcome),
     ))
     .await
     .map_err(|e| {
@@ -223,9 +395,72 @@ pub async fn reconcile_native(
     Ok(ReconcileDisposition::ResultRecorded)
 }
 
+/// Older workers could acknowledge a result and remove its checkout after a
+/// push conflict. The persisted stopped journal and exact local ref suffice
+/// to retry that push even when the journal now lives in an archive.
+async fn recover_retained_conflict(
+    (worker, config): (&WorkerConfig, &NativeConfig),
+    (held, journal): (&std::fs::File, &mut Journal),
+    id: Uuid,
+    client: &NativeClient,
+) -> Result<ReconcileDisposition> {
+    journal.salvage_result(id, None, aq_admission::transport::ProcessOutcome::Failed)?;
+    let mut attempt = attempt_of(journal, id)?;
+    let h = attempt.result.as_mut().context("retained result absent")?;
+    let grant = attempt
+        .source
+        .as_ref()
+        .and_then(|source| source.git_grant.clone())
+        .context("retained result has no original Git grant")?;
+    ensure!(
+        grant.base == h.scope.source.base.hex
+            && grant.repository_id == h.scope.source.repository_id,
+        "retained result differs from its original Git grant"
+    );
+    let head = h
+        .source
+        .head
+        .as_ref()
+        .context("retained result has no frozen head")?
+        .hex
+        .clone();
+    let expected = h.digest()?;
+    let node = config
+        .git_node(worker)
+        .context("node Git required for retained result")?;
+    check_root(config, held)?;
+    let (pushed, tree_changed) = node.push_retained_result(id, grant, head.clone()).await?;
+    h.source.pushed = Some(pushed.clone());
+    check_root(config, held)?;
+    let retention = crate::native::result::terminal_retention::confirm_pushed_attempt(
+        client,
+        &config.state_dir,
+        &attempt,
+        worker.node_id,
+    )
+    .await?;
+    check_root(config, held)?;
+    // Salvage changes only the local recovery anchor. Keep the old report
+    // bytes, and persist publication and its receipt together.
+    journal.update_result(id, &expected, |h, _| {
+        h.source.pushed = Some(pushed);
+        h.source.terminal_retention_receipt = Some(retention);
+        Ok(())
+    })?;
+    tracing::info!(attempt_id = %id, %head, tree_changed, "recovered source for a historical result");
+    let attempt = attempt_of(journal, id)?;
+    replay::replay_result(client, &attempt, |receipt| {
+        check_root(config, held)?;
+        receipt.retain(journal, id)
+    })
+    .await
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SalvageDisposition {
     AlreadyReported,
+    /// No result claim: the worktree source is retained centrally, no report is owed.
+    SourceRetained,
     NotStarted,
     Salvaged,
     Unsalvageable(&'static str, Option<String>),
@@ -271,10 +506,7 @@ pub async fn salvage_interrupted(
             crate::native::result::retained_submission(&h.scope),
             Ok(Some(_))
         );
-    let outcome = match crate::native::launch::driver_exit_success(&dir.join("exit.json")) {
-        Some(true) if own_claim => aq_admission::transport::ProcessOutcome::Success,
-        _ => aq_admission::transport::ProcessOutcome::Failed,
-    };
+    let outcome = stopped_claim_outcome(a, own_claim);
     let needs_staging_evidence = needs_staging_evidence(&h);
     let claim = if h.claim.is_some() && !needs_staging_evidence {
         None
@@ -351,6 +583,16 @@ pub async fn salvage_interrupted(
     tracing::warn!(%attempt, ?reason, ?outcome, "interrupted attempt salvaged and reported");
     Ok(SalvageDisposition::Salvaged)
 }
+fn stopped_claim_outcome(a: &Attempt, own_claim: bool) -> aq_admission::transport::ProcessOutcome {
+    if own_claim && let Some(host) = &a.native_host {
+        let dir =
+            crate::native::launch::claude_driver_dir(&host.intent.host_root, host.intent.launch_id);
+        if crate::native::launch::driver_exit_success(&dir.join("exit.json")) == Some(true) {
+            return aq_admission::transport::ProcessOutcome::Success;
+        }
+    }
+    aq_admission::transport::ProcessOutcome::Failed
+}
 async fn finish_stopped(
     (worker, config): (&WorkerConfig, &NativeConfig),
     (journal, id): (Journal, Uuid),
@@ -383,10 +625,59 @@ async fn finish_stopped(
     .await
     .map(drop)
 }
+/// A stop without a result claim on a docker-local executor: before the worktree is
+/// retained, copy the attempt's single stopped sandbox `/aq/work` (and returned sibling
+/// projects) back into the attempt workspace, with the same checks as restart salvage
+/// (one recorded sandbox, the same container, no credentials, no followed install links).
+/// A sandbox that failed in preparation copies nothing. Any refusal is an error, so the
+/// worktree is not retained without the sandbox's work and the slot stays held for salvage.
+pub(crate) async fn copy_back_stopped_sandbox(
+    docker: crate::backend::docker_local::DockerLocalConfig,
+    node: Uuid,
+    attempt: Uuid,
+    workspace: &std::path::Path,
+    node_git: Option<&aq_node_git::Config>,
+) -> Result<Vec<String>> {
+    let mut backend = DockerLocalBackend::connect_unix(docker).await?;
+    let sandboxes = stopped_sandboxes(&mut backend, node, attempt).await?;
+    let container_id = match sandboxes.as_slice() {
+        [sandbox] => backend.container_id(sandbox).await?,
+        _ => None,
+    };
+    let (sandbox, phase) =
+        driver::staging::recoverable(workspace, &sandboxes, container_id.as_deref())
+            .map_err(|why| anyhow::anyhow!("stopped sandbox not recoverable: {why}"))?;
+    if matches!(phase, driver::staging::Phase::PrepareFailed) {
+        return Ok(Vec::new());
+    }
+    let max = u64::MAX;
+    let entries = backend.stopped_work_tree(sandbox, max).await?;
+    let entries = driver::projects::without_children(workspace, None, entries)?;
+    let backend = &backend;
+    let siblings = driver::projects::returned_trees(
+        workspace,
+        driver::projects::after_tree(max, &entries)?,
+        |project, limit| async move {
+            Ok(backend
+                .stopped_project_tree(sandbox, project, limit)
+                .await?)
+        },
+    )
+    .await?;
+    driver::projects::refuse_credentials(&entries, &siblings)?;
+    ensure!(
+        container_id.is_some() && backend.container_id(sandbox).await? == container_id,
+        "sandbox container changed during copy-back"
+    );
+    let entries = salvage_tree(workspace, entries, node_git)?;
+    driver::projects::apply(&siblings)?;
+    driver::sync_tree(workspace, &entries)
+}
 /// A reconciled attempt that needs no salvage: its report is recorded, or it never started.
 fn settled(reconciled: ReconcileDisposition) -> Option<SalvageDisposition> {
     match reconciled {
         ReconcileDisposition::ResultRecorded => Some(SalvageDisposition::AlreadyReported),
+        ReconcileDisposition::UnclaimedSourceRetained => Some(SalvageDisposition::SourceRetained),
         ReconcileDisposition::LaunchClosed | ReconcileDisposition::NeverExecuted => {
             Some(SalvageDisposition::NotStarted)
         }

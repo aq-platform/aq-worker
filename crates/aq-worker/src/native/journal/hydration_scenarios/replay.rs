@@ -386,6 +386,10 @@ async fn lfs_capacity_reservation_survives_restart_without_becoming_authority() 
     let state = h.pipeline().snapshot().await.unwrap();
     assert_eq!(state.attempts[&h.id].reservation.disk_bytes,baseline);
     assert_eq!(state.attempts[&h.id].reserved_disk_bytes().unwrap(),baseline+extra);
+    // A result created after the LFS charge records the sum and must still validate.
+    let result = crate::native::journal::result::reservation_matches;
+    assert!(result(baseline + extra, &state.attempts[&h.id]).unwrap());
+    assert!(!result(baseline, &state.attempts[&h.id]).unwrap());
     drop(h.pipeline.take());
     let mut capacity = limits();
     capacity.disk_bytes = 64 << 30;

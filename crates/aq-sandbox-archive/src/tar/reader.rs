@@ -133,7 +133,16 @@ impl<F: FnMut(&str) -> bool> TreeReader<'_, F> {
             b'g' => return Ok(()),
             _ => {}
         }
-        let name = self.long_name.take().unwrap_or_else(|| header.name());
+        let mut name = self.long_name.take().unwrap_or_else(|| header.name());
+        // Podman names a stopped container's volume members "/", "/a/b" where Docker (and
+        // Podman while it runs) names them "work/", "work/a/b": read them under the expected
+        // directory, through the same checks.
+        if self.container_root
+            && let Some(expected) = self.expected_directory
+            && name.starts_with('/')
+        {
+            name = format!("{expected}{name}");
+        }
         let name = name.trim_start_matches("./").trim_end_matches('/');
         let rel = if self.container_root {
             let Some((root, rel)) = name.split_once('/') else {

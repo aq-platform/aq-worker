@@ -6,6 +6,7 @@ pub(super) enum Receipt {
     RefreshStarted(aq_phase_terminal_protocol::refresh_v1::StartedReceipt),
     RefreshStopped(aq_phase_terminal_protocol::refresh_v1::StoppedReceipt),
     Result(aq_session_protocol::Digest, result_record::Receipt),
+    ReportUploadPending(aq_session_protocol::Digest),
 }
 impl Receipt {
     pub(super) fn retain(self, journal: &mut Journal, id: Uuid) -> Result<()> {
@@ -15,15 +16,26 @@ impl Receipt {
             Self::RefreshStarted(r) => journal.refresh_started_receipt(id, r),
             Self::RefreshStopped(r) => journal.refresh_stopped_receipt(id, r),
             Self::Result(digest, r) => journal.retain_result_receipt(id, &digest, r),
+            Self::ReportUploadPending(digest) => journal.result_report_upload_pending(id, &digest),
         }
     }
 }
 
+#[cfg(test)]
 pub(super) async fn replay(
     client: &NativeClient,
     attempt: &Attempt,
     mut retain: impl FnMut(Receipt) -> Result<()>,
 ) -> Result<ReconcileDisposition> {
+    replay_stop(client, attempt, &mut retain).await?;
+    replay_result(client, attempt, retain).await
+}
+
+pub(super) async fn replay_stop(
+    client: &NativeClient,
+    attempt: &Attempt,
+    retain: &mut impl FnMut(Receipt) -> Result<()>,
+) -> Result<()> {
     // A missing or mixed history cannot change on retry: the service holds the slot (R1).
     let profile = TerminalProfile::for_attempt(attempt);
     let profile = profile.map_err(|e| RecoveryHold("journal_inconsistent", e))?;
@@ -32,8 +44,7 @@ pub(super) async fn replay(
         host.stopped.is_some(),
         "native recovery requires retained physical stop"
     );
-    replay_terminal(client, host, profile, &mut retain).await?;
-    replay_result(client, attempt, retain).await
+    replay_terminal(client, host, profile, retain).await
 }
 async fn replay_terminal(
     client: &NativeClient,
@@ -97,7 +108,7 @@ async fn replay_gate(client: &NativeClient, host: &NativeHostHistory) {
         tracing::warn!(attempt_id = %host.intent.binding.attempt_id, %error, "could not replay retained PostgreSQL evidence");
     }
 }
-async fn replay_result(
+pub(super) async fn replay_result(
     client: &NativeClient,
     attempt: &Attempt,
     mut retain: impl FnMut(Receipt) -> Result<()>,
@@ -112,7 +123,23 @@ async fn replay_result(
     if history.report.is_none() {
         return Ok(ReconcileDisposition::StopReported);
     }
-    let (digest, receipt) = crate::native::result::send_report(client, history).await?;
+    let (digest, receipt) = match crate::native::result::send_report(client, history).await {
+        Ok(sent) => sent,
+        Err(error) => {
+            if crate::native::result::report_failure_code(&error)
+                == local::RecoveryCode::ReportUploadPending
+            {
+                let digest = history.report.as_ref().unwrap().digest.clone();
+                match retain(Receipt::ReportUploadPending(digest)) {
+                    Ok(()) => tracing::warn!(%error,
+                        "report_upload_pending: retained report will be resent on recovery or restart"),
+                    Err(mark_error) => tracing::warn!(%error, %mark_error,
+                        "report_upload_pending not journaled; the report intent is retained"),
+                }
+            }
+            return Err(error);
+        }
+    };
     retain(Receipt::Result(digest, receipt))?;
     Ok(ReconcileDisposition::ResultRecorded)
 }

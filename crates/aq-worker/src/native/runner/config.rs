@@ -243,7 +243,8 @@ impl NativeConfig {
         };
         let host = &settings.host;
         if !host.agent_channel.is_required()
-            || !matches!(manifest.harness.harness.as_str(), "claude" | "codex")
+            || !(aq_handoff_note::harness::runs_claude_recipe(manifest.harness.harness.as_str())
+                || manifest.harness.harness.as_str() == "codex")
         {
             return Ok(());
         }
@@ -323,15 +324,18 @@ impl NativeConfig {
     /// The slot's aq-git and, when `node_git` is configured, the node's git with its remote.
     pub fn git_client(&self, worker: &crate::config::WorkerConfig) -> Result<GitClient> {
         let mut git = GitClient::new(&self.git_socket, &self.git_root)?;
-        if let Some(node) = &self.node_git {
-            let cf = worker
-                .cf_client_id
-                .as_deref()
-                .zip(worker.cf_client_secret.as_deref());
-            let remote = aq_node_git::Remote::new(&worker.server_url, &worker.credential, cf);
-            git.node = Some(node.node(remote).into());
-        }
+        git.node = self.git_node(worker);
         Ok(git)
+    }
+    /// Node Git remains available after the slot's aq-git service has stopped.
+    pub fn git_node(&self, worker: &crate::config::WorkerConfig) -> Option<Arc<aq_node_git::Node>> {
+        let node = self.node_git.as_ref()?;
+        let cf = worker
+            .cf_client_id
+            .as_deref()
+            .zip(worker.cf_client_secret.as_deref());
+        let remote = aq_node_git::Remote::new(&worker.server_url, &worker.credential, cf);
+        Some(node.node(remote).into())
     }
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_for_node(Loader::new(path))

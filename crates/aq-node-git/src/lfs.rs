@@ -121,6 +121,53 @@ mod tests {
     use crate::test_support::{git_executable, node};
 
     #[test]
+    fn a_tree_listing_over_a_mebibyte_is_inspected_whole() {
+        // aq-server's `ls-tree -r -l -z` passed 1 MiB; a stdout cut to its tail failed
+        // every candidate with "invalid candidate Git tree".
+        let temp = tempfile::tempdir().unwrap();
+        let node = node(temp.path());
+        node.ok(temp.path(), &["init", "--bare", "--quiet"], None)
+            .unwrap();
+        let blob = node
+            .run_with_stdin(temp.path(), &["hash-object", "-w", "--stdin"], b"x\n")
+            .unwrap();
+        let blob = blob.stdout.trim();
+        let mut entries = Vec::new();
+        for i in 0..12_000 {
+            entries.extend_from_slice(
+                format!("100644 blob {blob}\ta-long-file-name-that-widens-each-listing-record-{i:08}.txt\0")
+                    .as_bytes(),
+            );
+        }
+        let tree = node
+            .run_with_stdin(temp.path(), &["mktree", "-z"], &entries)
+            .unwrap();
+        assert!(tree.ok, "{}", tree.stderr);
+        let commit = node
+            .ok(
+                temp.path(),
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit-tree",
+                    tree.stdout.trim(),
+                    "-m",
+                    "wide",
+                ],
+                None,
+            )
+            .unwrap();
+        let listing = node
+            .ok(temp.path(), &["ls-tree", "-r", "-l", "-z", &commit], None)
+            .unwrap();
+        assert!(listing.len() > 1 << 20, "{} bytes", listing.len());
+        let manifest = node.inspect_commit_lfs(temp.path(), &commit).unwrap();
+        assert!(manifest.entries.is_empty());
+    }
+
+    #[test]
     fn stripped_environment_ignores_checkout_binaries_and_credentials() {
         let temp = tempfile::tempdir().unwrap();
         let node = node(temp.path());
@@ -146,18 +193,25 @@ mod tests {
     #[test]
     fn missing_client_is_feature_specific_and_ordinary_git_still_works() {
         // A private trusted executable intentionally reports no LFS, independent of host tools.
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let script = temp.path().join("git");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ncase \" $* \" in *' lfs '*) exit 1;; esac\nexec '{}' \"$@\"\n",
-                git_executable()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A child writes the script: a writable descriptor held by this multithreaded test
+        // process can leak into another test's fork and make exec fail with ETXTBSY.
+        let body = format!(
+            "#!/bin/sh\ncase \" $* \" in *' lfs '*) exit 1;; esac\nexec '{}' \"$@\"\n",
+            git_executable()
+        );
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .arg(&body)
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(written.success());
         let mut node = node(temp.path());
         node.git = script;
         let error = format!("{:#}", node.offline_lfs_version().unwrap_err());

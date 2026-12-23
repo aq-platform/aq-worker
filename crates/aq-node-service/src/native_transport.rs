@@ -201,8 +201,31 @@ pub fn unreachable_wait(tries: &mut u32, deadline_ns: u64, now: u64) -> Option<D
         wait
     })
 }
+/// How often a request the server refused with a retryable failure (`500 handler_error`,
+/// `408`, `429`) is sent in all before the caller gets [`ResendsExhausted`].
+pub const SERVER_FAILURE_TRIES: u32 = 6;
+/// The resends after a retryable server failure ran out: the request was refused each time and
+/// is still undelivered. The caller keeps the request and sends it again later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResendsExhausted {
+    pub tries: u32,
+}
+impl std::fmt::Display for ResendsExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request still refused after {} sends", self.tries)
+    }
+}
+impl std::error::Error for ResendsExhausted {}
+/// A refusal that says the server failed while handling the request, not that the request is
+/// wrong: the same request may succeed when sent again.
+pub fn server_failure(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<HttpStatus>(),
+        Some(HttpStatus(s, _)) if matches!(s.as_u16(), 408 | 429 | 500))
+}
 /// P19: sends the same request until it is answered. A transport failure or a 502, 503 or 504
-/// is resent until `deadline_ns` (`u64::MAX`: until the server acknowledges it).
+/// is resent until `deadline_ns` (`u64::MAX`: until the server acknowledges it). A retryable
+/// server failure ([`server_failure`], e.g. `500 handler_error`) is resent with backoff at most
+/// [`SERVER_FAILURE_TRIES`] sends in all; the last refusal then carries [`ResendsExhausted`].
 pub async fn resend_while_unreachable<T, F>(
     deadline_ns: u64,
     mut call: impl FnMut() -> F,
@@ -211,7 +234,7 @@ pub async fn resend_while_unreachable<T, F>(
 where
     F: Future<Output = Result<T>>,
 {
-    let mut tries = 0;
+    let (mut tries, mut failures) = (0, 0);
     loop {
         let e = match call().await {
             Ok(value) => return Ok(value),
@@ -220,10 +243,24 @@ where
         let unreachable = e.downcast_ref::<TransportFailed>().is_some()
             || matches!(e.downcast_ref::<HttpStatus>(),
                 Some(HttpStatus(s, _)) if matches!(s.as_u16(), 502..=504));
-        let wait = unreachable
+        let failed = server_failure(&e);
+        if failed {
+            failures += 1;
+            if failures >= SERVER_FAILURE_TRIES {
+                tracing::warn!(tries = failures, "{e:#}; not resent again here");
+                return Err(e.context(ResendsExhausted { tries: failures }));
+            }
+        }
+        let wait = (unreachable || failed)
             .then(|| unreachable_wait(&mut tries, deadline_ns, now().ok()?))
             .flatten();
-        let Some(wait) = wait else { return Err(e) };
+        let Some(wait) = wait else {
+            return Err(if failed {
+                e.context(ResendsExhausted { tries: failures })
+            } else {
+                e
+            });
+        };
         tracing::warn!(tries, "{e:#}; the same request is resent in {wait:?}");
         tokio::time::sleep(wait).await;
     }
@@ -480,5 +517,74 @@ mod tests {
             link.session_login(id).await.unwrap_err().to_string(),
             REASON
         );
+    }
+    /// A `500 handler_error` is resent with backoff and a bounded number of sends; when it
+    /// persists the caller gets the refusal tagged [`ResendsExhausted`]. Other refusals stay final.
+    #[tokio::test(start_paused = true)]
+    async fn a_500_handler_error_is_resent_with_bounded_backoff() {
+        let refuse = |status: u16| {
+            Err::<(), _>(anyhow::Error::from(HttpStatus(
+                StatusCode::from_u16(status).unwrap(),
+                None,
+            )))
+        };
+        let sends = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let recovered = resend_while_unreachable(
+            u64::MAX,
+            || {
+                let n = sends.fetch_add(1, Ordering::SeqCst);
+                async move { if n < 2 { refuse(500) } else { Ok(()) } }
+            },
+            || Ok(0),
+        )
+        .await;
+        assert!(recovered.is_ok());
+        assert_eq!(sends.load(Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() >= FETCH_BACKOFF.0 / 2,
+            "resends wait between sends"
+        );
+
+        let sends = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let e = resend_while_unreachable(
+            u64::MAX,
+            || {
+                sends.fetch_add(1, Ordering::SeqCst);
+                async { refuse(500) }
+            },
+            || Ok(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sends.load(Ordering::SeqCst), SERVER_FAILURE_TRIES);
+        assert_eq!(
+            e.downcast_ref::<ResendsExhausted>(),
+            Some(&ResendsExhausted {
+                tries: SERVER_FAILURE_TRIES
+            })
+        );
+        assert!(server_failure(&e), "the refusal itself is kept");
+        let most = FETCH_BACKOFF.1 * SERVER_FAILURE_TRIES;
+        assert!(
+            started.elapsed() <= most,
+            "bounded: {:?}",
+            started.elapsed()
+        );
+
+        let sends = AtomicU32::new(0);
+        let e = resend_while_unreachable(
+            u64::MAX,
+            || {
+                sends.fetch_add(1, Ordering::SeqCst);
+                async { refuse(400) }
+            },
+            || Ok(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert!(e.downcast_ref::<ResendsExhausted>().is_none());
     }
 }

@@ -66,8 +66,12 @@ pub(super) async fn report_node(
                 result = link.machine_report(&report).await;
             }
         }
-        if let Err(e) = result {
-            tracing::warn!(%node, "machine report failed: {e:#}");
+        match result {
+            Ok(()) if report.slot_availability.is_some() => {
+                session.slot_report_accepted(report.observed_at_ms);
+            }
+            Ok(()) => {}
+            Err(e) => tracing::warn!(%node, "machine report failed: {e:#}"),
         }
     }
 }
