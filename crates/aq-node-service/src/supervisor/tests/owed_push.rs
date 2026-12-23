@@ -259,3 +259,58 @@ async fn an_unknown_owed_push_holds_the_slot() {
     assert_eq!(runs(&backend.0), 1);
     stop(handle, tx).await;
 }
+
+/// The slot report the server reads (`code` per listed slot), as sent at `at_ms`.
+fn listed(rig: &Rig, at_ms: u64) -> Vec<(u32, String)> {
+    let mut history = rig.history.lock().unwrap();
+    let report = history.snapshot(Uuid::nil(), Uuid::nil(), 1, at_ms);
+    report
+        .expect("a complete slot report")
+        .unavailable
+        .into_iter()
+        .map(|s| (s.slot, s.code))
+        .collect()
+}
+
+/// X7 hosted run 50941337944: the server settled a stopped attempt as if its slot were freed,
+/// one second after its stop receipt and before its source push and result, because the
+/// worker's slot report did not list the slot. From its stop until it is settled, the slot is
+/// listed: `finishing_attempt` while the result is unreported, then the push hold while the
+/// push is owed. It leaves the list only once the push lands and the slot takes work again.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_attempt_keeps_its_slot_listed_until_its_result_and_push_land() {
+    let mut rig = rig(1);
+    rig.config.retry.fault_backoff_start_ms = 5_000;
+    rig.config.retry.fault_backoff_max_ms = 10_000;
+    let backend = owing(1);
+    rig.history = backend.session.recovery_slots.clone();
+    let (reported, result) = watch::channel(false);
+    script(&backend, 1, vec![Step::Finishing(result), Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    let finishing = vec![(1, crate::session::FINISHING_ATTEMPT.to_string())];
+
+    sleep(Duration::from_secs(1)).await;
+    let at = wall() + 1_000;
+    assert_eq!(listed(&rig, at), finishing, "stopped, result not reported");
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(
+        listed(&rig, at + 1),
+        finishing,
+        "however long the result takes"
+    );
+
+    reported.send_replace(true);
+    sleep(Duration::from_secs(1)).await;
+    let held = listed(&rig, at + 2);
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        held[0].1, "result_source_retention_failed",
+        "its push is owed"
+    );
+    assert_eq!(runs(&backend), 1);
+
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(runs(&backend), 2, "{:?}", calls(&backend));
+    assert_eq!(listed(&rig, at + 3), [], "settled: the slot is free");
+    stop(handle, tx).await;
+}

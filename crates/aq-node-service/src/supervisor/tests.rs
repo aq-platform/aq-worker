@@ -20,6 +20,7 @@ enum Step {
     ErrorAdmitted,
     /// Fails before its launch: preparation of this attempt failed.
     LaunchFail(Uuid),
+    AdmissionRace(Uuid),
     /// Finishes an admitted attempt (its journal holds it).
     Finished,
     /// Waits for the forced shutdown.
@@ -29,6 +30,9 @@ enum Step {
     Observe,
     /// Admitted and running (journal and driver.json written) until the task is aborted.
     Running,
+    /// Admitted, then stopped: lists its slot as finishing (as the native runner does before
+    /// it reports the stop) and reports its result when the receiver turns `true`.
+    Finishing(watch::Receiver<bool>),
 }
 #[derive(Default)]
 struct FakeBackend {
@@ -147,6 +151,10 @@ impl SlotBackend for FakeBackend {
             Some(Step::Outcome(o)) => Ok(o),
             Some(Step::Error) | Some(Step::Down) => anyhow::bail!("boom"),
             Some(Step::Fail(text)) => anyhow::bail!(text),
+            Some(Step::AdmissionRace(attempt)) => {
+                Err(anyhow::anyhow!("capability snapshot changed")
+                    .context(AdmissionRaceExhausted { attempt }))
+            }
             Some(Step::LaunchFail(attempt)) => {
                 std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
                 let failure = LaunchFailure {
@@ -184,6 +192,12 @@ impl SlotBackend for FakeBackend {
                 let owner = serde_json::json!({"owner": {"attempt_id": Uuid::from_u128(43)}});
                 std::fs::write(dir.join("driver.json"), owner.to_string()).unwrap();
                 std::future::pending().await
+            }
+            Some(Step::Finishing(mut reported)) => {
+                std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
+                self.session.finishing(ctx.slot).await;
+                let _ = reported.wait_for(|v| *v).await;
+                Ok(AttemptOutcome::AttemptStopped)
             }
             Some(Step::Observe) => {
                 *self.observed.lock().unwrap() = Some(pause.clone());

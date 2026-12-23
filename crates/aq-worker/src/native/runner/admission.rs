@@ -58,6 +58,8 @@ struct Admission {
     pipeline: Arc<InputPipeline>,
     producer: ScopedPresenceProducer,
     held: std::fs::File,
+    #[cfg(test)]
+    reserve_refusals: std::sync::Mutex<std::collections::VecDeque<anyhow::Error>>,
 }
 type Found = (AttemptOffer, bool, u64, InFlight);
 impl Admission {
@@ -108,8 +110,10 @@ impl Admission {
         let materials =
             MaterialStore::open(&config.state_dir.join("materials"), identity.clone(), 32)?;
         let mut pipeline = InputPipeline::new(journal, materials, client.clone());
-        if let Some((node, _)) = &node {
-            pipeline = pipeline.with_inventory(node.inventory.clone());
+        if let Some((node, slot)) = &node {
+            pipeline = pipeline
+                .with_inventory(node.inventory.clone())
+                .with_node_slot(node.clone(), *slot);
         }
         let pipeline = Arc::new(pipeline);
         check_root(&config, &held)?;
@@ -139,10 +143,12 @@ impl Admission {
             pipeline,
             producer,
             held,
+            #[cfg(test)]
+            reserve_refusals: Default::default(),
         })
     }
     async fn execute<E: NativeExecutor>(
-        self,
+        &self,
         executor: &mut E,
         found: Found,
     ) -> Result<RunDisposition> {
@@ -162,7 +168,7 @@ impl Admission {
             ..
         } = self;
         let (offer, workspace_required, offer_deadline, in_flight) = found;
-        check_root(&config, &held)?;
+        check_root(config, held)?;
         if *shutdown.borrow() {
             return Ok(RunDisposition::ShutdownBeforeAdmission);
         };
@@ -189,27 +195,32 @@ impl Admission {
             .context("native reservation overflow")?;
         let deadline = maximum.min(offer_deadline);
         let original = offer.offer.clone();
-        let id = pipeline
+        let reserved = pipeline
             .reserve_with_workspaces(
                 offer,
                 config.runtime.clone(),
                 deadline,
-                disk,
+                *disk,
                 workspace_required,
             )
-            .await
-            .context(failure)?;
+            .await;
+        #[cfg(test)]
+        let reserved = match self.reserve_refusals.lock().unwrap().pop_front() {
+            Some(error) => Err(error),
+            None => reserved,
+        };
+        let id = reserved.map_err(|e| preparation_error(e, failure))?;
         let grant = prepare::Preparation {
-            pipeline: &pipeline,
-            inventory: &producer,
-            config: &config,
+            pipeline,
+            inventory: producer,
+            config,
         }
-        .collect(&original, deadline, git)
+        .collect(&original, deadline, git.clone())
         .await
-        .context(failure)?;
+        .map_err(|e| preparation_error(e, failure))?;
         drop(in_flight);
-        check_root(&config, &held)?;
-        if let Some(h) = &heartbeat {
+        check_root(config, held)?;
+        if let Some(h) = heartbeat {
             h.check()?;
         }
         let prepared_state = pipeline.snapshot().await?;
@@ -225,8 +236,10 @@ impl Admission {
         pipeline.check_phase_execution(&grant).await?;
         // Never select/cancel this future on shutdown: the executor owns physical stop
         // and durable evidence. Its guardian enforces the original execution caps.
-        executor.execute(pipeline.clone(), grant, shutdown).await?;
-        check_completed(&config, &pipeline, id).await?;
+        executor
+            .execute(pipeline.clone(), grant, shutdown.clone())
+            .await?;
+        check_completed(config, pipeline, id).await?;
         // Spec 0022 §3: the stopped attempt no longer holds its harness bundle.
         #[cfg(feature = "provider_records")]
         if let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal {
@@ -235,7 +248,7 @@ impl Admission {
         {
             settings.host.docker_local.harness_bundles.release(id);
         }
-        if let Some(h) = &heartbeat {
+        if let Some(h) = heartbeat {
             h.check()?;
         }
         Ok(RunDisposition::AttemptStopped)
@@ -330,3 +343,48 @@ fn open_scope(
     Ok((held, journal))
 }
 mod polling;
+
+// Only definite, typed stale-input refusals bypass the existing preparation failure.
+fn preparation_error(
+    error: anyhow::Error,
+    failure: aq_node_service::LaunchFailure,
+) -> anyhow::Error {
+    if error
+        .downcast_ref::<aq_node_service::native_transport::AdmissionRace>()
+        .is_some()
+    {
+        error
+    } else {
+        error.context(failure)
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_dispatch<E: NativeExecutor>(
+    config: NativeConfig,
+    git: GitClient,
+    pipeline: Arc<InputPipeline>,
+    client: NativeClient,
+    producer: ScopedPresenceProducer,
+    executor: &mut E,
+    refusals: Vec<anyhow::Error>,
+) -> Result<RunDisposition> {
+    let held = std::fs::File::open(&config.state_dir)?;
+    let identity = pipeline.snapshot().await?.identity;
+    let (_, shutdown) = watch::channel(false);
+    Admission {
+        disk: git.native_reservation_bytes()?,
+        config,
+        git,
+        pipeline,
+        client,
+        producer,
+        held,
+        identity,
+        shutdown,
+        heartbeat: None,
+        reserve_refusals: std::sync::Mutex::new(refusals.into()),
+    }
+    .dispatch(executor, None)
+    .await
+}

@@ -55,7 +55,12 @@ fn matches_source_reservation(
     Ok(s.source == *source.binding()?
         && s.git_author == a.reservation.git_author
         && s.managed_root == source.root
-        && s.reserved_disk_bytes == a.reservation.disk_bytes)
+        && reservation_matches(s.reserved_disk_bytes, a)?)
+}
+/// Result creation records the accepted reservation plus the attempt's LFS
+/// charge (`Attempt::reserved_disk_bytes`), so compare against the same sum.
+pub(super) fn reservation_matches(recorded: u64, a: &Attempt) -> Result<bool> {
+    Ok(recorded == a.reserved_disk_bytes()?)
 }
 fn matches_execution_history(
     s: &ScopeRecord,

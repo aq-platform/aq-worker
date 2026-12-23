@@ -26,6 +26,8 @@ pub mod preparation_refresh_v1;
 pub mod preparation_v2;
 mod refresh_history;
 mod refresh_terminal;
+#[cfg(test)]
+mod retry_tests;
 mod scoped_presence;
 pub mod source;
 #[cfg(any(test, feature = "test-support"))]
@@ -52,8 +54,9 @@ pub struct NativeClient {
     workspace_expansion: bool,
 }
 pub use aq_node_service::native_transport::{
-    FETCH_BACKOFF, FETCH_SPAN, FETCH_TRIES, HttpStatus, RouteHeaders, SANDBOX_COPY_BOUND_HEADER,
-    SANDBOX_TEMPLATE_HEADER, TASK_POSTGRES_HEADER, TransportFailed, fetch_retry_wait,
+    FETCH_BACKOFF, FETCH_SPAN, FETCH_TRIES, HttpStatus, RouteHeaders, SAME_BACKOFF, SAME_TRIES,
+    SANDBOX_COPY_BOUND_HEADER, SANDBOX_TEMPLATE_HEADER, TASK_POSTGRES_HEADER, TransportFailed,
+    fetch_retry_wait, retry_schedule,
 };
 pub(crate) use aq_node_service::native_transport::{refused, retry_same};
 pub async fn fetch_retried<T, F>(deadline_ns: u64, call: impl FnMut() -> F) -> Result<T>
@@ -312,6 +315,23 @@ impl NativeClient {
             "re-adoption reply names another request"
         );
         Ok(reply)
+    }
+    /// Release a stale offer without reporting a harness launch failure.
+    pub(crate) async fn decline_admission_race(&self, attempt: Uuid) -> Result<()> {
+        let request =
+            aq_protocol::WorkerDecline::new(attempt, "admission_race", "admission inputs changed");
+        let _slot = self.control_slots.try_acquire()?;
+        let response = send_json(
+            self.control
+                .post(format!("{}/v2/worker/launch-failure", self.base))
+                .header(header::AUTHORIZATION, self.credential.clone())
+                .header(header::CONTENT_TYPE, "application/json"),
+            &request,
+            4096,
+        )
+        .await?;
+        body(response, 65_536).await?;
+        Ok(())
     }
     pub async fn register(&self, request: &Register) -> Result<Register> {
         let document = TransportDocument::Register(request.clone());

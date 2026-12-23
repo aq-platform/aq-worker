@@ -1944,7 +1944,7 @@ fn recorded_merge_is_pinned_and_preserves_both_parents() {
     let main = wt.main.clone().unwrap();
     let original = wt.start.clone();
     let request = |wt: &Worktree, alias: &str, text: &str| {
-        node.record_snapshot(wt, "merge", Some(alias), None, |tree| {
+        node.record_snapshot(wt, ("merge", Some(alias)), None, None, |tree| {
             Ok(std::fs::write(tree.join("a.txt"), text)?)
         })
     };
@@ -2024,7 +2024,7 @@ fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree()
     node.add_main_view(&remote, &mut wt).unwrap();
     assert!(commit_note(&path).unwrap().contains("Merge main"));
     let err = node
-        .record_snapshot(&wt, "Merge", Some("main"), None, |tree| {
+        .record_snapshot(&wt, ("Merge", Some("main")), None, None, |tree| {
             Ok(std::fs::write(
                 tree.join("a.txt"),
                 "<<<<<<< HEAD\nbranch\n=======\nmain\n>>>>>>> main\n",
@@ -2034,7 +2034,13 @@ fn recorded_merge_requires_resolution_and_keeps_ancestry_for_an_unchanged_tree()
     assert!(err.to_string().contains("a.txt"), "{err:#}");
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), wt.start);
     let commit = node
-        .record_snapshot(&wt, "Keep our resolution", Some("main"), None, |_| Ok(()))
+        .record_snapshot(
+            &wt,
+            ("Keep our resolution", Some("main")),
+            None,
+            None,
+            |_| Ok(()),
+        )
         .unwrap();
     assert_ne!(commit, wt.start);
     assert_eq!(
@@ -2074,7 +2080,7 @@ fn retained_branch_is_fetched_verified_and_merged_by_exact_alias() {
     wt.grant.allow_merge = true;
     assert!(wt.merge_target("feature/topic").is_none());
     assert_eq!(wt.merge_target(alias), Some(tip.as_str()));
-    node.record_snapshot(&wt, "integrate", Some(alias), None, |snapshot| {
+    node.record_snapshot(&wt, ("integrate", Some(alias)), None, None, |snapshot| {
         std::fs::write(snapshot.join("feature.txt"), "feature\n")?;
         Ok(())
     })
@@ -2146,7 +2152,7 @@ fn a_fetch_of_main_or_a_task_branch_becomes_the_merge_parent() {
     let wt = NodeGit::open(&path).unwrap();
     assert_eq!(wt.merge_target("main"), Some(moved.as_str()));
     let merged = node
-        .record_snapshot(&wt, "Merge main", Some("main"), None, |tree| {
+        .record_snapshot(&wt, ("Merge main", Some("main")), None, None, |tree| {
             std::fs::write(tree.join("a.txt"), "main\n")?;
             Ok(std::fs::write(tree.join("c.txt"), "later main\n")?)
         })
@@ -2286,4 +2292,82 @@ fn an_owed_push_is_found_retried_and_settled_on_the_task_ref() {
     node.end(&wt).unwrap();
     assert!(!path.with_extension(OWED_PUSHED).exists());
     assert!(!node.owes_push(&path, attempt, true).unwrap());
+}
+
+/// An unsuccessful update-ref can mean that its effect landed before the reply
+/// was lost. Re-read HEAD for both outcomes and retry the identical snapshot.
+#[cfg(feature = "environment-try")]
+#[test]
+fn unconfirmed_record_rereads_ref_and_retry_is_idempotent() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["before", "after", "unreadable"] {
+        let central = Central::start();
+        let state = tempfile::tempdir().unwrap();
+        let (mut node, remote) = (node(state.path()), remote(&central));
+        let grant = central.grant("uncertain", None);
+        let path = at(state.path(), 200);
+        let wt = node
+            .start(&remote, &grant, Uuid::from_u128(200), &path)
+            .unwrap();
+        let wrapper = state.path().join("git-wrapper");
+        let marker = state.path().join("confirm-failed");
+        let real = git_executable();
+        std::fs::write(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+case " $* " in
+  *" update-ref --no-deref HEAD "*)
+    if [ '{mode}' != before ]; then '{real}' "$@" || exit; fi
+    if [ '{mode}' = unreadable ]; then touch '{marker}'; fi
+    exit 1;;
+  *" rev-parse --verify HEAD "*)
+    if [ -f '{marker}' ]; then exit 1; fi;;
+esac
+exec '{real}' "$@"
+"#,
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        node.git = wrapper;
+        let fill =
+            |tree: &Path| -> Result<()> { Ok(std::fs::write(tree.join("new.txt"), "snapshot\n")?) };
+        let error = node.record(&wt, "record", None, fill).unwrap_err();
+        let failure = error.downcast_ref::<RecordFailure>().unwrap();
+        assert_eq!(failure.cause, "record_ref_update_failed");
+        let landed = git(&path, &["rev-parse", "HEAD"]);
+        match mode {
+            "before" => {
+                assert_eq!(failure.landed, Some(false));
+                assert_eq!(failure.head.as_deref(), Some(wt.start.as_str()));
+                assert_eq!(landed, wt.start);
+            }
+            "after" => {
+                assert_eq!(failure.landed, Some(true));
+                assert_eq!(failure.head, failure.commit);
+                assert_eq!(failure.head.as_deref(), Some(landed.as_str()));
+            }
+            _ => {
+                assert_eq!(failure.landed, None);
+                assert_eq!(failure.head, None);
+                std::fs::remove_file(&marker).unwrap();
+            }
+        }
+        if mode != "before" {
+            let again = node.record(&wt, "retry", None, fill).unwrap();
+            assert_eq!(again, landed);
+            assert_eq!(
+                git(
+                    &path,
+                    &["rev-list", "--count", &format!("{}..HEAD", wt.start)]
+                ),
+                "1"
+            );
+            node.push_head(&remote, &path).unwrap();
+            assert_eq!(central.head(&grant.task_ref), Some(landed));
+        }
+        node.end(&wt).unwrap();
+    }
 }

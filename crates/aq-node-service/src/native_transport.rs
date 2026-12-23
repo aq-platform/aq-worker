@@ -1,5 +1,6 @@
 //! Bounded retries for native HTTP requests; callers supply their boot clock.
 use anyhow::{Result, ensure};
+use rand::Rng;
 use reqwest::{Response, StatusCode, header};
 use std::{future::Future, time::Duration};
 /// A refused native request: its status and the `Retry-After` seconds it carried.
@@ -11,6 +12,49 @@ impl std::fmt::Display for HttpStatus {
     }
 }
 impl std::error::Error for HttpStatus {}
+/// A definite pre-launch refusal: the offered inputs are no longer current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionRace {
+    PinnedPhaseInputsChanged,
+    CapabilitySnapshotChanged,
+}
+impl std::fmt::Display for AdmissionRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PinnedPhaseInputsChanged => "pinned_phase_execution_inputs_changed",
+            Self::CapabilitySnapshotChanged => "capability_snapshot_changed",
+        })
+    }
+}
+impl std::error::Error for AdmissionRace {}
+impl AdmissionRace {
+    fn from_payload(status: StatusCode, payload: &serde_json::Value) -> Option<Self> {
+        if status != StatusCode::CONFLICT {
+            return None;
+        }
+        // A specific machine code takes precedence over any explanatory text.
+        let code = payload["code"]
+            .as_str()
+            .or_else(|| payload["error"].as_str());
+        match code {
+            Some("pinned_phase_execution_inputs_changed") => Some(Self::PinnedPhaseInputsChanged),
+            Some("capability_snapshot_changed") => Some(Self::CapabilitySnapshotChanged),
+            None | Some("Conflict" | "conflict") => {
+                match payload["reason"]
+                    .as_str()
+                    .or_else(|| payload["message"].as_str())
+                {
+                    Some("pinned phase execution inputs changed") => {
+                        Some(Self::PinnedPhaseInputsChanged)
+                    }
+                    Some("capability snapshot changed") => Some(Self::CapabilitySnapshotChanged),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
 /// A send that failed in transport (connect, timeout, reset): its disposition is unknown.
 #[derive(Debug)]
 pub struct TransportFailed(pub &'static str);
@@ -33,6 +77,7 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
         .and_then(|v| v.to_str().ok()?.trim().parse().ok())
         .map(Duration::from_secs);
     let body = response.text().await.unwrap_or_default();
+    let payload = serde_json::from_str::<serde_json::Value>(&body).ok();
     let body: String = body.chars().take(400).collect();
     tracing::warn!(%path, %status, %body, "native endpoint refused");
     let gone = status == StatusCode::CONFLICT && body.contains("execution cancelled"); // released: 410, never retried
@@ -41,7 +86,13 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
         retry_after,
     ));
     // The owner's login age limit is a refusal the node shows, not only logs.
-    let payload = serde_json::from_str::<serde_json::Value>(&body).ok();
+    let error = match payload
+        .as_ref()
+        .and_then(|v| AdmissionRace::from_payload(status, v))
+    {
+        Some(race) => error.context(race),
+        None => error,
+    };
     let contention = status == StatusCode::SERVICE_UNAVAILABLE
         && payload.as_ref().is_some_and(|v| {
             v["error"] == "overloaded"
@@ -63,24 +114,72 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
 pub const SAME_TRIES: u32 = 8;
 pub const SAME_BACKOFF: (Duration, Duration) =
     (Duration::from_millis(60), Duration::from_millis(480));
-/// A `503` (`row lock contended; retry the same operation`, `unavailable`) says nothing was
-/// applied and asks for the same operation again. True after a short jittered wait when the
-/// caller should resend the identical request; false when the response is final, `tries` are
-/// used up, or the wait would pass `deadline_ns`. A transport failure is never resent here.
+/// A `503` (a row-lock contention or an `unavailable` failure) says nothing was applied and
+/// asks for the same operation again. `true` after a jittered wait — honouring a carried
+/// `Retry-After` (never shorter) — when the caller should resend the identical request;
+/// `false` when the response is final, the `SAME_TRIES` attempts are used up, or a wait would
+/// pass `deadline_ns`. A transport failure is never resent here.
 pub async fn retry_same(response: &Response, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
-    response.status() == StatusCode::SERVICE_UNAVAILABLE
-        && wait_for_replay(response.url().path(), tries, deadline_ns, now).await
-}
-async fn wait_for_replay(path: &str, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
-    if *tries + 1 >= SAME_TRIES {
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+        .map(Duration::from_secs);
+    let Some(wait) = retry_schedule(
+        response.status(),
+        tries,
+        deadline_ns,
+        now,
+        retry_after,
+        &mut rand::thread_rng(),
+    ) else {
         return false;
+    };
+    tracing::warn!(path = %response.url().path(), attempt = *tries, "native endpoint answered 503; same operation resent in {wait:?}");
+    tokio::time::sleep(wait).await;
+    true
+}
+/// The wait before one more 503 resend, or `None`: a non-retryable (non-`503`) status;
+/// `SAME_TRIES` are used up; or a wait would end at or past `deadline_ns`. The equal-jitter
+/// ceiling doubles from `SAME_BACKOFF.0` to `SAME_BACKOFF.1`; waits are at least half that
+/// ceiling, or a carried `Retry-After` when longer. A seeded `rng` drives the jitter and only the
+/// supplied clocks (`now_ns`, `deadline_ns`) are read, so a test can read the whole schedule with
+/// no sleep; a production send sleeps the computed wait.
+pub fn retry_schedule(
+    status: StatusCode,
+    tries: &mut u32,
+    deadline_ns: u64,
+    now_ns: u64,
+    retry_after: Option<Duration>,
+    rng: &mut impl Rng,
+) -> Option<Duration> {
+    if status != StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+    if *tries + 1 >= SAME_TRIES {
+        return None;
     }
     let (base, cap) = SAME_BACKOFF;
-    let wait = crate::backoff::equal_jittered(*tries, base, cap, &mut rand::thread_rng());
-    if now.saturating_add(wait.as_nanos() as u64) >= deadline_ns {
-        return false;
+    let backoff = crate::backoff::equal_jittered(*tries, base, cap, rng);
+    // Retry-After is a minimum, even when it exceeds the backoff cap.
+    let wait = retry_after.map_or(backoff, |after| after.max(backoff));
+    if now_ns.saturating_add(wait.as_nanos() as u64) >= deadline_ns {
+        return None;
     }
     *tries += 1;
+    Some(wait)
+}
+async fn wait_for_replay(path: &str, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
+    let Some(wait) = retry_schedule(
+        StatusCode::SERVICE_UNAVAILABLE,
+        tries,
+        deadline_ns,
+        now,
+        None,
+        &mut rand::thread_rng(),
+    ) else {
+        return false;
+    };
     tracing::warn!(%path, attempt = *tries, "native endpoint answered 503; same operation resent in {wait:?}");
     tokio::time::sleep(wait).await;
     true
@@ -586,5 +685,57 @@ mod tests {
         .unwrap_err();
         assert_eq!(sends.load(Ordering::SeqCst), 1);
         assert!(e.downcast_ref::<ResendsExhausted>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod admission_race_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn admission_race_requires_conflict_and_exact_structured_code_or_legacy_reason() {
+        for (code, reason, expected) in [
+            (
+                "pinned_phase_execution_inputs_changed",
+                "pinned phase execution inputs changed",
+                AdmissionRace::PinnedPhaseInputsChanged,
+            ),
+            (
+                "capability_snapshot_changed",
+                "capability snapshot changed",
+                AdmissionRace::CapabilitySnapshotChanged,
+            ),
+        ] {
+            for payload in [
+                json!({"code":code}),
+                json!({"error":code}),
+                json!({"code":"Conflict","reason":reason}),
+                json!({"error":"conflict","message":reason}),
+            ] {
+                assert_eq!(
+                    AdmissionRace::from_payload(StatusCode::CONFLICT, &payload),
+                    Some(expected)
+                );
+                assert_eq!(
+                    AdmissionRace::from_payload(StatusCode::BAD_REQUEST, &payload),
+                    None
+                );
+            }
+            assert_eq!(
+                AdmissionRace::from_payload(
+                    StatusCode::CONFLICT,
+                    &json!({"code":"unrelated","reason":reason})
+                ),
+                None
+            );
+            assert_eq!(
+                AdmissionRace::from_payload(
+                    StatusCode::CONFLICT,
+                    &json!({"message":format!("prefix {reason}")})
+                ),
+                None
+            );
+        }
     }
 }
