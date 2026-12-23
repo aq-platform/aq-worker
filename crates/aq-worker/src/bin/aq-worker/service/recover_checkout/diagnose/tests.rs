@@ -570,3 +570,74 @@ async fn independent_diagnosis_reads_only_a_verified_idle_poll_without_taking_ow
     run("journal_unreadable");
     drop(held);
 }
+
+#[tokio::test]
+async fn held_slot_reports_exact_identity_across_boots_and_explicit_unknown_evidence() {
+    use aq_machine_load::slot_availability::{HeldSlotIdentity, SlotHistory};
+    let f = Fixture::new(1);
+    f.reserve();
+    f.hold(&format!(
+        "recovery_exhausted: attempt {}: private cause",
+        f.query.expected_attempt_id
+    ));
+    let published = fs::read(f.journal().join("journal.json")).unwrap();
+    let snapshot = |boot| {
+        // A fresh history models a restarted supervisor; identity comes from disk.
+        let mut history = SlotHistory::default();
+        history.observe(1, Some("recovery_exhausted"), 1);
+        let mut report = history.snapshot(f.identity.node_id, boot, 1, 2).unwrap();
+        crate::service::machine_reporting::enrich_held_slots(
+            &mut report,
+            &f.layout,
+            Some(limits()),
+        );
+        assert_eq!(report.unavailable.len(), 1);
+        assert_eq!(report.unavailable[0].code, "recovery_exhausted");
+        report
+    };
+    for boot in [f.identity.boot_id, Uuid::new_v4()] {
+        let report = snapshot(boot);
+        let identity = &report.unavailable[0].identity;
+        assert_eq!(
+            identity,
+            &HeldSlotIdentity::Known {
+                attempt_id: f.query.expected_attempt_id,
+                assignment_generation: f.generation,
+                boot_id: f.identity.boot_id,
+            }
+        );
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(wire["boot_id"], boot.to_string());
+        assert_eq!(
+            wire["unavailable"][0]["identity"],
+            serde_json::json!({
+                "status": "known", "attempt_id": f.query.expected_attempt_id,
+                "assignment_generation": f.generation, "boot_id": f.identity.boot_id,
+            })
+        );
+        assert!(
+            !serde_json::to_string(&wire)
+                .unwrap()
+                .contains("private cause")
+        );
+        assert_eq!(f.sample().journal_attempt.unwrap().generation, f.generation);
+    }
+    assert_eq!(
+        fs::read(f.journal().join("journal.json")).unwrap(),
+        published
+    );
+    fs::write(f.journal().join("journal.json"), b"corrupt").unwrap();
+    assert_eq!(
+        snapshot(Uuid::new_v4()).unavailable[0].identity,
+        HeldSlotIdentity::Unknown {
+            missing_evidence: "journal_format".into(),
+        }
+    );
+    fs::remove_file(f.journal().join("journal.json")).unwrap();
+    let unknown = snapshot(Uuid::new_v4());
+    assert_eq!(
+        serde_json::to_value(&unknown).unwrap()["unavailable"][0]["identity"],
+        serde_json::json!({"status": "unknown", "missing_evidence": "journal_missing"})
+    );
+    assert!(f.layout.slot_held(1).exists());
+}

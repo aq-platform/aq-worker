@@ -336,8 +336,9 @@ report with the server's historical node, boot, slot, attempt and generation.
 
 The acknowledgement uses the existing `operation_id` and `report` envelope.
 The report has phase `held_slot_diagnosis` and a `details.status` of
-`observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,
-`unavailable`, `unsupported` or `invalid_scope`. `ok` is true for
+`observed`, `stale_node`, `assignment_mismatch`, `unavailable`, `unsupported`
+or `invalid_scope`. A held-slot identity mismatch includes the bounded
+`details.expected_identity` described in [the held-slot identity contract](held-slot-identity.md). `ok` is true for
 `observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
 when the journal identity matches. Every `unavailable` report also includes a
 nonempty `details.missing_evidence`, including setup errors and
