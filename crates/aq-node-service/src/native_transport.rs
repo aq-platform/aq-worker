@@ -1,5 +1,6 @@
 //! Bounded retries for native HTTP requests; callers supply their boot clock.
 use anyhow::{Result, ensure};
+use rand::Rng;
 use reqwest::{Response, StatusCode, header};
 use std::{future::Future, time::Duration};
 /// A refused native request: its status and the `Retry-After` seconds it carried.
@@ -113,24 +114,68 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
 pub const SAME_TRIES: u32 = 8;
 pub const SAME_BACKOFF: (Duration, Duration) =
     (Duration::from_millis(60), Duration::from_millis(480));
-/// A `503` (`row lock contended; retry the same operation`, `unavailable`) says nothing was
-/// applied and asks for the same operation again. True after a short jittered wait when the
-/// caller should resend the identical request; false when the response is final, `tries` are
-/// used up, or the wait would pass `deadline_ns`. A transport failure is never resent here.
+/// A `503` (a row-lock contention or an `unavailable` failure) says nothing was applied and
+/// asks for the same operation again. `true` after a jittered wait — honouring a carried
+/// `Retry-After` (never shorter) — when the caller should resend the identical request;
+/// `false` when the response is final, the `SAME_TRIES` attempts are used up, or a wait would
+/// pass `deadline_ns`. A transport failure is never resent here.
 pub async fn retry_same(response: &Response, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
-    response.status() == StatusCode::SERVICE_UNAVAILABLE
-        && wait_for_replay(response.url().path(), tries, deadline_ns, now).await
-}
-async fn wait_for_replay(path: &str, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
-    if *tries + 1 >= SAME_TRIES {
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+        .map(Duration::from_secs);
+    let Some(wait) =
+        retry_schedule(response.status(), tries, deadline_ns, now, retry_after, &mut rand::thread_rng())
+    else {
         return false;
+    };
+    tracing::warn!(path = %response.url().path(), attempt = *tries, "native endpoint answered 503; same operation resent in {wait:?}");
+    tokio::time::sleep(wait).await;
+    true
+}
+/// The wait before one more 503 resend, or `None`: a non-retryable (non-`503`) status;
+/// `SAME_TRIES` are used up; or a wait would end at or past `deadline_ns`. The wait is within
+/// `SAME_BACKOFF` (doubles across the attempts), or equal to a carried `Retry-After` when it is
+/// longer than the backoff. Pure and deterministic: a seeded `rng` drives the jitter and only the
+/// supplied clocks (`now_ns`, `deadline_ns`) are read, so a test can read the whole schedule with
+/// no sleep; a production send sleeps the computed wait.
+pub fn retry_schedule(
+    status: StatusCode,
+    tries: &mut u32,
+    deadline_ns: u64,
+    now_ns: u64,
+    retry_after: Option<Duration>,
+    rng: &mut impl Rng,
+) -> Option<Duration> {
+    if status != StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+    if *tries + 1 >= SAME_TRIES {
+        return None;
     }
     let (base, cap) = SAME_BACKOFF;
-    let wait = crate::backoff::equal_jittered(*tries, base, cap, &mut rand::thread_rng());
-    if now.saturating_add(wait.as_nanos() as u64) >= deadline_ns {
-        return false;
+    let backoff = crate::backoff::equal_jittered(*tries, base, cap, rng);
+    // The wait is the jittered backoff, or `Retry-After` if it is longer (a longer `Retry-After`
+    // is honoured rather than shortened to the cap, per the AC).
+    let wait = retry_after.map_or(backoff, |after| after.max(backoff));
+    if now_ns.saturating_add(wait.as_nanos() as u64) >= deadline_ns {
+        return None;
     }
     *tries += 1;
+    Some(wait)
+}
+async fn wait_for_replay(path: &str, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
+    let Some(wait) = retry_schedule(
+        StatusCode::SERVICE_UNAVAILABLE,
+        tries,
+        deadline_ns,
+        now,
+        None,
+        &mut rand::thread_rng(),
+    ) else {
+        return false;
+    };
     tracing::warn!(%path, attempt = *tries, "native endpoint answered 503; same operation resent in {wait:?}");
     tokio::time::sleep(wait).await;
     true
