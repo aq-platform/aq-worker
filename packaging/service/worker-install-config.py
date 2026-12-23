@@ -1469,19 +1469,30 @@ def report_hold_evidence(output, scope):
     journal = diagnosis["journal_attempt"]
     if journal is not None:
         journal = project_hold_journal(journal)
-        if journal["boot_id"] != scope["boot_id"]:
-            return held_slot_report("stale_boot")
     attempt = scope["expected_attempt_id"]
-    if hold_attempt not in (None, attempt) or (journal is not None and journal["attempt_id"] != attempt):
-        return held_slot_report("stale_attempt")
+    if (
+        hold_attempt not in (None, attempt)
+        or journal is not None and (
+            journal["boot_id"] != scope["boot_id"]
+            or journal["attempt_id"] != attempt
+            or journal["generation"] != scope["expected_generation"]
+        )
+    ):
+        report = held_slot_report("assignment_mismatch")
+        # Fixed, typed values only: never return private marker text or paths.
+        report["details"]["expected_identity"] = ({
+            "status": "known", "attempt_id": journal["attempt_id"],
+            "assignment_generation": journal["generation"], "boot_id": journal["boot_id"],
+        } if journal is not None else {
+            "status": "unknown", "missing_evidence": gap or "journal_attempt_missing",
+        })
+        return report
     if journal is None:
         # With no journal, only a marker naming this attempt can be returned.
         return held_slot_report(
             "unavailable", diagnosis if hold_attempt == attempt else None,
             reason=gap or "journal_attempt_missing",
         )
-    if journal["generation"] != scope["expected_generation"]:
-        return held_slot_report("wrong_generation")
     diagnosis["journal_attempt"] = journal
     return held_slot_report("observed", diagnosis)
 

@@ -1,5 +1,7 @@
 //! Read only the current slot's bounded hold marker and sealed native journal.
 mod available;
+mod identity;
+pub(in crate::service) use identity::held_identity;
 
 use super::super::recovery::SourceFailure;
 use super::*;
