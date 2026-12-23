@@ -16,6 +16,7 @@ struct InputAttempt {
 }
 type Phase = super::http::preparation_v2::AcceptedPreparation;
 type Refresh = super::http::preparation_refresh_v1::AcceptedPreparation;
+mod admission_race;
 mod context;
 mod runner_prepare;
 mod runner_refresh;

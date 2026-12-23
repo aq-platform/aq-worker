@@ -197,6 +197,40 @@ impl Staging {
             owner_pid: std::process::id(),
         })
     }
+    pub(crate) fn release_admission_race(&self) -> Result<()> {
+        self.check()?;
+        let unlink = |parent: &File, name: &str, flags| -> Result<()> {
+            let name = CString::new(name)?;
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error.into());
+                }
+            }
+            parent.sync_all()?;
+            Ok(())
+        };
+        for (parent, name) in [
+            (&self.incoming, self.artifact.as_str()),
+            (&self.slot, "download"),
+        ] {
+            // No recursive deletion: unknown members retain the scope for recovery.
+            let path = format!("/proc/self/fd/{}/{name}", parent.as_raw_fd());
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            let dir = child(parent, name, false)?;
+            for file in ["manifest.json", "objects.bundle"] {
+                unlink(&dir, file, 0)?;
+            }
+            unlink(parent, name, libc::AT_REMOVEDIR)?;
+        }
+        unlink(&self.slot, "owner.json", 0)?;
+        let stages = child(&self.root, ".native-inputs", false)?;
+        unlink(&stages, &self.artifact, libc::AT_REMOVEDIR)
+    }
     fn check(&self) -> Result<()> {
         ensure!(
             self.owner_pid == std::process::id(),

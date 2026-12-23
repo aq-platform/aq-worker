@@ -64,6 +64,15 @@ impl Registry {
         admitted.insert(id);
         Ok(())
     }
+    pub(in super::super) fn release_admission_race(&self, id: Uuid) -> Result<()> {
+        let entries = lock(&self.entries)?;
+        ensure!(
+            !entries.entries.contains_key(&id) && !entries.fenced.contains(&id),
+            "admission race cannot release a claimed host"
+        );
+        lock(&self.admitted)?.remove(&id);
+        Ok(())
+    }
     pub(in super::super) fn result_stopped(
         &self,
         scope: &LaunchExecutionScope,

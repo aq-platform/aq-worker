@@ -11,6 +11,49 @@ impl std::fmt::Display for HttpStatus {
     }
 }
 impl std::error::Error for HttpStatus {}
+/// A definite pre-launch refusal: the offered inputs are no longer current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionRace {
+    PinnedPhaseInputsChanged,
+    CapabilitySnapshotChanged,
+}
+impl std::fmt::Display for AdmissionRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PinnedPhaseInputsChanged => "pinned_phase_execution_inputs_changed",
+            Self::CapabilitySnapshotChanged => "capability_snapshot_changed",
+        })
+    }
+}
+impl std::error::Error for AdmissionRace {}
+impl AdmissionRace {
+    fn from_payload(status: StatusCode, payload: &serde_json::Value) -> Option<Self> {
+        if status != StatusCode::CONFLICT {
+            return None;
+        }
+        // A specific machine code takes precedence over any explanatory text.
+        let code = payload["code"]
+            .as_str()
+            .or_else(|| payload["error"].as_str());
+        match code {
+            Some("pinned_phase_execution_inputs_changed") => Some(Self::PinnedPhaseInputsChanged),
+            Some("capability_snapshot_changed") => Some(Self::CapabilitySnapshotChanged),
+            None | Some("Conflict" | "conflict") => {
+                match payload["reason"]
+                    .as_str()
+                    .or_else(|| payload["message"].as_str())
+                {
+                    Some("pinned phase execution inputs changed") => {
+                        Some(Self::PinnedPhaseInputsChanged)
+                    }
+                    Some("capability snapshot changed") => Some(Self::CapabilitySnapshotChanged),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
 /// A send that failed in transport (connect, timeout, reset): its disposition is unknown.
 #[derive(Debug)]
 pub struct TransportFailed(pub &'static str);
@@ -33,6 +76,7 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
         .and_then(|v| v.to_str().ok()?.trim().parse().ok())
         .map(Duration::from_secs);
     let body = response.text().await.unwrap_or_default();
+    let payload = serde_json::from_str::<serde_json::Value>(&body).ok();
     let body: String = body.chars().take(400).collect();
     tracing::warn!(%path, %status, %body, "native endpoint refused");
     let gone = status == StatusCode::CONFLICT && body.contains("execution cancelled"); // released: 410, never retried
@@ -41,7 +85,13 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
         retry_after,
     ));
     // The owner's login age limit is a refusal the node shows, not only logs.
-    let payload = serde_json::from_str::<serde_json::Value>(&body).ok();
+    let error = match payload
+        .as_ref()
+        .and_then(|v| AdmissionRace::from_payload(status, v))
+    {
+        Some(race) => error.context(race),
+        None => error,
+    };
     let contention = status == StatusCode::SERVICE_UNAVAILABLE
         && payload.as_ref().is_some_and(|v| {
             v["error"] == "overloaded"
@@ -586,5 +636,57 @@ mod tests {
         .unwrap_err();
         assert_eq!(sends.load(Ordering::SeqCst), 1);
         assert!(e.downcast_ref::<ResendsExhausted>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod admission_race_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn admission_race_requires_conflict_and_exact_structured_code_or_legacy_reason() {
+        for (code, reason, expected) in [
+            (
+                "pinned_phase_execution_inputs_changed",
+                "pinned phase execution inputs changed",
+                AdmissionRace::PinnedPhaseInputsChanged,
+            ),
+            (
+                "capability_snapshot_changed",
+                "capability snapshot changed",
+                AdmissionRace::CapabilitySnapshotChanged,
+            ),
+        ] {
+            for payload in [
+                json!({"code":code}),
+                json!({"error":code}),
+                json!({"code":"Conflict","reason":reason}),
+                json!({"error":"conflict","message":reason}),
+            ] {
+                assert_eq!(
+                    AdmissionRace::from_payload(StatusCode::CONFLICT, &payload),
+                    Some(expected)
+                );
+                assert_eq!(
+                    AdmissionRace::from_payload(StatusCode::BAD_REQUEST, &payload),
+                    None
+                );
+            }
+            assert_eq!(
+                AdmissionRace::from_payload(
+                    StatusCode::CONFLICT,
+                    &json!({"code":"unrelated","reason":reason})
+                ),
+                None
+            );
+            assert_eq!(
+                AdmissionRace::from_payload(
+                    StatusCode::CONFLICT,
+                    &json!({"message":format!("prefix {reason}")})
+                ),
+                None
+            );
+        }
     }
 }

@@ -102,6 +102,17 @@ fn hold_log_key(reason: &str) -> (&str, &str) {
     }
     ("", reason)
 }
+/// Admission retries ended without attempting a harness launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionRaceExhausted {
+    pub attempt: Uuid,
+}
+impl std::fmt::Display for AdmissionRaceExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("admission_race_exhausted")
+    }
+}
+impl std::error::Error for AdmissionRaceExhausted {}
 /// Attached by the backend to the error of an attempt that failed before its launch: the slot
 /// declines it at once with the error's text, so the server closes it now, not at its deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +128,13 @@ impl std::fmt::Display for LaunchFailure {
 impl LaunchFailure {
     /// The decline of the failure `e` carries, if any; its text leaves out this context.
     pub fn decline(e: &anyhow::Error) -> Option<WorkerDecline> {
+        if let Some(race) = e.downcast_ref::<AdmissionRaceExhausted>() {
+            return Some(WorkerDecline::new(
+                race.attempt,
+                "admission_race_exhausted",
+                &format!("{e:#}"),
+            ));
+        }
         let failure = e.downcast_ref::<Self>()?;
         let marker = failure.to_string();
         let text = (e.chain().map(ToString::to_string))
