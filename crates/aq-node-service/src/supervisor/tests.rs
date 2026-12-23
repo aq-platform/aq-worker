@@ -20,6 +20,7 @@ enum Step {
     ErrorAdmitted,
     /// Fails before its launch: preparation of this attempt failed.
     LaunchFail(Uuid),
+    AdmissionRace(Uuid),
     /// Finishes an admitted attempt (its journal holds it).
     Finished,
     /// Waits for the forced shutdown.
@@ -150,6 +151,10 @@ impl SlotBackend for FakeBackend {
             Some(Step::Outcome(o)) => Ok(o),
             Some(Step::Error) | Some(Step::Down) => anyhow::bail!("boom"),
             Some(Step::Fail(text)) => anyhow::bail!(text),
+            Some(Step::AdmissionRace(attempt)) => {
+                Err(anyhow::anyhow!("capability snapshot changed")
+                    .context(AdmissionRaceExhausted { attempt }))
+            }
             Some(Step::LaunchFail(attempt)) => {
                 std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
                 let failure = LaunchFailure {

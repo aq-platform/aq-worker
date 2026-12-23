@@ -313,6 +313,23 @@ impl NativeClient {
         );
         Ok(reply)
     }
+    /// Release a stale offer without reporting a harness launch failure.
+    pub(crate) async fn decline_admission_race(&self, attempt: Uuid) -> Result<()> {
+        let request =
+            aq_protocol::WorkerDecline::new(attempt, "admission_race", "admission inputs changed");
+        let _slot = self.control_slots.try_acquire()?;
+        let response = send_json(
+            self.control
+                .post(format!("{}/v2/worker/launch-failure", self.base))
+                .header(header::AUTHORIZATION, self.credential.clone())
+                .header(header::CONTENT_TYPE, "application/json"),
+            &request,
+            4096,
+        )
+        .await?;
+        body(response, 65_536).await?;
+        Ok(())
+    }
     pub async fn register(&self, request: &Register) -> Result<Register> {
         let document = TransportDocument::Register(request.clone());
         // Source feature records are validated separately from the legacy allowlist.
