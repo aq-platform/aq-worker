@@ -21,9 +21,9 @@ evidence only. No value was used to authenticate anywhere.
 | | |
 |---|---|
 | Tool | Python 3 pattern scan over every blob of a Git tree (below). No gitleaks or other scanner is installed in the sandbox. Its patterns are the token families of the repository's own scanner, `packaging/sandbox/credential_scan.py` `TOKEN_PATTERN`, plus the agent credential shape of `crates/aq-agent-channel/src/lib.rs` (`aqa_` and at least 32 token characters). |
-| Versions | Python 3.11.2, git 2.56.0; scan script sha256 `f166e16b1bed358017c6e6a42fba1357009e129ac1683579cca526ca66684320` |
-| Commit scanned | main `4ac1f5f2586fb47b79a38f7d5bb575a906e352a5` (the main AQ supplied for this attempt), and `e20ac30a51f607c2e75659b634c7c1cd83688f0b` to reconcile |
-| Command | `python3 -I scan.py /aq/git-source 4ac1f5f2` (and `… e20ac30a`) |
+| Versions | Python 3.11.2, git 2.56.0; scan script sha256 `a64ec11a342418cb03c4ef8aaca7e29800ad9fc82cde78b677a85ef92b7f2712` (the script block below, extracted with ``awk '/^```python/{f=1;next} /^```/{f=0} f'``; an earlier revision of this doc recorded a hash that did not match the printed script) |
+| Commit scanned | main `4ac1f5f2586fb47b79a38f7d5bb575a906e352a5`, rescanned at main `fc1845173c868f363b0760b0dfbf93a203048333` (2026-12-23) with byte-identical output (same 31 `path:line` rows), and `e20ac30a51f607c2e75659b634c7c1cd83688f0b` to reconcile |
+| Command | `python3 -I scan.py /aq/git-source 4ac1f5f2` (and `… e20ac30a`, `… fc184517`) |
 | Scope | Every tracked blob of the commit, line by line. Worker logs are out of scope (task `…01c9`). |
 
 Script (`scan.py`). It prints only the first 4 characters of a match:
@@ -65,6 +65,7 @@ false positives (`disk-…`, `task-…`).
 | Supervisor, `e20ac30a` (reported) | 5 | 21 | 8 | 4 | 38 | 17 |
 | This scan, `e20ac30a` | 5 | 21 | 8 | 4 | **38** | **17** |
 | This scan, main `4ac1f5f2` | 0 | 19 | 8 | 4 | **31** | **13** |
+| This scan, main `fc184517` | 0 | 19 | 8 | 4 | **31** | **13** |
 
 - **`e20ac30a`: identical.** All 38 matches and all 17 files agree per family.
   The 10 API-key matches that a word-bounded `sk-` pattern would not report are
@@ -108,7 +109,7 @@ false positives (`disk-…`, `task-…`).
   with "example value redacted after the probe" and made the fixture a run-time
   value. Current main has no match in this file.
 
-## Classification of every match on main `4ac1f5f2`
+## Classification of every match on main `4ac1f5f2` (unchanged at `fc184517`)
 
 Classes: **test fixture**, **documented placeholder**, **redacted sample** (recorded
 output of a fixture), **plausibly real**, and **not a credential** (an `sk-`
