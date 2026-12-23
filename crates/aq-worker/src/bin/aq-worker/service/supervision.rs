@@ -206,6 +206,11 @@ impl Supervisors<'_> {
         let reporting = tokio::spawn(report_node(
             worker.node_id,
             node == 1,
+            view.clone(),
+            self.backend
+                .load_native_config(worker.node_id)
+                .ok()
+                .map(|config| config.capacity),
             session,
             node_link.clone(),
             self.samples.clone(),

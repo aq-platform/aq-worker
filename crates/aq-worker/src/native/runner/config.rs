@@ -131,11 +131,17 @@ pub struct NativeConfig {
     #[serde(default)]
     pub template_harness_qualifications: BTreeMap<String, ArtifactRef>,
     pub inventory_ttl_ms: u64,
+    /// Maximum consecutive stale-input refusals before declining (default 3).
+    #[serde(default = "default_admission_race_limit")]
+    pub admission_race_limit: u32,
     #[serde(default)]
     pub executor: Option<super::codex::ExecutorConfig>,
     /// Spec 0016 §5.3: the node's per-project repositories and its git.
     #[serde(default)]
     pub node_git: Option<aq_node_git::Config>,
+}
+fn default_admission_race_limit() -> u32 {
+    3
 }
 fn file_version(file: &Metadata) -> (u64, i64, i64, i64, i64) {
     (
@@ -404,6 +410,7 @@ impl NativeConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.schema_version == 1
+                && self.admission_race_limit > 0
                 && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&self.capacity.slots)
                 && self.capacity.memory_bytes > 0
                 && self.capacity.cpu_millis > 0

@@ -1,5 +1,7 @@
 //! Readiness precedes admission; retained journal/resources survive every exit.
 mod admission;
+#[cfg(test)]
+pub(crate) use admission::test_dispatch as test_admission_dispatch;
 mod claude_docker;
 mod codex;
 mod config;

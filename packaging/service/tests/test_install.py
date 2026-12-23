@@ -331,9 +331,9 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
 
 @pytest.mark.parametrize(("case", "status", "invocations"), [
     ("node", "stale_node", 0),
-    ("boot", "stale_boot", 1),
-    ("attempt", "stale_attempt", 1),
-    ("generation", "wrong_generation", 1),
+    ("boot", "assignment_mismatch", 1),
+    ("attempt", "assignment_mismatch", 1),
+    ("generation", "assignment_mismatch", 1),
     ("journal_missing", "unavailable", 1),
     ("older_worker", "unsupported", 1),
     ("extra_command", "invalid_scope", 0),
@@ -370,6 +370,12 @@ def test_held_slot_diagnosis_reports_only_scoped_evidence(
     elif case == "bad_output":
         diagnosis["journal_attempt"]["stopped_receipt_digest"] = str(worker)
     expected = {"status": status}
+    if status == "assignment_mismatch":
+        journal = diagnosis["journal_attempt"]
+        expected["expected_identity"] = {
+            "status": "known", "attempt_id": journal["attempt_id"],
+            "assignment_generation": journal["generation"], "boot_id": journal["boot_id"],
+        }
     if status == "unavailable":
         expected["missing_evidence"] = {
             "journal_missing": "journal_missing",
@@ -2143,3 +2149,33 @@ def test_lfs_hosted_update_selects_bundled_git_and_keeps_enrollment(tmp_path):
     once = service.read_bytes()
     helper.configure(package, config, 'https://worker.example', '/usr/bin/podman', 1, 'a' * 64)
     assert service.read_bytes() == once
+
+
+@pytest.mark.parametrize("mismatch", ["attempt", "generation", "boot", "unknown"])
+def test_held_slot_reported_identity_can_retry_assignment_mismatch(held_slot_receiver, mismatch):
+    _, job, diagnosis, _, poll, _ = held_slot_receiver
+    journal = diagnosis["journal_attempt"].copy()
+    identity = {"status": "known", "attempt_id": journal["attempt_id"],
+                "assignment_generation": journal["generation"], "boot_id": journal["boot_id"]}
+    if mismatch in ("attempt", "unknown"):
+        job["expected_attempt_id"] = diagnosis["expected_attempt_id"] = str(uuid.uuid4())
+    elif mismatch == "generation":
+        job["expected_generation"] = diagnosis["expected_generation"] = journal["generation"] + 1
+    else:
+        job["boot_id"] = str(uuid.uuid4())
+    if mismatch == "unknown":
+        diagnosis["journal_attempt"] = None
+        diagnosis["missing_evidence"] = "journal_missing"
+    details = poll(diagnosis)["report"]["details"]
+    assert details == {"status": "assignment_mismatch", "expected_identity": (
+        {"status": "unknown", "missing_evidence": "journal_missing"}
+        if mismatch == "unknown" else identity
+    )}
+    # A later observation of a previously unknown journal uses the same wire identity.
+    diagnosis["journal_attempt"] = journal
+    job["operation_id"] = str(uuid.uuid4())
+    job["expected_attempt_id"] = diagnosis["expected_attempt_id"] = identity["attempt_id"]
+    job["expected_generation"] = diagnosis["expected_generation"] = identity["assignment_generation"]
+    job["boot_id"] = identity["boot_id"]
+    diagnosis["missing_evidence"] = None
+    assert poll(diagnosis)["report"]["details"]["status"] == "observed"

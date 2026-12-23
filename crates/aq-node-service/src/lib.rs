@@ -25,10 +25,10 @@ pub use layout::{Layout, ManagedCheckout, write_machine_json};
 pub use link::{LinkError, ServerLink, checked_origin, default_machine_key};
 pub use os_service::{Preflight, ServiceManager, ServiceState, UnitSpec, detect, preflight};
 pub use supervisor::{
-    AqGitFactory, AttemptOutcome, BACKOFF_MAX, BACKOFF_START, CONTROL_INTERVAL, ControlSource,
-    FailureKind, GitChild, GitFactory, LaunchFailure, MachineLink, RECOVERY_EXHAUSTED,
-    RECOVERY_RETRY_BOUND, RecoverOutcome, RecoveringAttempt, SlotBackend, SlotContext, Supervisor,
-    mark_handoff, recorded_handoff,
+    AdmissionRaceExhausted, AqGitFactory, AttemptOutcome, BACKOFF_MAX, BACKOFF_START,
+    CONTROL_INTERVAL, ControlSource, FailureKind, GitChild, GitFactory, LaunchFailure, MachineLink,
+    RECOVERY_EXHAUSTED, RECOVERY_RETRY_BOUND, RecoverOutcome, RecoveringAttempt, SlotBackend,
+    SlotContext, Supervisor, mark_handoff, recorded_handoff,
 };
 
 pub mod polling;
