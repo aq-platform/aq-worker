@@ -148,7 +148,11 @@ fn cache_reclaim_allowed(layout: &Layout) -> bool {
                 .map(|mut entries| entries.next().is_none())
                 .unwrap_or_else(|e| e.kind() == std::io::ErrorKind::NotFound)
             && std::fs::read_dir(slot).is_ok_and(|mut entries| {
-                entries.all(|entry| entry.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with("terminal-")))
+                entries.all(|entry| entry.is_ok_and(|e| {
+                    let name = e.file_name();
+                    let text = name.to_string_lossy();
+                    text != ".terminal-moving" && !text.starts_with("terminal-")
+                }))
             })
     })
 }
@@ -381,6 +385,12 @@ mod tests {
         assert!(
             !cache_reclaim_allowed(&layout),
             "unknown archives keep their cache data too"
+        );
+        std::fs::remove_dir(&unknown).unwrap();
+        std::fs::create_dir(layout.slot_state(1).join(".terminal-moving")).unwrap();
+        assert!(
+            !cache_reclaim_allowed(&layout),
+            "staged custody keeps its cache data"
         );
     }
 

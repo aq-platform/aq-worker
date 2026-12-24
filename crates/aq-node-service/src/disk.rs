@@ -78,8 +78,9 @@ pub fn usage(layout: &Layout) -> aq_machine_load::disk::DiskUsage {
         usage.slot_workspaces += children(&slot)
             .iter()
             .filter(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("terminal-"))
+                p.file_name().is_some_and(|n| {
+                    n == ".terminal-moving" || n.to_string_lossy().starts_with("terminal-")
+                })
             })
             .map(|p| bytes(p))
             .sum::<u64>();
@@ -175,8 +176,12 @@ mod tests {
             .join("repositories/project.git/refs/aq-kept/attempt");
         fs::create_dir_all(kept_ref.parent().unwrap()).unwrap();
         fs::write(&kept_ref, "retained object").unwrap();
+        let staging = root.path().join("slots/1/.terminal-moving/git/workspaces");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("source"), vec![0; 8192]).unwrap();
         let before = usage(&layout);
         assert!(before.slot_archives >= 32768);
+        assert!(before.slot_workspaces >= 8192);
         assert_eq!(reclaim(&layout).unwrap(), 1);
         assert!(!root.path().join("slots/1/archive/finished").exists());
         for slot in 2..=4 {
@@ -189,6 +194,7 @@ mod tests {
             );
         }
         assert_eq!(reclaim(&layout).unwrap(), 0);
+        assert!(staging.join("source").exists());
         assert_eq!(fs::read_to_string(kept_ref).unwrap(), "retained object");
     }
 }
