@@ -104,7 +104,7 @@ selected-version replay in `aq-observation-engine/tests/normalizers.rs`.
 
 - A real provider session and a fresh worker-launched session on an upgraded
   node. Both need operator credentials and a rollout.
-- aq-server vendoring of `aq-harness-catalog-0.1.4` and admission 0.3.9, its
+- aq-server vendoring of `aq-harness-catalog-0.1.5` and admission 0.3.10, its
   Definitions refresh and its catalog/routing checks. These belong to the
   separate aq-server repository.
 - Sandbox image/template build, digest publication, allowlisting, and helper
