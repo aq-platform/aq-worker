@@ -1,3 +1,5 @@
+pub(super) mod terminal_retention;
+
 use super::*;
 use aq_admission::{
     control::{CurrentPhase, ReconcileEntry},
@@ -32,14 +34,24 @@ impl NativeSlotBackend {
                 && enrollment.server_url == worker.server_url,
             "enrollment scope changed during recovery"
         );
+        if terminal_retention::released(&cfg.state_dir)?.is_some() {
+            terminal_retention::clear(&cfg.state_dir)?;
+            return Ok(RecoverOutcome::Released);
+        }
         // An operator `--terminal-retention` confirmation without a detach intent retains
         // its original hold. A normal pushed worktree attempt that crashed while obtaining
         // its terminal-retention receipt or reporting its result must continue recovery.
         if pending.is_none()
-            && !claimed_worktree_resuming(&cfg, worker.node_id)
             && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
         {
-            return Ok(RecoverOutcome::Held(why));
+            let resuming = claimed_worktree_resuming(&cfg, worker.node_id);
+            let outcome = Box::pin(terminal_retention::recover(
+                &cfg, &worker, &ctx, why, resuming,
+            ))
+            .await?;
+            if !resuming || !matches!(outcome, RecoverOutcome::Held(_)) {
+                return Ok(outcome);
+            }
         }
         let link = ServerLink::from_enrollment(&enrollment)?;
         if let Some(binding) = pending
@@ -311,10 +323,10 @@ pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> 
     let Some(attempt) = recover_checkout::terminal_retention::journaled_attempt(current)? else {
         return Ok(None);
     };
-    // Layout places the hold beside current. Preserve its reason and operator command.
+    // Keep the operator's reason only if it identifies this journaled attempt.
     let why = std::fs::read_to_string(current.with_file_name("held"))
         .ok()
-        .filter(|why| !why.trim().is_empty())
+        .filter(|why| hold_attempt(why) == Some(attempt))
         .unwrap_or_else(|| held_attempt("terminal_retention_journaled", attempt));
     Ok(Some(why))
 }

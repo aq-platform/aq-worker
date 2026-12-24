@@ -742,6 +742,30 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             hold: Duration::ZERO,
         }
     }
+    /// Prefer typed context and current journal identity to an earlier held report.
+    fn known_attempt(&self, ctx: &SlotContext, error: Option<&anyhow::Error>) -> Uuid {
+        error
+            .and_then(|e| e.downcast_ref::<RecoveringAttempt>().map(|a| a.0))
+            .filter(|id| !id.is_nil())
+            .or_else(|| {
+                self.sup
+                    .backend
+                    .retained_attempts(ctx)
+                    .ok()
+                    .and_then(|ids| match ids.as_slice() {
+                        [id] if !id.is_nil() => Some(*id),
+                        _ => None,
+                    })
+            })
+            .or_else(|| {
+                self.sup.layout.held_reason(ctx.slot).and_then(|why| {
+                    why.split_once(": attempt ")
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .and_then(|id| Uuid::parse_str(id.trim_end_matches(':')).ok())
+                })
+            })
+            .unwrap_or_else(Uuid::nil)
+    }
     fn archive(&self, ctx: &SlotContext) {
         let empty = self
             .sup
@@ -866,7 +890,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 "recovery ended without confirmed source retention receipt",
             )),
             Err(e) => Some(retention_failure_reason(
-                Uuid::nil(),
+                self.known_attempt(ctx, Some(&e)),
                 &format!("could not verify source retention receipt: {e:#}"),
             )),
         };
@@ -984,7 +1008,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             Ok(attempt) => attempt,
             Err(e) => {
                 tracing::warn!(slot, "check retention confirmation: {e:#}");
-                Some(Uuid::nil())
+                Some(self.known_attempt(&ctx, Some(&e)))
             }
         };
         // A stopped attempt whose work is not on its task branch yet keeps `current`: settle

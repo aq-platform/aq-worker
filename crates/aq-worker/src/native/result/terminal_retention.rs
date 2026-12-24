@@ -180,6 +180,17 @@ pub struct Refusal {
     pub action: String,
 }
 
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "terminal retention refused for attempt {}: {:?}: {}",
+            self.attempt_id, self.code, self.action
+        )
+    }
+}
+impl std::error::Error for Refusal {}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalCode {
@@ -547,7 +558,7 @@ impl<'a> Operation<'a> {
                     "terminal retention refusal does not match the stored operation"
                 );
                 let (code, action) = refusal.code.disposition();
-                bail!("{code}: {action}");
+                Err(anyhow::Error::new(refusal).context(format!("{code}: {action}")))
             }
         }
     }

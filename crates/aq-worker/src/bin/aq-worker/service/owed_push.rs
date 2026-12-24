@@ -95,6 +95,16 @@ pub(super) async fn final_refusal(
     let refused = (error.chain())
         .filter_map(|e| e.downcast_ref::<aq_node_git::PublicationRefused>())
         .any(|refusal| refusal.attempt == attempt);
+    confirmed_refusal(attempt, refused, released, confirm).await
+}
+
+/// Shared confirmation gate for source publication and terminal-retention refusals.
+pub(super) async fn confirmed_refusal(
+    attempt: Uuid,
+    refused: bool,
+    released: bool,
+    confirm: impl Future<Output = Result<bool>>,
+) -> bool {
     if !refused {
         return false;
     }
@@ -104,7 +114,7 @@ pub(super) async fn final_refusal(
     match confirm.await {
         Ok(confirmed) => confirmed,
         Err(e) => {
-            tracing::warn!(%attempt, "owed push refusal not confirmed by the server: {e:#}");
+            tracing::warn!(%attempt, "retention refusal not confirmed by the server: {e:#}");
             false
         }
     }

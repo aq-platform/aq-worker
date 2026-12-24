@@ -50,7 +50,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 Ok(Some(attempt)) => attempt,
                 Err(e) => {
                     let e = e.context("could not check for an owed source push");
-                    return Some(self.owed_push_failed(ctx, Uuid::nil(), &e));
+                    return Some(self.owed_push_failed(ctx, self.known_attempt(ctx, Some(&e)), &e));
                 }
             };
             if settled == Some(attempt) {
@@ -73,7 +73,11 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             settled = Some(attempt);
         }
         let e = anyhow::anyhow!("more than {PUSHES_PER_PASS} owed source pushes");
-        Some(self.owed_push_failed(ctx, Uuid::nil(), &e))
+        Some(self.owed_push_failed(
+            ctx,
+            settled.unwrap_or_else(|| self.known_attempt(ctx, Some(&e))),
+            &e,
+        ))
     }
 
     /// Ends a push the server refused for good (true): its commit is kept locally and the
