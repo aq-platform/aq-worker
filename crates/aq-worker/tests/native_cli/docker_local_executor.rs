@@ -441,6 +441,18 @@ fn opencode_offer_uses_preflighted_native_executor_pins() {
         };
         Ok(executor)
     };
+    #[cfg(not(feature = "project_environments"))]
+    {
+        // The default required channel promises worker-local commit recording.
+        // Without that feature preflight must refuse, even for a valid installation.
+        let refused = preflight(&config).err().unwrap();
+        let message = format!("{refused:#}");
+        assert!(message.contains("upgrade_required"), "{message}");
+        assert!(message.contains(aq_agent_channel::COMMIT_PATH), "{message}");
+        assert!(message.contains("project_environments=false"), "{message}");
+        // Pin selection itself needs no channel; keep exercising it in this build.
+        config["executor"]["settings"]["host"]["agent_channel"] = json!("disabled");
+    }
     let legacy = preflight(&config).unwrap();
     assert!(legacy.select_launch_pins(&offered).is_err());
     let claude_harness = super::result_profile::manifest(true).harness;
@@ -610,6 +622,11 @@ fn native_commands_name_missing_installation_paths() {
     config["adapter"] = json!(definition.artifact().unwrap());
     config["executor"]["composite_definition"] = json!(composite);
     config["executor"]["settings"]["host"]["root"] = json!(host);
+    // This fixture checks installation paths, independently of commit recording.
+    #[cfg(not(feature = "project_environments"))]
+    {
+        config["executor"]["settings"]["host"]["agent_channel"] = json!("disabled");
+    }
     for name in ["helper", "tmux"] {
         config["executor"]["settings"]["host"][name]["path"] = json!(program);
         config["executor"]["settings"]["host"][name]["artifact"]["digest"] =
