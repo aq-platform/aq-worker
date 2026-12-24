@@ -548,6 +548,22 @@ impl SlotBackend for NativeSlotBackend {
     async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
         self.push_owed_source(ctx, attempt).await
     }
+    async fn owed_push_final(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+        error: &anyhow::Error,
+        released: bool,
+    ) -> bool {
+        (self.owed_push_refused_for_good(ctx, attempt, error, released)).await
+    }
+    async fn keep_owed(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+    ) -> Result<aq_node_service::KeptPush> {
+        self.keep_owed_source(ctx, attempt).await
+    }
 }
 
 /// The outbox survives slot rotation and worker restart. An attempt may still

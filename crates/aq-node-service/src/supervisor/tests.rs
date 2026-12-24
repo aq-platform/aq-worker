@@ -67,6 +67,12 @@ struct FakeBackend {
     owed: Mutex<HashMap<u32, Uuid>>,
     /// The owed pushes fail this many times before one lands.
     push_failures: Mutex<u32>,
+    /// What the failed owed pushes say (a connection reset by default).
+    push_error: Mutex<Option<&'static str>>,
+    /// The server confirms the attempt no longer holds its task (a 403 refusal is final).
+    superseded: std::sync::atomic::AtomicBool,
+    /// Keeping a finally refused push's commit fails while set.
+    keep_fails: std::sync::atomic::AtomicBool,
 }
 impl FakeBackend {
     async fn report_until_ready(
@@ -263,10 +269,36 @@ impl SlotBackend for FakeBackend {
         let mut failures = self.push_failures.lock().unwrap();
         if *failures > 0 {
             *failures -= 1;
-            anyhow::bail!("push to refs/heads/aq/task failed 3 times: connection reset");
+            let error = *self.push_error.lock().unwrap();
+            anyhow::bail!(
+                "{}",
+                error.unwrap_or("push to refs/heads/aq/task failed 3 times: connection reset")
+            );
         }
         assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
         Ok(())
+    }
+    async fn owed_push_final(
+        &self,
+        _: &SlotContext,
+        _: Uuid,
+        error: &anyhow::Error,
+        released: bool,
+    ) -> bool {
+        // As the real backend: only a 403 refusal, and only once the server confirms it.
+        let superseded = self.superseded.load(std::sync::atomic::Ordering::SeqCst);
+        format!("{error:#}").contains("refused (HTTP 403)") && (released || superseded)
+    }
+    async fn keep_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<KeptPush> {
+        (self.calls.lock().unwrap()).push(format!("keep:{}", ctx.slot));
+        if self.keep_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("node repository unwritable");
+        }
+        assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        Ok(KeptPush {
+            reference: format!("refs/aq-kept/{attempt}"),
+            commit: "86b330a0".repeat(5),
+        })
     }
 }
 struct FakeControl {

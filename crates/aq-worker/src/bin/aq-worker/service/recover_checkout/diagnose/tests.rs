@@ -651,3 +651,58 @@ async fn held_slot_reports_exact_identity_across_boots_and_explicit_unknown_evid
     );
     assert!(f.layout.slot_held(1).exists());
 }
+
+/// aq-worker e6f06260: desktop-pg slot 6 was listed as `result_source_retention_failed` with an
+/// unknown identity for hours while its owed push was refused. While an owed push is pending
+/// (its hold, its failure count and give-up record in `current`), the report names the attempt.
+#[tokio::test]
+async fn a_slot_held_for_an_owed_push_reports_its_attempt() {
+    use aq_machine_load::slot_availability::{HeldSlotIdentity, SlotHistory};
+    let f = Fixture::new(1);
+    f.reserve();
+    let attempt = f.query.expected_attempt_id;
+    let current = f.layout.current(1);
+    for given_up in [false, true] {
+        let cause = if given_up {
+            "owed source push given up after 18 failed pushes; workspace kept for recovery"
+        } else {
+            "owed source push failed (3 of 6), retried"
+        };
+        f.hold(&format!(
+            "result_source_retention_failed: attempt {attempt}: {cause}: publication of \
+             refs/heads/aq/task refused (HTTP 403)"
+        ));
+        write_private(
+            &current.join(format!("owed-push-{attempt}.failures")),
+            b"3\npublication of refs/heads/aq/task refused (HTTP 403)",
+        )
+        .unwrap();
+        if given_up {
+            write_private(
+                &current.join(format!("owed-push-{attempt}.given-up.json")),
+                br#"{"schema_version":1}"#,
+            )
+            .unwrap();
+        }
+        let mut history = SlotHistory::default();
+        history.observe(1, Some("result_source_retention_failed"), 1);
+        let mut report = history
+            .snapshot(f.identity.node_id, f.identity.boot_id, 1, 2)
+            .unwrap();
+        crate::service::machine_reporting::enrich_held_slots(
+            &mut report,
+            &f.layout,
+            Some(limits()),
+        );
+        assert_eq!(report.unavailable[0].code, "result_source_retention_failed");
+        assert_eq!(
+            report.unavailable[0].identity,
+            HeldSlotIdentity::Known {
+                attempt_id: attempt,
+                assignment_generation: f.generation,
+                boot_id: f.identity.boot_id,
+            },
+            "given up: {given_up}"
+        );
+    }
+}
