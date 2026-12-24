@@ -39,22 +39,39 @@ fn inspect(
         return Err("slot_state_changed");
     }
     let current = layout.current(slot);
-    let held = inspect_state_root(&current).map_err(|e| {
-        match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
-            Some(std::io::ErrorKind::NotFound) => "current_state_missing",
-            Some(std::io::ErrorKind::WouldBlock) => "recovery_in_progress",
-            _ => "current_state_unavailable",
-        }
-    })?;
     let root = current.join("journal");
-    let journal = Journal::inspect(&root, node_id, limits);
-    let unchanged = check_state_root(&current, &held).is_ok()
-        && matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes);
-    fs2::FileExt::unlock(&held).map_err(|_| "current_state_unavailable")?;
-    if !unchanged {
-        return Err("slot_state_changed");
-    }
-    let journal = journal.map_err(|e| journal_gap(&root, &e))?;
+    let journal = match inspect_state_root(&current) {
+        Ok(held) => {
+            let journal = Journal::inspect(&root, node_id, limits);
+            let unchanged = check_state_root(&current, &held).is_ok()
+                && matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes);
+            fs2::FileExt::unlock(&held).map_err(|_| "current_state_unavailable")?;
+            if !unchanged {
+                return Err("slot_state_changed");
+            }
+            journal.map_err(|e| journal_gap(&root, &e))?
+        }
+        // A recovery pass owns the slot, possibly for its whole retrying life. Its
+        // published binding is immutable, so read it without waiting for that pass.
+        Err(e) if owned(&e) => {
+            match sealed_journal(&current, &marker, &bytes, node_id, &limits) {
+                // No binding is durable yet: only then is the identity undetermined.
+                Ok(journal) if journal.attempts.is_empty() => {
+                    return Err("recovery_in_progress");
+                }
+                Err("journal_missing") => return Err("recovery_in_progress"),
+                other => other?,
+            }
+        }
+        Err(e) => {
+            return Err(
+                match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
+                    Some(std::io::ErrorKind::NotFound) => "current_state_missing",
+                    _ => "current_state_unavailable",
+                },
+            );
+        }
+    };
     let found = journal
         .attempts
         .values()

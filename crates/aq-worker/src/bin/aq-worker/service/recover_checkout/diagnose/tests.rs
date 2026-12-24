@@ -627,12 +627,15 @@ async fn held_slot_reports_exact_identity_across_boots_and_explicit_unknown_evid
         fs::read(f.journal().join("journal.json")).unwrap(),
         published
     );
-    // The report's inspection yields to a slot owner such as recovery.
+    // The report's inspection yields to a slot owner such as recovery, and still
+    // reports the owner's published binding without waiting for it.
     let owner = lock_state_root(&f.layout.current(1)).unwrap();
     assert_eq!(
         snapshot(Uuid::new_v4()).unavailable[0].identity,
-        HeldSlotIdentity::Unknown {
-            missing_evidence: "recovery_in_progress".into(),
+        HeldSlotIdentity::Known {
+            attempt_id: f.query.expected_attempt_id,
+            assignment_generation: f.generation,
+            boot_id: f.identity.boot_id,
         }
     );
     drop(owner);
@@ -650,4 +653,116 @@ async fn held_slot_reports_exact_identity_across_boots_and_explicit_unknown_evid
         serde_json::json!({"status": "unknown", "missing_evidence": "journal_missing"})
     );
     assert!(f.layout.slot_held(1).exists());
+}
+
+fn held_slot_identity(f: &Fixture) -> aq_machine_load::slot_availability::HeldSlotIdentity {
+    held_identity(
+        &f.layout,
+        f.identity.node_id,
+        f.query.slot,
+        Some(limits()),
+        "result_source_retention_failed",
+    )
+}
+
+/// The held-slot report and an enrolled hold diagnosis while a retrying source-recovery
+/// pass owns the slot: the identity is reported from the published binding on every
+/// pass, and is undetermined only before any binding is durable. No pass keeps the lock
+/// into the supervisor's back-off.
+#[tokio::test]
+async fn a_retrying_source_hold_reports_its_identity_while_recovery_owns_the_slot() {
+    use aq_machine_load::slot_availability::HeldSlotIdentity;
+    use aq_node_service::session::inspect_state_root;
+    let f = Fixture::new(1);
+    let attempt = f.query.expected_attempt_id;
+    let current = f.layout.current(1);
+    f.hold(&format!(
+        "result_source_retention_failed: attempt {attempt}: {}",
+        f.credential
+    ));
+    let busy = || HeldSlotIdentity::Unknown {
+        missing_evidence: "recovery_in_progress".into(),
+    };
+    // Before any binding is durable the identity is truly undetermined.
+    let owner = lock_state_root(&current).unwrap();
+    assert_eq!(held_slot_identity(&f), busy());
+    assert_eq!(f.sample().missing_evidence, Some("recovery_in_progress"));
+    let journal = Journal::create_identity(&f.journal(), f.identity.clone(), limits()).unwrap();
+    assert_eq!(held_slot_identity(&f), busy());
+    drop((journal, owner));
+    fs::remove_dir_all(f.journal()).unwrap();
+    f.reserve();
+    let known = HeldSlotIdentity::Known {
+        attempt_id: attempt,
+        assignment_generation: f.generation,
+        boot_id: f.identity.boot_id,
+    };
+    assert_eq!(held_slot_identity(&f), known);
+
+    let passes = std::sync::atomic::AtomicU32::new(0);
+    for pass in 1..=5u32 {
+        // A pass owns the state root and the journal writer, as salvage does, and fails
+        // transiently.
+        let recover = async {
+            let _owner = lock_state_root(&current).unwrap();
+            let _writer = Journal::open(&f.journal(), f.identity.node_id, limits()).unwrap();
+            passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(inspect_state_root(&current).is_err());
+            assert_eq!(held_slot_identity(&f), known);
+            // The enrolled hold diagnosis answers with the identity and a typed busy gap.
+            let shown = f.sample();
+            assert_eq!(shown.missing_evidence, Some("recovery_in_progress"));
+            assert_eq!(shown.hold_attempt_id, Some(attempt));
+            assert!(shown.source_workspace.is_none());
+            let value = serde_json::to_value(&shown).unwrap();
+            assert_eq!(value["next_action"], "retry_inspection");
+            assert_eq!(value["journal_attempt"]["attempt_id"], attempt.to_string());
+            assert_eq!(value["journal_attempt"]["generation"], f.generation);
+            assert_eq!(
+                value["journal_attempt"]["boot_id"],
+                f.identity.boot_id.to_string()
+            );
+            assert!(!value.to_string().contains(&f.credential));
+            // Real identity mismatches still win over the busy gap.
+            let mut other = DiagnoseHold {
+                profile: f.query.profile.clone(),
+                node: f.query.node,
+                node_id: f.query.node_id,
+                slot: f.query.slot,
+                expected_attempt_id: attempt,
+                expected_generation: Some(f.generation + 1),
+                expected_boot_id: f.query.expected_boot_id,
+            };
+            assert_eq!(
+                other.inspect(&f.layout, limits()).missing_evidence,
+                Some("expected_generation_mismatch")
+            );
+            other.expected_generation = Some(f.generation);
+            other.expected_attempt_id = Uuid::new_v4();
+            assert_eq!(
+                other.inspect(&f.layout, limits()).missing_evidence,
+                Some("expected_attempt_mismatch")
+            );
+            Err(anyhow::anyhow!(
+                "source transfer endpoint returned 503 Service Unavailable"
+            ))
+        };
+        let outcome =
+            crate::service::recovery::source_retries(&current, attempt, 3, recover, async {
+                panic!("a transient failure needs no release lookup")
+            })
+            .await;
+        assert_eq!(outcome.is_err(), pass < 3, "pass {pass}");
+        // Between passes (the supervisor's back-off) nothing holds the slot lock.
+        drop(inspect_state_root(&current).unwrap());
+        assert_eq!(held_slot_identity(&f), known);
+    }
+    assert_eq!(passes.load(std::sync::atomic::Ordering::SeqCst), 5);
+    // The read-only inspections changed nothing.
+    assert!(!f.journal().join("journal.pending").exists());
+    assert!(
+        fs::read_to_string(f.layout.slot_held(1))
+            .unwrap()
+            .starts_with("result_source_retention_failed")
+    );
 }
