@@ -2350,7 +2350,6 @@ fn a_finally_refused_owed_push_is_kept_under_a_local_ref() {
 #[cfg(feature = "environment-try")]
 #[test]
 fn unconfirmed_record_rereads_ref_and_retry_is_idempotent() {
-    use std::os::unix::fs::PermissionsExt;
     for mode in ["before", "after", "unreadable"] {
         let central = Central::start();
         let state = tempfile::tempdir().unwrap();
@@ -2363,10 +2362,10 @@ fn unconfirmed_record_rereads_ref_and_retry_is_idempotent() {
         let wrapper = state.path().join("git-wrapper");
         let marker = state.path().join("confirm-failed");
         let real = git_executable();
-        std::fs::write(
-            &wrapper,
-            format!(
-                r#"#!/bin/sh
+        // A child writes the script: a writable descriptor held by this multithreaded test
+        // process can leak into another test's fork and make exec fail with ETXTBSY.
+        let body = format!(
+            r#"#!/bin/sh
 case " $* " in
   *" update-ref --no-deref HEAD "*)
     if [ '{mode}' != before ]; then '{real}' "$@" || exit; fi
@@ -2377,11 +2376,19 @@ case " $* " in
 esac
 exec '{real}' "$@"
 "#,
-                marker = marker.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            marker = marker.display()
+        );
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "sh",
+            ])
+            .arg(&body)
+            .arg(&wrapper)
+            .status()
+            .unwrap();
+        assert!(written.success());
         node.git = wrapper;
         let fill =
             |tree: &Path| -> Result<()> { Ok(std::fs::write(tree.join("new.txt"), "snapshot\n")?) };
