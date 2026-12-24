@@ -342,7 +342,14 @@ or `invalid_scope`. A held-slot identity mismatch includes the bounded
 `observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
 when the journal identity matches. Every `unavailable` report also includes a
 nonempty `details.missing_evidence`, including setup errors and
-`recovery_in_progress` when a recovery pass owns the current slot. A hold naming
+`recovery_in_progress` when a recovery pass owns the current slot before any
+binding is durable. Once a binding is published, a request with the reported
+identity is answered while recovery owns the slot: `observed` with the journal
+identity from the published snapshot, and
+`missing_evidence = "recovery_in_progress"`. Identity mismatches are still
+reported as such, and the local `diagnose-hold` output also gives
+`next_action = "retry_inspection"`. The workspace that pass may be changing is
+not observed. A hold naming
 the requested attempt can include `recovery_failures.count` and
 `recovery_failures.last_cause` from its saved failures file. The last cause is a
 bounded category; private diagnostics stay on the node. Repeating a pending
