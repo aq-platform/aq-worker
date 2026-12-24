@@ -35,13 +35,13 @@ stderr, so the retained commands redirect both output streams. An initial
 stdout-only capture produced an empty file and an assertion failure; the
 corrected capture and assertion passed.
 
-Downloaded the matching existing Codex platform package using:
+During the initial qualification, downloaded the then-pinned Codex platform package using (superseded by the prepared-tree verification below):
 
 ```sh
 curl -fL --retry 2 https://registry.npmjs.org/@openai/codex/-/codex-0.177.3-linux-x64.tgz -o /tmp/opencode-1.19.6/codex-companions.tgz
 ```
 
-SHA-256 and member lengths match all unchanged shared helper pins under
+At that initial revision, SHA-256 and member lengths matched the shared helper pins under
 `package/vendor/x86_64-unknown-linux-musl/`:
 
 | Helper | Bytes | SHA-256 |
@@ -256,3 +256,118 @@ same way with `AQ_CHANNEL` unset, and pass with
 `--no-default-features --features project_environments` (11 passed). The test
 file is the same as main's apart from the OpenCode version, so the failure is
 already on main and is not fixed here.
+
+## AQ-prepared tree verification (2026-12-24)
+
+This section supersedes the earlier integration-status and helper-version notes.
+AQ started this attempt at retained task head
+`c40e354e779aa6946f176188e8c9f671f67fac06`, then cleanly integrated supplied main
+`bc54d60e3516cbe34e4f79ed7fa5fb9ab8222bd2` as prepared tree
+`6a399c075c34c81454ffc4b1ddb76b1455419de8`.
+
+```sh
+git -c safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main prepared
+```
+
+Exited 0. No conflict paths were listed by AQ, and the changed text contains no
+remaining merge markers. Compared the workspace's tracked bytes with `prepared`:
+only this attempt's documentation/evidence edits differ. No commit, push, fetch,
+or temporary-clone merge was performed; AQ owns publication and any subsequent
+main synchronization. `/aq/main` is the frozen supplied main above, not a claim
+about later upstream changes. Package versions remain provisional until delivery.
+
+Retained the existing OpenCode pins, recipe digests, catalog 0.1.6 and admission
+0.3.11 publications. Updated the current template rollout and provider-records
+service instructions to request OpenCode 1.19.6. Historical checkpoint evidence,
+old-version rejection tests and 1.18.35 observation fixtures remain historical.
+Refreshed CLI help evidence, trimming display whitespace for the diff check.
+`build-budget.toml` is byte-identical to supplied main.
+
+Re-ran the read-only release monitor:
+
+```sh
+python3 -B scripts/harness-release-check.py
+```
+
+Exit 0; `prepared-release-check.log` records OpenCode pinned/latest 1.19.6 and
+Codex pinned/latest 0.180.0. Claude's newly reported 2.1.358 is outside this task
+and was not applied. Downloaded the exact assigned OpenCode archive and current
+Codex companion package into `/tmp/opencode-recheck`:
+
+```sh
+curl -fL --retry 2 https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz -o /tmp/opencode-recheck/opencode.tgz
+curl -fL --retry 2 https://registry.npmjs.org/@openai/codex/-/codex-0.180.0-linux-x64.tgz -o /tmp/opencode-recheck/codex-companions.tgz
+python3 -B scripts/vendor-harness-catalog.py --output /tmp/aq-server-vendor/aq-harness-catalog-0.1.6
+python3 -B /tmp/opencode-recheck/verify-release.py
+```
+
+All exited 0. The executed verifier is retained as `verify-release.py`; copy it
+to the command's scratch path to reproduce after the downloads and vendor step.
+Its output is `prepared-verify-release.log`. The initial verifier assumed the
+npm package version omitted its platform suffix; correcting that assertion to
+`0.180.0-linux-x64` produced the passing run. No pin was changed for that correction.
+The verifier checks the assignment's archive/executable hashes and executable
+size, verified installation from resolved sandbox catalog pins, CLI version/help
+and mapper flags, unchanged other-harness metadata and version-free IDs,
+publication manifests/source bytes, complete standalone vendor bytes, and every
+historical publication against supplied main. There are no separate OpenCode
+helpers in its archive. Current shared companion checks are:
+
+| Codex 0.180.0 helper | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `bin/codex-code-mode-host` | 58960408 | `9bfdaf2e6b076332cef23bc463e7546688400a5cb2ea9ccce45d31c0be907012` |
+| `codex-path/rg` | 5220648 | `a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613` |
+| `codex-resources/bwrap` | 492984 | `91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74` |
+
+These match the merged `packaging/native-runtime/pins.json`; the earlier
+0.177.3 helper table describes the initial qualification only. The companion
+publication/Definitions hashes and sizes listed above are unchanged.
+
+Final prepared-tree outcomes are retained in `prepared-checks.json` and
+`prepared-checks.txt` (test output only; build output and downloads stay under
+`/tmp`). Used `CARGO_TARGET_DIR=/tmp/aq-target`, `CARGO_HOME=/tmp/aq-cargo` and
+`RUSTC=/opt/aq-rust/sdk/opt/rust/bin/rustc` throughout. All processes finished
+and their exit statuses were read before handoff.
+
+- Catalog: 3 passed. Node-service bundle tests: 15 passed, 158 filtered out.
+  Protocol: 9 passed. Staged OpenCode runner: 1 passed, 115 filtered out.
+- Both mandatory combined worker commands exit 101: native CLI image mode
+  33 passed / 2 failed / 2 ignored; provider-records mode 34 passed / 2 failed /
+  2 ignored. Both fail `native_commands_name_missing_installation_paths` and
+  `opencode_offer_uses_preflighted_native_executor_pins` with the same
+  `upgrade_required` feature error recorded in the previous attempt.
+  The `project_environments` guard implementation is byte-identical to supplied
+  main (SHA-256 `a0b9176c467af7b398a55c54b267c47b104390551bd62083859535db94509396`).
+  This is a compile-time feature mismatch, not an absent sandbox service.
+  No gate, assertion or test was bypassed; the mandatory worker-test criterion
+  remains **not met**. Hosted CI on AQ's published candidate must decide delivery.
+- Separate runtime-bundle commands pass all 7 tests in both feature modes.
+- Both Python suites passed, including reruns after source/doc diff review:
+  10 harness-tool tests and 20 sandbox-packaging tests. Packaging checks cover
+  checksum validation, context construction and catalog materialization; no
+  complete sandbox image was built here.
+- Both `ms1-definitions` commands exit 0; exports are byte-identical to the
+  retained files and hashes above. Image recipes were independently checked
+  against the catalog; `check-worker-image-recipes.py` passes every bundle,
+  image and native Antigravity recipe. No further digest regeneration is needed.
+- `cargo fmt --all -- --check`, catalog clippy with `-D warnings`, and
+  `python3 -B scripts/package-admission.py --check` all exit 0.
+- `python3 scripts/build-budget.py --base-dir /aq/main` exits 0: full comparison,
+  baseline `/aq/main` at `bc54d60e3516cbe34e4f79ed7fa5fb9ab8222bd2`, 105 binaries,
+  limit 105 and ceiling 105. `build-budget.toml` was not edited.
+
+Worker-side archives, manifests and matching Definitions are ready for AQ
+publication and companion task `68a7a219-1f80-4e9a-b277-cddfeeac2622`; use the
+artifact hashes/sizes in the tables above. Server vendoring, Definitions
+installation and server routing checks remain that companion's scope. Hosted
+CI, publication and operator rollout are pending. The operator must deliver
+matching server/worker and immutable sandbox/helper bundles, verify a fresh
+worker-launched session, and retain rollback assets before routing traffic.
+No live session, deployment or external publication was performed here.
+
+Final diff review used a temporary index under `/tmp` with the read-only Git
+source and `/aq/work` as its worktree. `git diff --check main` exited 0.
+Reviewed the retained source diff and this attempt's rollout/evidence diff.
+A final scan of all 39 changed/evidence paths found no conflict markers,
+credential-shaped literals or trailing whitespace; verifier AST parsing passed.
+No unresolved source paths are known. No workspace `target/` directory exists.
