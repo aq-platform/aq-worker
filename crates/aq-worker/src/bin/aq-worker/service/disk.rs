@@ -3,11 +3,16 @@ use super::*;
 use aq_machine_load::disk::DiskCapacity;
 use aq_node_service::config::KeptConfig;
 use aq_sandbox_archive::docker_engine::{
-    Api, DockerMethod, HostStatvfs, Statvfs, UnixSocketTransport, read_daemon_storage,
+    Api, DockerMethod, HostStatvfs, Statvfs, UnixSocketTransport, image_path, read_daemon_storage,
     validate_socket,
 };
 use serde_json::Value;
 use std::{collections::BTreeSet, time::Duration};
+
+pub(super) struct Reporting {
+    pub config: Option<NativeConfig>,
+    pub policy: KeptConfig,
+}
 
 pub(super) async fn observe(
     layout: &Layout,
@@ -41,7 +46,11 @@ pub(super) async fn observe(
                     .collect();
                 if let Ok(values) = measured {
                     free = *values.iter().min()?;
-                    daemon = Some((Api::new(transport, api_version, timeout), storage));
+                    daemon = Some((
+                        Api::new(transport, api_version, timeout),
+                        storage,
+                        docker.templates.clone(),
+                    ));
                 }
             }
         }
@@ -82,7 +91,7 @@ pub(super) async fn observe(
     })
     .await
     .ok()?;
-    if let Some((api, storage)) = daemon {
+    if let Some((api, storage, templates)) = daemon {
         if startup || pressure {
             // Existing cache policy takes project/slot locks and preserves in-use outputs.
             let mut cache = cache;
@@ -103,7 +112,7 @@ pub(super) async fn observe(
             if quiet {
                 aq_sandbox_archive::build_cache::BuildCacheConfig::reclaim_off_runtime(cache).await;
             }
-            if let Err(error) = reclaim_images(&api).await {
+            if let Err(error) = reclaim_images(&api, &templates).await {
                 tracing::warn!(%error, "sandbox image reclamation failed");
             }
         }
@@ -184,7 +193,27 @@ fn image_candidate(image: &Value, containers: &BTreeSet<String>) -> bool {
             .as_i64()
             .is_some_and(|n| n == 0 || n == -1)
 }
-async fn reclaim_images(api: &Api<UnixSocketTransport>) -> Result<()> {
+async fn reclaim_images(
+    api: &Api<UnixSocketTransport>,
+    templates: &[aq_worker::backend::docker_local::AllowedTemplate],
+) -> Result<()> {
+    // Protect every configured template by its local image ID too, including an untagged
+    // current or rollback image. A failed inspection cannot authorize image reclamation.
+    let mut protected = BTreeSet::new();
+    for template in templates {
+        if let Some(image) = api
+            .get_optional(&format!("{}/json", image_path(&template.image)))
+            .await
+            .map_err(|e| anyhow::anyhow!("inspect protected template: {e:?}"))?
+        {
+            protected.insert(
+                image["Id"]
+                    .as_str()
+                    .context("protected image id missing")?
+                    .to_owned(),
+            );
+        }
+    }
     let images = api
         .get_json("/images/json?all=true")
         .await
@@ -193,7 +222,7 @@ async fn reclaim_images(api: &Api<UnixSocketTransport>) -> Result<()> {
         .get_json("/containers/json?all=true")
         .await
         .map_err(|e| anyhow::anyhow!("list containers: {e:?}"))?;
-    let containers = containers
+    let mut containers = containers
         .as_array()
         .context("container list missing")?
         .iter()
@@ -204,41 +233,41 @@ async fn reclaim_images(api: &Api<UnixSocketTransport>) -> Result<()> {
                 .context("container image identity missing")
         })
         .collect::<Result<BTreeSet<_>>>()?;
-    let candidates: std::collections::BTreeMap<_, _> = images
-        .as_array()
-        .context("image list missing")?
-        .iter()
-        .filter(|image| image_candidate(image, &containers))
-        .filter_map(|image| Some((image["Id"].as_str()?.to_owned(), image["Size"].as_u64()?)))
-        .collect();
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    // Let the daemon evaluate dangling status atomically. A DELETE by image id could
-    // remove an image that acquired its current/rollback tag after our observation.
-    // The age cutoff also excludes images being imported or built during this pass.
-    let cutoff = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs()
-        .saturating_sub(3600);
-    let filters = format!(
-        "/images/prune?filters=%7B%22dangling%22%3A%5B%22true%22%5D%2C%22until%22%3A%5B%22{cutoff}%22%5D%7D"
-    );
-    let response = api
-        .send(DockerMethod::Post, &filters, None)
-        .await
-        .map_err(|e| anyhow::anyhow!("prune dangling images: {e:?}"))?;
-    ensure!(response.status == 200, "dangling image prune refused");
-    let result: Value = serde_json::from_slice(&response.body)?;
-    tracing::info!(category="sandbox_images_caches", paths=%result["ImagesDeleted"],
-        bytes=result["SpaceReclaimed"].as_u64(), retention_receipt="no_attempt:unreferenced_dangling_images",
-        "dangling image reclamation completed");
-    for deleted in result["ImagesDeleted"].as_array().into_iter().flatten() {
-        if let Some(id) = deleted["Deleted"].as_str() {
+    containers.extend(protected);
+    for image in images.as_array().context("image list missing")? {
+        if !image_candidate(image, &containers) {
+            continue;
+        }
+        let id = image["Id"].as_str().context("image id missing")?;
+        let Some(bytes) = image["Size"].as_u64() else {
+            continue;
+        };
+        let Some(mut inspected) = api
+            .get_optional(&format!("{}/json", image_path(id)))
+            .await
+            .map_err(|e| anyhow::anyhow!("inspect dangling image: {e:?}"))?
+        else {
+            continue;
+        };
+        // Inspect again because a template tag/digest may have been attached since listing.
+        // Container references are checked by the daemon at deletion (force is never set).
+        inspected["Containers"] = Value::from(0);
+        if !image_candidate(&inspected, &containers) {
+            continue;
+        }
+        let response = api
+            .send(
+                DockerMethod::Delete,
+                &format!("{}?force=false", image_path(id)),
+                None,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("remove dangling image: {e:?}"))?;
+        if response.status == 200 {
             tracing::info!(
                 category = "sandbox_images_caches",
                 path = id,
-                bytes = candidates.get(id),
+                bytes,
                 retention_receipt = "no_attempt:unreferenced_dangling_image",
                 "reclaimed sandbox image"
             );
@@ -274,9 +303,11 @@ mod tests {
             )
             .unwrap();
         };
-        let mut policy = KeptConfig::default();
-        policy.reclaim_margin_bytes = 0;
-        policy.kept_ref_min_age_secs = 3600;
+        let policy = KeptConfig {
+            reclaim_margin_bytes: 0,
+            kept_ref_min_age_secs: 3600,
+            ..Default::default()
+        };
         let kept = root
             .path()
             .join("repositories/project.git/refs/aq-kept/attempt");
@@ -312,6 +343,19 @@ mod tests {
             !archive.exists(),
             "startup reclaims confirmed finished workspaces"
         );
+        seed();
+        let near_floor = KeptConfig {
+            reclaim_margin_bytes: u64::MAX,
+            ..policy.clone()
+        };
+        let report = observe(&layout, Uuid::new_v4(), None, &session, &near_floor, false)
+            .await
+            .unwrap();
+        assert!(
+            !archive.exists(),
+            "the margin reclaims before crossing the floor"
+        );
+        assert!(!report.disk_below_floor);
         seed();
         *session.limits.write().unwrap() = Some(aq_protocol::NodeLimits {
             sandbox_headroom_bytes: u64::MAX,

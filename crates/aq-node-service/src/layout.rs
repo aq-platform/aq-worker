@@ -419,8 +419,8 @@ impl Layout {
         }
         Ok(removed)
     }
-    /// Deletes archives of every slot under the state root: those older than `max_age_days`,
-    /// then the oldest until all together take at most `max_mb` MiB.
+    /// Deletes retention-confirmed archives older than `max_age_days`, then the oldest
+    /// eligible archives toward `max_mb` MiB. Unknown custody is kept even past either limit.
     pub fn prune_kept(&self, max_age_days: u32, max_mb: u64) -> Result<u32> {
         let mut slots = dirs(&self.state_root.join("slots"));
         for node in dirs(&self.state_root.join("nodes")) {

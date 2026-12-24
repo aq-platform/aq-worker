@@ -37,12 +37,12 @@ pub(super) async fn report_node(
     node: Uuid,
     primary: bool,
     layout: Layout,
-    config: Option<NativeConfig>,
-    policy: aq_node_service::config::KeptConfig,
+    storage: disk::Reporting,
     session: Arc<NodeSession>,
     link: Arc<ServerLink>,
     mut samples: watch::Receiver<Option<aq_machine_load::MachineReport>>,
 ) {
+    let disk::Reporting { config, policy } = storage;
     let mut legacy_until = None;
     let mut startup = true;
     while samples.changed().await.is_ok() {
@@ -158,8 +158,10 @@ mod tests {
             node,
             true,
             layout,
-            None,
-            Default::default(),
+            disk::Reporting {
+                config: None,
+                policy: Default::default(),
+            },
             session.clone(),
             Arc::new(link),
             rx,
