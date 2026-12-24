@@ -116,6 +116,7 @@ pub fn public_code(reason: &str) -> &'static str {
         Some("journal_unreadable") => "journal_unreadable",
         Some("prepare_disposition_unknown") => "prepare_disposition_unknown",
         Some("recovery_retry") => "recovery_retry",
+        Some("observation_refusal") => "observation_refusal",
         Some("recovery_exhausted") => "recovery_exhausted",
         Some("result_source_retention_failed") => "result_source_retention_failed",
         Some("result_source_workspace_missing") => "result_source_workspace_missing",

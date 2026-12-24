@@ -1,5 +1,19 @@
 use super::*;
 impl LocalPhaseHost {
+    pub(crate) fn check_observation_upload(&self) -> Result<()> {
+        let physical = lock(&self.entry.physical)?;
+        if physical
+            .observation
+            .as_ref()
+            .is_some_and(|source| source.upload_refused())
+        {
+            tracing::error!(attempt_id = %self.attempt_id(), reason = "observation_refusal",
+                alarm = "observation_upload_stalled", "observation upload recovery window exhausted; stopping blind attempt");
+            anyhow::bail!("observation_refusal: observation upload recovery window exhausted");
+        }
+        Ok(())
+    }
+
     pub fn attempt_id(&self) -> Uuid {
         self.entry.id
     }

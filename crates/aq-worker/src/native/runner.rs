@@ -19,6 +19,7 @@ pub(crate) use codex::{DriveOptions, PreStop, RunningHost};
 pub(in crate::native) mod final_message;
 mod heartbeat;
 mod prepare;
+mod upload_recovery;
 #[cfg(test)]
 pub(crate) use prepare::Preparation as TestPreparation;
 mod profile;

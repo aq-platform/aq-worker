@@ -18,6 +18,7 @@ enum Step {
     Down,
     /// Fails after admission: the journal holds the attempt.
     ErrorAdmitted,
+    ObservationRefused,
     /// Fails before its launch: preparation of this attempt failed.
     LaunchFail(Uuid),
     AdmissionRace(Uuid),
@@ -174,6 +175,10 @@ impl SlotBackend for FakeBackend {
             Some(Step::Finished) => {
                 std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
                 Ok(AttemptOutcome::AttemptStopped)
+            }
+            Some(Step::ObservationRefused) => {
+                std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
+                anyhow::bail!("observation_refusal: upload recovery window exhausted")
             }
             Some(Step::ErrorAdmitted) => {
                 std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();

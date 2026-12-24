@@ -184,13 +184,19 @@ pub(super) async fn run<S: LoginService, T: RunnerTransport>(
         deadline: admission.deadline,
         hard: admission.hard,
     };
-    let reason = renewal
-        .monitor(
+    let reason = tokio::select! {
+        reason = renewal.monitor(
             (site.worker, driver.transport),
             &mut driver.shutdown,
             (admission.now, driver.options.renewal_interval),
-        )
-        .await;
+        ) => reason,
+        () = async {
+            match &output_runtime {
+                Some(runtime) => runtime.refusal().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => super::super::upload_recovery::REFUSAL,
+    };
     let deadline = renewal.deadline;
     completion::Completion {
         key,
