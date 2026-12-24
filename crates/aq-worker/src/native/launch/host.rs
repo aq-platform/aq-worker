@@ -1,6 +1,5 @@
 use super::*;
 impl LocalPhaseHost {
-<<<<<<< HEAD
     /// Durable mail state follows this exact host incarnation across readoption.
     pub(crate) fn open_mail(
         &self,
@@ -29,8 +28,6 @@ impl LocalPhaseHost {
         let suspension = self.claude_driver_dir().map(|dir| dir.join("suspension"));
         AttemptInput::for_host(running, suspension.as_deref())
     }
-=======
->>>>>>> refs/remotes/central/main
     pub(crate) fn check_observation_upload(&self) -> Result<()> {
         let physical = lock(&self.entry.physical)?;
         if physical
