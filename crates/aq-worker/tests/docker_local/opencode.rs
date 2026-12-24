@@ -363,7 +363,7 @@ fn opencode_runner_installs_the_login_privately_and_records_the_event_stream() {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::write(root.join("events.jsonl"), OPENCODE_EVENTS).unwrap();
     let fake = format!(
-        "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 1.18.35; exit 0; }}\n\
+        "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 1.19.6; exit 0; }}\n\
          printf '%s\\n' \"$*\" > {r}/argv\ncat > {r}/stdin\npwd > {r}/cwd\n\
          printf '%s\\n' \"${{AQ_AGENT_RESULT_DIR-unset}}\" \"${{AQ_AGENT_RESULT_COMMAND-unset}}\" > {r}/result-env\n\
          cat {r}/events.jsonl\n",
@@ -380,7 +380,7 @@ fn opencode_runner_installs_the_login_privately_and_records_the_event_stream() {
     let out = run_staged_runner(&runner).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");
-    assert!(stdout.contains("aq-runner: opencode 1.18.35"), "{stdout}");
+    assert!(stdout.contains("aq-runner: opencode 1.19.6"), "{stdout}");
 
     let home = root.join("home/opencode");
     let installed = home.join("data/opencode/auth.json");

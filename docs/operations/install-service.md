@@ -694,7 +694,7 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    Save the profile's Antigravity and OpenCode opt-in settings before editing them.
 2. Deploy the aq-server catalog and Definitions from the same worker revision
    first. Confirm that schema 3 control replies request Codex 0.180.0,
-   Antigravity 1.5.25 and OpenCode 1.18.35 by their catalog archive digests.
+   Antigravity 1.5.25 and OpenCode 1.19.6 by their catalog archive digests.
    Allow the node to reach the catalog's vendor URLs and confirm the desired
    set's byte limit covers each archive and extracted executable.
    Keep the previous workers eligible for their existing Codex jobs until the

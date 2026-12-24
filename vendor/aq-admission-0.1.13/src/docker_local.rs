@@ -22,7 +22,7 @@ pub const OPENCODE_DOCKER_LOCAL_PROFILE: DockerLocalProfile = DockerLocalProfile
     adapter: "aq.opencode-result-local-adapter",
     profile: "opencode-docker-local-result-local-v1",
     recipe_id: "aq.opencode-docker-local-result-local-recipe",
-    recipe_digest: Some("2a8c0a3ea607043f7620bbd3b84bc285abef8d640a52469387a70e5eeb71d845"),
+    recipe_digest: Some("dc9fb49a0915b5b85593bdd2fc5924e5306edd0cfccdcbd0456bbd6b9a6a39d0"),
 };
 
 pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [

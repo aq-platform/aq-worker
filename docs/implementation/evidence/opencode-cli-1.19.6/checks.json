@@ -1,0 +1,92 @@
+[
+  {
+    "name": "definitions-image",
+    "command": "cargo run -p aq-worker --locked --no-default-features --bin aq-worker -- ms1-definitions",
+    "exit_code": 0
+  },
+  {
+    "name": "catalog",
+    "command": "cargo test -p aq-harness-catalog --locked --lib",
+    "exit_code": 0
+  },
+  {
+    "name": "worker-image",
+    "command": "cargo test -p aq-worker --locked --no-default-features --test runtime_bundle --test native_cli",
+    "exit_code": 101
+  },
+  {
+    "name": "runtime-image",
+    "command": "cargo test -p aq-worker --locked --no-default-features --test runtime_bundle",
+    "exit_code": 0
+  },
+  {
+    "name": "runner",
+    "command": "cargo test -p aq-worker --locked --no-default-features --test docker_local opencode_runner_installs_the_login_privately_and_records_the_event_stream",
+    "exit_code": 101
+  },
+  {
+    "name": "definitions-bundle",
+    "command": "cargo run -p aq-worker --locked --no-default-features --features provider_records --bin aq-worker -- ms1-definitions",
+    "exit_code": 0
+  },
+  {
+    "name": "worker-bundle",
+    "command": "cargo test -p aq-worker --locked --no-default-features --features provider_records --test runtime_bundle --test native_cli",
+    "exit_code": 101
+  },
+  {
+    "name": "runtime-bundle",
+    "command": "cargo test -p aq-worker --locked --no-default-features --features provider_records --test runtime_bundle",
+    "exit_code": 0
+  },
+  {
+    "name": "node",
+    "command": "cargo test -p aq-node-service --locked --features provider_records --lib harness_bundles",
+    "exit_code": 0
+  },
+  {
+    "name": "protocol",
+    "command": "cargo test -p aq-protocol --locked --lib",
+    "exit_code": 0
+  },
+  {
+    "name": "clippy",
+    "command": "cargo clippy -p aq-harness-catalog --locked --lib -- -D warnings",
+    "exit_code": 0
+  },
+  {
+    "name": "recipes",
+    "command": "python3 -B scripts/check-worker-image-recipes.py /tmp/opencode-1.19.6/definitions-bundle.json",
+    "exit_code": 0
+  },
+  {
+    "name": "format",
+    "command": "cargo fmt --all -- --check",
+    "exit_code": 0
+  },
+  {
+    "name": "publications",
+    "command": "python3 -B scripts/package-admission.py --check",
+    "exit_code": 0
+  },
+  {
+    "name": "budget",
+    "command": "python3 -B scripts/build-budget.py --base-dir /aq/main",
+    "exit_code": 0
+  },
+  {
+    "name": "runner-corrected",
+    "command": "cargo test -p aq-worker --locked --no-default-features --features provider_records --test docker_local_backend opencode_runner_installs_the_login_privately_and_records_the_event_stream",
+    "exit_code": 0
+  },
+  {
+    "name": "harness-tools",
+    "command": "python3 -B -m unittest discover -s scripts/tests -p test_harness_tools.py -v",
+    "exit_code": 0
+  },
+  {
+    "name": "package-sandbox",
+    "command": "python3 -B -m unittest discover -s scripts/tests -p test_package_sandbox.py -v",
+    "exit_code": 0
+  }
+]

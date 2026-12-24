@@ -175,7 +175,7 @@ fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
     let allowlist = |version: &str| {
         std::fs::write(dir.join("template-allowlist.json"), json!({
             "schema_version": 1, "entries": [{"name":"qualified", "version":"2", "image_digest":image,
-               "harness_versions":{"antigravity":version, "opencode":"1.18.35"}}]
+               "harness_versions":{"antigravity":version, "opencode":"1.19.6"}}]
         }).to_string()).unwrap();
     };
     allowlist("1.5.25");
@@ -230,7 +230,7 @@ fn opencode_on_ollama_is_advertised_only_with_an_ollama_endpoint() {
     let digest = TemplateDigest::parse(image.clone()).unwrap();
     std::fs::write(dir.join("template-allowlist.json"), json!({
         "schema_version": 1, "entries": [{"name":"qualified", "version":"2", "image_digest":image,
-           "harness_versions":{"opencode":"1.18.35"}}]
+           "harness_versions":{"opencode":"1.19.6"}}]
     }).to_string()).unwrap();
     let profile = |ollama: Option<&str>, qualifications: &[&str]| {
         let mut config = native(&dir, opencode(ollama), &["claude", "codex"]);
@@ -425,7 +425,7 @@ fn opencode_offer_uses_preflighted_native_executor_pins() {
     let adapter = opencode.artifact().unwrap();
     let mut offered = super::result_profile::manifest(true).harness;
     offered.harness = Text::new("opencode").unwrap();
-    offered.cli_version = Text::new("1.18.35").unwrap();
+    offered.cli_version = Text::new("1.19.6").unwrap();
     offered.adapter = adapter.clone();
     offered.environment = opencode.environment.clone();
 

@@ -291,7 +291,7 @@ must be unique in the allowlist, matching aq-server's reading of the file
 entry's exact `harness_versions`. Each resolved digest must also be a
 `docker_local.templates` entry or the configuration is refused.
 An allowlisted `opencode` version is advertised only when the block also sets
-`"opencode": true`, and then only as the pinned 1.18.35; see
+`"opencode": true`, and then only as the pinned 1.19.6; see
 [enabling OpenCode on a node](../../docs/operations/opencode-node.md).
 
 An allowlisted `antigravity` version is advertised when the block sets
