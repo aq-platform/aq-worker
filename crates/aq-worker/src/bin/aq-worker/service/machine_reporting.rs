@@ -37,22 +37,31 @@ pub(super) async fn report_node(
     node: Uuid,
     primary: bool,
     layout: Layout,
-    limits: Option<aq_worker::native::journal::Limits>,
+    config: Option<NativeConfig>,
+    policy: aq_node_service::config::KeptConfig,
     session: Arc<NodeSession>,
     link: Arc<ServerLink>,
     mut samples: watch::Receiver<Option<aq_machine_load::MachineReport>>,
 ) {
     let mut legacy_until = None;
+    let mut startup = true;
     while samples.changed().await.is_ok() {
         let Some(mut report) = samples.borrow_and_update().clone() else {
             continue;
         };
+        report.disk_capacity =
+            disk::observe(&layout, node, config.as_ref(), &session, &policy, startup).await;
+        startup = false;
         let now = tokio::time::Instant::now();
         if legacy_until.is_none_or(|until| now >= until) {
             report.slot_availability = session.slot_availability(node, report.observed_at_ms);
         }
         if let Some(availability) = &mut report.slot_availability {
-            enrich_held_slots(availability, &layout, limits.clone());
+            enrich_held_slots(
+                availability,
+                &layout,
+                config.as_ref().map(|c| c.capacity.clone()),
+            );
         }
         // The primary keeps machine-wide load visible while boot registration or coverage is pending.
         if report.slot_availability.is_none() && !primary {
@@ -150,6 +159,7 @@ mod tests {
             true,
             layout,
             None,
+            Default::default(),
             session.clone(),
             Arc::new(link),
             rx,

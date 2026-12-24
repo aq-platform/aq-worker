@@ -191,6 +191,50 @@ pub fn owed_source_candidates(config: &NativeConfig, node: Uuid) -> Result<Vec<O
     });
     Ok(owed.collect())
 }
+/// Produce archive reclamation evidence from the validated journal while holding its owner lock.
+pub fn reclamation_receipts(
+    config: &NativeConfig,
+    node: Uuid,
+) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+    reclamation_receipts_at(&config.state_dir, node, config.capacity.clone())
+}
+
+/// Validate legacy archived journals too; an unreadable journal never authorizes deletion.
+pub fn reclamation_receipts_at(
+    state_dir: &std::path::Path,
+    node: Uuid,
+    limits: Limits,
+) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+    let root = state_dir.join("journal");
+    if !root.exists() {
+        return Ok(None);
+    }
+    let _held = aq_node_service::session::own_state_root(state_dir)?;
+    let journal = Journal::open(&root, node, limits)?;
+    let mut receipts = Vec::new();
+    for (attempt, a) in &journal.state().attempts {
+        let Some(h) = &a.result else {
+            return Ok(None);
+        };
+        if !a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
+            || !h.source.has_confirmed_retention()
+            || (h.claim.is_some() && h.receipt.is_none())
+        {
+            return Ok(None);
+        }
+        let receipt = if let Some(receipt) = &h.source.terminal_retention_receipt {
+            serde_json::to_value(receipt)?
+        } else {
+            serde_json::to_value(&h.source.receipt)?
+        };
+        receipts.push(aq_node_service::disk::RetainedSource {
+            attempt: *attempt,
+            receipt,
+        });
+    }
+    Ok((!receipts.is_empty()).then_some(receipts))
+}
+
 fn attempts_where(
     config: &NativeConfig,
     node: Uuid,

@@ -5,6 +5,7 @@
 pub mod agent_checkpoint;
 pub mod artifacts;
 pub mod config;
+pub mod disk;
 pub mod enrollment_file;
 pub mod git;
 #[cfg(feature = "provider_records")]
