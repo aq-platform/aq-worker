@@ -7,7 +7,7 @@ use super::super::recovery::SourceFailure;
 use super::*;
 use aq_admission::Digest;
 use aq_machine_load::{now_ms, slot_availability::public_code};
-use aq_node_service::session::{check_state_root, lock_state_root};
+use aq_node_service::session::{check_state_root, inspect_state_root};
 use aq_worker::native::{
     journal::{Limits, State},
     result::{StoppedWorkspaceEvidence, StoppedWorkspaceState, observe_stopped_workspace},
@@ -184,7 +184,7 @@ impl DiagnoseHold {
         {
             diagnosis.recovery_failures = recovery_failures(&current, attempt)?;
         }
-        let held = lock_state_root(&current).map_err(|e| {
+        let held = inspect_state_root(&current).map_err(|e| {
             match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
                 Some(std::io::ErrorKind::NotFound) => "current_state_missing",
                 Some(std::io::ErrorKind::WouldBlock) => "recovery_in_progress",
