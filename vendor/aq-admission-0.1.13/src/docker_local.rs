@@ -43,7 +43,7 @@ pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [
         adapter: "aq.codex-docker-result-local-adapter",
         profile: "codex-docker-local-result-local-v1",
         recipe_id: "aq.codex-docker-local-result-local-recipe",
-        recipe_digest: Some("05bbccef4776ce81fa09bd79c38f8df0d43c61ce67abe7811923f192cd4ce197"),
+        recipe_digest: Some("6c899d207145f8e9ac8e7bf795f55258efe9d2d66a7e6cbd1e3a968535e6dfdd"),
     },
     // aq-worker Antigravity mapper (`antigravity_recipe` in `aq-worker ms1-definitions`).
     DockerLocalProfile {
