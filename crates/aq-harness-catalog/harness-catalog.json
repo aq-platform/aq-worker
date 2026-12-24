@@ -3,14 +3,14 @@
   "harnesses": [
     {
       "name": "claude",
-      "cli_version": "2.1.318",
+      "cli_version": "2.1.357",
       "bundle": {
         "platform": "linux/amd64",
-        "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.318.tgz",
-        "archive_sha256": "2a4d5e3bd0f5bd2959bb1955bd99ea97f57af162681991dcae00fee82f9d554f",
+        "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.357.tgz",
+        "archive_sha256": "d6171f94a00222373b9d7ee93b5c052f1d89776c0b549e55e286626a1c430c56",
         "member": "package/claude",
-        "binary_sha256": "708c77b204db30086ff6f1ed34577bda03e1be74ced80557cbf7b54249ebf0bd",
-        "installed_size_bytes": 337814032
+        "binary_sha256": "13a0a73b1ffac5dd027d6ae91715fe2d23f5c64d6a48ddf70b7012f9ece5dc62",
+        "installed_size_bytes": 326443696
       },
       "runtime_dependency": null,
       "adapter_id": "aq.claude-result-local-adapter",
@@ -18,12 +18,12 @@
       "recipe": {
         "id": "aq.claude-docker-local-result-local-recipe",
         "version": "1",
-        "digest": "972038fd5b294628a3667d0c67c8aa431e899a03547db9972519f33c6e5b96ae"
+        "digest": "464d2e58fc3f09e07e71d5657ed1530aaeb36d6a83d511ae1f97ffccf5d58d53"
       },
       "bundle_recipe": {
         "id": "aq.claude-docker-local-result-local-recipe",
         "version": "2",
-        "digest": "91b4ad9c51ff6623acdf3ff01624aea0ee6ab9b7f92323cff641224f9dabe416"
+        "digest": "8a349a9a76011f0b32e4ae6ca985079ac90630efd14621fb0fad89d328d66ccc"
       },
       "routes": [
         {
@@ -137,14 +137,14 @@
     },
     {
       "name": "opencode",
-      "cli_version": "1.18.35",
+      "cli_version": "1.19.6",
       "bundle": {
         "platform": "linux/amd64",
-        "url": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.18.35.tgz",
-        "archive_sha256": "e5c8997d5d0024d9686a849f20d462766d83646e74d9751dfb172715f2216133",
+        "url": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz",
+        "archive_sha256": "378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff",
         "member": "package/bin/opencode",
-        "binary_sha256": "77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa",
-        "installed_size_bytes": 185690240
+        "binary_sha256": "aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173",
+        "installed_size_bytes": 215845040
       },
       "runtime_dependency": null,
       "adapter_id": "aq.opencode-result-local-adapter",
@@ -152,12 +152,12 @@
       "recipe": {
         "id": "aq.opencode-docker-local-result-local-recipe",
         "version": "1",
-        "digest": "2a8c0a3ea607043f7620bbd3b84bc285abef8d640a52469387a70e5eeb71d845"
+        "digest": "dc9fb49a0915b5b85593bdd2fc5924e5306edd0cfccdcbd0456bbd6b9a6a39d0"
       },
       "bundle_recipe": {
         "id": "aq.opencode-docker-local-result-local-recipe",
         "version": "2",
-        "digest": "3ed7b3ac9e8651ca9917f18388943be8482bcfcbfc01d9e0839a70c38ff4ad34"
+        "digest": "66b585afcb38343e2459f795e1d42c63237245ca5384625f535c200d7e6d1030"
       },
       "routes": [
         {
