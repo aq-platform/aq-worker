@@ -49,30 +49,27 @@ impl SnapshotSource {
         allocation: Option<serde_json::Value>,
         entry: &Arc<Entry>,
         launch: &HarnessLaunch,
-    ) -> Result<Option<(Self, bool)>> {
+    ) -> Result<Option<Self>> {
         let git = input.git().clone();
         let workspace = input.workspace().clone();
         let Some(allocation) = allocation else {
-            return Ok(git.node.map(|node| (Self::Worktree(node), false)));
+            return Ok(git.node.map(Self::Worktree));
         };
         let Some(executable) = aq_node_git::managed::available(&workspace.path) else {
             return Ok(None);
         };
         let tokens = launch.harness.login_secrets(&launch.token)?;
         let root = RootGuard::open(&workspace.path, None)?;
-        Ok(Some((
-            Self::Managed(Arc::new(ManagedRecording {
-                git,
-                executable,
-                binding: input.manifest().source.clone(),
-                workspace,
-                root,
-                allocation,
-                entry: Arc::downgrade(entry),
-                tokens,
-            })),
-            true,
-        )))
+        Ok(Some(Self::Managed(Arc::new(ManagedRecording {
+            git,
+            executable,
+            binding: input.manifest().source.clone(),
+            workspace,
+            root,
+            allocation,
+            entry: Arc::downgrade(entry),
+            tokens,
+        }))))
     }
 }
 

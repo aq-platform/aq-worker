@@ -205,7 +205,7 @@ pub struct AgentChannel {
     serve: Option<JoinHandle<()>>,
     rotate: Option<JoinHandle<()>>,
     _lock: std::fs::File,
-    /// Set by [`AgentChannel::detach`]: the directory outlives this channel.
+    /// Set by [`AgentChannel::keep_directory`]: the directory outlives this channel.
     keep: bool,
 }
 
@@ -497,13 +497,11 @@ impl AgentChannel {
     /// later node process to open again in place (re-adoption of a running agent). Until
     /// then the agent's calls fail at connect.
     pub fn detach(mut self) {
-        // Aborted before the close in Drop, so the serving task never reaches its removal.
-        for task in [self.rotate.take(), self.serve.take()]
-            .into_iter()
-            .flatten()
-        {
-            task.abort();
-        }
+        self.keep_directory();
+    }
+    /// From now on dropping the channel detaches it; only [`AgentChannel::stop`] and its own
+    /// closure remove the directory.
+    pub fn keep_directory(&mut self) {
         self.keep = true;
     }
     /// Close, wait for the serving tasks and remove the socket directory.
@@ -520,13 +518,15 @@ impl AgentChannel {
 }
 impl Drop for AgentChannel {
     fn drop(&mut self) {
-        self.shared.close("dropped");
+        // Aborted before the close, so the serving task never reaches its removal of a kept
+        // directory.
         for task in [self.rotate.take(), self.serve.take()]
             .into_iter()
             .flatten()
         {
             task.abort();
         }
+        self.shared.close("dropped");
         if !self.keep {
             let _ = remove(&self.directory);
         }

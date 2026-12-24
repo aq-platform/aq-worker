@@ -335,7 +335,7 @@ impl Launch<'_> {
         if agent_channel {
             let channel = profile.open_channel(&i.binding.session, deadline_ms)?;
             #[cfg(feature = "project_environments")]
-            if let Some((source, record_only)) =
+            if let Some(source) =
                 SnapshotSource::select(scope.inputs.workspace(), allocation.clone(), entry, launch)?
             {
                 let owner = Ownership {
@@ -343,21 +343,15 @@ impl Launch<'_> {
                     boot_id,
                     attempt_id: i.binding.attempt_id,
                 };
-                if let SnapshotSource::Worktree(node) = &source {
-                    let workspace = scope.inputs.workspace().workspace().path.clone();
-                    channel.set_fetcher(branch_fetch(node.clone(), workspace));
-                }
-                let checkpoint = try_checkpoint(
-                    profile,
-                    source,
-                    owner,
-                    scope.inputs.workspace().workspace().path.clone(),
-                    git_author.clone(),
-                );
-                if record_only {
-                    channel.set_recorder(checkpoint);
-                } else {
-                    channel.set_checkpoint(checkpoint);
+                let docker = &profile.config.docker_local;
+                let workspace = scope.inputs.workspace().workspace().path.clone();
+                let author = git_author.clone();
+                match source {
+                    SnapshotSource::Worktree(node) => {
+                        serve_worktree(&channel, docker, node, (owner, workspace), author);
+                    }
+                    source => channel
+                        .set_recorder(try_checkpoint(docker, source, owner, workspace, author)),
                 }
             }
             let mut physical = lock(&entry.physical)?;

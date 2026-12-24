@@ -9,7 +9,8 @@ use aq_worker::native::{
     http::NativeClient,
     journal::canonical_digest,
     runner::{
-        claimed_worktree_needs_retention, source_retention_unknown, unconfirmed_worktree_claim,
+        Readopted, claimed_worktree_needs_retention, source_retention_unknown,
+        unconfirmed_worktree_claim,
     },
 };
 use recover_checkout::detach;
@@ -69,13 +70,17 @@ impl NativeSlotBackend {
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
         let recovery = &recovery;
         recover_slot(attempts, |attempt| async move {
-            // P18: a running agent is re-adopted and kept until it ends; recovery then
-            // reports its result. It was not interrupted, so no handoff notice is sent.
-            if !recovery.readopt(attempt).await? {
+            // P18: a running agent is re-adopted and kept until it hands in its result or ends;
+            // recovery then stops its host and reports. It was not interrupted, so no handoff
+            // notice is sent.
+            let readopted = recovery.readopt(attempt).await?;
+            if readopted.is_none() {
                 recovery.notify(attempt).await;
                 forget_agent_channel(&recovery.cfg, attempt);
             }
-            recovery.one(attempt).await
+            let recovered = recovery.one(attempt).await;
+            drop(readopted);
+            recovered
         })
         .await
     }
@@ -353,9 +358,9 @@ fn claimed_worktree_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
     })
 }
 impl Recovery<'_> {
-    async fn readopt(&self, attempt: Uuid) -> Result<bool> {
+    async fn readopt(&self, attempt: Uuid) -> Result<Option<Readopted>> {
         let Some(session) = self.backend.sessions.get(&self.ctx.node_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         Box::pin(readopt_running(
             &self.worker,

@@ -1455,6 +1455,9 @@ impl WorktreeSlot {
 
 #[path = "recovery_final_message.rs"]
 mod recovery_final_message;
+#[cfg(feature = "project_environments")]
+#[path = "recovery_readoption.rs"]
+mod recovery_readoption;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_claim_no_changes_is_corrected_after_a_changed_commit() {

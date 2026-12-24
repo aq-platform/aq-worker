@@ -74,13 +74,6 @@ impl ChannelIntent {
             report_id: Uuid::new_v4(),
             nonce: Uuid::new_v4(),
         };
-        let presence = wire::Presence {
-            schema_version: 1,
-            binding_digest: binding.digest()?,
-            kernel_boot_id: owner.journal.state().kernel_boot_id,
-            original_execution_deadline_boot_ns: self.scope.deadline,
-            original_hard_deadline_boot_ns: self.scope.hard,
-        };
         let workspace = self.inputs.workspace().workspace().clone();
         let git = self.inputs.workspace().git();
         let roots = roots::SourceRoots::new(git.root(), &workspace.path)?;
@@ -94,7 +87,7 @@ impl ChannelIntent {
             git_pin,
             workspace_pin,
             runtime: a.reservation.runtime.clone(),
-            kernel_boot_id: presence.kernel_boot_id,
+            kernel_boot_id: owner.journal.state().kernel_boot_id,
             original_deadline_ns: self.scope.deadline,
             original_hard_deadline_ns: self.scope.hard,
             created_ns: boot_ns()?,
@@ -114,6 +107,7 @@ impl ChannelIntent {
                 upload_finalize: Uuid::new_v4(),
             },
         };
+        let presence = scope.presence()?;
         owner.journal.begin_result(id, pending_history(scope))?;
         Ok(RecordedChannel {
             binding,
