@@ -84,7 +84,7 @@ in `service.toml`.
 | `offer_pause_max_ms` | 30000 | Ceiling of that pause. It doubles while the same kind of failure repeats and starts again after another kind or a finished attempt. |
 | `fault_backoff_start_ms` | 30000 | After any other failure (the sandbox, the disk, a refused credential) and after a failed recovery. Doubles until an attempt finishes. |
 | `fault_backoff_max_ms` | 300000 | Ceiling of that back-off. |
-| `recovery_pass_limit` | 6 | Failed recovery passes before a hold, with a minimum of 2. Source retention holds one pass earlier and continues retrying transient transfer failures at the capped fault backoff. |
+| `recovery_pass_limit` | 6 | Failed recovery passes before a hold, with a minimum of 2. Source retention holds one pass earlier and continues retrying transient transfer failures at the capped fault backoff; until then the slot reports `recovery_retry`. The count starts again when the worker build or the server build changes. |
 
 A slot that fails as it starts cannot report; it waits the same time without reporting.
 
@@ -813,6 +813,12 @@ the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
 supported job kinds. Both receivers announce `held_slot_diagnosis_v1` and
 `slot_release_v1`, the server's order to free one held slot: the receiver writes
 `server-released` into the slot's `current` and the worker's next pass archives it.
+The receiver answers the order only once the worker acted on it: `ok` when that
+state is archived, which frees the slot, and not `ok` with the reason when the
+worker still holds the slot (`server-release-held`) or its service is not running.
+A released slot's owed push is tried once; whatever it fails with, the commit is
+kept as `refs/aq-kept/<attempt>` in the node repository, the slot is freed and the
+server is told, which shows the commit and the reason on the task.
 Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and
 `service_restart_v1`.
 

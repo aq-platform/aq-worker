@@ -164,13 +164,9 @@ async fn settle(
     });
     // A matching refusal or an already confirmed receipt may be superseded by a release.
     // Transport failures never become final, even if reconciliation would answer Released.
-    let released = super::super::owed_push::confirmed_refusal(
-        attempt,
-        result.is_ok() || refused,
-        false,
-        confirm,
-    )
-    .await;
+    let released =
+        super::super::owed_push::confirmed_refusal(attempt, result.is_ok() || refused, confirm)
+            .await;
     if !released {
         return Ok(match result {
             Ok(()) => RecoverOutcome::Held(why),

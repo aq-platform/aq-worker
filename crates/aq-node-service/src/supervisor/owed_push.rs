@@ -9,20 +9,31 @@
 //! `recovery_pass_limit` failed pushes the give-up is recorded (the hold reason and
 //! `owed-push-<attempt>.given-up.json` beside the journal) and the workspace stays in
 //! `current`: the slot stays held, so nothing archives or prunes it, and each recheck of the
-//! held slot tries the push once more. The slot is freed only after a push lands, or once the
-//! server refused it for good (aq-worker e6f06260).
+//! held slot tries the push once more. The slot is freed only after a push lands, once the
+//! server refused it for good (aq-worker e6f06260), or once the server released the slot.
+//!
+//! After the server's release order no failure holds the slot: the push is tried once, and
+//! whatever it fails with, the commit is kept as below. If even that cannot be done within
+//! `recovery_pass_limit` passes, the workspace itself is what is kept: it is archived whole
+//! (an archive without a retention receipt is never pruned) and the slot is freed.
 //!
 //! A refusal is final only when the attempt no longer holds its task (superseded or settled):
 //! the backend says so ([`SlotBackend::owed_push_final`]) for a typed refusal the server
-//! confirms, or one after the server released the slot. The unpushed commit is then kept
+//! confirms. The unpushed commit is then kept
 //! durably ([`SlotBackend::keep_owed`]: `refs/aq-kept/<attempt>` in the node repository), the
 //! disposition `superseded_push_retained_locally` is logged and recorded
-//! (`owed-push-<attempt>.kept.json`, archived with `current`), and the slot is freed. A network
+//! (`owed-push-<attempt>.kept.json`, archived with `current`), the server is told
+//! (`Shared::queue_kept`), and the slot is freed. A network
 //! error, timeout, 5xx or unconfirmed refusal is never final.
 use super::*;
 
 /// The disposition of an owed push the server refused for good, its commit kept locally.
 pub(super) const SUPERSEDED_PUSH_RETAINED_LOCALLY: &str = "superseded_push_retained_locally";
+
+/// The disposition of an owed push after a server release whose commit could not be kept.
+const KEPT_IN_ARCHIVE: &str = "unpushed_workspace_archived";
+/// The name's end of a kept push's record.
+pub(super) const KEPT_RECORD: &str = ".kept.json";
 
 /// Owed pushes one settle pass works through before it gives the slot back to its backoff.
 const PUSHES_PER_PASS: usize = 8;
@@ -36,13 +47,14 @@ fn given_up_record(state_dir: &Path, attempt: Uuid) -> PathBuf {
 }
 /// Where a finally refused push's disposition is recorded, in `current` (and so its archive).
 fn kept_record(state_dir: &Path, attempt: Uuid) -> PathBuf {
-    state_dir.join(format!("owed-push-{attempt}.kept.json"))
+    state_dir.join(format!("owed-push-{attempt}{KEPT_RECORD}"))
 }
 
 impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
     /// `None` once nothing is owed (the slot may be archived); otherwise how the slot is held.
     pub(super) async fn settle_owed_push(&self, ctx: &SlotContext) -> Option<Settlement> {
         let backend = &self.sup.backend;
+        let released = ctx.state_dir.join(SERVER_RELEASED).exists();
         let mut settled = None;
         for _ in 0..PUSHES_PER_PASS {
             let attempt = match backend.owed_push(ctx).await {
@@ -50,7 +62,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 Ok(Some(attempt)) => attempt,
                 Err(e) => {
                     let e = e.context("could not check for an owed source push");
-                    return Some(self.owed_push_failed(ctx, self.known_attempt(ctx, Some(&e)), &e));
+                    let attempt = self.known_attempt(ctx, Some(&e));
+                    if !released {
+                        return Some(self.owed_push_failed(ctx, attempt, &e));
+                    }
+                    return match self.keep_push(ctx, attempt, &e, released).await {
+                        Ok(()) => None,
+                        Err(kept) => self.unkept_push(ctx, attempt, &e, kept, released),
+                    };
                 }
             };
             if settled == Some(attempt) {
@@ -58,13 +77,11 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 return Some(self.owed_push_failed(ctx, attempt, &e));
             }
             if let Err(e) = backend.push_owed(ctx, attempt).await {
-                match self.keep_refused_push(ctx, attempt, &e).await {
-                    Ok(true) => {}
-                    Ok(false) => return Some(self.owed_push_failed(ctx, attempt, &e)),
-                    Err(kept) => {
-                        let kept = kept.context(format!("final push refusal ({e:#}) not kept"));
-                        return Some(self.owed_push_failed(ctx, attempt, &kept));
-                    }
+                if !released && !backend.owed_push_final(ctx, attempt, &e).await {
+                    return Some(self.owed_push_failed(ctx, attempt, &e));
+                }
+                if let Err(kept) = self.keep_push(ctx, attempt, &e, released).await {
+                    return self.unkept_push(ctx, attempt, &e, kept, released);
                 }
             } else {
                 tracing::info!(slot = ctx.slot, %attempt, "owed source push landed");
@@ -80,20 +97,48 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         ))
     }
 
-    /// Ends a push the server refused for good (true): its commit is kept locally and the
-    /// disposition recorded. False, changing nothing, while the refusal is not final.
-    async fn keep_refused_push(
+    /// A push that ends without landing, its commit not kept: retried and held, except that a
+    /// slot the server released is freed with its workspace archived once the passes are used.
+    fn unkept_push(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+        push: &anyhow::Error,
+        kept: anyhow::Error,
+        released: bool,
+    ) -> Option<Settlement> {
+        let e = kept.context(format!("ended push ({push:#}) not kept"));
+        let held = self.owed_push_failed(ctx, attempt, &e);
+        if !released || matches!(held, Settlement::RetryHeld) {
+            return Some(held);
+        }
+        let record = serde_json::json!({
+            "schema_version": 1,
+            "attempt_id": attempt,
+            "disposition": KEPT_IN_ARCHIVE,
+            "kept_in": "slot_archive",
+            "server_released": true,
+            "refusal": format!("{e:#}"),
+        });
+        if let Err(e) = write_private(
+            &kept_record(&ctx.state_dir, attempt),
+            record.to_string().as_bytes(),
+        ) {
+            tracing::warn!(slot = ctx.slot, %attempt, "archived push not recorded: {e:#}");
+        }
+        tracing::error!(slot = ctx.slot, %attempt, %record, "released slot freed; its unpushed work is only in its archive");
+        None
+    }
+
+    /// Ends a push that will not land: its commit is kept locally and the disposition recorded.
+    async fn keep_push(
         &self,
         ctx: &SlotContext,
         attempt: Uuid,
         refusal: &anyhow::Error,
-    ) -> Result<bool> {
-        let backend = &self.sup.backend;
-        let released = ctx.state_dir.join(SERVER_RELEASED).exists();
-        if !(backend.owed_push_final(ctx, attempt, refusal, released)).await {
-            return Ok(false);
-        }
-        let kept = backend.keep_owed(ctx, attempt).await?;
+        released: bool,
+    ) -> Result<()> {
+        let kept = self.sup.backend.keep_owed(ctx, attempt).await?;
         let record = serde_json::json!({
             "schema_version": 1,
             "attempt_id": attempt,
@@ -114,10 +159,10 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             reference = %kept.reference,
             commit = %kept.commit,
             server_released = released,
-            "the server refused the owed source push for good (the attempt no longer holds its \
-             task); its commit is kept locally and the slot is freed: {refusal:#}"
+            "the owed source push ended without landing (the server refused it for good or \
+             released the slot); its commit is kept locally and the slot is freed: {refusal:#}"
         );
-        Ok(true)
+        Ok(())
     }
 
     /// Counts the failed push (durably, in `current`) and holds the slot: retried with the
@@ -141,7 +186,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         if failed < limit {
             let cause = format!("owed source push failed ({failed} of {limit}), retried: {e:#}");
             tracing::warn!(slot, %attempt, "slot kept for its owed source push: {e:#}");
-            self.mark_held(slot, &retention_failure_reason(attempt, &cause));
+            self.mark_retrying(slot, &retention_failure_reason(attempt, &cause));
             return Settlement::RetryHeld;
         }
         let record = given_up_record(&ctx.state_dir, attempt);

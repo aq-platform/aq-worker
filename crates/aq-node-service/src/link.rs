@@ -19,6 +19,20 @@ pub struct ServerLink {
     /// Spec 0022: the bundle report the next control request carries at
     /// `NODE_HARNESSES_SCHEMA_VERSION` (never at an older schema).
     harness_report: std::sync::Mutex<Vec<aq_protocol::HarnessBundleStatus>>,
+    server_build: std::sync::Mutex<Option<String>>,
+}
+/// Names the server's build on the control reply. A header, since the reply's schema refuses
+/// unknown fields.
+const SERVER_BUILD_HEADER: &str = "x-aq-server-build";
+/// Work of a finished attempt that never reached its task branch, kept on this node: `commit`
+/// under `reference` in the node repository, or (both absent) only in the slot's archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct KeptPushReport {
+    pub schema_version: u32,
+    pub attempt_id: uuid::Uuid,
+    pub reference: Option<String>,
+    pub commit: Option<String>,
+    pub reason: String,
 }
 /// The control schema a worker asks with first: with provider records it asks for the desired
 /// harness set, and steps down to the older schemas when the server does not know it.
@@ -185,6 +199,7 @@ impl ServerLink {
             http,
             control_schema: std::sync::atomic::AtomicU32::new(FIRST_CONTROL_SCHEMA),
             harness_report: Default::default(),
+            server_build: Default::default(),
         })
     }
     pub fn from_enrollment(file: &EnrollmentFile) -> Result<Self> {
@@ -225,6 +240,17 @@ impl ServerLink {
     /// for a repeat; 403, 404 and 409 come back as a `LinkError`.
     pub async fn decline(&self, decline: &aq_protocol::WorkerDecline) -> Result<serde_json::Value> {
         self.post("/v2/worker/launch-failure", decline).await
+    }
+    /// Reports a commit kept on this node instead of pushed. The server shows it on the task;
+    /// a repeat changes nothing.
+    pub async fn kept_push(&self, report: &KeptPushReport) -> Result<()> {
+        self.post::<_, serde_json::Value>("/v1/worker/kept-pushes", report)
+            .await
+            .map(drop)
+    }
+    /// The server build the last control reply named (`x-aq-server-build`), once one did.
+    pub fn server_build(&self) -> Option<String> {
+        self.server_build.lock().unwrap().clone()
     }
     pub async fn handoff(&self, notice: &HandoffNotice) -> Result<()> {
         self.post::<_, serde_json::Value>("/v1/worker/handoffs", notice)
@@ -372,6 +398,12 @@ impl ServerLink {
             .send(path, "application/json", serde_json::to_vec(body)?)
             .await?;
         let status = response.status();
+        if let Some(build) = (response.headers().get(SERVER_BUILD_HEADER))
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+        {
+            *self.server_build.lock().unwrap() = Some(build.to_owned());
+        }
         let bytes = response
             .bytes()
             .await

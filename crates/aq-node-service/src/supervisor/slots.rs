@@ -18,6 +18,8 @@ struct SlotRun {
     holds: bool,
     /// Failed recoveries in a row.
     recovery_failures: u32,
+    /// The server's release order the last settle pass began with.
+    release: Option<String>,
 }
 
 impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
@@ -54,15 +56,94 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 Err(e) => Err(anyhow::anyhow!("unreadable kept decline: {e:#}")),
             };
             if let Err(e) = &sent {
-                let retry = decline.is_ok()
-                    && e.downcast_ref::<LinkError>()
-                        .is_none_or(|l| l.status >= 500 || matches!(l.status, 401 | 408 | 429));
+                let retry = decline.is_ok() && unanswered(e);
                 tracing::warn!(slot, path = %path.display(), retry, "launch failure decline: {e:#}");
                 if retry {
                     continue;
                 }
             }
             let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Queues a report of each commit `ctx`'s attempts kept on this node instead of pushing it,
+    /// from the disposition records in `current`, before that is archived.
+    pub(super) fn queue_kept(&self, ctx: &SlotContext) {
+        let queued = || -> Result<()> {
+            for entry in std::fs::read_dir(&ctx.state_dir)? {
+                let path = entry?.path();
+                let name = (path.file_name()).map(|n| n.to_string_lossy().into_owned());
+                if !name.is_some_and(|n| {
+                    n.ends_with(owed_push::KEPT_RECORD) || n == TERMINAL_RETENTION_RELEASED
+                }) {
+                    continue;
+                }
+                let record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                let text = |field: &str| record[field].as_str().map(str::to_owned);
+                let report = KeptPushReport {
+                    schema_version: 1,
+                    attempt_id: (record["attempt_id"].as_str())
+                        .context("a kept commit names its attempt")?
+                        .parse()?,
+                    reference: text("reference"),
+                    commit: text("commit"),
+                    reason: (text("refusal").or_else(|| text("disposition")))
+                        .unwrap_or_default()
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .take(1024)
+                        .collect(),
+                };
+                let dir = self.sup.layout.slot_kept(ctx.slot);
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)?;
+                let file = dir.join(format!("{}.json", report.attempt_id));
+                write_private(&file, &serde_json::to_vec(&report)?)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = queued() {
+            tracing::warn!(
+                slot = ctx.slot,
+                "kept commit not queued for the server: {e:#}"
+            );
+        }
+    }
+
+    /// Sends every queued kept-commit report of `slot`; one the server did not answer stays for
+    /// the next pass. A 404 is a server without the route: this one refuses otherwise.
+    pub(super) async fn send_kept(&self, slot: u32) {
+        let Ok(entries) = std::fs::read_dir(self.sup.layout.slot_kept(slot)) else {
+            return;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            let read = std::fs::read(&path).map_err(anyhow::Error::from);
+            let report = read.and_then(|b| Ok(serde_json::from_slice::<KeptPushReport>(&b)?));
+            let sent = match &report {
+                Ok(report) => self.sup.control.kept_push(slot, report).await,
+                Err(e) => Err(anyhow::anyhow!("unreadable kept-commit report: {e:#}")),
+            };
+            if let Err(e) = &sent {
+                let missing = e
+                    .downcast_ref::<LinkError>()
+                    .is_some_and(|l| l.status == 404);
+                let retry = report.is_ok() && (missing || unanswered(e));
+                tracing::warn!(slot, path = %path.display(), retry, "kept-commit report: {e:#}");
+                if retry {
+                    continue;
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Answers a release order (`order`, seen before the pass) that did not free the slot.
+    fn note_release_held(&self, ctx: &SlotContext, order: &str, why: &str) {
+        let note = format!("{order}\n{why}");
+        if let Err(e) = write_private(&ctx.state_dir.join(RELEASE_HELD), note.as_bytes()) {
+            tracing::warn!(slot = ctx.slot, "held release not recorded: {e:#}");
         }
     }
 
@@ -102,9 +183,16 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             resume,
             holds: true,
             recovery_failures: 0,
+            release: None,
         };
         run.run(&self).await
     }
+}
+
+/// Whether the server gave no lasting answer to a kept report: it is sent again.
+fn unanswered(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<LinkError>()
+        .is_none_or(|l| l.status >= 500 || matches!(l.status, 401 | 408 | 429))
 }
 
 impl SlotRun {
@@ -112,6 +200,7 @@ impl SlotRun {
         while !*self.stopping.borrow() {
             // Before recovery and any back-off: the server closes a declined attempt at once.
             shared.send_declines(self.slot).await;
+            shared.send_kept(self.slot).await;
             match self.next_action(shared).await {
                 SlotAction::Retire => return true,
                 SlotAction::Stop => return false,
@@ -154,7 +243,28 @@ impl SlotRun {
         let slot = self.slot;
         let retry = &shared.sup.config.retry;
         let max = Duration::from_millis(retry.fault_backoff_max_ms);
-        match shared.settle(slot, self.node_id).await {
+        let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
+        self.release = release_order(&ctx.state_dir);
+        let settled = shared.settle(slot, self.node_id).await;
+        if let Ok(Settlement::Unconfirmed(why)) = &settled {
+            self.recovery_failures = self.recovery_failures.saturating_add(1);
+            if self.recovery_failures < retry.recovery_pass_limit {
+                shared.mark_retrying(slot, why);
+            } else {
+                shared.mark_held(slot, why);
+            }
+        }
+        if let Some(order) = &self.release {
+            match &settled {
+                Ok(Settlement::Ready) => {}
+                Ok(_) => {
+                    let why = shared.sup.layout.held_reason(slot).unwrap_or_default();
+                    shared.note_release_held(&ctx, order, &why);
+                }
+                Err(e) => shared.note_release_held(&ctx, order, &format!("{e:#}")),
+            }
+        }
+        match settled {
             Ok(Settlement::Ready) => {
                 self.recovery_failures = 0;
                 shared.observe_slot(slot, None);
@@ -164,14 +274,15 @@ impl SlotRun {
                 self.recovery_failures = 0;
                 self.await_held(shared, None).await
             }
-            Ok(Settlement::RetryHeld) => {
-                self.recovery_failures = 0;
+            Ok(outcome @ (Settlement::RetryHeld | Settlement::Unconfirmed(_))) => {
+                if matches!(outcome, Settlement::RetryHeld) {
+                    self.recovery_failures = 0;
+                }
                 let delay = advance_backoff(&mut self.failures.fault, max);
                 self.await_held(shared, Some(delay)).await
             }
             Err(e) => {
                 self.recovery_failures = self.recovery_failures.saturating_add(1);
-                let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
                 let unconfirmed = shared
                     .sup
                     .backend
@@ -227,11 +338,13 @@ impl SlotRun {
                 }
                 if let Some(attempt) = unconfirmed {
                     let why = retention_failure_reason(attempt, &format!("{e:#}"));
-                    shared.mark_held(slot, &why);
-                } else if let Some(why) = retention_hold.or(observation_hold) {
+                    shared.mark_retrying(slot, &why);
+                } else if let Some(why) = observation_hold {
                     shared.observe_slot(slot, Some(&why));
                 } else {
-                    let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
+                    if retention_hold.is_none() {
+                        let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
+                    }
                     shared.observe_slot(slot, Some("recovery_retry"));
                 }
                 tracing::warn!(
@@ -269,6 +382,7 @@ impl SlotRun {
             (backend, &ctx),
             &mut self.stopping,
             retry_delay,
+            self.release.as_deref(),
         )
         .await
         {

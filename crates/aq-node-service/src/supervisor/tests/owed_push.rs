@@ -82,48 +82,32 @@ async fn a_stopped_attempt_keeps_its_slot_and_workspace_until_its_owed_push_land
     stop(handle, tx).await;
 }
 
-/// The server's release order (or a release recovery found) outranks the journal, but not an
-/// owed push: the released slot is archived only after the push lands. An existing release
-/// marker does not cut the push's backoff short.
+/// A release recovery found outranks the journal, but not an owed push: the slot is archived
+/// only after the push lands.
 #[tokio::test(start_paused = true)]
-async fn a_released_slot_is_freed_only_after_its_owed_push_lands() {
-    for released_by_server in [true, false] {
-        let rig = rig(1);
-        journal(&rig, 1);
-        let backend = owing(1);
-        let outcome = || match released_by_server {
-            true => Ok(RecoverOutcome::Held("journal_inconsistent".into())),
-            false => Ok(RecoverOutcome::Released),
-        };
-        backend
-            .recovery
-            .lock()
-            .unwrap()
-            .insert(1, [outcome(), outcome()].into());
-        if released_by_server {
-            write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
-        }
-        script(&backend, 1, vec![Step::Hang]);
-        let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
-        sleep(Duration::from_secs(1)).await;
-        assert!(rig.layout.current(1).join("journal").exists());
-        assert_eq!(calls(&backend), ["recover:1", "push:1"]);
-        assert!(
-            (rig.layout.held_reason(1))
-                .is_some_and(|why| why.starts_with("result_source_retention_failed")),
-        );
-        // The default fault backoff (30 s) applies, release marker or not.
-        sleep(Duration::from_secs(20)).await;
-        assert_eq!(calls(&backend), ["recover:1", "push:1"]);
-        sleep(Duration::from_secs(15)).await;
-        assert_eq!(
-            calls(&backend),
-            ["recover:1", "push:1", "recover:1", "push:1", "run:1"]
-        );
-        assert!(!rig.layout.current(1).join("journal").exists(), "archived");
-        assert_eq!(rig.layout.held_reason(1), None);
-        stop(handle, tx).await;
-    }
+async fn a_slot_recovery_found_released_is_freed_only_after_its_owed_push_lands() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = owing(1);
+    let released = || Ok(RecoverOutcome::Released);
+    (backend.recovery.lock().unwrap()).insert(1, [released(), released()].into());
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert!(rig.layout.current(1).join("journal").exists());
+    assert_eq!(calls(&backend), ["recover:1", "push:1"]);
+    assert!(
+        (rig.layout.held_reason(1))
+            .is_some_and(|why| why.starts_with("result_source_retention_failed")),
+    );
+    sleep(Duration::from_secs(35)).await;
+    assert_eq!(
+        calls(&backend),
+        ["recover:1", "push:1", "recover:1", "push:1", "run:1"]
+    );
+    assert!(!rig.layout.current(1).join("journal").exists(), "archived");
+    assert_eq!(rig.layout.held_reason(1), None);
+    stop(handle, tx).await;
 }
 
 /// A lost attempt (D2 ruling C) frees its slot only once its owed push lands, too.
@@ -185,6 +169,9 @@ async fn a_given_up_push_is_recorded_and_keeps_the_workspace() {
     );
     assert_eq!(record["workspace"], current.display().to_string());
     assert_eq!(runs(&backend), 1);
+
+    let listed = listed(&rig, wall() + 1_000);
+    assert_eq!(listed, [(1, "result_source_retention_failed".to_owned())]);
 
     // Held, not freed: the recheck (every minute) tries again and frees it once a push lands.
     *backend.push_failures.lock().unwrap() = 0;
@@ -275,8 +262,8 @@ fn listed(rig: &Rig, at_ms: u64) -> Vec<(u32, String)> {
 /// X7 hosted run 50941337944: the server settled a stopped attempt as if its slot were freed,
 /// one second after its stop receipt and before its source push and result, because the
 /// worker's slot report did not list the slot. From its stop until it is settled, the slot is
-/// listed: `finishing_attempt` while the result is unreported, then the push hold while the
-/// push is owed. It leaves the list only once the push lands and the slot takes work again.
+/// listed: `finishing_attempt` while the result is unreported, then `recovery_retry` while the
+/// push is owed (`result_source_retention_failed` only once it is given up). It leaves the list only once the push lands and the slot takes work again.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_attempt_keeps_its_slot_listed_until_its_result_and_push_land() {
     let mut rig = rig(1);
@@ -304,8 +291,8 @@ async fn a_stopped_attempt_keeps_its_slot_listed_until_its_result_and_push_land(
     let held = listed(&rig, at + 2);
     assert_eq!(held.len(), 1);
     assert_eq!(
-        held[0].1, "result_source_retention_failed",
-        "its push is owed"
+        held[0].1, "recovery_retry",
+        "its push is owed and retried: not a hold the server settles on"
     );
     assert_eq!(runs(&backend), 1);
 
@@ -364,27 +351,155 @@ async fn a_push_the_server_refuses_for_good_keeps_its_commit_and_frees_the_slot(
     stop(handle, tx).await;
 }
 
-/// The server's slot release (operation 63d0b449) for an attempt whose owed push it refuses
-/// ends the owed push the same way: the commit is kept and the slot freed, without waiting for
-/// a confirmation of the refusal.
+/// The server's slot release ends an owed push whatever it fails with (a refusal, a reset, a
+/// check that cannot be made) and for a claimed worktree too: the commit is kept, the slot freed.
 #[tokio::test(start_paused = true)]
-async fn a_server_release_ends_a_refused_owed_push() {
-    let rig = rig(1);
+async fn after_a_server_release_any_owed_push_failure_keeps_the_commit_and_frees_the_slot() {
+    for (error, check_fails) in [(Some(REFUSED), false), (None, false), (None, true)] {
+        let rig = rig(1);
+        journal(&rig, 1);
+        let backend = Arc::new(FakeBackend {
+            push_failures: Mutex::new(u32::MAX),
+            push_error: Mutex::new(error),
+            owed_check_fails: check_fails.into(),
+            retained_identity: Some(ATTEMPT),
+            pending_worktree_claim: Mutex::new(Some(ATTEMPT)),
+            ..Default::default()
+        });
+        backend.owed.lock().unwrap().insert(1, ATTEMPT);
+        let held = || Ok(RecoverOutcome::Held("journal_inconsistent".into()));
+        (backend.recovery.lock().unwrap()).insert(1, [held(), held()].into());
+        write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
+        script(&backend, 1, vec![Step::Hang]);
+        let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+        sleep(Duration::from_secs(1)).await;
+        let expected: &[&str] = match check_fails {
+            true => &["recover:1", "keep:1", "run:1"],
+            false => &["recover:1", "push:1", "keep:1", "run:1"],
+        };
+        assert_eq!(calls(&backend), expected);
+        assert_eq!(rig.layout.held_reason(1), None);
+        let record = kept_record(&rig);
+        assert_eq!(record["disposition"], "superseded_push_retained_locally");
+        assert_eq!(record["reference"], format!("refs/aq-kept/{ATTEMPT}"));
+        assert_eq!(record["server_released"], true);
+        stop(handle, tx).await;
+    }
+}
+
+/// A released slot whose commit cannot be kept says so to the receiver (the release did not free
+/// it), and after the pass limit is freed with its whole workspace archived.
+#[tokio::test(start_paused = true)]
+async fn a_released_slot_whose_commit_cannot_be_kept_is_freed_with_its_workspace_archived() {
+    let mut rig = rig(1);
+    rig.config.retry.recovery_pass_limit = 2;
     journal(&rig, 1);
-    let backend = refused(false);
-    let held = || Ok(RecoverOutcome::Held("journal_inconsistent".into()));
-    (backend.recovery.lock().unwrap()).insert(1, [held(), held()].into());
-    write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
+    let backend = owing(u32::MAX);
+    (backend.keep_fails).store(true, std::sync::atomic::Ordering::SeqCst);
+    let current = rig.layout.current(1);
+    write_private(&current.join(SERVER_RELEASED), b"op").unwrap();
     script(&backend, 1, vec![Step::Hang]);
-    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    let ctl = control(vec![reply(vec![], None)]);
+    let (handle, tx) = start(&rig, &backend, &ctl);
     sleep(Duration::from_secs(1)).await;
-    assert_eq!(calls(&backend), ["recover:1", "push:1", "keep:1", "run:1"]);
+    let note = std::fs::read_to_string(current.join(RELEASE_HELD)).unwrap();
+    let (order, why) = note.split_once('\n').unwrap();
+    assert_eq!(order, "op");
+    assert!(why.contains("node repository unwritable"), "{why}");
+    assert_eq!(runs(&backend), 0);
+    sleep(Duration::from_secs(35)).await;
+    assert_eq!(runs(&backend), 1, "{:?}", calls(&backend));
     assert_eq!(rig.layout.held_reason(1), None);
     let record = kept_record(&rig);
-    assert_eq!(record["disposition"], "superseded_push_retained_locally");
-    assert_eq!(record["reference"], format!("refs/aq-kept/{ATTEMPT}"));
-    assert_eq!(record["server_released"], true);
+    assert_eq!(record["kept_in"], "slot_archive");
+    let kept = ctl.kept.lock().unwrap().clone();
+    assert_eq!((kept.len(), &kept[0].1.commit), (1, &None));
     stop(handle, tx).await;
+}
+
+/// A new release order is acted on at the next interval, although the slot already had one.
+#[tokio::test(start_paused = true)]
+async fn a_new_release_order_ends_the_wait_of_an_earlier_one() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = owing(u32::MAX);
+    (backend.keep_fails).store(true, std::sync::atomic::Ordering::SeqCst);
+    let released = rig.layout.current(1).join(SERVER_RELEASED);
+    write_private(&released, b"first").unwrap();
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(calls(&backend), ["recover:1", "push:1", "keep:1"]);
+    (backend.keep_fails).store(false, std::sync::atomic::Ordering::SeqCst);
+    write_private(&released, b"second").unwrap();
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(runs(&backend), 1, "{:?}", calls(&backend));
+    stop(handle, tx).await;
+}
+
+/// The kept commit and its reason are reported to the server, and again until it answers: a lost
+/// reply and a server without the route (404) keep the report, a refusal ends it.
+#[tokio::test(start_paused = true)]
+async fn a_kept_commit_and_its_reason_are_reported_until_the_server_answers() {
+    let rig = rig(1);
+    let backend = refused(true);
+    script(
+        &backend,
+        1,
+        vec![Step::Finished, Step::Error, Step::Error, Step::Hang],
+    );
+    let ctl = control(vec![reply(vec![], None)]);
+    *ctl.kept_refusals.lock().unwrap() = [404, 503].into();
+    let (handle, tx) = start(&rig, &backend, &ctl);
+    sleep(Duration::from_secs(600)).await;
+    assert!(ctl.kept_refusals.lock().unwrap().is_empty());
+    let kept = ctl.kept.lock().unwrap().clone();
+    assert_eq!(kept.len(), 1);
+    let (slot, report) = &kept[0];
+    assert_eq!((*slot, report.attempt_id), (1, ATTEMPT));
+    assert_eq!(
+        report.reference.as_deref(),
+        Some(format!("refs/aq-kept/{ATTEMPT}").as_str())
+    );
+    assert_eq!(report.commit, Some("86b330a0".repeat(5)));
+    assert!(report.reason.contains("HTTP 403"), "{}", report.reason);
+    assert_eq!(count(rig.layout.slot_kept(1)), 0);
+    stop(handle, tx).await;
+}
+
+/// A failure count (reset by hand on Dec 20 after a server fix, on Dec 22 after a worker fix)
+/// starts again when the worker build or the server build changes, and only then.
+#[tokio::test(start_paused = true)]
+async fn the_failure_count_starts_again_when_the_worker_or_the_server_build_changes() {
+    for (worker, server, restarted) in [
+        ("w1", Some("s1"), false),
+        ("w1", None, false),
+        ("w2", Some("s1"), true),
+        ("w1", Some("s2"), true),
+    ] {
+        let rig = rig(1);
+        journal(&rig, 1);
+        let current = rig.layout.current(1);
+        let count = current.join(format!("result-source-{ATTEMPT}.failures"));
+        write_private(&count, b"6\nheld\nwhy").unwrap();
+        write_private(&current.join(RECOVERY_BUILDS), b"w1\ns1").unwrap();
+        let backend = Arc::new(FakeBackend {
+            build: worker.into(),
+            ..Default::default()
+        });
+        let held = || Ok(RecoverOutcome::Held("journal_inconsistent".into()));
+        (backend.recovery.lock().unwrap()).insert(1, [held()].into());
+        let ctl = control(vec![reply(vec![], None)]);
+        *ctl.server_build.lock().unwrap() = server.map(str::to_owned);
+        let (handle, tx) = start(&rig, &backend, &ctl);
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(!count.exists(), restarted, "{worker} {server:?}");
+        assert_eq!(
+            std::fs::read_to_string(current.join(RECOVERY_BUILDS)).unwrap(),
+            format!("{worker}\n{}", server.unwrap_or("s1"))
+        );
+        stop(handle, tx).await;
+    }
 }
 
 /// A 403 the server does not confirm, and any refusal whose commit could not be kept, is not

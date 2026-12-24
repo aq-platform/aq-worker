@@ -1080,7 +1080,7 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
     );
     assert_eq!(
         unavailable(),
-        vec![(1, "result_source_retention_failed".to_owned())],
+        vec![(1, "recovery_retry".to_owned())],
         "slot must be reported held (never slot_not_reported_held)"
     );
 
@@ -1090,10 +1090,7 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
         rig.layout.current(1).join("journal").exists(),
         "slot must stay held when recovery returns Reported without confirmed retention"
     );
-    assert_eq!(
-        unavailable(),
-        vec![(1, "result_source_retention_failed".to_owned())]
-    );
+    assert_eq!(unavailable(), vec![(1, "recovery_retry".to_owned())]);
     assert_eq!(
         backend
             .calls
@@ -1122,8 +1119,8 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
 
 /// Regression: when a stopped attempt fails live capture/push/receipt (`ErrorAdmitted` with
 /// unconfirmed retention) and subsequent recovery passes return transient errors, the slot
-/// must keep `slot_held` and keep reporting `result_source_retention_failed` (never deleting
-/// `slot_held` or dropping to `recovery_retry` / `slot_not_reported_held`).
+/// must keep `slot_held` and stay reported: as `recovery_retry` while it is retried (the server
+/// settles the attempt at once on a hold code), never as free.
 #[tokio::test(start_paused = true)]
 async fn retention_failure_recovery_retries_keep_slot_reported_held_across_errors() {
     let mut rig = rig(1);
@@ -1145,9 +1142,9 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
 
     let mut unavailable = reported_slot_codes(&rig);
-    let held = [(1, "result_source_retention_failed".to_owned())];
+    let held = [(1, "recovery_retry".to_owned())];
 
-    // Immediately after attempt failure: held as result_source_retention_failed.
+    // Immediately after attempt failure: held.
     sleep(Duration::from_secs(1)).await;
     assert_eq!(unavailable(), held);
     assert!(
@@ -1156,7 +1153,7 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
             .is_some_and(|w| w.starts_with("result_source_retention_failed"))
     );
 
-    // After first recovery Err(()): slot_held MUST NOT be deleted or downgraded to recovery_retry.
+    // After first recovery Err(()): slot_held MUST NOT be deleted.
     sleep(Duration::from_secs(6)).await;
     assert_eq!(unavailable(), held);
     assert!(
@@ -1168,7 +1165,7 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
     );
     assert!(rig.layout.current(1).join("journal").exists());
 
-    // After second recovery Err(()): still held as result_source_retention_failed.
+    // After second recovery Err(()): still held.
     sleep(Duration::from_secs(11)).await;
     assert_eq!(unavailable(), held);
     assert!(rig.layout.current(1).join("journal").exists());
@@ -1234,10 +1231,9 @@ async fn sandbox_absent_hold_stays_reported_and_preserves_current_until_released
 }
 
 #[tokio::test(start_paused = true)]
-async fn released_slot_keeps_claimed_worktree_until_source_receipt() {
+async fn an_ended_attempt_keeps_its_claimed_worktree_until_its_source_receipt() {
     let attempt = Uuid::from_u128(203);
     for outcome in [
-        RecoverOutcome::Released,
         RecoverOutcome::Lost,
         RecoverOutcome::TerminalRetained {
             attempt,
@@ -1248,9 +1244,6 @@ async fn released_slot_keeps_claimed_worktree_until_source_receipt() {
         let rig = rig(1);
         journal(&rig, 1);
         let current = rig.layout.current(1);
-        if matches!(outcome, RecoverOutcome::Released) {
-            write_private(&current.join(SERVER_RELEASED), b"op").unwrap();
-        }
         let backend = Arc::new(FakeBackend::default());
         backend
             .recovery
