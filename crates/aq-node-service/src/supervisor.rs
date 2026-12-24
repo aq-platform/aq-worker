@@ -194,6 +194,14 @@ pub trait SlotBackend: Send + Sync + 'static {
         true
     }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>>;
+    /// All attempts must be stopped, settled and source-retained before sealing an archive.
+    /// None means unknown custody and prevents pressure reclamation.
+    fn reclamation_receipts(
+        &self,
+        _ctx: &SlotContext,
+    ) -> Result<Option<Vec<crate::disk::RetainedSource>>> {
+        Ok(None)
+    }
     /// Returns an attempt in `ctx.state_dir` whose source retention receipt (or result report
     /// custody) is still unconfirmed. While this returns `Some(_)` or `Err(_)`, the supervisor
     /// must neither archive `current` nor remove the slot from the held report (except on
@@ -718,11 +726,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 tracing::warn!(slot = ctx.slot, "{e:#}");
                 false
             });
+        let receipts = self.sup.backend.reclamation_receipts(ctx).ok().flatten();
         let l = &self.sup.layout;
-        if let Err(e) = l
-            .archive_current(ctx.slot, empty)
-            .and_then(|_| l.prune_empty(ctx.slot))
-        {
+        if let Err(e) = l.archive_current(ctx.slot, empty).and_then(|archive| {
+            if let (Some(path), Some(receipts)) = (archive, receipts) {
+                crate::disk::seal_archive(&path, &receipts)?;
+            }
+            l.prune_empty(ctx.slot)
+        }) {
             tracing::warn!(slot = ctx.slot, "archive failed: {e:#}");
         }
         // Off the slot's path: the first pass over a long-unpruned state root reads a lot.

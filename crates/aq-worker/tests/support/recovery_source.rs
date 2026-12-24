@@ -1718,6 +1718,11 @@ async fn worktree_normal_end_enforces_push_then_terminal_retention_receipt_then_
                 .has_confirmed_retention()
         );
         slot.write_journal(unconfirmed);
+        assert!(
+            crate::native::runner::reclamation_receipts(&slot.config, slot.worker.node_id)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
             Some(slot.id),
@@ -1770,6 +1775,16 @@ async fn worktree_normal_end_enforces_push_then_terminal_retention_receipt_then_
 
     // 3. Result report recorded after retention receipt.
     assert!(h.receipt.is_some());
+    let reclamation =
+        crate::native::runner::reclamation_receipts(&slot.config, slot.worker.node_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(reclamation.len(), 1);
+    assert_eq!(reclamation[0].attempt, slot.id);
+    assert_eq!(
+        reclamation[0].receipt,
+        serde_json::to_value(h.source.terminal_retention_receipt.as_ref().unwrap()).unwrap()
+    );
 
     // 4. Worktree cleaned up and slot eligible for release ONLY now.
     assert!(

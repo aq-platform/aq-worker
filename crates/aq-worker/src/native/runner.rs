@@ -30,9 +30,9 @@ pub(crate) use recovery::StoppedArchive as TestStoppedArchive;
 pub use recovery::{
     OwedSource, ReconcileDisposition, SalvageDisposition, claimed_attempts,
     claimed_worktree_needs_retention, lock_recovery_scope, needs_pushed_retention_or_report,
-    owed_source_candidates, reconcile_native, retained_attempts, salvage_interrupted,
-    settled_claimed_attempts, source_retention_unknown, unclaimed_source_unretained,
-    unconfirmed_retention_attempt, unconfirmed_worktree_claim,
+    owed_source_candidates, reclamation_receipts, reclamation_receipts_at, reconcile_native,
+    retained_attempts, salvage_interrupted, settled_claimed_attempts, source_retention_unknown,
+    unclaimed_source_unretained, unconfirmed_retention_attempt, unconfirmed_worktree_claim,
 };
 pub(super) mod publish_output;
 use super::{
