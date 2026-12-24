@@ -420,6 +420,23 @@ def test_held_slot_projects_recovery_failures(held_slot_receiver):
     assert details["diagnosis"] == diagnosis
 
 
+def test_held_slot_diagnosis_while_recovery_owns_the_slot_answers_with_its_identity(held_slot_receiver):
+    # The worker answers from the published binding while a source-recovery pass holds
+    # the slot lock: the reported identity, with the typed busy gap and retry action.
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(hold_code="result_source_retention_failed",
+                     missing_evidence="recovery_in_progress", recovery_owner="aq_owner",
+                     recovery_failures={"count": 8, "last_cause": "source_transport_unconfirmed"})
+    journal = diagnosis["journal_attempt"]
+    assert (journal["attempt_id"], journal["generation"], journal["boot_id"]) == (
+        job["expected_attempt_id"], job["expected_generation"], job["boot_id"])
+    report = poll({**diagnosis, "next_action": "retry_inspection"})["report"]
+    assert report == {"ok": True, "phase": "held_slot_diagnosis",
+                      "details": {"status": "observed", "diagnosis": diagnosis}}
+    assert report["details"]["diagnosis"]["missing_evidence"] == "recovery_in_progress"
+    assert len(calls()) == 1
+
+
 def test_receiver_handles_v1_diagnostic_poll(held_slot_receiver):
     server, job, diagnosis, _, poll, calls = held_slot_receiver
     server["job"] = {"kind": "sandbox_startup_v1", "operation_id": job["operation_id"]}

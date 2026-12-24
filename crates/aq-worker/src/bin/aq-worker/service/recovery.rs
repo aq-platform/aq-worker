@@ -451,47 +451,7 @@ impl Recovery<'_> {
     }
 
     async fn source_attempt_released(&self, attempt: Uuid) -> Result<bool> {
-        let request = {
-            let _held = lock_recovery_scope(&self.cfg)?;
-            let journal = Journal::open(
-                &self.cfg.state_dir.join("journal"),
-                self.worker.node_id,
-                self.cfg.capacity.clone(),
-            )?;
-            let state = journal.state();
-            let a = state
-                .attempts
-                .get(&attempt)
-                .context("native recovery attempt absent")?;
-            ensure!(
-                source_retention_unknown(a)
-                    || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
-                "expected a stopped attempt"
-            );
-            let host = a
-                .native_host
-                .as_ref()
-                .context("native recovery host absent")?;
-            let reservation = &a.reservation;
-            Reconcile {
-                schema_version: 1,
-                operation_id: Uuid::new_v4(),
-                identity: state.identity.clone(),
-                after_attempt: None,
-                limit: 1,
-                attempts: vec![ReconcileAttempt {
-                    binding: reservation.offer.offered.offer.binding.clone(),
-                    guardian_id: reservation.guardian_id,
-                    launch_id: reservation.launch_id,
-                    last_grant_id: Some(host.intent.grant_id),
-                    journal: JournalEvidence::Recorded {
-                        revision: state.revision,
-                        digest: canonical_digest(state)?,
-                    },
-                }],
-            }
-        };
-        confirmed_release(&NativeClient::from_config(&self.worker)?, &request).await
+        stopped_attempt_released(&self.cfg, &self.worker, attempt).await
     }
 
     async fn recover(
@@ -570,6 +530,56 @@ impl Recovery<'_> {
         )
         .await)
     }
+}
+
+/// Whether the server confirms it released the slot journal's stopped `attempt` (a reconcile
+/// under its original IDs answers `Released`).
+pub(super) async fn stopped_attempt_released(
+    cfg: &NativeConfig,
+    worker: &WorkerConfig,
+    attempt: Uuid,
+) -> Result<bool> {
+    let request = {
+        let _held = lock_recovery_scope(cfg)?;
+        let journal = Journal::open(
+            &cfg.state_dir.join("journal"),
+            worker.node_id,
+            cfg.capacity.clone(),
+        )?;
+        let state = journal.state();
+        let a = state
+            .attempts
+            .get(&attempt)
+            .context("native recovery attempt absent")?;
+        ensure!(
+            source_retention_unknown(a)
+                || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
+            "expected a stopped attempt"
+        );
+        let host = a
+            .native_host
+            .as_ref()
+            .context("native recovery host absent")?;
+        let reservation = &a.reservation;
+        Reconcile {
+            schema_version: 1,
+            operation_id: Uuid::new_v4(),
+            identity: state.identity.clone(),
+            after_attempt: None,
+            limit: 1,
+            attempts: vec![ReconcileAttempt {
+                binding: reservation.offer.offered.offer.binding.clone(),
+                guardian_id: reservation.guardian_id,
+                launch_id: reservation.launch_id,
+                last_grant_id: Some(host.intent.grant_id),
+                journal: JournalEvidence::Recorded {
+                    revision: state.revision,
+                    digest: canonical_digest(state)?,
+                },
+            }],
+        }
+    };
+    confirmed_release(&NativeClient::from_config(worker)?, &request).await
 }
 
 pub(super) async fn confirmed_release(client: &NativeClient, request: &Reconcile) -> Result<bool> {

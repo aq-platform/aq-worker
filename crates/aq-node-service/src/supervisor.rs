@@ -170,6 +170,13 @@ enum Settlement {
     Held,
     RetryHeld,
 }
+/// Where [`SlotBackend::keep_owed`] kept an owed push's commit: `reference` in the node
+/// repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptPush {
+    pub reference: String,
+    pub commit: String,
+}
 #[async_trait::async_trait]
 pub trait SlotBackend: Send + Sync + 'static {
     /// Runs independently of slot recovery, including when all slots are held.
@@ -227,6 +234,25 @@ pub trait SlotBackend: Send + Sync + 'static {
     /// worktree's HEAD to the task ref under the attempt's lease. Never forces.
     async fn push_owed(&self, _ctx: &SlotContext, _attempt: Uuid) -> Result<()> {
         Ok(())
+    }
+    /// Whether `attempt`'s failed owed push (`error`) is final: the server refused it because
+    /// the attempt no longer holds its task (superseded or settled), as a typed refusal the
+    /// server confirms, or as one after the server `released` the slot (aq-worker e6f06260).
+    /// A network error, timeout, 5xx or any other failure is never final: it is retried.
+    async fn owed_push_final(
+        &self,
+        _ctx: &SlotContext,
+        _attempt: Uuid,
+        _error: &anyhow::Error,
+        _released: bool,
+    ) -> bool {
+        false
+    }
+    /// Ends a finally refused owed push without a push: keeps the unpushed commit durably
+    /// (`refs/aq-kept/<attempt>` in the node repository) and says where. After it,
+    /// [`SlotBackend::owed_push`] no longer names `attempt`.
+    async fn keep_owed(&self, _ctx: &SlotContext, attempt: Uuid) -> Result<KeptPush> {
+        anyhow::bail!("no local custody for the unpushed work of attempt {attempt}")
     }
     /// Destroys the leftover stopped sandboxes of the slot's claimed attempts (their work is in
     /// the worktree): the driver can be killed between its claim and the node's destroy.
