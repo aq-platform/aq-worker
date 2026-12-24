@@ -192,6 +192,7 @@ pub(super) async fn run<S: LoginService, T: RunnerTransport>(
         deadline: admission.deadline,
         hard: admission.hard,
     };
+<<<<<<< HEAD
     let mail_shutdown = driver.shutdown.clone();
     let monitoring = renewal.monitor(
         (site.worker, driver.transport),
@@ -200,12 +201,21 @@ pub(super) async fn run<S: LoginService, T: RunnerTransport>(
     );
     let reason = tokio::select! {
         reason = monitoring => reason,
+=======
+    let reason = tokio::select! {
+        reason = renewal.monitor(
+            (site.worker, driver.transport),
+            &mut driver.shutdown,
+            (admission.now, driver.options.renewal_interval),
+        ) => reason,
+>>>>>>> refs/remotes/central/main
         () = async {
             match &output_runtime {
                 Some(runtime) => runtime.refusal().await,
                 None => std::future::pending::<()>().await,
             }
         } => super::super::upload_recovery::REFUSAL,
+<<<<<<< HEAD
         () = async {
             if let Some(mail) = &mut mail {
                 mail.run_inbox(|| {
@@ -215,6 +225,8 @@ pub(super) async fn run<S: LoginService, T: RunnerTransport>(
                 }).await;
             } else { std::future::pending::<()>().await; }
         } => unreachable!(),
+=======
+>>>>>>> refs/remotes/central/main
     };
     let deadline = renewal.deadline;
     let completing = completion::Completion {
