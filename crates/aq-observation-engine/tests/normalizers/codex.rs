@@ -10,7 +10,7 @@ fn session_with_parent(key: &str, parent: Value) -> Normalizer {
     let mut state = Normalizer::new(src, 128).unwrap();
     apply(
         &mut state,
-        &json!({"type":"session_meta","payload":{"id":key,"cli_version":"0.177.3","forked_from_id":parent}}),
+        &json!({"type":"session_meta","payload":{"id":key,"cli_version":aq_harness_catalog::CODEX_CLI_VERSION,"forked_from_id":parent}}),
     );
     apply(
         &mut state,
