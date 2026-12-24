@@ -1281,3 +1281,72 @@ async fn released_slot_keeps_claimed_worktree_until_source_receipt() {
         stop(handle, tx).await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn retention_check_error_names_the_journal_attempt() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let attempt = Uuid::new_v4();
+    let backend = Arc::new(FakeBackend {
+        retained_identity: Some(attempt),
+        retention_check_error: true,
+        ..Default::default()
+    });
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    let why = rig.layout.held_reason(1).unwrap();
+    assert!(
+        why.starts_with(&format!(
+            "result_source_retention_failed: attempt {attempt}:"
+        )),
+        "{why}"
+    );
+    assert!(
+        why.contains("could not verify source retention receipt"),
+        "{why}"
+    );
+    assert!(!why.contains(&Uuid::nil().to_string()));
+    assert!(rig.layout.current(1).join("journal").exists());
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_pass_limit_preserves_the_real_retention_attempt() {
+    let mut rig = rig(1);
+    rig.config.retry.recovery_pass_limit = 2;
+    journal(&rig, 1);
+    let attempt = Uuid::new_v4();
+    // A known journal identity takes precedence over a stale held file.
+    write_private(
+        &rig.layout.slot_held(1),
+        format!(
+            "result_source_retention_failed: attempt {}: old",
+            Uuid::new_v4()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let backend = Arc::new(FakeBackend {
+        retained_identity: Some(attempt),
+        retention_check_error: true,
+        ..Default::default()
+    });
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Err(()), Err(()), Err(())].into());
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(31)).await;
+    let why = rig.layout.held_reason(1).unwrap();
+    assert!(
+        why.starts_with(&format!(
+            "result_source_retention_failed: attempt {attempt}:"
+        )),
+        "{why}"
+    );
+    assert!(why.contains("2 recoveries failed"), "{why}");
+    assert!(!why.contains(&Uuid::nil().to_string()));
+    assert!(rig.layout.current(1).join("journal").exists());
+    stop(handle, tx).await;
+}

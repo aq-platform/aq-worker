@@ -537,10 +537,12 @@ impl SlotBackend for NativeSlotBackend {
         unconfirmed_retention_attempt(&self.native_config(ctx)?, ctx.node_id)
     }
     fn unconfirmed_worktree_claim(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
-        aq_worker::native::runner::unconfirmed_worktree_claim(
+        let pending = aq_worker::native::runner::unconfirmed_worktree_claim(
             &self.native_config(ctx)?,
             ctx.node_id,
-        )
+        )?;
+        let kept = recovery::terminal_retention::released(&ctx.state_dir)?;
+        Ok(pending.filter(|attempt| kept.as_ref().is_none_or(|k| k.attempt_id != *attempt)))
     }
     async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         self.owed_source_push(ctx).await
