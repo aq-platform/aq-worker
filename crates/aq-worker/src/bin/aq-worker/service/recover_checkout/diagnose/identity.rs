@@ -39,7 +39,7 @@ fn inspect(
         return Err("slot_state_changed");
     }
     let current = layout.current(slot);
-    let held = lock_state_root(&current).map_err(|e| {
+    let held = inspect_state_root(&current).map_err(|e| {
         match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
             Some(std::io::ErrorKind::NotFound) => "current_state_missing",
             Some(std::io::ErrorKind::WouldBlock) => "recovery_in_progress",
