@@ -53,19 +53,21 @@ SHA-256 and member lengths match all unchanged shared helper pins under
 ## Publications for aq-server
 
 Transfer the retained `protocol/releases/` artifacts from the delivered worker
-revision. The catalog is 0.1.5 and standalone sandbox admission is 0.3.10.
+revision. The catalog is 0.1.6 and standalone sandbox admission is 0.3.11
+(moved from 0.1.5/0.3.10 when main published Codex 0.180.0 under those
+versions; see "Main merge" below).
 Exact dependencies and the lockfile match; prior publications remain
 byte-identical. Versions are provisional until AQ delivery.
 
 | Artifact | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `aq-harness-catalog-0.1.5.tar.gz` | 9841 | `91e483968758f251638566a3a2720471ab848793cb082f79f9c39e9fbec4045c` |
-| `aq-harness-catalog-0.1.5.json` | 712 | `48990a1aa36f7dcaa5f56c593b223e94e0db4470172036c39e1b19f237302cbb` |
-| `aq-admission-0.3.10.tar.gz` | 241538 | `94992e8af081d63fd40c0a897db243275634c8c324f9be15f3971bf90d400a47` |
-| `aq-admission-0.3.10.json` | 12843 | `f82e4975a75ce4f56eafd884125046a5f8508328c0d4130c8fae66e4844f6bc1` |
+| `aq-harness-catalog-0.1.6.tar.gz` | 10027 | `167fe28dad6536414dbdea9a98a69b42cf01e710e68b2684f5491588b716f270` |
+| `aq-harness-catalog-0.1.6.json` | 712 | `d98fb57a48ef7326da17a67d2969e705d782ebca9e529ec12172c3e9ce798a40` |
+| `aq-admission-0.3.11.tar.gz` | 241537 | `c0741bbb388a11f288e7c5d6b0d93d1722088be78ac7d34d22d969389e9a0f2e` |
+| `aq-admission-0.3.11.json` | 12843 | `9d29c6c2804c16a17eb33b1d35fc90e0698c10199ebcdf2f6bfc345c9b8b7f2f` |
 
 `python3 -B scripts/package-admission.py` and `--check` exited 0.
-`python3 -B scripts/vendor-harness-catalog.py --output /tmp/aq-server-vendor/aq-harness-catalog-0.1.5`
+`python3 -B scripts/vendor-harness-catalog.py --output /tmp/aq-server-vendor/aq-harness-catalog-0.1.6`
 exited 0. Verified archive hashes and every member against its manifest;
 the standalone vendor directory matches every catalog publication member.
 Other harness entries, OpenCode platform/member and all version-free IDs and
@@ -84,8 +86,8 @@ Compiled Definitions are retained beside this note:
 
 | Export | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `definitions-image.json` | 2629 | `65c46bc37c4a0292a227df469533c091086c5d0fe1781848fdb602afb72965b0` |
-| `definitions-bundle.json` | 3724 | `d1318e26b140c94c17cd6d83b1da3ff4a8b274d079e9ae18c3b61893a05053d5` |
+| `definitions-image.json` | 2629 | `68bcd1855f6436f54f8064726a25aabe17f55ad61bf894f46ddf97b6e03633c9` |
+| `definitions-bundle.json` | 3724 | `a8aca468bca749f82feb5d2b28927304cd16ad113949eabd24e60cedbae93383` |
 
 Both `cargo run -p aq-worker --locked --no-default-features --bin aq-worker -- ms1-definitions`
 and `cargo run -p aq-worker --locked --no-default-features --features provider_records --bin aq-worker -- ms1-definitions`
@@ -224,3 +226,33 @@ Python AST parsing and expression evaluation verified identical test bytes.
 Full service pytest remains unverified because pytest is unavailable. The
 final changed text passes the credential-shaped-literal scan. Downloaded
 binaries, cargo caches and targets were kept outside `/aq/work`.
+
+## Main merge (attempt after delivery returned merge_conflict)
+
+Started from retained task commit `332ed04b`; AQ merged main
+`e9e0fde7f4ad7152b829f81e6008276847794c69`, which had already published Codex
+0.180.0 as catalog 0.1.5 / admission 0.3.10. Conflicts in
+`packaging/sandbox/README.md`, `vendor/aq-admission-0.1.13/LOCAL_PATCH.md` and
+`protocol/releases/aq-harness-catalog-0.1.5.{json,tar.gz}` were resolved by
+keeping main's 0.1.5/0.3.10 publications byte-identical and moving OpenCode to
+catalog 0.1.6 / admission 0.3.11 (Cargo manifests, lockfile, legacy vendor
+dependency, `scripts/package-admission.py`, catalog README, LOCAL_PATCH).
+Every pre-existing `protocol/releases/` file equals `/aq/main`. Main then moved to
+`d6d92ea68db7942db08ce54c3993cfdbe9f75f57` (disk-reclamation changes only, no
+overlap); that delta was applied and the checks were rerun on the final tree.
+Definitions were byte-identical before and after.
+
+Definitions were regenerated in both feature modes on the merged tree; they now
+carry the Codex 0.180.0 recipes from main. OpenCode recipe digests are
+unchanged (image v1 `dc9fb49a…`, bundle v2 `66b585af…`), and
+`scripts/check-worker-image-recipes.py` verified all harnesses. Outcomes of the
+rerun checks are in `checks-merge.txt`; `checks.txt`/`checks.json` are from the
+previous attempt (pre-merge, catalog 0.1.5 numbering).
+
+The two `native_cli` failures are not caused by the sandbox: `ClaudeDockerHostProfile::new`
+requires `cfg!(feature = "project_environments")` whenever an agent channel is
+required, and the required commands build without that feature. They fail the
+same way with `AQ_CHANNEL` unset, and pass with
+`--no-default-features --features project_environments` (11 passed). The test
+file is the same as main's apart from the OpenCode version, so the failure is
+already on main and is not fixed here.
