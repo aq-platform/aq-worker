@@ -29,8 +29,16 @@ nonempty code: `identity_not_observed` (unenriched/legacy local history),
 `journal_format`, `journal_checksum`, `journal_node_mismatch`,
 `journal_inconsistent`, `journal_missing`, or `journal_unreadable`.
 Observations use bounded reads under the slot recovery lock and never write the
-journal, release a slot, or change retained source custody. A busy or changing
-slot remains listed as unknown; inspect a later report for its identity.
+journal, release a slot, or change retained source custody. While a recovery or
+source-transfer pass owns the slot (for example a retrying
+`result_source_retention_failed` hold), the worker does not wait for that pass:
+it reads the last published journal snapshot without a lock. The writer only
+publishes by atomically renaming a complete, sealed snapshot, and a binding never
+changes once reserved, so the report stays known. The worker checks the seal and
+node, rereads the snapshot, and requires the state root and hold marker to be
+unchanged around the read. `recovery_in_progress` means a pass owns the slot
+before any binding is durable (no journal, or no attempt in it). A changing slot
+is listed as unknown; inspect a later report for its identity.
 
 For a `held_slot_diagnosis_v1` request, copy `identity.attempt_id` to
 `expected_attempt_id`, `identity.assignment_generation` to `expected_generation`,

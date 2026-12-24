@@ -207,10 +207,10 @@ impl Supervisors<'_> {
             worker.node_id,
             node == 1,
             view.clone(),
-            self.backend
-                .load_native_config(worker.node_id)
-                .ok()
-                .map(|config| config.capacity),
+            disk::Reporting {
+                config: self.backend.load_native_config(worker.node_id).ok(),
+                policy: self.config.kept.clone(),
+            },
             session,
             node_link.clone(),
             self.samples.clone(),

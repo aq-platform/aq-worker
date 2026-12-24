@@ -184,28 +184,51 @@ impl DiagnoseHold {
         {
             diagnosis.recovery_failures = recovery_failures(&current, attempt)?;
         }
-        let held = inspect_state_root(&current).map_err(|e| {
-            match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
-                Some(std::io::ErrorKind::NotFound) => "current_state_missing",
-                Some(std::io::ErrorKind::WouldBlock) => "recovery_in_progress",
-                _ => "current_state_unavailable",
-            }
-        })?;
         let root = current.join("journal");
-        let journal = Journal::inspect(&root, self.node_id, limits);
-        let source_workspace = journal
-            .as_ref()
-            .ok()
-            .filter(|_| diagnosis.hold_attempt_id == Some(self.expected_attempt_id))
-            .and_then(|state| self.observe_workspace(state));
-        let unchanged = check_state_root(&current, &held).is_ok()
-            && matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes);
-        // A concurrent fork can retain this file description after the inspection returns.
-        fs2::FileExt::unlock(&held).map_err(|_| "current_state_unavailable")?;
-        if !unchanged {
-            return Err("slot_state_changed");
-        }
-        let journal = journal.map_err(|e| journal_gap(&root, &e))?;
+        let (journal, source_workspace, busy) = match inspect_state_root(&current) {
+            Ok(held) => {
+                let journal = Journal::inspect(&root, self.node_id, limits);
+                let source_workspace = journal
+                    .as_ref()
+                    .ok()
+                    .filter(|_| diagnosis.hold_attempt_id == Some(self.expected_attempt_id))
+                    .and_then(|state| self.observe_workspace(state));
+                let unchanged = check_state_root(&current, &held).is_ok()
+                    && matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes);
+                // A concurrent fork can retain this file description after the inspection returns.
+                fs2::FileExt::unlock(&held).map_err(|_| "current_state_unavailable")?;
+                if !unchanged {
+                    return Err("slot_state_changed");
+                }
+                (
+                    journal.map_err(|e| journal_gap(&root, &e))?,
+                    source_workspace,
+                    false,
+                )
+            }
+            // A recovery pass owns the slot. Answer from its sealed, published binding
+            // without waiting: identity and assignment checks, then a typed busy gap.
+            // The workspace that pass may be changing is not observed.
+            Err(e) if owned(&e) => {
+                let journal = match sealed_journal(&current, &marker, &bytes, self.node_id, &limits)
+                {
+                    Ok(journal) if journal.attempts.is_empty() => {
+                        return Err("recovery_in_progress");
+                    }
+                    Err("journal_missing") => return Err("recovery_in_progress"),
+                    other => other?,
+                };
+                (journal, None, true)
+            }
+            Err(e) => {
+                return Err(
+                    match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
+                        Some(std::io::ErrorKind::NotFound) => "current_state_missing",
+                        _ => "current_state_unavailable",
+                    },
+                );
+            }
+        };
         // The validated one-slot journal has at most one attempt. Report it for
         // comparison even when the hold does not name that attempt.
         let found = journal
@@ -263,6 +286,8 @@ impl DiagnoseHold {
             .is_some_and(|g| g != evidence.generation)
         {
             Err("expected_generation_mismatch")
+        } else if busy {
+            Err("recovery_in_progress")
         } else if !evidence.physical_stop_recorded {
             Err("physical_stop_missing")
         } else if evidence.stopped_receipt_digest.is_none() {
@@ -308,6 +333,47 @@ fn diagnostic_code(reason: &str) -> &'static str {
         "terminal_retention_pending" => "terminal_retention_pending",
         code => public_code(code),
     }
+}
+
+/// Whether a read-only inspection found the slot owned, by recovery or an attempt.
+fn owned(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+        == Some(std::io::ErrorKind::WouldBlock)
+}
+
+/// The held slot's last published journal, read while a recovery pass owns its state
+/// root, without any lock and without waiting for that pass.
+///
+/// A published snapshot is immutable: the writer only renames a complete, sealed
+/// snapshot over it, and an assignment binding (attempt, generation, boot) never changes
+/// once reserved. The state root and the hold marker must be unchanged around the read,
+/// so the snapshot is the held slot's own, as with the locked inspection.
+fn sealed_journal(
+    current: &Path,
+    marker: &Path,
+    hold: &[u8],
+    node_id: Uuid,
+    limits: &Limits,
+) -> std::result::Result<State, &'static str> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(current)
+        .map_err(|_| "current_state_unavailable")?;
+    check_state_root(current, &held).map_err(|_| "current_state_unavailable")?;
+    let root = current.join("journal");
+    let journal = crate::service::journal_snapshot::published(&root, node_id)
+        .and_then(|raw| Journal::inspect_snapshot(&raw, limits))
+        .map_err(|e| journal_gap(&root, &e));
+    let unchanged = check_state_root(current, &held).is_ok()
+        && matches!(terminal_retention::read(marker), Ok(Some(after)) if after == hold);
+    if !unchanged {
+        return Err("slot_state_changed");
+    }
+    journal
 }
 
 fn journal_gap(root: &Path, error: &anyhow::Error) -> &'static str {

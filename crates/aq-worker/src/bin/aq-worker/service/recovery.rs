@@ -1,3 +1,5 @@
+pub(super) mod terminal_retention;
+
 use super::*;
 use aq_admission::{
     control::{CurrentPhase, ReconcileEntry},
@@ -32,14 +34,24 @@ impl NativeSlotBackend {
                 && enrollment.server_url == worker.server_url,
             "enrollment scope changed during recovery"
         );
+        if terminal_retention::released(&cfg.state_dir)?.is_some() {
+            terminal_retention::clear(&cfg.state_dir)?;
+            return Ok(RecoverOutcome::Released);
+        }
         // An operator `--terminal-retention` confirmation without a detach intent retains
         // its original hold. A normal pushed worktree attempt that crashed while obtaining
         // its terminal-retention receipt or reporting its result must continue recovery.
         if pending.is_none()
-            && !claimed_worktree_resuming(&cfg, worker.node_id)
             && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
         {
-            return Ok(RecoverOutcome::Held(why));
+            let resuming = claimed_worktree_resuming(&cfg, worker.node_id);
+            let outcome = Box::pin(terminal_retention::recover(
+                &cfg, &worker, &ctx, why, resuming,
+            ))
+            .await?;
+            if !resuming || !matches!(outcome, RecoverOutcome::Held(_)) {
+                return Ok(outcome);
+            }
         }
         let link = ServerLink::from_enrollment(&enrollment)?;
         if let Some(binding) = pending
@@ -311,10 +323,10 @@ pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> 
     let Some(attempt) = recover_checkout::terminal_retention::journaled_attempt(current)? else {
         return Ok(None);
     };
-    // Layout places the hold beside current. Preserve its reason and operator command.
+    // Keep the operator's reason only if it identifies this journaled attempt.
     let why = std::fs::read_to_string(current.with_file_name("held"))
         .ok()
-        .filter(|why| !why.trim().is_empty())
+        .filter(|why| hold_attempt(why) == Some(attempt))
         .unwrap_or_else(|| held_attempt("terminal_retention_journaled", attempt));
     Ok(Some(why))
 }
@@ -451,47 +463,7 @@ impl Recovery<'_> {
     }
 
     async fn source_attempt_released(&self, attempt: Uuid) -> Result<bool> {
-        let request = {
-            let _held = lock_recovery_scope(&self.cfg)?;
-            let journal = Journal::open(
-                &self.cfg.state_dir.join("journal"),
-                self.worker.node_id,
-                self.cfg.capacity.clone(),
-            )?;
-            let state = journal.state();
-            let a = state
-                .attempts
-                .get(&attempt)
-                .context("native recovery attempt absent")?;
-            ensure!(
-                source_retention_unknown(a)
-                    || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
-                "expected a stopped attempt"
-            );
-            let host = a
-                .native_host
-                .as_ref()
-                .context("native recovery host absent")?;
-            let reservation = &a.reservation;
-            Reconcile {
-                schema_version: 1,
-                operation_id: Uuid::new_v4(),
-                identity: state.identity.clone(),
-                after_attempt: None,
-                limit: 1,
-                attempts: vec![ReconcileAttempt {
-                    binding: reservation.offer.offered.offer.binding.clone(),
-                    guardian_id: reservation.guardian_id,
-                    launch_id: reservation.launch_id,
-                    last_grant_id: Some(host.intent.grant_id),
-                    journal: JournalEvidence::Recorded {
-                        revision: state.revision,
-                        digest: canonical_digest(state)?,
-                    },
-                }],
-            }
-        };
-        confirmed_release(&NativeClient::from_config(&self.worker)?, &request).await
+        stopped_attempt_released(&self.cfg, &self.worker, attempt).await
     }
 
     async fn recover(
@@ -570,6 +542,56 @@ impl Recovery<'_> {
         )
         .await)
     }
+}
+
+/// Whether the server confirms it released the slot journal's stopped `attempt` (a reconcile
+/// under its original IDs answers `Released`).
+pub(super) async fn stopped_attempt_released(
+    cfg: &NativeConfig,
+    worker: &WorkerConfig,
+    attempt: Uuid,
+) -> Result<bool> {
+    let request = {
+        let _held = lock_recovery_scope(cfg)?;
+        let journal = Journal::open(
+            &cfg.state_dir.join("journal"),
+            worker.node_id,
+            cfg.capacity.clone(),
+        )?;
+        let state = journal.state();
+        let a = state
+            .attempts
+            .get(&attempt)
+            .context("native recovery attempt absent")?;
+        ensure!(
+            source_retention_unknown(a)
+                || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
+            "expected a stopped attempt"
+        );
+        let host = a
+            .native_host
+            .as_ref()
+            .context("native recovery host absent")?;
+        let reservation = &a.reservation;
+        Reconcile {
+            schema_version: 1,
+            operation_id: Uuid::new_v4(),
+            identity: state.identity.clone(),
+            after_attempt: None,
+            limit: 1,
+            attempts: vec![ReconcileAttempt {
+                binding: reservation.offer.offered.offer.binding.clone(),
+                guardian_id: reservation.guardian_id,
+                launch_id: reservation.launch_id,
+                last_grant_id: Some(host.intent.grant_id),
+                journal: JournalEvidence::Recorded {
+                    revision: state.revision,
+                    digest: canonical_digest(state)?,
+                },
+            }],
+        }
+    };
+    confirmed_release(&NativeClient::from_config(worker)?, &request).await
 }
 
 pub(super) async fn confirmed_release(client: &NativeClient, request: &Reconcile) -> Result<bool> {
