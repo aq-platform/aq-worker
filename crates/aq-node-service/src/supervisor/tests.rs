@@ -47,6 +47,8 @@ struct FakeBackend {
     observed: Mutex<Option<watch::Receiver<bool>>>,
     released: Mutex<Option<Instant>>,
     retained_empty: bool,
+    retained_identity: Option<Uuid>,
+    retention_check_error: bool,
     /// release_claimed fails this many times; the slots it was called for.
     release_failures: Mutex<u32>,
     releases: Mutex<Vec<u32>>,
@@ -242,10 +244,13 @@ impl SlotBackend for FakeBackend {
         Ok(if self.retained_empty && !journal {
             vec![]
         } else {
-            vec![Uuid::nil()]
+            vec![self.retained_identity.unwrap_or_else(Uuid::nil)]
         })
     }
     fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        if self.retention_check_error {
+            anyhow::bail!("retention receipt unreadable");
+        }
         let mut map = self.unconfirmed.lock().unwrap();
         let Some(queue) = map.get_mut(&ctx.slot) else {
             return Ok(None);

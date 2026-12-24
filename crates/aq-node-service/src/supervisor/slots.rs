@@ -197,14 +197,19 @@ impl SlotRun {
                         )
                     } else if retention_hold.is_some() {
                         retention_failure_reason(
-                            e.downcast_ref::<RecoveringAttempt>()
-                                .map_or(Uuid::nil(), |a| a.0),
+                            shared.known_attempt(&ctx, Some(&e)),
                             &format!(
                                 "{} recoveries failed, the last: {e:#}",
                                 self.recovery_failures
                             ),
                         )
                     } else {
+                        let attempt = shared.known_attempt(&ctx, Some(&e));
+                        let e = if attempt.is_nil() {
+                            e
+                        } else {
+                            e.context(RecoveringAttempt(attempt))
+                        };
                         exhausted_reason(&e, self.recovery_failures)
                     };
                     shared.mark_held(slot, &why);
