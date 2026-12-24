@@ -2,6 +2,7 @@
 //!
 //! The report types mirror the pinned `worker-machine/v1` contract.
 
+pub mod disk;
 pub mod host;
 pub mod proc;
 pub mod slot_availability;
@@ -66,6 +67,8 @@ pub struct MachineReport {
     pub disk_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_capacity: Option<disk::DiskCapacity>,
     /// Present while the node cannot admit a sandbox and rechecks automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_admission: Option<AdmissionDeferral>,
@@ -287,6 +290,7 @@ impl Sampler {
             cpu_busy_bps: cpu,
             disk_total_bytes: disk.map(|d| d.0),
             disk_free_bytes: disk.map(|d| d.1),
+            disk_capacity: None,
             sandbox_admission: None,
             slot_availability: None,
         };

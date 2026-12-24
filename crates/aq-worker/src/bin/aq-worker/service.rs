@@ -1,5 +1,6 @@
 //! `aq-worker run --service-config` and `aq-worker service ...` (spec 0007 phase 1):
 //! the glue between `aq-node-service` and the native pipeline.
+mod disk;
 mod enrollment;
 mod journal_snapshot;
 mod lost_attempt;
@@ -522,6 +523,12 @@ impl SlotBackend for NativeSlotBackend {
             aq_worker::backend::docker_local::DockerLocalBackend::connect_unix(docker).await?;
         let root = &settings.host.root;
         destroy_claimed_sandboxes(&mut backend, root, ctx.node_id, &claimed).await
+    }
+    fn reclamation_receipts(
+        &self,
+        ctx: &SlotContext,
+    ) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+        aq_worker::native::runner::reclamation_receipts(&self.native_config(ctx)?, ctx.node_id)
     }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
         retained_attempts(&self.native_config(ctx)?, ctx.node_id)
