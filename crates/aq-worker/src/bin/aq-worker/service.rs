@@ -1,5 +1,6 @@
 //! `aq-worker run --service-config` and `aq-worker service ...` (spec 0007 phase 1):
 //! the glue between `aq-node-service` and the native pipeline.
+mod disk;
 mod enrollment;
 mod journal_snapshot;
 mod lost_attempt;
@@ -523,6 +524,12 @@ impl SlotBackend for NativeSlotBackend {
         let root = &settings.host.root;
         destroy_claimed_sandboxes(&mut backend, root, ctx.node_id, &claimed).await
     }
+    fn reclamation_receipts(
+        &self,
+        ctx: &SlotContext,
+    ) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+        aq_worker::native::runner::reclamation_receipts(&self.native_config(ctx)?, ctx.node_id)
+    }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
         retained_attempts(&self.native_config(ctx)?, ctx.node_id)
     }
@@ -540,6 +547,22 @@ impl SlotBackend for NativeSlotBackend {
     }
     async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
         self.push_owed_source(ctx, attempt).await
+    }
+    async fn owed_push_final(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+        error: &anyhow::Error,
+        released: bool,
+    ) -> bool {
+        (self.owed_push_refused_for_good(ctx, attempt, error, released)).await
+    }
+    async fn keep_owed(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+    ) -> Result<aq_node_service::KeptPush> {
+        self.keep_owed_source(ctx, attempt).await
     }
 }
 
