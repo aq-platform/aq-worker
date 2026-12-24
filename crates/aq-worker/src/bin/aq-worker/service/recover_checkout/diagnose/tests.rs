@@ -1,5 +1,6 @@
 use super::*;
 use aq_admission::{SessionIdentity, startup::NativeOffer, transport::WorkerIdentity};
+use aq_node_service::session::lock_state_root;
 use aq_worker::native::{http::test_clock::TestClock, journal::RuntimeIdentity};
 use std::{fs, os::unix::fs::DirBuilderExt};
 
@@ -626,6 +627,15 @@ async fn held_slot_reports_exact_identity_across_boots_and_explicit_unknown_evid
         fs::read(f.journal().join("journal.json")).unwrap(),
         published
     );
+    // The report's inspection yields to a slot owner such as recovery.
+    let owner = lock_state_root(&f.layout.current(1)).unwrap();
+    assert_eq!(
+        snapshot(Uuid::new_v4()).unavailable[0].identity,
+        HeldSlotIdentity::Unknown {
+            missing_evidence: "recovery_in_progress".into(),
+        }
+    );
+    drop(owner);
     fs::write(f.journal().join("journal.json"), b"corrupt").unwrap();
     assert_eq!(
         snapshot(Uuid::new_v4()).unavailable[0].identity,
