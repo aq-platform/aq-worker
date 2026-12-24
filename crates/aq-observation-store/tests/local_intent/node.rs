@@ -28,6 +28,7 @@ const NODE: Uuid = Uuid::from_u128(5);
 struct State {
     boot: Uuid,
     down: bool,
+    upload_error: Option<&'static str>,
     /// Commit the next batch, lose its receipt and stay unreachable.
     lose: bool,
     owner: Option<Owner>,
@@ -143,6 +144,9 @@ impl NodePeer for Server {
         let mut s = self.state();
         ensure!(!s.down, "unreachable");
         s.posts.push(serde_json::to_vec(packet)?);
+        if let Some(reason) = s.upload_error {
+            anyhow::bail!(reason);
+        }
         packet.validate()?;
         let Message::Batch(batch) = &packet.body.message else {
             anyhow::bail!("packet class")
@@ -923,4 +927,87 @@ fn antigravity_late_registration_keeps_the_login_stream_after_publication() {
         server.state().events.iter().map(kind).collect::<Vec<_>>(),
         ["turn_boundary", "usage", "turn_boundary"]
     );
+}
+
+#[test]
+fn transient_upload_refusals_replay_exact_packet_and_deliver_later_events_once() {
+    for reason in [
+        "503 deadline",
+        "503 handler_deadline",
+        "503 database_busy",
+        "503 queue_timeout",
+        "connection reset",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let server = Server::on(6);
+        let (node, observations, _) = start(&temp, 6, &server);
+        let path = transcripts(&temp, "one").join("a.jsonl");
+        let handle = observations.register(spec(4, 6, &path, "a")).unwrap();
+        append(&path, &line("a", 1, false));
+        wait("first acknowledged events", || server.state().through == 2);
+        let posts = server.state().posts.len();
+        server.state().upload_error = Some(reason);
+        append(&path, &line("a", 2, true));
+        wait("refused packet retried", || {
+            server.state().posts.len() >= posts + 2
+        });
+        append(&path, &line("a", 3, false));
+        server.state().upload_error = None;
+        wait("later events acknowledged", || server.state().through == 5);
+        assert_eq!(sequences(&server), vec![1, 2, 3, 4, 5]);
+        let state = server.state();
+        assert_eq!(state.posts[posts], state.posts[posts + 1]);
+        assert_eq!(state.events.len(), 5);
+        assert!(!handle.upload_refused());
+        drop(state);
+        node.shutdown();
+    }
+}
+
+#[test]
+fn refused_observation_upload_reports_alarm_even_as_transcript_keeps_growing() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::on(6);
+    let window = Duration::from_millis(100);
+    let (node, observations, log) = start_with(
+        &temp,
+        6,
+        &server,
+        NodeLimits {
+            refusal_window: window,
+            ..NodeLimits::default()
+        },
+    );
+    let path = transcripts(&temp, "one").join("a.jsonl");
+    let handle = observations.register(spec(4, 6, &path, "a")).unwrap();
+    append(&path, &line("a", 1, false));
+    wait("first acknowledged events", || server.state().through == 2);
+    server.state().upload_error = Some("503 handler_deadline");
+    let started = Instant::now();
+    let mut n = 3;
+    wait("observable refusal while output flows", || {
+        append(&path, &line("a", n, false));
+        n += 2;
+        handle.upload_refused()
+    });
+    assert!(started.elapsed() < window + Duration::from_secs(1));
+    assert!(n > 5, "producer continued during the refused upload");
+    assert_eq!(server.state().through, 2);
+    wait("refusal diagnostic logged", || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("observation_refusal"))
+    });
+    // The retained transport can still recover; no source identity is replaced.
+    server.state().upload_error = None;
+    wait("transport recovery clears alarm", || {
+        !handle.upload_refused()
+    });
+    wait("later transcript events delivered", || {
+        server.state().through == u64::from(n - 1)
+    });
+    let through = server.state().through;
+    assert_eq!(sequences(&server), (1..=through).collect::<Vec<_>>());
+    node.shutdown();
 }

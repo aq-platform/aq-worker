@@ -210,6 +210,7 @@ fn start_observations(
             poll: ms(o.poll_ms),
             retry_start: ms(o.retry_start_ms),
             retry_max: ms(o.retry_max_ms),
+            refusal_window: std::time::Duration::from_secs(60),
             finish_drain: ms(o.finish_drain_ms),
         };
         let directory = config.state_root.join("observations");

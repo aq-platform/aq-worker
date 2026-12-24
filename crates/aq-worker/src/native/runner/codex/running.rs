@@ -218,10 +218,11 @@ impl RunningHost {
         };
         state.control = control.clone();
         let controller = control.map(ControlPublisher::start);
-        let _publisher = OutputPublisher::start(relay);
+        let publisher = OutputPublisher::start(relay);
         // The database starts inside the driver. Keep permit renewal,
         // cancellation and physical stop independent of its gate and HTTP.
         let monitor = self.monitor(
+            publisher,
             controller,
             shutdown,
             state.result_enabled,
@@ -241,6 +242,7 @@ impl RunningHost {
     }
     async fn monitor(
         &self,
+        publisher: OutputPublisher,
         controller: Option<ControlPublisher>,
         shutdown: &mut watch::Receiver<bool>,
         result_enabled: bool,
@@ -254,6 +256,8 @@ impl RunningHost {
         );
         let mut next_poll = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
+            publisher.check()?;
+            host.check_observation_upload()?;
             if local_renewal && tokio::time::Instant::now() >= next_poll {
                 next_poll = tokio::time::Instant::now() + Duration::from_secs(5);
                 match tokio::time::timeout(Duration::from_secs(4), pipeline.poll_cancellation(id))
