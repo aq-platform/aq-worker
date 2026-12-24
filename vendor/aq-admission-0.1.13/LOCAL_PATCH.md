@@ -122,3 +122,11 @@ Advance the active legacy vendor's exact catalog dependency to 0.1.4 and
 refresh Claude's image recipe digest to match the worker's compiled Definition.
 The catalog supplies the CLI version. Server admission and Definitions must
 use the same release. Wire schemas and transport contract digests are unchanged.
+
+## Codex 0.180.0 and catalog 0.1.5
+
+Advance the active legacy vendor's exact catalog dependency to 0.1.5 and
+refresh Codex's image recipe digest to match the worker's compiled Definition.
+Catalog 0.1.5 keeps catalog 0.1.4's Claude Code 2.1.357 pins. Server admission
+and Definitions must use the same release. Wire schemas and transport contract
+digests are unchanged.
