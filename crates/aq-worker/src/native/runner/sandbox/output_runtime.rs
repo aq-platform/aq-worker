@@ -7,6 +7,7 @@ use tokio::{sync::watch, task::JoinSet};
 pub(super) struct OutputRuntime {
     tasks: JoinSet<()>,
     output: Arc<SandboxOutput>,
+    refused: watch::Receiver<bool>,
 }
 
 impl OutputRuntime {
@@ -18,8 +19,15 @@ impl OutputRuntime {
         let mut tasks = JoinSet::new();
         let upload = output.clone();
         let cancel = shutdown.clone();
+        let (report, refused) = watch::channel(false);
         tasks.spawn(async move {
-            let _ = upload.run(cancel).await;
+            if upload
+                .run(cancel)
+                .await
+                .is_err_and(|error| error.to_string().starts_with("observation_refusal:"))
+            {
+                report.send_replace(true);
+            }
         });
         let watch_output = output.clone();
         tasks.spawn(async move {
@@ -36,7 +44,18 @@ impl OutputRuntime {
                 _ = async { let mut cancel = shutdown; let _ = cancel.wait_for(|v| *v).await; } => {},
             }
         });
-        Self { tasks, output }
+        Self {
+            tasks,
+            output,
+            refused,
+        }
+    }
+    pub async fn refusal(&self) {
+        let mut refused = self.refused.clone();
+        // A clean shutdown closes the sender; it must not fabricate a refusal.
+        if refused.wait_for(|v| *v).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
     pub fn drain(&mut self, observer: OutputObserver, shutdown: watch::Receiver<bool>) {
         let output = self.output.clone();

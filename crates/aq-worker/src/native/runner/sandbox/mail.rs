@@ -65,6 +65,22 @@ pub enum AttemptInput {
     Rejecting,
 }
 
+impl AttemptInput {
+    pub(crate) fn for_host(running: bool, suspension: Option<&Path>) -> Self {
+        let open = suspension.is_none_or(|dir| {
+            !dir.is_dir()
+                || aq_node_service::agent_checkpoint::InputGate::new(dir)
+                    .and_then(|gate| gate.quiescing())
+                    .is_ok_and(|quiescing| !quiescing)
+        });
+        if running && open {
+            Self::Accepting
+        } else {
+            Self::Rejecting
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Received {
     message_id: Uuid,
@@ -78,21 +94,61 @@ struct Outcome {
 }
 
 pub struct MailLoop {
-    http: RunnerHttp,
+    http: MailHttp,
     dir: PathBuf,
     identity: Value,
     attempt: Value,
 }
+enum MailHttp {
+    Permit(RunnerHttp),
+    Node(Box<crate::native::http::NativeClient>),
+}
+impl MailHttp {
+    async fn post(
+        &self,
+        route: RunnerRoute,
+        request: &Value,
+        max_request: usize,
+        max_response: usize,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Permit(http) => {
+                http.post_bounded(route, &http.binding(), request, max_request, max_response)
+                    .await
+            }
+            Self::Node(http) => {
+                http.mail_post(route, request, max_request, max_response)
+                    .await
+            }
+        }
+    }
+}
 impl MailLoop {
     /// Open (or resume) the journal for this execution's attempt.
     pub fn open(http: RunnerHttp, journal_dir: &Path) -> Result<Self> {
+        Self::with_session(
+            MailHttp::Permit(http.clone()),
+            http.launch_binding().session,
+            journal_dir,
+        )
+    }
+    /// Node-owned attempts use the node transport; the server checks the live
+    /// attempt's grant (including message.read). No agent credential is minted.
+    pub fn for_node(
+        http: crate::native::http::NativeClient,
+        session: SessionIdentity,
+        journal_dir: &Path,
+    ) -> Result<Self> {
+        Self::with_session(MailHttp::Node(Box::new(http)), session, journal_dir)
+    }
+    fn with_session(http: MailHttp, session: SessionIdentity, journal_dir: &Path) -> Result<Self> {
         let SessionIdentity::Remote {
             node_id,
             boot_id,
             attempt_id,
             assignment_generation,
             session_id,
-        } = http.launch_binding().session
+        } = session
         else {
             anyhow::bail!("runner mail requires a remote session");
         };
@@ -100,6 +156,8 @@ impl MailLoop {
             .recursive(true)
             .mode(0o700)
             .create(journal_dir)?;
+        // Persist the journal directory entry as well as each stage file.
+        fs::File::open(journal_dir.parent().context("mail journal parent")?)?.sync_all()?;
         Ok(Self {
             http,
             dir: journal_dir.to_owned(),
@@ -107,6 +165,37 @@ impl MailLoop {
             attempt: json!({"attempt_id":attempt_id,"session_id":session_id,
                 "generation":assignment_generation}),
         })
+    }
+    /// Drive inbox delivery beside the execution owner, never blocking permit
+    /// renewal or stop. Current exec/docker adapters have no qualified atomic
+    /// composer hook, so they use this inbox fallback rather than terminal input.
+    /// Re-evaluate input after the held poll returns so a stop
+    /// or suspension during HTTP cannot admit new mail. The server inbox keeps
+    /// the body readable through the attempt's existing agent channel.
+    pub async fn run_inbox(&mut self, mut input: impl FnMut() -> AttemptInput) {
+        let mut delay = std::time::Duration::from_secs(1);
+        loop {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.poll_with_input(&mut input, &mut Delivery::Inbox),
+            )
+            .await;
+            if matches!(result, Ok(Ok(_))) {
+                delay = std::time::Duration::from_secs(1);
+            } else {
+                tracing::debug!("attempt mail unavailable; retrying after backoff");
+                delay = (delay * 2).min(std::time::Duration::from_secs(30));
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
+    /// Best-effort final rejection, bounded independently of physical stop.
+    pub async fn reject_pending(&mut self) {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.poll_once(AttemptInput::Rejecting, Delivery::Inbox),
+        )
+        .await;
     }
     fn path(&self, id: Uuid, stage: &str) -> PathBuf {
         self.dir.join(format!("{id}.{stage}.json"))
@@ -165,9 +254,8 @@ impl MailLoop {
         );
         let bytes = self
             .http
-            .post_bounded(
+            .post(
                 RunnerRoute::MailAck,
-                &self.http.binding(),
                 &request,
                 MAX_ACK_REQUEST,
                 MAX_ACK_RESPONSE,
@@ -190,10 +278,17 @@ impl MailLoop {
         input: AttemptInput,
         mut delivery: Delivery<'_>,
     ) -> Result<Vec<(Uuid, &'static str)>> {
+        self.poll_with_input(|| input, &mut delivery).await
+    }
+    async fn poll_with_input(
+        &mut self,
+        mut input: impl FnMut() -> AttemptInput,
+        delivery: &mut Delivery<'_>,
+    ) -> Result<Vec<(Uuid, &'static str)>> {
         let deliveries = self.poll().await?;
         let mut acked = vec![];
         for item in self.receive_batch(&deliveries)? {
-            if let Some(disposition) = self.handle(&item, input, &mut delivery).await? {
+            if let Some(disposition) = self.handle(&item, input(), delivery).await? {
                 acked.push((item.id, disposition));
             }
         }
@@ -207,9 +302,8 @@ impl MailLoop {
         );
         let bytes = self
             .http
-            .post_bounded(
+            .post(
                 RunnerRoute::MailPoll,
-                &self.http.binding(),
                 &request,
                 MAX_POLL_REQUEST,
                 MAX_POLL_RESPONSE,
@@ -257,8 +351,14 @@ impl MailLoop {
             return Ok(None);
         }
         if !self.has(id, "outcome") {
+            let receipt =
+                if input == AttemptInput::Accepting && matches!(delivery, Delivery::Native(_)) {
+                    self.ack_deferred(id).await?
+                } else {
+                    None
+                };
             let Some(disposition) = self.attempt_delivery(item, input, delivery)? else {
-                return self.ack_deferred(id).await;
+                return Ok(receipt);
             };
             self.decide(id, disposition)?;
         }

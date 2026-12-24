@@ -183,6 +183,11 @@ impl SlotRun {
                     .layout
                     .held_reason(slot)
                     .filter(|why| why.starts_with("result_source_retention_failed"));
+                let observation_hold = shared
+                    .sup
+                    .layout
+                    .held_reason(slot)
+                    .filter(|why| why.starts_with("observation_refusal:"));
                 if self.recovery_failures >= retry.recovery_pass_limit {
                     // Bounded: a specific, recorded reason instead of `recovery_retry` for
                     // good. Like any hold it keeps the slot's state and the attempt's
@@ -203,6 +208,11 @@ impl SlotRun {
                                 self.recovery_failures
                             ),
                         )
+                    } else if let Some(why) = &observation_hold {
+                        format!(
+                            "{why}; recovery exhausted after {} passes",
+                            self.recovery_failures
+                        )
                     } else {
                         let attempt = shared.known_attempt(&ctx, Some(&e));
                         let e = if attempt.is_nil() {
@@ -218,7 +228,7 @@ impl SlotRun {
                 if let Some(attempt) = unconfirmed {
                     let why = retention_failure_reason(attempt, &format!("{e:#}"));
                     shared.mark_held(slot, &why);
-                } else if let Some(why) = retention_hold {
+                } else if let Some(why) = retention_hold.or(observation_hold) {
                     shared.observe_slot(slot, Some(&why));
                 } else {
                     let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
@@ -315,6 +325,15 @@ impl SlotRun {
                     shared.keep_decline(slot, &decline);
                 }
                 let text = format!("{e:#}");
+                if e.chain()
+                    .any(|cause| cause.to_string().starts_with("observation_refusal:"))
+                {
+                    let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
+                    let attempt = shared.known_attempt(&ctx, Some(&e));
+                    shared.mark_held(slot, &format!(
+                        "observation_refusal: attempt {attempt}: upload recovery window exhausted"
+                    ));
+                }
                 let kind = FailureKind::of(&text);
                 let delay = self.failures.pause(kind, &shared.sup.config.retry);
                 tracing::warn!(

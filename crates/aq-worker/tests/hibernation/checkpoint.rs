@@ -146,7 +146,11 @@ fn assert_missing_agent_summary() {
     let error = Suspender::new(&a.journal, predecessor(), a.layout.clone())
         .suspend(&suspend_directive(), &mut ports, &mut aq, &mut retention)
         .unwrap_err();
-    assert!(error.to_string().contains("cannot park without the harness checkpoint"));
+    assert!(
+        error
+            .to_string()
+            .contains("cannot park without the harness checkpoint")
+    );
     assert!(ports.pending.is_empty(), "no invented pending ids");
     assert!(retention.all_bytes().is_empty());
     assert_eq!(aq.sent.len(), 1);
@@ -157,16 +161,19 @@ fn close_input_fence_records_last_accepted_operation_and_reaches_effects() {
     let dir = tempfile::tempdir().unwrap();
     let gate = InputGate::new(dir.path()).unwrap();
     assert_eq!(gate.fence().unwrap(), None);
+    assert!(!gate.quiescing().unwrap());
     let (first, last) = (Uuid::from_u128(0x51), Uuid::from_u128(0x52));
     gate.admit(first).unwrap();
     gate.admit(last).unwrap();
     let fence = gate.close().unwrap();
+    assert!(gate.quiescing().unwrap());
     assert_eq!(fence.last_accepted_operation_id, Some(last));
     // Closing is idempotent and durable; nothing is admitted afterwards.
     assert_eq!(gate.close().unwrap(), fence);
     assert!(gate.admit(Uuid::from_u128(0x53)).is_err());
     let reopened = InputGate::new(dir.path()).unwrap();
     assert_eq!(reopened.fence().unwrap(), Some(fence.clone()));
+    assert!(reopened.quiescing().unwrap());
     assert!(reopened.admit(Uuid::from_u128(0x54)).is_err());
 
     // The suspension journals the fence and hands it to effects reconciliation.
@@ -195,3 +202,31 @@ fn close_input_fence_records_last_accepted_operation_and_reaches_effects() {
 }
 
 // ---------- continuation ----------
+
+#[test]
+fn checkpoint_request_quiesces_mail_before_input_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = InputGate::new(dir.path()).unwrap();
+    let checkpoint =
+        std::sync::Arc::new(HarnessCheckpoint::open(dir.path(), predecessor(), vec![]).unwrap());
+    let worker = aq_worker::config::WorkerConfig {
+        server_url: "https://fixture.invalid".into(),
+        node_id: Uuid::from_u128(1),
+        credential: "fixture-worker-secret".into(),
+        cf_client_id: None,
+        cf_client_secret: None,
+    };
+    let routes = aq_worker::artifact_client::ArtifactClient::from_config(&worker).unwrap();
+    let mut lifecycle = HarnessLifecycle::new(checkpoint, routes).unwrap();
+    let mut request = CheckpointRequest::for_intent(&intent()).unwrap();
+    request.deadline_ms = 1; // Expired: prepare the exchange without waiting for a harness.
+    assert!(!gate.quiescing().unwrap());
+    assert!(lifecycle.request_checkpoint(&request).unwrap().is_none());
+    assert!(gate.quiescing().unwrap());
+    assert_eq!(
+        gate.fence().unwrap(),
+        None,
+        "the summary has not closed input yet"
+    );
+    assert!(InputGate::new(dir.path()).unwrap().quiescing().unwrap());
+}

@@ -206,6 +206,12 @@ impl InputPipeline {
         })
         .await
     }
+    pub(crate) fn open_mail(
+        &self,
+        host: &super::launch::LocalPhaseHost,
+    ) -> Result<super::runner::sandbox::mail::MailLoop> {
+        host.open_mail(self.client.clone())
+    }
     /// MS1/B3: read this attempt's pending cancellation from the node's own
     /// poll. A zero-capacity poll asks for no offers; the server answers
     /// cancellations first. Errors mean "unknown", never "not cancelled".

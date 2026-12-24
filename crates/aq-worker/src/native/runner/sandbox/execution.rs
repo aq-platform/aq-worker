@@ -175,6 +175,14 @@ pub(super) async fn run<S: LoginService, T: RunnerTransport>(
             return preserve_failed_launch(&journal, &mut active, &root, admission.deadline).await;
         }
     };
+    let mut mail = admission
+        .authority
+        .as_ref()
+        .map(|http| mail::MailLoop::open(http.channel_pool()?, &journal.directory.join("mail")))
+        .transpose()
+        .inspect_err(|_| tracing::warn!("attempt mail journal unavailable"))
+        .ok()
+        .flatten();
     let mut renewal = renewal::Renewal {
         frozen: site.frozen,
         authority: admission.authority.as_ref(),
@@ -184,15 +192,32 @@ pub(super) async fn run<S: LoginService, T: RunnerTransport>(
         deadline: admission.deadline,
         hard: admission.hard,
     };
-    let reason = renewal
-        .monitor(
-            (site.worker, driver.transport),
-            &mut driver.shutdown,
-            (admission.now, driver.options.renewal_interval),
-        )
-        .await;
+    let mail_shutdown = driver.shutdown.clone();
+    let monitoring = renewal.monitor(
+        (site.worker, driver.transport),
+        &mut driver.shutdown,
+        (admission.now, driver.options.renewal_interval),
+    );
+    let reason = tokio::select! {
+        reason = monitoring => reason,
+        () = async {
+            match &output_runtime {
+                Some(runtime) => runtime.refusal().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => super::super::upload_recovery::REFUSAL,
+        () = async {
+            if let Some(mail) = &mut mail {
+                mail.run_inbox(|| {
+                    if *mail_shutdown.borrow() || !handle.observe().is_ok_and(|o| o.phase == aq_session_host::HostPhase::Running) {
+                        mail::AttemptInput::Rejecting
+                    } else { mail::AttemptInput::Accepting }
+                }).await;
+            } else { std::future::pending::<()>().await; }
+        } => unreachable!(),
+    };
     let deadline = renewal.deadline;
-    completion::Completion {
+    let completing = completion::Completion {
         key,
         local: site.local,
         handle,
@@ -200,8 +225,19 @@ pub(super) async fn run<S: LoginService, T: RunnerTransport>(
         output: output_runtime,
         active,
     }
-    .finish(reason, deadline, (site.worker, driver.transport))
-    .await
+    .finish(reason, deadline, (site.worker, driver.transport));
+    let outcome = tokio::select! {
+        outcome = completing => outcome,
+        () = async {
+            if let Some(mail) = &mut mail {
+                mail.run_inbox(|| mail::AttemptInput::Rejecting).await;
+            } else { std::future::pending::<()>().await; }
+        } => unreachable!(),
+    };
+    if let Some(mail) = &mut mail {
+        mail.reject_pending().await;
+    }
+    outcome
 }
 
 async fn start_login<S: LoginService>(
