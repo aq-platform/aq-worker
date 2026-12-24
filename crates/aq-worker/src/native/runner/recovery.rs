@@ -216,7 +216,7 @@ pub fn reclamation_receipts_at(
         let Some(h) = &a.result else {
             return Ok(None);
         };
-        if !a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
+        if a.native_host.as_ref().is_none_or(|h| h.stopped.is_none())
             || !h.source.has_confirmed_retention()
             || (h.claim.is_some() && h.receipt.is_none())
         {
