@@ -1,0 +1,15 @@
+{
+  "archive": "aq-harness-catalog-0.1.4.tar.gz",
+  "files": {
+    "Cargo.toml": "7872c5999624191c7e245d8d2a420bc04272c8dea6e54ca2ea4180e3d8d9f11e",
+    "README.md": "d0820574b9df395c2c006aefd4bfe62a13f2ef2e889003a6a6989b92607efcd6",
+    "build.rs": "fc821b17a6c5b8cc5407c3da24a8f81469066c3ef55a95f24ab7d0e77d0e0346",
+    "harness-catalog.json": "9f2db792f2e73201ada3303b78cd9517e17ddcfff52e8bba541e81b9bd4c2462",
+    "src/lib.rs": "6f191904ea1a29365c3495f285eea0efa651815f042d7324c9a68009950ed9f1"
+  },
+  "owner": "aq-worker",
+  "package": "aq-harness-catalog",
+  "sha256": "88eb17e07ce7da3910622244225a792b7e101b1e4cb7855f1d556e50df780a89",
+  "source_path": "crates/aq-harness-catalog",
+  "version": "0.1.4"
+}
