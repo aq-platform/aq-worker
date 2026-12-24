@@ -149,6 +149,7 @@ pub struct ClaudeDockerExecutor {
     conversation_outbox: Option<PathBuf>,
     /// The node's enrollment (origin, credential, Access), for the agent channel.
     issuance: aq_agent_channel::NodeLink,
+    lifecycle: Option<super::parking::Transport>,
     /// The node's observation store, set by the service before the preflight.
     pub observations: Option<aq_observation_store::node::Observations>,
     pub transcript_bound: Option<aq_handoff_note::TranscriptBound>,
@@ -176,6 +177,7 @@ impl ClaudeDockerExecutor {
                 worker.cf_client_id.as_deref(),
                 worker.cf_client_secret.as_deref(),
             )?,
+            lifecycle: None,
         })
     }
 }
@@ -199,6 +201,10 @@ pub(crate) fn node_relay(worker: &WorkerConfig) -> Result<RelayHttp> {
     Ok(relay)
 }
 impl ClaudeDockerExecutor {
+    pub fn with_lifecycle(mut self, worker: &WorkerConfig) -> Result<Self> {
+        self.lifecycle = Some(super::parking::Transport::new(worker)?);
+        Ok(self)
+    }
     /// Select installed result pins for an offered harness.
     pub fn select_launch_pins(
         &self,
@@ -322,11 +328,14 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 .context("Claude executor not preflighted")?;
             let id = grant.history().attempt_id();
             // The offer selects the harness; the launch profile maps the same manifest.
-            let harness = {
+            let (harness, binding) = {
                 let state = pipeline.snapshot().await?;
                 let attempt = state.attempts.get(&id).context("native attempt absent")?;
-                let m = &attempt.reservation.offer.offered.offer.manifest;
-                m.harness.clone()
+                let offered = &attempt.reservation.offer.offered;
+                (
+                    offered.offer.manifest.harness.clone(),
+                    offered.lifecycle_binding.clone(),
+                )
             };
             let (_, mut pins) = self.select_launch_pins(&harness)?;
             // Spec 0017: held for the whole attempt; an unheld environment is refused here.
@@ -340,10 +349,13 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 }
                 lease
             };
+            // Server task 3a7e1c58 owns discovery of the continuation ID for a
+            // fresh native grant. The notice must be available before this
+            // launch boundary so attachment and hydration can precede execution.
             let root = self.result_root.clone().context("result root absent")?;
             pins.permission_digest = pipeline.phase_permission_digest(&grant).await?;
             let channel = pipeline
-                .create_result_channel_in_namespace(&grant, root, pins)
+                .create_result_channel_in_namespace(&grant, root.clone(), pins)
                 .await?;
             let launched = pipeline
                 .launch_phase_claude_docker_result(&grant, profile.clone(), channel)
@@ -393,6 +405,18 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         transfer: Some(self.transfer.clone()),
                         local_renewal: true,
                         pre_stop: Some(pre_stop),
+                        parking: self
+                            .lifecycle
+                            .clone()
+                            .map(|transport| super::parking::Parking {
+                                transport,
+                                state: super::parking::directory(
+                                    root.parent().expect("slot state root"),
+                                    id,
+                                ),
+                                binding,
+                                docker: docker.clone(),
+                            }),
                         before_unclaimed_retention: Some(before_unclaimed_retention),
                         ..Default::default()
                     },
@@ -406,8 +430,8 @@ impl NativeExecutor for ClaudeDockerExecutor {
             }
             // Without a claim the stopped sandbox is kept for the operator, even once its
             // work is retained centrally: only a reported claim releases it here.
-            let claimed = matches!(driven, Ok(None));
-            if let Ok(Some(report)) = &driven {
+            let claimed = matches!(driven, Ok(super::codex::DriveOutcome::Reported));
+            if let Ok(super::codex::DriveOutcome::Unclaimed(report)) = &driven {
                 report.record();
             }
             let driven = driven.map(drop);

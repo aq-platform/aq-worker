@@ -18,6 +18,8 @@ pub use codex::{CodexExecutor, CodexSettings, Detached, ExecutorConfig};
 pub(crate) use codex::{DriveOptions, PreStop, RunningHost};
 pub(in crate::native) mod final_message;
 mod heartbeat;
+mod parking;
+pub use parking::resume_owner_wait;
 mod prepare;
 #[cfg(test)]
 pub(crate) use prepare::Preparation as TestPreparation;

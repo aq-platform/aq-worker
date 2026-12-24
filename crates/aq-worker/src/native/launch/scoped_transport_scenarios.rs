@@ -65,6 +65,7 @@ fn retained_registry(id: Uuid, owner: ScopedResponsesTransport) -> (Registry, Ar
             stopped: None,
             transport: Some(owner),
             channel: None,
+            suspension: None,
             observation: None,
             outcome: Outcome::Unknown,
         }),
@@ -142,6 +143,7 @@ fn diagnostic_drain_prevents_adopting_a_complete_blank_baseline() {
         stopped: None,
         transport: None,
         channel: None,
+        suspension: None,
         observation: None,
         outcome: Outcome::Unknown,
     };

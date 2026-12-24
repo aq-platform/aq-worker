@@ -227,9 +227,6 @@ impl ContinuationBootstrap {
         let journal = self.journal()?;
         let mut state: State = journal.load()?.context("no continuation to acknowledge")?;
         require(state.launched, "bootstrap session has not started")?;
-        if state.ack_receipt.is_some() {
-            return Ok(OperationsGate::Open);
-        }
         ack.validate()?;
         let expected = &state.attachment;
         require(
@@ -249,6 +246,9 @@ impl ContinuationBootstrap {
                 state.ack = Some(ack.clone());
                 self.save(&journal, &state, "ack_journaled")?;
             }
+        }
+        if state.ack_receipt.is_some() {
+            return Ok(OperationsGate::Open);
         }
         let packet = Packet::seal(state.ack_message_id, Message::BootstrapAck(ack.clone()))?;
         let receipt = send_exact(aq, &packet)?;

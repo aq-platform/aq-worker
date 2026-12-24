@@ -1,0 +1,268 @@
+{
+  "checkpoint": {
+    "body": {
+      "message": {
+        "body": {
+          "binding": {
+            "attempt_generation": 1,
+            "attempt_id": "00000000-0000-0000-0000-000000000004",
+            "lineage_id": "00000000-0000-0000-0000-000000000003",
+            "project_id": "00000000-0000-0000-0000-000000000001",
+            "session": {
+              "assignment_generation": 1,
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "boot_id": "00000000-0000-0000-0000-000000000006",
+              "kind": "remote",
+              "node_id": "00000000-0000-0000-0000-000000000005",
+              "session_id": "00000000-0000-0000-0000-000000000007"
+            },
+            "task_id": "00000000-0000-0000-0000-000000000002"
+          },
+          "claim": {
+            "kind": "supplied",
+            "summary": {
+              "context_references": [],
+              "pending_operation_ids": [
+                "00000000-0000-0000-0000-000000000032"
+              ],
+              "text": "Waiting for the existing owner question"
+            },
+            "summary_digest": "d6550656403001f4af340ad967754c52e936a8c5fd895641289bb19c5cd79a9d"
+          },
+          "continuation": {
+            "continuation_id": "00000000-0000-0000-0000-000000000028",
+            "generation": 1,
+            "wait": {
+              "generation": 1,
+              "predicate_digest": "d488692be9ce01c9a86a0347834fb09fb70f3bb7cb44a86c4e65b520b8ec28a4",
+              "wait_id": "00000000-0000-0000-0000-000000000029"
+            }
+          }
+        },
+        "kind": "checkpoint"
+      },
+      "message_id": "00000000-0000-0000-0000-00000000002b",
+      "required_capabilities": [
+        {
+          "id": "aq.lifecycle.suspension",
+          "version": 1
+        }
+      ],
+      "schema_version": 1
+    },
+    "body_digest": "c2a5f809ad12d7445b6cf8be7dd6dbbc35341622bf5e497ae27e9fb4daed652d"
+  },
+  "effects_request": {
+    "fence": {
+      "binding": {
+        "attempt_generation": 1,
+        "attempt_id": "00000000-0000-0000-0000-000000000004",
+        "lineage_id": "00000000-0000-0000-0000-000000000003",
+        "project_id": "00000000-0000-0000-0000-000000000001",
+        "session": {
+          "assignment_generation": 1,
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "boot_id": "00000000-0000-0000-0000-000000000006",
+          "kind": "remote",
+          "node_id": "00000000-0000-0000-0000-000000000005",
+          "session_id": "00000000-0000-0000-0000-000000000007"
+        },
+        "task_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "checkpoint_digest": "9023027771f63c3a0473c93786d737aab1ebcc588941c9bbb8b7d3f6bf5942a0",
+      "continuation": {
+        "continuation_id": "00000000-0000-0000-0000-000000000028",
+        "generation": 1,
+        "wait": {
+          "generation": 1,
+          "predicate_digest": "d488692be9ce01c9a86a0347834fb09fb70f3bb7cb44a86c4e65b520b8ec28a4",
+          "wait_id": "00000000-0000-0000-0000-000000000029"
+        }
+      }
+    },
+    "operation_ids": [
+      "00000000-0000-0000-0000-000000000032"
+    ]
+  },
+  "effects_reconciled": {
+    "fence": {
+      "binding": {
+        "attempt_generation": 1,
+        "attempt_id": "00000000-0000-0000-0000-000000000004",
+        "lineage_id": "00000000-0000-0000-0000-000000000003",
+        "project_id": "00000000-0000-0000-0000-000000000001",
+        "session": {
+          "assignment_generation": 1,
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "boot_id": "00000000-0000-0000-0000-000000000006",
+          "kind": "remote",
+          "node_id": "00000000-0000-0000-0000-000000000005",
+          "session_id": "00000000-0000-0000-0000-000000000007"
+        },
+        "task_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "checkpoint_digest": "9023027771f63c3a0473c93786d737aab1ebcc588941c9bbb8b7d3f6bf5942a0",
+      "continuation": {
+        "continuation_id": "00000000-0000-0000-0000-000000000028",
+        "generation": 1,
+        "wait": {
+          "generation": 1,
+          "predicate_digest": "d488692be9ce01c9a86a0347834fb09fb70f3bb7cb44a86c4e65b520b8ec28a4",
+          "wait_id": "00000000-0000-0000-0000-000000000029"
+        }
+      }
+    },
+    "observation": {
+      "kind": "reconciled",
+      "receipt": {
+        "digest": "9f8dc51652a2961b836b3335ccc599e003c17106b0337974488a417c64d3763c",
+        "id": "aq-effects-ledger",
+        "version": "1"
+      }
+    }
+  },
+  "continuation_request": {
+    "continuation_id": "00000000-0000-0000-0000-000000000015",
+    "fresh_offer_digest": "913fbb51fddd0e8982ffb6932c74a914cbc7e9e6c96c8b67b961e6339e5c61f9",
+    "successor": {
+      "attempt_generation": 5,
+      "attempt_id": "00000000-0000-0000-0000-00000000000b",
+      "lineage_id": "00000000-0000-0000-0000-000000000008",
+      "project_id": "00000000-0000-0000-0000-000000000006",
+      "session": {
+        "assignment_generation": 5,
+        "attempt_id": "00000000-0000-0000-0000-00000000000b",
+        "boot_id": "00000000-0000-0000-0000-00000000000a",
+        "kind": "remote",
+        "node_id": "00000000-0000-0000-0000-000000000009",
+        "session_id": "00000000-0000-0000-0000-00000000000c"
+      },
+      "task_id": "00000000-0000-0000-0000-000000000007"
+    }
+  },
+  "continuation_packet": {
+    "body": {
+      "message": {
+        "body": {
+          "admission_id": "00000000-0000-0000-0000-000000000017",
+          "continuation": {
+            "continuation_id": "00000000-0000-0000-0000-000000000015",
+            "generation": 1,
+            "wait": {
+              "generation": 1,
+              "predicate_digest": "15d75890e091a0f8a1e0006c690b23265aff16b0818be350398ea19cc5b5d866",
+              "wait_id": "00000000-0000-0000-0000-000000000014"
+            }
+          },
+          "fresh_offer_digest": "913fbb51fddd0e8982ffb6932c74a914cbc7e9e6c96c8b67b961e6339e5c61f9",
+          "held_task_message_ids": [
+            "00000000-0000-0000-0000-000000000033"
+          ],
+          "native_resume": null,
+          "outcome": {
+            "digest": "6d94bab78ea783316b3e73fcda65e36206d71853e19b7c1bd099bf0befa91d3b",
+            "outcome_id": "00000000-0000-0000-0000-000000000016",
+            "revision": 1,
+            "wait": {
+              "generation": 1,
+              "predicate_digest": "15d75890e091a0f8a1e0006c690b23265aff16b0818be350398ea19cc5b5d866",
+              "wait_id": "00000000-0000-0000-0000-000000000014"
+            }
+          },
+          "pending_operation_ids": [
+            "00000000-0000-0000-0000-000000000032"
+          ],
+          "predecessor": {
+            "attempt_generation": 4,
+            "attempt_id": "00000000-0000-0000-0000-000000000003",
+            "lineage_id": "00000000-0000-0000-0000-000000000008",
+            "project_id": "00000000-0000-0000-0000-000000000006",
+            "session": {
+              "assignment_generation": 4,
+              "attempt_id": "00000000-0000-0000-0000-000000000003",
+              "boot_id": "00000000-0000-0000-0000-000000000002",
+              "kind": "remote",
+              "node_id": "00000000-0000-0000-0000-000000000001",
+              "session_id": "00000000-0000-0000-0000-000000000005"
+            },
+            "task_id": "00000000-0000-0000-0000-000000000007"
+          },
+          "remaining": {
+            "cost": {
+              "kind": "unknown",
+              "reason": "incomplete"
+            },
+            "ledger_checkpoint": {
+              "digest": "29e069a964a635091f0c9bcfa73ee600bc42a4279bab54e37c311369ed44ff2a",
+              "id": "minimal-accounting-checkpoint",
+              "version": "1"
+            },
+            "lineage_id": "00000000-0000-0000-0000-000000000008",
+            "policy": {
+              "digest": "6da1ce44a5e2c58767875eb3846246f184cc55feea0c2c5dea0b851b00a49f2d",
+              "id": "lineage-budget-policy",
+              "version": "1"
+            },
+            "remaining_elapsed_ms": 60000,
+            "remaining_failure_retries": 2
+          },
+          "retained": [
+            {
+              "artifact": {
+                "digest": "34a36fe4e85bce3ee3d0df787228ffb4d6acffe075a91dae58c8ae35c6667f4d",
+                "id": "source-snapshot",
+                "version": "1"
+              },
+              "binding_digest": "2e91e4389927d272847ef83a5a5a05ab7ec0b8e969451d46aaf351a2f42b5374",
+              "bytes": 128,
+              "owner": "central-retention-owner",
+              "receipt_id": "00000000-0000-0000-0000-000000000028",
+              "retained_at_ms": 1500,
+              "retained_until_ms": 1000000,
+              "role": "source"
+            },
+            {
+              "artifact": {
+                "digest": "3821cdfe3b8c9e72ac40479d0943fb9c0c08e6df1e386722eff5d9f0a7877d7a",
+                "id": "checkpoint-artifact",
+                "version": "1"
+              },
+              "binding_digest": "2e91e4389927d272847ef83a5a5a05ab7ec0b8e969451d46aaf351a2f42b5374",
+              "bytes": 128,
+              "owner": "central-retention-owner",
+              "receipt_id": "00000000-0000-0000-0000-000000000029",
+              "retained_at_ms": 1500,
+              "retained_until_ms": 1000000,
+              "role": "checkpoint"
+            }
+          ],
+          "successor": {
+            "attempt_generation": 5,
+            "attempt_id": "00000000-0000-0000-0000-00000000000b",
+            "lineage_id": "00000000-0000-0000-0000-000000000008",
+            "project_id": "00000000-0000-0000-0000-000000000006",
+            "session": {
+              "assignment_generation": 5,
+              "attempt_id": "00000000-0000-0000-0000-00000000000b",
+              "boot_id": "00000000-0000-0000-0000-00000000000a",
+              "kind": "remote",
+              "node_id": "00000000-0000-0000-0000-000000000009",
+              "session_id": "00000000-0000-0000-0000-00000000000c"
+            },
+            "task_id": "00000000-0000-0000-0000-000000000007"
+          }
+        },
+        "kind": "continuation"
+      },
+      "message_id": "00000000-0000-0000-0000-00000000002c",
+      "required_capabilities": [
+        {
+          "id": "aq.lifecycle.continuation",
+          "version": 1
+        }
+      ],
+      "schema_version": 1
+    },
+    "body_digest": "3cdc5507a5e7619628970b1a7502a81ee32035730773c98ae92bb10595ffe525"
+  }
+}

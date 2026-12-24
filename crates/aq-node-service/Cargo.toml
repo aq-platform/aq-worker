@@ -9,6 +9,8 @@ anyhow.workspace = true
 aq-admission-sandbox = { package = "aq-admission", path = "../../protocol/aq-admission", version = "=0.3.8" }
 aq-antigravity-mapper = { path = "../aq-antigravity-mapper" }
 aq-agent-channel = { path = "../aq-agent-channel" }
+aq-sandbox-archive = { path = "../aq-sandbox-archive" }
+base64 = "0.22"
 aq-lifecycle-protocol = { path = "../aq-lifecycle-protocol" }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 aq-handoff-note = { path = "../aq-handoff-note" }

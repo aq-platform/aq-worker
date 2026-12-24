@@ -7,29 +7,7 @@ impl LocalPhaseHost {
     pub fn suspension_checkpoint(
         &self,
     ) -> Result<Option<Arc<crate::hibernation::HarnessCheckpoint>>> {
-        let Some(directory) = self
-            .claude_driver_dir()
-            .map(|p| p.join("suspension"))
-            .filter(|p| p.is_dir())
-        else {
-            return Ok(None);
-        };
-        let binding = lock(&self.owner)?
-            .journal
-            .state()
-            .attempts
-            .get(&self.entry.id)
-            .context("native suspension attempt absent")?
-            .reservation
-            .offer
-            .offered
-            .lifecycle_binding
-            .clone();
-        Ok(Some(Arc::new(crate::hibernation::HarnessCheckpoint::open(
-            &directory,
-            binding,
-            vec![],
-        )?)))
+        Ok(lock(&self.entry.physical)?.suspension.clone())
     }
     /// P18: the service is stopping and this agent keeps running. Its agent channel stops
     /// serving but keeps its directory (the sandbox's mount) for the next start to reopen.

@@ -4,6 +4,7 @@ struct FakeNode {
     gate: InputGate,
     fences: Vec<InputFence>,
     pending: Vec<Vec<Uuid>>,
+    effects: EffectsObservation,
     closes: usize,
     stops: usize,
     reconciles: usize,
@@ -37,6 +38,9 @@ impl FakeNode {
             gate,
             fences: Vec::new(),
             pending: Vec::new(),
+            effects: EffectsObservation::Reconciled {
+                receipt: artifact("effects-reconciliation"),
+            },
             closes: 0,
             stops: 0,
             reconciles: 0,
@@ -75,9 +79,7 @@ impl SuspensionPorts for FakeNode {
         self.reconciles += 1;
         self.fences.push(fence.clone());
         self.pending.push(pending.to_vec());
-        Ok(EffectsObservation::Reconciled {
-            receipt: artifact("effects-reconciliation"),
-        })
+        Ok(self.effects.clone())
     }
     fn release_compute(&mut self, stop: &StopObservation) -> Result<()> {
         assert!(matches!(stop, StopObservation::ReportedStopped { .. }));

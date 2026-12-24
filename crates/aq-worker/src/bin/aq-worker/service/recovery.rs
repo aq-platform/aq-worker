@@ -56,15 +56,10 @@ impl NativeSlotBackend {
         };
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
         let recovery = &recovery;
-        recover_slot(attempts, |attempt| async move {
-            // P18: a running agent is re-adopted and kept until it ends; recovery then
-            // reports its result. It was not interrupted, so no handoff notice is sent.
-            if !recovery.readopt(attempt).await? {
-                recovery.notify(attempt).await;
-                forget_agent_channel(&recovery.cfg, attempt);
-            }
-            recovery.one(attempt).await
-        })
+        recover_slot(
+            attempts,
+            |attempt| async move { recovery.one(attempt).await },
+        )
         .await
     }
 }
@@ -385,6 +380,21 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
+        // A predecessor parked on an owner wait reports its retained suspension; it is
+        // not restarted, so it gets no restart handoff notice.
+        match aq_worker::native::runner::resume_owner_wait(&self.worker, &self.cfg, attempt).await {
+            Ok(true) => return Ok(RecoverOutcome::Reported),
+            Ok(false) => {}
+            Err(error) => {
+                let reason = held_attempt("owner_wait_parking", attempt);
+                return Ok(RecoverOutcome::Held(format!("{reason}: {error:#}")));
+            }
+        }
+        // Resume retained parking before re-adoption or salvage can touch the predecessor.
+        if !self.readopt(attempt).await? {
+            self.notify(attempt).await;
+            forget_agent_channel(&self.cfg, attempt);
+        }
         let (binding, frozen_output, source_unknown, stopped, worktree_pending) = {
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");
