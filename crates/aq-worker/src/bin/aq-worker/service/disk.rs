@@ -100,15 +100,7 @@ pub(super) async fn observe(
             }
             // A held or recovery-unknown scope can still need its idle cache. Keep caches
             // until every local scope is gone; cache leases additionally guard new launches.
-            let quiet = aq_node_service::disk::slots(layout).iter().all(|slot| {
-                !slot.join("current").exists()
-                    && !slot.join("held").exists()
-                    && !std::fs::read_dir(slot)
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .any(|e| e.file_name().to_string_lossy().starts_with("terminal-"))
-            });
+            let quiet = cache_reclaim_allowed(layout);
             if quiet {
                 aq_sandbox_archive::build_cache::BuildCacheConfig::reclaim_off_runtime(cache).await;
             }
@@ -144,6 +136,21 @@ pub(super) async fn observe(
         policy.reclaim_margin_bytes,
         usage,
     ))
+}
+
+fn cache_reclaim_allowed(layout: &Layout) -> bool {
+    aq_node_service::disk::slots(layout).iter().all(|slot| {
+        !slot.join("current").exists()
+            && !slot.join("held").exists()
+            // Confirmed archives have already been reclaimed. Any remaining archive
+            // can still own cache data whose retention is unknown.
+            && std::fs::read_dir(slot.join("archive"))
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or_else(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && std::fs::read_dir(slot).is_ok_and(|mut entries| {
+                entries.all(|entry| entry.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with("terminal-")))
+            })
+    })
 }
 
 fn seal_legacy_archives(layout: &Layout, node: Uuid, limits: aq_worker::native::journal::Limits) {
@@ -368,6 +375,13 @@ mod tests {
         assert!(report.disk_below_floor && report.free_bytes > 0);
         assert_eq!(report.launch_floor_bytes, Some(u64::MAX));
         assert_eq!(std::fs::read_to_string(kept).unwrap(), "retained object");
+        assert!(cache_reclaim_allowed(&layout));
+        let unknown = layout.archive_dir(1).join("retention-unknown");
+        std::fs::create_dir_all(&unknown).unwrap();
+        assert!(
+            !cache_reclaim_allowed(&layout),
+            "unknown archives keep their cache data too"
+        );
     }
 
     #[test]

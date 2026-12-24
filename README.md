@@ -155,7 +155,7 @@ Each deletion logs its category, path, byte count and custody evidence. Held slo
 unknown journals and terminal custody stay on disk. Legacy archives are eligible
 only when their original journals still validate. Age/size archive pruning uses
 the same receipt guard. Stale build caches are collected only without local live,
-held or terminal scopes, under the existing cache leases. Image collection removes
+held or terminal scopes or retention-unknown archives, under the existing cache leases. Image collection removes
 only dangling images without container references; tagged and digest-addressable
 images, including current and rollback templates, stay available. No forced image
 removal or Git garbage collection runs.
