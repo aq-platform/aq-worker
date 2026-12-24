@@ -103,9 +103,36 @@ pub async fn readopt_running(
         },
         || ask(&client, &live),
     );
+    let mut session = live.intent.binding.session.clone();
+    if let aq_session_protocol::SessionIdentity::Remote { boot_id, .. } = &mut session {
+        *boot_id = live.current.boot_id;
+    }
+    let mut mail = sandbox::mail::MailLoop::for_node(
+        client.clone(),
+        session,
+        &live
+            .intent
+            .host_root
+            .join(live.intent.launch_id.to_string())
+            .join("mail"),
+    )
+    .inspect_err(|_| tracing::warn!("re-adopted mail journal unavailable"))
+    .ok();
     tokio::select! {
+        () = async {
+            let Some(mail) = &mut mail else { return std::future::pending::<()>().await; };
+            mail.run_inbox(|| {
+                let suspended = crate::native::launch::claude_driver_dir(&live.intent.host_root, live.intent.launch_id).join("suspension");
+                sandbox::mail::AttemptInput::for_host(
+                    handle.observe().is_ok_and(|o| o.phase == HostPhase::Running), Some(&suspended),
+                )
+            }).await;
+        } => unreachable!(),
         () = kept => {}
         () = relaying => {}
+    }
+    if let Some(mail) = &mut mail {
+        mail.reject_pending().await;
     }
     if let Some(channel) = channel {
         let _ = channel.stop().await;

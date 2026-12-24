@@ -110,8 +110,23 @@ impl RunningHost {
         // The guardian's first local permit already runs during setup. Renew
         // independently of Started HTTP, gate observation and result polling.
         let driver_dir = self.host.claude_driver_dir();
+        let mut mail = self
+            .pipeline
+            .open_mail(&self.host)
+            .inspect_err(|_| tracing::warn!("attempt mail journal unavailable"))
+            .ok();
+        let mail_shutdown = shutdown.clone();
+        let stops_on_shutdown = !options.local_renewal;
         let operation = tokio::select! {
             result = self.observe(relay, &mut shutdown, &mut state) => result,
+            () = async {
+                let Some(mail) = &mut mail else { return std::future::pending::<()>().await; };
+                mail.run_inbox(|| {
+                    if (*mail_shutdown.borrow() && stops_on_shutdown) || crate::native::http::boot_ns().map_or(true, |now| now >= self.deadline_ns) {
+                        crate::native::runner::sandbox::mail::AttemptInput::Rejecting
+                    } else { self.host.mail_input() }
+                }).await;
+            } => unreachable!(),
             () = renew_permit(self.host.renewal_interval().unwrap_or(Duration::from_secs(30)), |sequence| {
                 let renewed = self.host.renew_local(sequence);
                 if let Err(error) = &renewed {
@@ -126,6 +141,7 @@ impl RunningHost {
         // P16: a host this worker renews locally outlives the worker. A service stop leaves
         // it running, and the next start re-adopts it (service recovery).
         if options.local_renewal && *shutdown.borrow() {
+            // The attempt is still Running: replay outstanding mail on readoption.
             self.host.detach_channel()?;
             return Err(Detached(self.host.attempt_id()).into());
         }
@@ -144,7 +160,17 @@ impl RunningHost {
         // Physical stop normally closes the channel. Keep its existing owner until
         // retention and the best-effort comment have finished; no new authority.
         let comment_channel = self.host.take_stopped_comment_channel()?;
-        let intake = self.stop(options.pre_stop).await?;
+        let intake = tokio::select! {
+            stopped = self.stop(options.pre_stop) => stopped?,
+            () = async {
+                if let Some(mail) = &mut mail {
+                    mail.run_inbox(|| crate::native::runner::sandbox::mail::AttemptInput::Rejecting).await;
+                } else { std::future::pending::<()>().await; }
+            } => unreachable!(),
+        };
+        if let Some(mail) = &mut mail {
+            mail.reject_pending().await;
+        }
         // Flush even after an operation error. Preserve the earliest error if the flush also fails.
         let flush = match state.control {
             Some(control) => control.flush_control_receipts().await,

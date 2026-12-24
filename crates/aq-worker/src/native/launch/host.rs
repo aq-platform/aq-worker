@@ -1,5 +1,33 @@
 use super::*;
 impl LocalPhaseHost {
+    /// Durable mail state follows this exact host incarnation across readoption.
+    pub(crate) fn open_mail(
+        &self,
+        client: crate::native::http::NativeClient,
+    ) -> Result<crate::native::runner::sandbox::mail::MailLoop> {
+        let intent = lock(&self.entry.history)?
+            .as_ref()
+            .context("native mail launch absent")?
+            .intent
+            .clone();
+        crate::native::runner::sandbox::mail::MailLoop::for_node(
+            client,
+            intent.binding.session,
+            &intent
+                .host_root
+                .join(intent.launch_id.to_string())
+                .join("mail"),
+        )
+    }
+    pub(crate) fn mail_input(&self) -> crate::native::runner::sandbox::mail::AttemptInput {
+        use crate::native::runner::sandbox::mail::AttemptInput;
+        let running = !self.entry.stop.load(Ordering::SeqCst)
+            && self
+                .observe()
+                .is_ok_and(|o| o.phase == aq_session_host::HostPhase::Running);
+        let suspension = self.claude_driver_dir().map(|dir| dir.join("suspension"));
+        AttemptInput::for_host(running, suspension.as_deref())
+    }
     pub(crate) fn check_observation_upload(&self) -> Result<()> {
         let physical = lock(&self.entry.physical)?;
         if physical

@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 pub mod control;
+mod mail;
 mod phase_history;
 pub mod phase_terminal;
 pub mod preparation_refresh_v1;
@@ -39,6 +40,7 @@ pub struct NativeClient {
     control: reqwest::Client,
     bulk: reqwest::Client,
     renewal: reqwest::Client,
+    mail: reqwest::Client,
     base: String,
     node: Uuid,
     credential: header::HeaderValue,
@@ -212,6 +214,7 @@ impl NativeClient {
             control: client()?,
             bulk: client()?,
             renewal: client()?,
+            mail: client()?,
             base: config.server_url.trim_end_matches('/').into(),
             node: config.node_id,
             credential,
