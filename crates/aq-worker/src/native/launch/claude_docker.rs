@@ -310,12 +310,26 @@ pub fn profile_digest(
         (codex, Some(opencode)) => canonical_digest(&(config, codex, opencode)),
     }
 }
+/// The node work of a linked worktree's channel: commits, tries and branch fetches. The launch
+/// installs it, and so does a worker that re-adopts the running agent.
+#[cfg(feature = "project_environments")]
+pub(crate) fn serve_worktree(
+    channel: &aq_agent_channel::AgentChannel,
+    docker: &DockerLocalConfig,
+    node: Arc<aq_node_git::Node>,
+    (owner, workspace): (Ownership, PathBuf),
+    author: Option<aq_worker_protocol::git_author::GitAuthor>,
+) {
+    channel.set_fetcher(branch_fetch(node.clone(), workspace.clone()));
+    let source = SnapshotSource::Worktree(node);
+    channel.set_checkpoint(try_checkpoint(docker, source, owner, workspace, author));
+}
 /// `aq environment try` (aq-server spec 0017 §6.2): the running sandbox's
 /// `/aq/work`, read as the copy-back reads it, refused on a credential shape,
 /// then committed and pushed to the attempt's try ref, or recorded (aq-node-git).
 #[cfg(feature = "project_environments")]
 fn try_checkpoint(
-    profile: &ClaudeDockerHostProfile,
+    docker: &DockerLocalConfig,
     source: SnapshotSource,
     owner: Ownership,
     workspace: PathBuf,
@@ -326,7 +340,7 @@ fn try_checkpoint(
         CheckpointError::{PushFailed, Refused},
         CommitRecord,
     };
-    let docker = profile.config.docker_local.clone();
+    let docker = docker.clone();
     let source_profile = source.limit(u64::MAX);
     Arc::new(move |guard, record: Option<CommitRecord>| {
         let (docker, source, owner, workspace) = (

@@ -24,7 +24,7 @@ mod upload_recovery;
 pub(crate) use prepare::Preparation as TestPreparation;
 mod profile;
 mod readoption;
-pub use readoption::{forget_agent_channel, readopt_running};
+pub use readoption::{Readopted, forget_agent_channel, readopt_running};
 mod recovery;
 #[cfg(test)]
 pub(crate) use recovery::StoppedArchive as TestStoppedArchive;

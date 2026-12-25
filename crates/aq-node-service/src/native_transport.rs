@@ -210,7 +210,7 @@ async fn send_terminal_report(
         let response = next
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("phase terminal transport failed; disposition unknown"))?;
+            .map_err(|_| TransportFailed("phase terminal transport failed; disposition unknown"))?;
         if endpoint == "started" && response.status() == StatusCode::SERVICE_UNAVAILABLE {
             let (error, contention) = refusal(response).await;
             if contention && wait_for_replay(endpoint, &mut tries, u64::MAX, boot_ns()?).await {
@@ -571,6 +571,36 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             server.abort();
         }
+    }
+    /// R13: a Started report that got no answer counts as unreachable, so the run loop resends it.
+    #[tokio::test]
+    async fn an_unanswered_started_report_is_resent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/started", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    [("aq-phase-terminal-api-version", "1")],
+                    axum::Json("receipt"),
+                )
+            });
+            drop(listener.accept().await.unwrap()); // the outage
+            axum::serve(listener, app).await.unwrap();
+        });
+        let sends = AtomicU32::new(0);
+        let answer = resend_while_unreachable(
+            u64::MAX,
+            || {
+                sends.fetch_add(1, Ordering::SeqCst);
+                phase_terminal_response(reqwest::Client::new().post(&url).body("{}"), "started")
+            },
+            boot_ns,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.text().await.unwrap(), r#""receipt""#);
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
+        server.abort();
     }
     /// The owner's login age limit is refused by the server with a reason the node shows,
     /// on the attempt's material fetch (`refused`) and on the session lease alike.
