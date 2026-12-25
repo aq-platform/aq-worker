@@ -32,7 +32,7 @@ async fn serve(app: Router, node_id: Uuid) -> (WorkerConfig, tokio::task::JoinHa
 }
 
 #[tokio::test]
-async fn source_transfer_recovers_after_more_than_five_503_passes() {
+async fn a_source_transfer_exhausted_by_503s_recovers_once_its_archive_is_retried() {
     use aq_worker::transfer_client::{TransferClient, TransferHttpError};
     use aq_worker_protocol::{
         CentralRetentionReceipt, NodeIdentity, ObjectAlgorithm, ObjectId, TransferStatus,
@@ -96,8 +96,8 @@ async fn source_transfer_recovers_after_more_than_five_503_passes() {
         assert!(status.receipt.is_some());
         Ok(RecoverOutcome::Salvaged)
     };
-    let expected = RecoverOutcome::RetryHeld(format!(
-        "result_source_retention_failed: attempt {attempt}: source transfer endpoint returned 503 Service Unavailable"
+    let expected = RecoverOutcome::Exhausted(format!(
+        "result_source_retention_failed: attempt {attempt}: {SOURCE_RETRY_BOUND} recovery passes used: source transfer endpoint returned 503 Service Unavailable"
     ));
     for _ in 1..SOURCE_RETRY_BOUND {
         let error = source_retries(dir.path(), attempt, pass())
@@ -109,17 +109,22 @@ async fn source_transfer_recovers_after_more_than_five_503_passes() {
         source_retries(dir.path(), attempt, pass()).await.unwrap(),
         expected
     );
-    // Resume from the untagged file written by the older worker at the same bound.
+    // The untagged file written by the older worker at the same bound is exhausted at once.
+    let failures = dir.path().join(format!("result-source-{attempt}.failures"));
     std::fs::write(
-        dir.path().join(format!("result-source-{attempt}.failures")),
+        &failures,
         "5\nsource transfer endpoint returned 503 Service Unavailable",
     )
     .unwrap();
+    assert_eq!(
+        source_retries(dir.path(), attempt, pass()).await.unwrap(),
+        expected
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), SOURCE_RETRY_BOUND);
+    // A requested archive recovery removes the count; the same transfer then goes on.
+    std::fs::remove_file(&failures).unwrap();
     for _ in SOURCE_RETRY_BOUND..OUTAGE_PASSES {
-        assert_eq!(
-            source_retries(dir.path(), attempt, pass()).await.unwrap(),
-            expected
-        );
+        assert!(source_retries(dir.path(), attempt, pass()).await.is_err());
     }
     assert_eq!(
         source_retries(dir.path(), attempt, pass()).await.unwrap(),
