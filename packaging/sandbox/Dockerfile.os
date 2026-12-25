@@ -35,7 +35,7 @@ RUN ./configure --prefix=/opt/tmux LIBEVENT_CORE_CFLAGS=-I/usr/include \
 FROM @@BASE@@ AS aq-sandbox-os
 COPY snapshot.sources /etc/apt/sources.list.d/debian.sources
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates bubblewrap bash perl libcurl4 libexpat1 libssl3 zlib1g libtinfo6 \
+    ca-certificates curl bubblewrap bash perl libcurl4 libexpat1 libssl3 zlib1g libtinfo6 \
     libstdc++6 libgcc-s1 libatomic1 ncurses-term \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 runner \
@@ -47,7 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=git-build /opt/git /opt/git
 COPY --from=tmux-build /opt/tmux/bin/tmux /usr/local/bin/tmux
 RUN ln -s /opt/git/bin/git /usr/local/bin/git \
-    && git --version && test "$(tmux -V)" = 'tmux 3.4' && bwrap --version
+    && curl --version && git --version && test "$(tmux -V)" = 'tmux 3.4' && bwrap --version
 ENV PATH="/opt/aq/bin:/opt/git/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM=xterm-256color
 # The sandbox runner starts as root and owns its later privilege transitions (B6b).
 WORKDIR /workspace
