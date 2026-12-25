@@ -1073,7 +1073,7 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
     );
     assert_eq!(
         unavailable(),
-        vec![(1, "result_source_retention_failed".to_owned())],
+        vec![(1, "recovery_retry".to_owned())],
         "slot must be reported held (never slot_not_reported_held)"
     );
 
@@ -1083,10 +1083,7 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
         rig.layout.current(1).join("journal").exists(),
         "slot must stay held when recovery returns Reported without confirmed retention"
     );
-    assert_eq!(
-        unavailable(),
-        vec![(1, "result_source_retention_failed".to_owned())]
-    );
+    assert_eq!(unavailable(), vec![(1, "recovery_retry".to_owned())]);
     assert_eq!(
         backend
             .calls
@@ -1115,8 +1112,8 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
 
 /// Regression: when a stopped attempt fails live capture/push/receipt (`ErrorAdmitted` with
 /// unconfirmed retention) and subsequent recovery passes return transient errors, the slot
-/// must keep `slot_held` and keep reporting `result_source_retention_failed` (never deleting
-/// `slot_held` or dropping to `recovery_retry` / `slot_not_reported_held`).
+/// must keep `slot_held` and stay reported: as `recovery_retry` while it is retried (the server
+/// settles the attempt at once on a hold code), never as free.
 #[tokio::test(start_paused = true)]
 async fn retention_failure_recovery_retries_keep_slot_reported_held_across_errors() {
     let mut rig = rig(1);
@@ -1138,9 +1135,9 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
 
     let mut unavailable = reported_slot_codes(&rig);
-    let held = [(1, "result_source_retention_failed".to_owned())];
+    let held = [(1, "recovery_retry".to_owned())];
 
-    // Immediately after attempt failure: held as result_source_retention_failed.
+    // Immediately after attempt failure: held.
     sleep(Duration::from_secs(1)).await;
     assert_eq!(unavailable(), held);
     assert!(
@@ -1149,7 +1146,7 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
             .is_some_and(|w| w.starts_with("result_source_retention_failed"))
     );
 
-    // After first recovery Err(()): slot_held MUST NOT be deleted or downgraded to recovery_retry.
+    // After first recovery Err(()): slot_held MUST NOT be deleted.
     sleep(Duration::from_secs(6)).await;
     assert_eq!(unavailable(), held);
     assert!(
@@ -1161,7 +1158,7 @@ async fn retention_failure_recovery_retries_keep_slot_reported_held_across_error
     );
     assert!(rig.layout.current(1).join("journal").exists());
 
-    // After second recovery Err(()): still held as result_source_retention_failed.
+    // After second recovery Err(()): still held.
     sleep(Duration::from_secs(11)).await;
     assert_eq!(unavailable(), held);
     assert!(rig.layout.current(1).join("journal").exists());
@@ -1227,10 +1224,9 @@ async fn sandbox_absent_hold_stays_reported_and_preserves_current_until_released
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_released_claim_moves_to_reconciliation_and_other_claims_still_require_custody() {
+async fn an_ended_attempt_keeps_its_claimed_worktree_until_its_source_receipt() {
     let attempt = Uuid::from_u128(203);
     for outcome in [
-        RecoverOutcome::Released,
         RecoverOutcome::Lost,
         RecoverOutcome::TerminalRetained {
             attempt,
@@ -1241,10 +1237,6 @@ async fn a_released_claim_moves_to_reconciliation_and_other_claims_still_require
         let rig = rig(1);
         journal(&rig, 1);
         let current = rig.layout.current(1);
-        let released = matches!(outcome, RecoverOutcome::Released);
-        if released {
-            write_private(&current.join(SERVER_RELEASED), b"op").unwrap();
-        }
         let backend = Arc::new(FakeBackend::default());
         backend
             .recovery
@@ -1256,14 +1248,6 @@ async fn a_released_claim_moves_to_reconciliation_and_other_claims_still_require
         let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
 
         sleep(Duration::from_secs(1)).await;
-        if released {
-            assert!(!current.join("journal").exists());
-            assert_eq!(count(rig.layout.slot_state(1).join("reconciliation")), 1);
-            assert!(backend.releases.lock().unwrap().is_empty());
-            assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
-            stop(handle, tx).await;
-            continue;
-        }
         assert!(current.join("journal").exists());
         assert_eq!(count(rig.layout.archive_dir(1)), 0);
         assert!(
@@ -1355,10 +1339,11 @@ async fn recovery_pass_limit_preserves_the_real_retention_attempt() {
     stop(handle, tx).await;
 }
 
-/// The worker's bounded upload alarm must reach the machine report rather
-/// than becoming a generic retry while the stopped attempt awaits recovery.
+/// The worker's bounded upload alarm is recorded as the hold's reason while the stopped attempt
+/// awaits recovery. It is reported as a retry until the pass limit: the server gives the attempt's
+/// work up on a hold code, and the next pass can still report it.
 #[tokio::test(start_paused = true)]
-async fn observation_refusal_is_reported_as_held_until_attempt_recovers() {
+async fn observation_refusal_is_a_retry_with_its_reason_until_attempt_recovers() {
     let mut rig = rig(1);
     rig.config.retry.fault_backoff_start_ms = 5_000;
     rig.config.retry.fault_backoff_max_ms = 10_000;
@@ -1374,16 +1359,16 @@ async fn observation_refusal_is_reported_as_held_until_attempt_recovers() {
     script(&backend, 1, vec![Step::ObservationRefused, Step::Hang]);
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
     let mut unavailable = reported_slot_codes(&rig);
-    sleep(Duration::from_secs(1)).await;
-    assert_eq!(unavailable(), [(1, "observation_refusal".to_owned())]);
-    assert!(
-        rig.layout
-            .held_reason(1)
-            .unwrap()
-            .starts_with("observation_refusal:")
-    );
-    sleep(Duration::from_secs(6)).await;
-    assert_eq!(unavailable(), [(1, "observation_refusal".to_owned())]);
+    for seconds in [1, 6] {
+        sleep(Duration::from_secs(seconds)).await;
+        assert_eq!(unavailable(), [(1, "recovery_retry".to_owned())]);
+        assert!(
+            rig.layout
+                .held_reason(1)
+                .unwrap()
+                .starts_with("observation_refusal:")
+        );
+    }
     assert!(rig.layout.current(1).join("journal").exists());
     sleep(Duration::from_secs(22)).await;
     assert!(unavailable().is_empty());

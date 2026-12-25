@@ -4,9 +4,10 @@
 //!
 //! aq-worker e6f06260: a push the server refuses because the attempt no longer holds its task
 //! (superseded or settled) never lands. Such a refusal is final only as a typed refusal of this
-//! attempt's publication (`aq_node_git::PublicationRefused`, HTTP 403) that the server confirms,
-//! by releasing the slot or by a reconcile that answers `Released`; its commit is then kept
-//! under `refs/aq-kept/<attempt>` in the node repository.
+//! attempt's publication (`aq_node_git::PublicationRefused`, HTTP 403) that the server confirms
+//! by a reconcile that answers `Released`; its commit is then kept under
+//! `refs/aq-kept/<attempt>` in the node repository. After the server released the slot the
+//! supervisor keeps the commit whatever the failure, and asks nothing here.
 use super::*;
 use aq_node_service::KeptPush;
 use aq_worker::native::runner::{OwedSource, owed_source_candidates};
@@ -54,14 +55,13 @@ impl NativeSlotBackend {
         ctx: &SlotContext,
         attempt: Uuid,
         error: &anyhow::Error,
-        released: bool,
     ) -> bool {
         let confirm = async {
             let cfg = self.native_config(ctx)?;
             let worker = WorkerConfig::load(&ctx.enrollment)?;
             recovery::stopped_attempt_released(&cfg, &worker, attempt).await
         };
-        final_refusal(attempt, error, released, confirm).await
+        final_refusal(attempt, error, confirm).await
     }
     pub(super) async fn keep_owed_source(
         &self,
@@ -83,33 +83,27 @@ impl NativeSlotBackend {
 }
 
 /// Whether a failed owed push of `attempt` is final: only a refusal of this attempt's
-/// publication (HTTP 403) the server confirms, by its slot release (`released`) or by
-/// `confirm` (asked only for such a refusal). A 5xx, a reset or refused connection, a timeout,
+/// publication (HTTP 403) the server confirms by `confirm` (asked only for such a refusal). A 5xx, a reset or refused connection, a timeout,
 /// any other failure and an unconfirmed 403 are not: the push is retried and the slot held.
 pub(super) async fn final_refusal(
     attempt: Uuid,
     error: &anyhow::Error,
-    released: bool,
     confirm: impl Future<Output = Result<bool>>,
 ) -> bool {
     let refused = (error.chain())
         .filter_map(|e| e.downcast_ref::<aq_node_git::PublicationRefused>())
         .any(|refusal| refusal.attempt == attempt);
-    confirmed_refusal(attempt, refused, released, confirm).await
+    confirmed_refusal(attempt, refused, confirm).await
 }
 
 /// Shared confirmation gate for source publication and terminal-retention refusals.
 pub(super) async fn confirmed_refusal(
     attempt: Uuid,
     refused: bool,
-    released: bool,
     confirm: impl Future<Output = Result<bool>>,
 ) -> bool {
     if !refused {
         return false;
-    }
-    if released {
-        return true;
     }
     match confirm.await {
         Ok(confirmed) => confirmed,

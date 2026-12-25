@@ -74,7 +74,13 @@ struct FakeBackend {
     push_error: Mutex<Option<&'static str>>,
     /// The server confirms the attempt no longer holds its task (a 403 refusal is final).
     superseded: std::sync::atomic::AtomicBool,
-    /// Keeping a finally refused push's commit fails while set.
+    /// Checking whether a push is owed fails while set.
+    owed_check_fails: std::sync::atomic::AtomicBool,
+    /// The worktree still owes work after its push landed or its commit was kept.
+    stays_owed: std::sync::atomic::AtomicBool,
+    /// The worker build ("" by default).
+    build: String,
+    /// Keeping an ended push's commit fails while set.
     keep_fails: std::sync::atomic::AtomicBool,
 }
 impl FakeBackend {
@@ -269,7 +275,16 @@ impl SlotBackend for FakeBackend {
     fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(*self.pending_worktree_claim.lock().unwrap())
     }
+    fn build(&self) -> &str {
+        &self.build
+    }
     async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        if self
+            .owed_check_fails
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("worktree unreadable");
+        }
         let owed = self.owed.lock().unwrap().get(&ctx.slot).copied();
         // As the real backend: only the work in this slot's `current` is owed.
         Ok(owed.filter(|_| ctx.state_dir.join("journal").exists()))
@@ -288,23 +303,19 @@ impl SlotBackend for FakeBackend {
         assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
         Ok(())
     }
-    async fn owed_push_final(
-        &self,
-        _: &SlotContext,
-        _: Uuid,
-        error: &anyhow::Error,
-        released: bool,
-    ) -> bool {
+    async fn owed_push_final(&self, _: &SlotContext, _: Uuid, error: &anyhow::Error) -> bool {
         // As the real backend: only a 403 refusal, and only once the server confirms it.
         let superseded = self.superseded.load(std::sync::atomic::Ordering::SeqCst);
-        format!("{error:#}").contains("refused (HTTP 403)") && (released || superseded)
+        format!("{error:#}").contains("refused (HTTP 403)") && superseded
     }
     async fn keep_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<KeptPush> {
         (self.calls.lock().unwrap()).push(format!("keep:{}", ctx.slot));
         if self.keep_fails.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("node repository unwritable");
         }
-        assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        if !self.stays_owed.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        }
         Ok(KeptPush {
             reference: format!("refs/aq-kept/{attempt}"),
             commit: "86b330a0".repeat(5),
@@ -319,6 +330,11 @@ struct FakeControl {
     declines: Mutex<Vec<(u32, WorkerDecline)>>,
     /// The next declines fail like a lost connection.
     unreachable_declines: Mutex<u32>,
+    /// Each kept-commit report with the slot it was sent for.
+    kept: Mutex<Vec<(u32, KeptPushReport)>>,
+    /// The next kept-commit reports get this status.
+    kept_refusals: Mutex<VecDeque<u16>>,
+    server_build: Mutex<Option<String>>,
     /// Each bundle report handed over for the next control request.
     reports: Mutex<Vec<Vec<aq_protocol::HarnessBundleStatus>>>,
 }
@@ -348,6 +364,16 @@ impl ControlSource for FakeControl {
         }
         self.declines.lock().unwrap().push((slot, d.clone()));
         Ok(())
+    }
+    async fn kept_push(&self, slot: u32, report: &KeptPushReport) -> Result<()> {
+        if let Some(status) = self.kept_refusals.lock().unwrap().pop_front() {
+            return Err(LinkError { status, code: None }.into());
+        }
+        self.kept.lock().unwrap().push((slot, report.clone()));
+        Ok(())
+    }
+    fn server_build(&self) -> Option<String> {
+        self.server_build.lock().unwrap().clone()
     }
 }
 struct FakeGit;
@@ -385,6 +411,9 @@ fn control(replies: Vec<Result<ControlResponse, (u16, bool)>>) -> Arc<FakeContro
         polls: Mutex::default(),
         declines: Mutex::default(),
         unreachable_declines: Mutex::default(),
+        kept: Mutex::default(),
+        kept_refusals: Mutex::default(),
+        server_build: Mutex::default(),
         reports: Mutex::default(),
     })
 }

@@ -22,6 +22,8 @@ from install_fixtures import BINARIES, CODE, ROOT, SCRIPT, downloadable_bundle, 
 from install_service_scenarios import (
     login_helper,
     test_archive_recovery_queues_only_the_named_generation,
+    test_slot_release_leaves_the_order_for_the_worker,
+    test_slot_release_is_ok_only_once_the_slot_is_archived,
     test_server_login_enables_manual_sessions_and_remains_private,
     test_invalid_delivery_writes_no_secrets,
     test_receipt_retry_does_not_restart_twice,

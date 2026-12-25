@@ -572,6 +572,9 @@ impl SlotBackend for NativeSlotBackend {
         let kept = recovery::terminal_retention::released(&ctx.state_dir)?;
         Ok(pending.filter(|attempt| kept.as_ref().is_none_or(|k| k.attempt_id != *attempt)))
     }
+    fn build(&self) -> &str {
+        env!("AQ_WORKER_VERSION")
+    }
     async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         self.owed_source_push(ctx).await
     }
@@ -583,9 +586,8 @@ impl SlotBackend for NativeSlotBackend {
         ctx: &SlotContext,
         attempt: Uuid,
         error: &anyhow::Error,
-        released: bool,
     ) -> bool {
-        (self.owed_push_refused_for_good(ctx, attempt, error, released)).await
+        self.owed_push_refused_for_good(ctx, attempt, error).await
     }
     async fn keep_owed(
         &self,

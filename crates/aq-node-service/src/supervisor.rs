@@ -1,7 +1,7 @@
 //! The slot supervisor: one polling loop per slot, the control poll, handoff
 //! markers and the graceful stop.
 use crate::{
-    EnrollmentFile, Layout, LinkError, ServerLink, ServiceConfig,
+    EnrollmentFile, KeptPushReport, Layout, LinkError, ServerLink, ServiceConfig,
     config::{AqGitConfig, RetryConfig, STOP_MARGIN},
     enrollment_file::write_private,
     git::AqGit,
@@ -42,8 +42,15 @@ pub enum AttemptOutcome {
 /// Written into a slot's `current` when its attempt ended on a refusal the server answered.
 const SERVER_REFUSED: &str = "server-refused";
 /// Written into a slot's `current` by the receiver when the server orders the slot released
-/// (`slot_release_v1`): whatever recovery cannot settle is archived, never held or retried.
+/// (`slot_release_v1`), holding the order's operation id: whatever recovery cannot settle is archived, never held or retried.
 const SERVER_RELEASED: &str = "server-released";
+/// Beside [`SERVER_RELEASED`], `<order>\n<reason>`: a pass that began with that order ended with
+/// the slot still held. The receiver reads it to answer the order; an archived slot answers it ok.
+const RELEASE_HELD: &str = "server-release-held";
+/// The backend's record of a terminal checkpoint kept locally, in `current`.
+const TERMINAL_RETENTION_RELEASED: &str = "terminal-retention-released.json";
+/// In a slot's `current`: the worker and the server build its failure counts were made under.
+const RECOVERY_BUILDS: &str = "recovery-builds";
 
 fn failure_evidence(
     slot: u32,
@@ -197,6 +204,9 @@ enum Settlement {
     Held,
     RetryHeld,
     Archived,
+    /// Recovery ended, but its source retention is not confirmed yet: retried like `RetryHeld`,
+    /// and a hold once `recovery_pass_limit` passes ended so.
+    Unconfirmed(String),
 }
 /// Where [`SlotBackend::keep_owed`] kept an owed push's commit: `reference` in the node
 /// repository.
@@ -263,20 +273,23 @@ pub trait SlotBackend: Send + Sync + 'static {
     async fn push_owed(&self, _ctx: &SlotContext, _attempt: Uuid) -> Result<()> {
         Ok(())
     }
+    /// The build of this worker. A new one starts the slot's failure counts again.
+    fn build(&self) -> &str {
+        ""
+    }
     /// Whether `attempt`'s failed owed push (`error`) is final: the server refused it because
     /// the attempt no longer holds its task (superseded or settled), as a typed refusal the
-    /// server confirms, or as one after the server `released` the slot (aq-worker e6f06260).
+    /// server confirms (aq-worker e6f06260). Not asked once the server released the slot.
     /// A network error, timeout, 5xx or any other failure is never final: it is retried.
     async fn owed_push_final(
         &self,
         _ctx: &SlotContext,
         _attempt: Uuid,
         _error: &anyhow::Error,
-        _released: bool,
     ) -> bool {
         false
     }
-    /// Ends a finally refused owed push without a push: keeps the unpushed commit durably
+    /// Ends an owed push that cannot land without a push: keeps the unpushed commit durably
     /// (`refs/aq-kept/<attempt>` in the node repository) and says where. After it,
     /// [`SlotBackend::owed_push`] no longer names `attempt`.
     async fn keep_owed(&self, _ctx: &SlotContext, attempt: Uuid) -> Result<KeptPush> {
@@ -291,6 +304,14 @@ pub trait ControlSource: Send + Sync + 'static {
     async fn control(&self) -> Result<ControlResponse>;
     /// Declines an attempt of `slot` that failed before launch, under that slot's credential.
     async fn decline(&self, slot: u32, decline: &WorkerDecline) -> Result<()>;
+    /// Reports a commit of `slot` kept on this node, under that slot's credential.
+    async fn kept_push(&self, _slot: u32, _report: &KeptPushReport) -> Result<()> {
+        Ok(())
+    }
+    /// The server build of the last control reply, once known.
+    fn server_build(&self) -> Option<String> {
+        None
+    }
     /// Spec 0022: the harness bundle report the next control request carries.
     fn report_harnesses(&self, _report: Vec<aq_protocol::HarnessBundleStatus>) {}
 }
@@ -331,6 +352,16 @@ impl ControlSource for MachineLink {
         }?;
         tracing::info!(slot, attempt_id = %decline.attempt_id, %reply, "launch failure declined");
         Ok(())
+    }
+    async fn kept_push(&self, slot: u32, report: &KeptPushReport) -> Result<()> {
+        if slot == 1 || self.single_node {
+            self.primary.kept_push(report).await
+        } else {
+            self.slot(slot)?.kept_push(report).await
+        }
+    }
+    fn server_build(&self) -> Option<String> {
+        self.primary.server_build()
     }
     fn report_harnesses(&self, report: Vec<aq_protocol::HarnessBundleStatus>) {
         self.primary.set_harness_report(report);
@@ -619,8 +650,8 @@ impl HeldWatch {
 
 /// Waits for a recorded handoff, a server release, or the next recovery pass (true),
 /// or for the service to stop (false). Transfer retries use the fault backoff timer.
-/// A release order the slot already had when it was held (an owed push keeps a released
-/// slot held) does not end the wait again, or it would cut every backoff to one interval.
+/// The release order the last pass already saw (`seen`) does not end the wait again, or it would
+/// cut every backoff to one interval.
 async fn await_recheck<B: SlotBackend>(
     recorded: &Path,
     watch: &mut HeldWatch,
@@ -628,9 +659,8 @@ async fn await_recheck<B: SlotBackend>(
     stopping: &mut watch::Receiver<bool>,
     retry_delay: Option<Duration>,
     hold_deadline: Option<tokio::time::Instant>,
+    seen: Option<&str>,
 ) -> bool {
-    let released = ctx.state_dir.join(SERVER_RELEASED);
-    let already_released = released.exists();
     let retry = async {
         match retry_delay {
             Some(delay) => tokio::time::sleep(delay).await,
@@ -652,12 +682,17 @@ async fn await_recheck<B: SlotBackend>(
             () = tokio::time::sleep(CONTROL_INTERVAL) => {}
         }
         if std::fs::remove_file(recorded).is_ok()
-            || (!already_released && released.exists())
+            || release_order(&ctx.state_dir).is_some_and(|order| Some(order.as_str()) != seen)
             || (retry_delay.is_none() && watch.pass(backend.runtime_available(ctx).await))
         {
             return true;
         }
     }
+}
+
+/// The server's release order in a slot's `current`: its operation id.
+fn release_order(current: &Path) -> Option<String> {
+    std::fs::read_to_string(current.join(SERVER_RELEASED)).ok()
 }
 
 async fn signalled(rx: &mut watch::Receiver<bool>) {
@@ -844,6 +879,9 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let current = layout.current(slot);
         let ctx = self.ctx(slot, node_id, current.clone());
         let has_journal = current.join("journal").exists();
+        if current.exists() {
+            self.restart_counts_of_new_build(&ctx);
+        }
         if has_journal {
             match self.settle_journal(&ctx).await? {
                 Settlement::Ready => {}
@@ -853,7 +891,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         }
         if current.exists() {
             // Whatever released the slot (a settled journal, the server's order, a release
-            // recovery found, a lost attempt), never before an owed push has landed.
+            // recovery found, a lost attempt), never before an owed push landed or was kept.
             if let Some(held) = self.settle_owed_push(&ctx).await {
                 return Ok(if matches!(held, Settlement::Archived) {
                     Settlement::Ready
@@ -861,19 +899,46 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                     held
                 });
             }
+            self.queue_kept(&ctx);
             self.archive(&ctx);
         }
         let _ = layout.prune_empty(slot);
         let _ = std::fs::remove_file(layout.slot_held(slot));
+        self.send_kept(slot).await;
         Ok(Settlement::Ready)
+    }
+    /// The failure counts in `current` start again when the worker or the server build changes:
+    /// the cause may be fixed. A server build not known yet changes nothing.
+    fn restart_counts_of_new_build(&self, ctx: &SlotContext) {
+        let file = ctx.state_dir.join(RECOVERY_BUILDS);
+        let saved = std::fs::read_to_string(&file).unwrap_or_default();
+        let (_, known) = saved.split_once('\n').unwrap_or_default();
+        let server = (self.sup.control.server_build()).unwrap_or_else(|| known.to_owned());
+        let builds = format!("{}\n{server}", self.sup.backend.build());
+        if builds == saved {
+            return;
+        }
+        let restarted = || -> Result<()> {
+            for entry in std::fs::read_dir(&ctx.state_dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "failures") {
+                    tracing::info!(slot = ctx.slot, file = %path.display(), "new build; failure count starts again");
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            write_private(&file, builds.as_bytes())
+        };
+        if let Err(e) = restarted() {
+            tracing::warn!(slot = ctx.slot, "failure counts not restarted: {e:#}");
+        }
     }
     async fn settle_journal(&self, ctx: &SlotContext) -> Result<Settlement> {
         let slot = ctx.slot;
         let layout = &self.sup.layout;
         let current = &ctx.state_dir;
         let recovered = self.recover(ctx).await;
-        // A server release ends lifecycle recovery. The source gate below still
-        // applies to a claimed worktree.
+        // A server release ends lifecycle recovery. `settle_owed_push` then pushes or keeps
+        // the work, a claimed worktree's included.
         let released = current.join(SERVER_RELEASED).exists()
             || matches!(recovered, Ok(RecoverOutcome::Released));
         let recovered = match recovered {
@@ -928,11 +993,12 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             _ => {}
         }
-        let unconfirmed = if released
-            || matches!(
-                recovered,
-                RecoverOutcome::Lost | RecoverOutcome::TerminalRetained { .. }
-            ) {
+        let unconfirmed = if released {
+            Ok(None)
+        } else if matches!(
+            recovered,
+            RecoverOutcome::Lost | RecoverOutcome::TerminalRetained { .. }
+        ) {
             self.sup.backend.unconfirmed_worktree_claim(ctx)
         } else {
             self.sup.backend.unconfirmed_retention(ctx)
@@ -949,12 +1015,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             )),
         };
         if let Some(why) = why {
-            if released {
-                self.archive_reconciliation(ctx, &why)?;
-                return Ok(Settlement::Archived);
-            }
-            self.mark_held(slot, &why);
-            return Ok(Settlement::RetryHeld);
+            return Ok(Settlement::Unconfirmed(why));
         }
         if let RecoverOutcome::TerminalRetained {
             attempt,
@@ -996,6 +1057,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
 
     fn archive_reconciliation(&self, ctx: &SlotContext, reason: &str) -> Result<()> {
         let layout = &self.sup.layout;
+        self.queue_kept(ctx);
         let attempts = self.sup.backend.retained_attempts(ctx).unwrap_or_default();
         let attempt = match attempts.as_slice() {
             [attempt] => Some(*attempt),
@@ -1012,6 +1074,8 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         Ok(())
     }
 
+    /// Records why the slot is held, and reports that reason's code. The server settles a stopped
+    /// attempt at once on a hold code, so a failure still being retried uses `mark_retrying`.
     fn mark_held(&self, slot: u32, why: &str) {
         self.observe_slot(slot, Some(why));
         self.sup
@@ -1019,6 +1083,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             .lock()
             .unwrap()
             .incident(failure_evidence(slot, why, None, None));
+        self.record_hold(slot, why);
+    }
+    /// As `mark_held`, reported as `recovery_retry`: the work may still arrive.
+    fn mark_retrying(&self, slot: u32, why: &str) {
+        self.observe_slot(slot, Some("recovery_retry"));
+        self.record_hold(slot, why);
+    }
+    fn record_hold(&self, slot: u32, why: &str) {
         let previous = self.sup.layout.held_reason(slot);
         if previous.as_deref() == Some(why) {
             return;
@@ -1121,7 +1193,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 Ok(_) => "attempt ended without confirmed source retention receipt".into(),
             };
             let why = retention_failure_reason(attempt, &cause);
-            self.mark_held(slot, &why);
+            self.mark_retrying(slot, &why);
             if result.is_ok() {
                 return Err(anyhow::anyhow!("{why}"));
             }

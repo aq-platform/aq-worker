@@ -549,8 +549,9 @@ impl Recovery<'_> {
     }
 }
 
-/// Whether the server confirms it released the slot journal's stopped `attempt` (a reconcile
-/// under its original IDs answers `Released`).
+/// Whether the server confirms it released the slot journal's ended `attempt` (a reconcile
+/// under its original IDs answers `Released`). The answer is the proof: no local stop record is
+/// needed, so an attempt whose guardian was lost can be confirmed too.
 pub(super) async fn stopped_attempt_released(
     cfg: &NativeConfig,
     worker: &WorkerConfig,
@@ -568,11 +569,6 @@ pub(super) async fn stopped_attempt_released(
             .attempts
             .get(&attempt)
             .context("native recovery attempt absent")?;
-        ensure!(
-            source_retention_unknown(a)
-                || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
-            "expected a stopped attempt"
-        );
         let host = a
             .native_host
             .as_ref()
