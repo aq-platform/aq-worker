@@ -91,18 +91,22 @@ impl ResultClient {
             })
             .transpose()
     }
-    fn owner_present(&self, new_submission: bool) -> Result<bool> {
+    /// Whether the published presence is this scope's on this boot and, for a new submission,
+    /// the original execution deadline has not passed.
+    fn presence_matches(&self, new_submission: bool) -> Result<bool> {
         let Some(bytes) = self.root.optional(wire::PRESENCE_FILE, wire::MAX_BYTES)? else {
             return Ok(false);
         };
         let presence: Presence = wire::decode(&bytes)?;
         let (boot, now) = kernel_clock()?;
-        let matches = if new_submission {
+        Ok(if new_submission {
             presence.matches_at(&self.binding, boot, now)?
         } else {
             presence.matches_owner_projection(&self.binding, boot)?
-        };
-        if !matches {
+        })
+    }
+    fn owner_present(&self, new_submission: bool) -> Result<bool> {
+        if !self.presence_matches(new_submission)? {
             return Ok(false);
         }
         // Existing lock only. Acquiring a lock here would be owner ABSENCE,
@@ -221,6 +225,25 @@ impl ResultClient {
         // accept it; do not manufacture an Accepted acknowledgment here.
         self.wait_for_acknowledgment()
             .or_else(|_| self.unknown(&candidate))
+    }
+    /// [`Self::submit`] for a caller that outlives a worker restart. While no worker owns the
+    /// intake (`owner_unavailable`) and the original execution deadline has not passed, `pause`
+    /// runs and the claim is made again: the wait ends when an owner is back or at that
+    /// deadline, and adds no limit of its own.
+    pub fn submit_when_owned(
+        &self,
+        input: SubmissionInput,
+        mut pause: impl FnMut(),
+    ) -> Result<Outcome> {
+        loop {
+            let outcome = self.submit(input.clone())?;
+            if outcome.value["phase"]["code"] != "owner_unavailable"
+                || !self.presence_matches(true)?
+            {
+                return Ok(outcome);
+            }
+            pause();
+        }
     }
     fn replay_submission(
         &self,

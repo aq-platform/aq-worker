@@ -349,6 +349,22 @@ fn submit_claim(config: &DriverConfig, text: String) -> ClaimOutcome {
     outcome
 }
 fn submit_claim_to(dir: Option<&Path>, text: String) -> ClaimOutcome {
+    let mut said = false;
+    submit_claim_with(dir, text, || {
+        if !std::mem::replace(&mut said, true) {
+            say!("aq-sandbox-harness: no worker owns the result intake; waiting for it to return");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    })
+}
+/// `pause` runs between two tries while no worker process owns the result intake (the seconds
+/// of a worker restart, or a server outage at its start): the claim waits for the owner
+/// instead of being refused, until the attempt's original execution deadline.
+pub(crate) fn submit_claim_with(
+    dir: Option<&Path>,
+    text: String,
+    pause: impl FnMut(),
+) -> ClaimOutcome {
     let Some(dir) = dir else {
         say!("aq-sandbox-harness: result claim NOT submitted: no local result channel");
         return ClaimOutcome::NoResultChannel;
@@ -360,7 +376,7 @@ fn submit_claim_to(dir: Option<&Path>, text: String) -> ClaimOutcome {
             conclusion: aq_agent_result_local::Conclusion::new(text)?,
         };
         let client = aq_agent_client::completion::ResultClient::open(dir)?;
-        let outcome = client.submit(input)?;
+        let outcome = client.submit_when_owned(input, pause)?;
         Ok((outcome.exit_code, outcome.value))
     })();
     match claim_disposition(result) {
