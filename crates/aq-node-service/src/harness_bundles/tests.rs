@@ -420,12 +420,12 @@ async fn previous_server_codex_catalog_reports_waiting_without_downloading() {
         .iter_mut()
         .find(|h| h.name == "codex")
         .unwrap();
-    assert_eq!(codex.cli_version, "0.180.0");
+    assert_eq!(codex.cli_version, "0.177.3");
     codex.bundle.url = fixture.url.clone();
     let state = tempfile::tempdir().unwrap();
     let bundles = HarnessBundles::new(state.path().join("harnesses"), catalog).unwrap();
     let report = bundles
-        .apply(&want(&[("codex", "0.177.3", &"a".repeat(64))], 1 << 30))
+        .apply(&want(&[("codex", "0.166.0", &"a".repeat(64))], 1 << 30))
         .await;
     assert_eq!(bundles.report(), report);
     let [codex] = report.as_slice() else {
@@ -433,15 +433,15 @@ async fn previous_server_codex_catalog_reports_waiting_without_downloading() {
     };
     assert_eq!(
         (codex.name.as_str(), codex.version.as_str()),
-        ("codex", "0.177.3")
+        ("codex", "0.166.0")
     );
     assert!(!codex.installed);
     assert_eq!(codex.bundle_digest, None);
     assert_eq!(
         codex.waiting.as_ref().unwrap().to_string(),
-        "harness_bundle_catalog_mismatch: codex: the server wants 0.177.3, the worker catalog has 0.180.0"
+        "harness_bundle_catalog_mismatch: codex: the server wants 0.166.0, the worker catalog has 0.177.3"
     );
-    assert!(bundles.launch(Uuid::new_v4(), "codex", "0.177.3").is_none());
+    assert!(bundles.launch(Uuid::new_v4(), "codex", "0.166.0").is_none());
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
 }
 

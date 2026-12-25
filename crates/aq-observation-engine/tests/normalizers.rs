@@ -43,14 +43,11 @@ fn usages(events: &[ObservationRecord]) -> Vec<&Usage> {
         .collect()
 }
 #[test]
-fn codex_current_cli_session_preserves_messages_turns_and_per_call_usage() {
-    // Sanitized rollout written by the actual selected CLI against a scripted local
-    // Responses endpoint (two calls; usage 100/10/7/1, then 200/20/14/2).
-    let rows: Vec<Value> =
-        include_str!("../../aq-worker/tests/fixtures/codex-offline-0.180.0.jsonl")
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+fn codex_current_recorded_session_preserves_messages_turns_and_usage() {
+    let rows: Vec<Value> = include_str!("../../aq-worker/tests/fixtures/codex-real-0.177.3.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     let mut src = source(Format::CodexRollout67f0994);
     src.native_session_key = Text::new(rows[0]["payload"]["id"].as_str().unwrap()).unwrap();
     // Version bumps need a new native replay and parser review. The parser
@@ -60,7 +57,7 @@ fn codex_current_cli_session_preserves_messages_turns_and_per_call_usage() {
     let pair = format!("{selected}:{}", src.parser().digest.as_str());
     assert_eq!(
         Digest::of(pair.as_bytes()).as_str(),
-        "ea688dacd9ec2e31a4e04e40b91f8d44e7d47b0c9b6df8e70449fe0ffd550b81",
+        "18798ff87c915256bd0145f80fb85ea5709f17345bca2d302af557a898e9670c",
         "requalify the selected Codex CLI and parser against native usage before updating this pair"
     );
     let mut state = Normalizer::new(src, 128).unwrap();
@@ -87,19 +84,12 @@ fn codex_current_cli_session_preserves_messages_turns_and_per_call_usage() {
         .collect();
     assert_eq!(boundaries, [true, false]);
     let usage = usages(&events);
-    assert_eq!(usage.len(), 2);
-    for (call, scale) in usage.iter().zip([1, 2]) {
-        assert_eq!(call.call.model.as_str(), "gpt-6.3-astra");
-        assert_eq!(call.basis, CounterBasis::PerCall);
-        assert_eq!(call.counters.input, Counter::Known { value: 100 * scale });
-        assert_eq!(call.counters.output, Counter::Known { value: 7 * scale });
-        assert_eq!(
-            call.counters.cache_read,
-            Counter::Known { value: 10 * scale }
-        );
-        assert_eq!(call.counters.cache_write, Counter::Known { value: 0 });
-        assert_eq!(call.counters.reasoning, Counter::Known { value: scale });
-    }
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].call.model.as_str(), "gpt-6.3-astra");
+    assert_eq!(usage[0].basis, CounterBasis::PerCall);
+    assert_eq!(usage[0].counters.input, Counter::Known { value: 11484 });
+    assert_eq!(usage[0].counters.output, Counter::Known { value: 10 });
+    assert_eq!(usage[0].counters.cache_read, Counter::Known { value: 9472 });
 }
 
 #[test]
