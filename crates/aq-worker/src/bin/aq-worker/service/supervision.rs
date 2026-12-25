@@ -8,33 +8,6 @@ use tokio::task::{JoinHandle, JoinSet};
 mod legacy_holds;
 mod lost_attempts;
 
-/// D2, proof (b): before any slot starts a process, check that the unit's cgroup holds only
-/// this invocation; then a lost guardian older than this process is known dead. The proof is
-/// named when such a slot is held (the stopped contract cannot carry it yet).
-fn attest_prior_invocation() {
-    let attested = aq_node_service::invocation::prior_invocation_gone().and_then(|gone| {
-        if let Some((invocation, unit)) = &gone {
-            let own = aq_session_host::ownership::process_evidence(std::process::id())?;
-            aq_session_host::lost_guardian::attest_prior_invocation_gone(
-                own.start_ticks,
-                invocation.clone(),
-                unit.clone(),
-            )?;
-        }
-        Ok(gone)
-    });
-    match attested {
-        Ok(Some((invocation, unit))) => tracing::info!(
-            %invocation, %unit,
-            "the unit's cgroup holds no process of a previous invocation"
-        ),
-        Ok(None) => tracing::info!(
-            "not under systemd, or the unit's cgroup holds other processes: no teardown proof"
-        ),
-        Err(e) => tracing::warn!("previous invocation check: {e:#}"),
-    }
-}
-
 fn watch_shutdown() -> (JoinHandle<()>, watch::Receiver<bool>) {
     let (tx, rx) = watch::channel(false);
     let watcher = tokio::spawn(async move {
@@ -359,7 +332,7 @@ pub(crate) async fn run_service(service_config: &Path) -> Result<()> {
     let layout = Layout::for_service(config_dir, &config);
     // Every socket lives under the runtime root (D1): create and check it before any slot.
     layout.prepare_runtime()?;
-    attest_prior_invocation();
+    aq_session_host::lost_guardian::attest_from_own_unit();
     let (sample_tx, samples) = watch::channel(None);
     let (watcher, rx) = watch_shutdown();
     let machine = machine_reporter(&layout, sample_tx, rx.clone());

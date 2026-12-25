@@ -25,8 +25,9 @@ async fn refuse(Json(request): Json<Value>) -> Json<Value> {
     }}))
 }
 
-/// The sandbox daemon: one sandbox, listed while `up`, whose `/aq/work` holds the agent's file.
-fn daemon(owner: Ownership, up: Arc<AtomicBool>) -> Router {
+/// The sandbox daemon: one sandbox, listed while `up` (as exited once `exited`), whose
+/// `/aq/work` holds the agent's file.
+fn daemon(owner: Ownership, up: Arc<AtomicBool>, exited: Arc<AtomicBool>) -> Router {
     let name = owner.deterministic_name();
     let labels = json!({
         (labels::LABEL_MANAGED_BY):labels::MANAGED_BY,(labels::LABEL_BACKEND):labels::BACKEND,
@@ -38,18 +39,22 @@ fn daemon(owner: Ownership, up: Arc<AtomicBool>) -> Router {
     Router::new().fallback(move |uri: Uri| {
         let (path, up) = (uri.path().to_owned(), up.load(Ordering::SeqCst));
         let (name, labels) = (name.clone(), labels.clone());
+        let status = match exited.load(Ordering::SeqCst) {
+            true => "exited",
+            false => "running",
+        };
         async move {
             let container = format!("/containers/{name}");
             if path.ends_with("/info") {
                 Json(json!({"SecurityOptions":["name=rootless"],"CgroupDriver":"systemd","CgroupVersion":"2"}))
                     .into_response()
             } else if path.ends_with("/containers/json") {
-                let running = json!({"Names":[format!("/{name}")],"State":"running","Labels":labels});
+                let running = json!({"Names":[format!("/{name}")],"State":status,"Labels":labels});
                 Json(if up { json!([running]) } else { json!([]) }).into_response()
             } else if path.ends_with("/volumes") {
                 Json(json!({"Volumes":[]})).into_response()
             } else if path.ends_with(&format!("{container}/json")) {
-                Json(json!({"Id":CONTAINER,"State":{"Status":"running","Running":true},"Config":{"Labels":labels}}))
+                Json(json!({"Id":CONTAINER,"State":{"Status":status,"Running":status == "running"},"Config":{"Labels":labels}}))
                     .into_response()
             } else if path.ends_with(&format!("{container}/archive")) {
                 let file = |path: &str, text: &str| tar::TreeEntry::File {
@@ -72,6 +77,7 @@ struct Scenario {
     result: PathBuf,
     driver: PathBuf,
     sandbox_up: Arc<AtomicBool>,
+    sandbox_exited: Arc<AtomicBool>,
     daemon: tokio::task::JoinHandle<()>,
     /// The host as it stands in the journal once recovery has stopped it.
     stopped: crate::native::journal::launch::NativeHostHistory,
@@ -147,7 +153,8 @@ async fn restarted() -> Scenario {
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     slot.config.executor = Some(docker_executor(&slot.config, &socket, &host_root));
     let sandbox_up = Arc::new(AtomicBool::new(true));
-    let app = daemon(owner, sandbox_up.clone());
+    let sandbox_exited = Arc::new(AtomicBool::new(false));
+    let app = daemon(owner, sandbox_up.clone(), sandbox_exited.clone());
     Scenario {
         channel: host_root
             .join("channels")
@@ -157,6 +164,7 @@ async fn restarted() -> Scenario {
         result,
         driver,
         sandbox_up,
+        sandbox_exited,
         stopped,
     }
 }
@@ -290,5 +298,40 @@ async fn a_closed_answer_ends_a_readopted_agent() {
     let kept = keep_alive(RETRY, || true, || {}, answer);
     serve_agent(worker, config, &live, || true, kept).await;
     assert!(s.slot.history().claim.is_none());
+    s.end().await;
+}
+
+/// R15: the machine rebooted under a running agent. Its guardian is gone and its sandbox is
+/// stopped, still holding the agent's work. Before the lost release, that work is copied back,
+/// committed and pushed to the attempt's task branch; a later pass has nothing more to push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebooted_attempts_sandbox_work_reaches_its_task_branch() {
+    use crate::native::runner::{LostWork, push_lost_work};
+    let s = restarted().await;
+    s.sandbox_exited.store(true, Ordering::SeqCst);
+    let (worker, config) = (&s.slot.worker, &s.slot.config);
+    let central = s.slot.git_central.as_ref().unwrap();
+    let task_ref = &s.slot.grant.task_ref;
+    assert_eq!(central.head(task_ref), None, "nothing was pushed before");
+
+    let pushed = push_lost_work(worker, config, s.slot.id).await.unwrap();
+    let LostWork::Pushed {
+        commit,
+        copied: true,
+    } = &pushed
+    else {
+        panic!("{pushed:?}");
+    };
+    assert_eq!(central.head(task_ref).as_ref(), Some(commit));
+    assert_eq!(&s.head(), commit);
+    let git = aq_node_git::test_support::git;
+    assert_eq!(
+        git(&s.slot.worktree, &["show", "HEAD:agent.txt"]),
+        "agent work"
+    );
+
+    let again = push_lost_work(worker, config, s.slot.id).await.unwrap();
+    assert_eq!(again, LostWork::None);
+    assert_eq!(central.head(task_ref).as_ref(), Some(commit));
     s.end().await;
 }

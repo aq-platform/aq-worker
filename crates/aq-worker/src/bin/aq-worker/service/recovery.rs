@@ -9,7 +9,7 @@ use aq_worker::native::{
     http::NativeClient,
     journal::canonical_digest,
     runner::{
-        Readopted, claimed_worktree_needs_retention, source_retention_unknown,
+        Readopted, claimed_worktree_needs_retention, push_lost_work, source_retention_unknown,
         unconfirmed_worktree_claim,
     },
 };
@@ -150,7 +150,7 @@ pub(super) enum SourceFailure {
     Other,
 }
 impl SourceFailure {
-    fn classify(cause: &str) -> Self {
+    pub(super) fn classify(cause: &str) -> Self {
         // Also recognize the untagged causes saved by earlier workers. Git errors arrive
         // as redacted command diagnostics, and source transport errors omit request URLs.
         let status = [
@@ -311,7 +311,7 @@ pub(super) async fn source_retries(
     )))
 }
 
-fn bounded_cause(cause: &str) -> String {
+pub(super) fn bounded_cause(cause: &str) -> String {
     cause
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -456,7 +456,7 @@ impl Recovery<'_> {
             source_retries(
                 &self.cfg.state_dir,
                 attempt,
-                self.backend.source_recovery_pass_limit,
+                self.backend.source_pass_limit(self.ctx.node_id),
                 recover,
                 // R4: keep the native control exchange off the slot's stack.
                 Box::pin(self.source_attempt_released(attempt)),
@@ -517,6 +517,9 @@ impl Recovery<'_> {
         proof: Option<aq_protocol::StopProof>,
         why: String,
     ) -> Result<RecoverOutcome> {
+        // R15: a held slot is rechecked, and the proof asked for again. It holds once nothing of
+        // the dead guardian is left in the unit, whoever else still runs there. Not a failed
+        // pass: what is left may be the agent, which no pass count may give up.
         let Some(proof) = proof else {
             return Ok(RecoverOutcome::Held(why));
         };
@@ -531,11 +534,14 @@ impl Recovery<'_> {
                 aq_worker::backend::docker_local::DockerLocalBackend::connect_unix(docker).await?;
             stop_attempt_sandboxes(&mut backend, self.worker.node_id, attempt).await
         };
+        // R4: boxed, the copy-back and the push are large futures.
+        let save = async || Box::pin(push_lost_work(&self.worker, &self.cfg, attempt)).await;
         let post = async |r| self.link.lost_attempt(&r).await;
         let claimed = claimed_attempts(&self.cfg, self.worker.node_id)?.contains(&attempt);
 
         Ok(release_lost(
             stop,
+            save,
             post,
             &self.ctx.state_dir,
             LostAttempt {
@@ -543,6 +549,7 @@ impl Recovery<'_> {
                 proof,
                 claim_unreported: claimed,
                 why: &why,
+                push_limit: self.backend.source_pass_limit(self.ctx.node_id),
             },
         )
         .await)

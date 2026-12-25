@@ -1057,6 +1057,7 @@ mod tests {
         let limits = aq_protocol::NodeLimits {
             sandbox_headroom_bytes: 1,
             build_cache_keys_kept: 2,
+            recovery_pass_limit: None,
         };
         config.with_node_limits(LiveLimits(std::sync::Arc::new(std::sync::RwLock::new(
             Some(limits),

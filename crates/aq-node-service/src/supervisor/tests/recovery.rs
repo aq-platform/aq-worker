@@ -1376,6 +1376,32 @@ async fn observation_refusal_is_a_retry_with_its_reason_until_attempt_recovers()
     stop(handle, tx).await;
 }
 
+/// R24: the server's `limits.recovery_pass_limit` replaces `[retry].recovery_pass_limit`.
+#[tokio::test(start_paused = true)]
+async fn the_control_reply_sets_the_recovery_pass_limit() {
+    let rig = rig(1);
+    assert_eq!(rig.config.retry.recovery_pass_limit, 6);
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend::default());
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Err(()), Err(()), Err(())].into());
+    script(&backend, 1, vec![Step::Hang]);
+    let mut limited = reply(vec![], None).unwrap();
+    limited.limits = Some(aq_protocol::NodeLimits {
+        sandbox_headroom_bytes: 1,
+        build_cache_keys_kept: 2,
+        recovery_pass_limit: Some(2),
+    });
+    let (handle, tx) = start(&rig, &backend, &control(vec![Ok(limited)]));
+    sleep(Duration::from_secs(31)).await;
+    let (_, _, why) = rig.layout.last_reconciliation(1).expect("archived");
+    assert!(why.contains("2 recoveries failed"), "{why}");
+    stop(handle, tx).await;
+}
+
 /// Runs a slot whose every recovery ends as `outcome`, first with its agent running for a day,
 /// then without: only the second is archived.
 async fn archived_only_after_the_agent_ends(outcome: fn() -> Result<RecoverOutcome, ()>) {

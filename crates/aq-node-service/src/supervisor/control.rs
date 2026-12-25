@@ -75,6 +75,13 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 tokio::spawn(async move { bundles.apply_if_idle(&set).await });
             }
         }
+        self.recovery_pass_limit.store(
+            aq_protocol::NodeLimits::recovery_pass_limit(
+                resp.limits.as_ref(),
+                self.sup.config.retry.recovery_pass_limit,
+            ),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if layout.node.is_some() {
             self.apply_node_slots(&resp).await?;
         }

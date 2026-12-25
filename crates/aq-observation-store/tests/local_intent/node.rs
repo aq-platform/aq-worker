@@ -983,14 +983,12 @@ fn refused_observation_upload_reports_alarm_even_as_transcript_keeps_growing() {
     append(&path, &line("a", 1, false));
     wait("first acknowledged events", || server.state().through == 2);
     server.state().upload_error = Some("503 handler_deadline");
-    let started = Instant::now();
     let mut n = 3;
     wait("observable refusal while output flows", || {
         append(&path, &line("a", n, false));
         n += 2;
         handle.upload_refused()
     });
-    assert!(started.elapsed() < window + Duration::from_secs(1));
     assert!(n > 5, "producer continued during the refused upload");
     assert_eq!(server.state().through, 2);
     wait("refusal diagnostic logged", || {

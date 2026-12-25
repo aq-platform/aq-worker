@@ -76,8 +76,9 @@ An agent that runs while the service restarts is re-adopted: the new process ren
 permit, opens its agent channel again in the same directory (commits, branch fetches and mail
 work as before), takes its result claim, and then stops its host and reports. This holds for any
 number of restarts, so a node need not be drained to restart it. If the server closed the
-attempt meanwhile, the host is stopped. A claim made while no service process runs is refused;
-the work is then recovered from the stopped sandbox.
+attempt meanwhile, the host is stopped. A claim made while no service process runs waits for
+the next one, until the attempt's execution deadline, so a worker can be rolled with agents
+running.
 
 Queued polling and manual sandbox creation reserve from one local count, in addition to the
 server's authoritative count. Pending manual launches pause idle queued polling long enough

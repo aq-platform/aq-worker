@@ -335,6 +335,21 @@ pub struct NodeLimits {
     pub sandbox_headroom_bytes: u64,
     /// Build-cache toolchain keys kept per project; older idle ones are deleted.
     pub build_cache_keys_kept: u32,
+    /// Failed recovery passes before a slot's state is archived and the slot freed; 0 never
+    /// archives for the count. Absent (an older server): the node's own `[retry].recovery_pass_limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_pass_limit: Option<u32>,
+}
+impl NodeLimits {
+    /// The pass limit in force: the server's, else `configured`. The node needs at least two
+    /// passes (source retention gives up one pass earlier).
+    pub fn recovery_pass_limit(limits: Option<&Self>, configured: u32) -> u32 {
+        match limits.and_then(|limits| limits.recovery_pass_limit) {
+            None => configured,
+            Some(0) => u32::MAX,
+            Some(limit) => limit.max(2),
+        }
+    }
 }
 impl ControlResponse {
     /// The node's slot count; one when the server names none.
@@ -444,9 +459,9 @@ pub enum StopProof {
         old_boot_id: Uuid,
         new_boot_id: Uuid,
     },
-    /// The service's systemd unit was torn down before this invocation: when invocation
-    /// `invocation_id` of `unit` started, its cgroup held only that invocation's processes,
-    /// and the guardian started before it on the same boot.
+    /// No process of the guardian is left in the service's systemd unit: invocation
+    /// `invocation_id` of `unit` found the guardian's own process gone and its cgroup holding
+    /// only the service, live guardians and their descendants, on the guardian's boot.
     CgroupTeardown { invocation_id: String, unit: String },
 }
 impl StopProof {
@@ -502,8 +517,9 @@ fn is_service_unit(unit: &str) -> bool {
 /// POST /v1/worker/lost-attempts (swarm phase 1, D2 ruling C). A restarted node asks the
 /// server to release the hold on one of its attempts whose host was lost (its guardian cannot
 /// prove the stop) and to retry the task. `proof` is the outside fact that every process of the
-/// lost host is dead: `boot_changed` or `cgroup_teardown`, never `guardian`. The attempt's
-/// unsaved work is not salvaged; its preserved sandbox stays for the operator.
+/// lost host is dead: `boot_changed` or `cgroup_teardown`, never `guardian`. The node has
+/// pushed the attempt's work to its task branch before it asks; its preserved sandbox stays
+/// for the operator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LostAttemptRelease {
@@ -609,6 +625,23 @@ mod tests {
         assert_eq!(serde_json::from_str::<ApiError>(&json).unwrap(), e);
     }
 
+    #[test]
+    fn the_server_pass_limit_replaces_the_configured_one() {
+        let limits = |extra: &str| -> NodeLimits {
+            serde_json::from_str(&format!(
+                r#"{{"sandbox_headroom_bytes":1,"build_cache_keys_kept":2{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let limit = |limits: &NodeLimits| NodeLimits::recovery_pass_limit(Some(limits), 6);
+        assert_eq!(NodeLimits::recovery_pass_limit(None, 6), 6);
+        assert_eq!(limit(&limits("")), 6, "an older server sends none");
+        assert_eq!(limit(&limits(r#","recovery_pass_limit":9"#)), 9);
+        assert_eq!(limit(&limits(r#","recovery_pass_limit":1"#)), 2);
+        assert_eq!(limit(&limits(r#","recovery_pass_limit":0"#)), u32::MAX);
+        let json = serde_json::to_string(&limits("")).unwrap();
+        assert!(!json.contains("recovery_pass_limit"), "{json}");
+    }
     #[test]
     fn machine_fixture_round_trips() {
         fn rt<T: Serialize + serde::de::DeserializeOwned>(v: &serde_json::Value) {

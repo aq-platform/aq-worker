@@ -724,12 +724,38 @@ def tighten_slot_worktrees(config):
     return tightened
 
 
+def repin_sibling_session_hosts(config, origin, native):
+    """Gives this machine's other hosted profiles the session host of the worker just installed.
+    They run the same worker file, so each takes the new worker at its next restart, and a worker
+    started with another build's session host fails every launch (2026-12-22). The rest of a
+    sibling's template waits for its own update. Returns the profiles changed and those that
+    could not be read or written: a broken sibling never stops this profile's update."""
+    helper = json.loads(native)["executor"]["settings"]["host"]["helper"]
+    changed, failed = [], []
+    for marker in sorted(config.parent.glob("*/hosted-install.json")):
+        sibling = marker.parent
+        try:
+            if sibling == config or json.loads(marker.read_text()).get("origin") != origin:
+                continue
+            path = Path(read_toml(sibling / "service.toml")["native_template"])
+            template = json.loads(path.read_text())
+            host = template["executor"]["settings"]["host"]
+            if host["helper"] != helper:
+                host["helper"] = helper
+                atomic_text(path, json.dumps(template, indent=2) + "\n")
+                changed.append(sibling.name)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            failed.append(sibling.name)
+    return changed, failed
+
+
 def worker_binary_update(config, installer, origin):
     """Updates the worker to the bundle the pinned installer names, and restarts the worker
     service, so a machine takes a worker fix without anyone running the installer on it. The
     bundle is checked against the checksum the installer pins. The worker binary and the native
     template are replaced, as a full install's update replaces them, and the template's image is
     pulled by its digest first: a worker never runs the new bundle with an older sandbox image.
+    The template pins the bundle's session host; the machine's other hosted profiles get that pin too.
     The bundle's other runtime programs change with a full install.
     """
     pinned = re.search(r"^digest='([a-f0-9]{64})'$", installer, re.M)
@@ -779,12 +805,15 @@ def worker_binary_update(config, installer, origin):
         if not same:
             os.replace(fresh, worker)
         atomic_text(path, native)
+        repinned, not_repinned = repin_sibling_session_hosts(config, origin, native)
     atomic_text(config / "hosted-install.json", json.dumps({"origin": origin, "bundle_sha256": digest}) + "\n")
     released = release_refused_slots(config)
     tightened = tighten_slot_worktrees(config)
     subprocess.run(["systemctl", "--user", "restart", "--no-block", "aq-node@" + config.name + ".service"], check=True, timeout=20, capture_output=True)
     return {"version": version, "bundle_sha256": digest, "image": image, "image_pulled": pulled, "restarted": True, "released_slots": released,
             **({"sandbox_checkpoint_worker": checkpoint_worker} if checkpoint_worker else {}),
+            **({"repinned_session_hosts": repinned} if repinned else {}),
+            **({"session_host_repin_failed": not_repinned} if not_repinned else {}),
             "umask_dropin_installed": umask_dropin, "tightened_worktree_dirs": tightened}
 
 

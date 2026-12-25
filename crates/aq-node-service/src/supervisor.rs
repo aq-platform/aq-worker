@@ -181,8 +181,9 @@ pub enum RecoverOutcome {
     Clean,
     Reported,
     Salvaged,
-    /// Its host was lost: the server failed it and retries the task (D2 ruling C). Its unsaved
-    /// work was not salvaged; its sandbox is kept for `release-sandbox`. The slot is free.
+    /// Its host was lost: the server failed it and retries the task (D2 ruling C). Its work
+    /// was pushed to its task branch first, when it could be; its sandbox is kept for
+    /// `release-sandbox`. The slot is free.
     Lost,
     /// Server-confirmed custody, ready to move the whole stopped generation.
     TerminalRetained {
@@ -465,6 +466,9 @@ struct Shared<B: SlotBackend, C: ControlSource> {
     /// Slots inside `attempt` (their `current` belongs to a live attempt).
     active: Mutex<HashSet<u32>>,
     target: watch::Sender<u32>,
+    /// Failed recovery passes before a hold: `[retry].recovery_pass_limit` until a control
+    /// reply carries the server's Setting (`limits.recovery_pass_limit`).
+    recovery_pass_limit: std::sync::atomic::AtomicU32,
 }
 impl<B: SlotBackend, C: ControlSource> Supervisor<B, C> {
     pub fn new(
@@ -531,6 +535,7 @@ impl<B: SlotBackend, C: ControlSource> Supervisor<B, C> {
             force: watch::channel(false).0,
             active: Mutex::default(),
             target: watch::channel(if self.retiring { 0 } else { initial }).0,
+            recovery_pass_limit: self.config.retry.recovery_pass_limit.into(),
             sup: self,
         });
         let control_task = tokio::spawn(shared.clone().control_loop());
@@ -806,6 +811,10 @@ impl Failures {
 }
 
 impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
+    fn recovery_pass_limit(&self) -> u32 {
+        self.recovery_pass_limit
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
     fn ctx(&self, slot: u32, node_id: Uuid, state_dir: PathBuf) -> SlotContext {
         let layout = &self.sup.layout;
         SlotContext {
