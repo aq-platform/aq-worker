@@ -123,7 +123,7 @@ revision. Output directories must be fresh; corrupt inputs leave no context.
 
 `manifest.json` schema version 1 contains `platform`, `source`, `runner`,
 `session_host`, `agent_client` (`aq`, `/opt/aq/bin/aq`, the `aqv2` pin's
-version), `agent_client_wrapper` (`aq-agent`), `aq_git`, `node`, `harnesses`
+version and `mode: "0755"`), `agent_client_wrapper` (`aq-agent`), `aq_git`, `node`, `harnesses`
 and `proxies`. Each executable
 entry has `name`, `version`, absolute `path`, lowercase hex `sha256` of the
 installed bytes and `bytes`. `source` records the worker revision, source tar
@@ -151,3 +151,12 @@ digests and build checks. Fixed inputs do not by themselves establish bitwise
 reproducibility of Rust compiler output, OCI metadata or compressed layers;
 record the final artifact digest for each publication. These artifacts also
 do not establish hostile-code isolation or end-to-end sandbox qualification.
+
+The manifest build rejects a missing `/opt/aq/bin/aq`, a mode other than 0755,
+a symlink, or bytes that differ from the `aqv2` SHA256 pin. Both default and
+slim context packaging require the `aqv2` input; tests exercise its absence.
+
+The standalone native runtime currently builds the result client `aq-agent`,
+not the aq-server CLI. Until a verified aqv2 release is supplied and that installation
+is qualified, worker-injected agent-channel guidance uses curl and does not
+assume an installed CLI path. See [agent-channel access](../../docs/operations/sandbox-git-source.md#agent-channel-access).

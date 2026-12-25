@@ -5,7 +5,7 @@ interactive runner. It builds worker, session host and the result-capable agent
 client from one committed aq-worker tree and the locked Cargo dependency closure.
 It installs aq-git 0.2.0 at `1b13a48c` (see below), Git 2.56.0, Git LFS 3.8.1, the actual Codex 0.177.3 musl
 ELF and its tool-execution companions, tmux 3.4 with the pinned VS16 padding patch, Git HTTPS helpers, CA certificates, ncurses terminfo, bash,
-bubblewrap, Python, procps, ripgrep and tini. Only `linux/amd64` is supported.
+bubblewrap, curl for agent-channel access, Python, procps, ripgrep and tini. Only `linux/amd64` is supported.
 
 The exact public input hashes and base image digests are in [pins.json](pins.json).
 These reuse the independently observed I0 component pins; I0's image and evidence
