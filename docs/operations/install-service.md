@@ -95,6 +95,11 @@ puts it back into its slot, which recovers it when it is next idle.
 
 A slot that fails as it starts cannot report; it waits the same time without reporting.
 
+When the server's control reply carries `limits.recovery_pass_limit` (its `node-limits`
+Settings value), that value replaces `[retry].recovery_pass_limit` from the next pass on: 0
+never holds a slot for the count of failed passes, and 1 is read as 2. A server that sends
+none leaves the `service.toml` value in force.
+
 ## Install
 
 ```sh
@@ -666,6 +671,15 @@ GETs each path through the gateway. If any is not served it publishes nothing
 and exits non-zero, so no machine is told to update to an image it cannot pull.
 `scripts/ms1-worker-deploy.py` always passes it (`gateway_url` and `nginx` in
 its configuration).
+
+A restage with `--session-host FILE` replaces the base bundle's
+`aq-session-host` and pins its digest in the bundle's `native.json`
+(`executor.settings.host.helper`). `scripts/ms1-worker-deploy.py` always passes
+the session host of the image it took the worker from, and publishes nothing
+when the image has none: a worker started with another build's session host
+fails every launch with "guardian exited before identity". A machine's receiver
+update writes that pin to its own profile and to the machine's other hosted
+profiles, which run the same worker file.
 
 A restage keeps the base bundle's template. To ship a newly built and
 allowlisted template, supply `--template NAME@VERSION`,

@@ -456,7 +456,7 @@ impl Recovery<'_> {
             source_retries(
                 &self.cfg.state_dir,
                 attempt,
-                self.backend.source_recovery_pass_limit,
+                self.backend.source_pass_limit(self.ctx.node_id),
                 recover,
                 // R4: keep the native control exchange off the slot's stack.
                 Box::pin(self.source_attempt_released(attempt)),
@@ -548,7 +548,7 @@ impl Recovery<'_> {
                 proof,
                 claim_unreported: claimed,
                 why: &why,
-                push_limit: self.backend.source_recovery_pass_limit,
+                push_limit: self.backend.source_pass_limit(self.ctx.node_id),
             },
         )
         .await)

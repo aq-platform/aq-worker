@@ -459,6 +459,17 @@ fn restart_reason(ctx: &SlotContext, attempt: Uuid) -> HandoffReason {
     recorded_handoff(&ctx.host_root, attempt).unwrap_or(HandoffReason::Restart)
 }
 
+impl NativeSlotBackend {
+    /// Failed source recovery passes before its hold: one pass before the supervisor's own
+    /// limit, which follows the server's Setting once a control reply carried it.
+    fn source_pass_limit(&self, node: Uuid) -> u32 {
+        let limits = self.sessions.get(&node).and_then(|session| {
+            *(session.limits.read()).unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let configured = self.source_recovery_pass_limit + 1;
+        aq_protocol::NodeLimits::recovery_pass_limit(limits.as_ref(), configured) - 1
+    }
+}
 #[async_trait::async_trait]
 impl SlotBackend for NativeSlotBackend {
     async fn node_control(

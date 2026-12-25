@@ -260,7 +260,7 @@ impl SlotRun {
         let settled = shared.settle(slot, self.node_id).await;
         if let Ok(Settlement::Unconfirmed(why)) = &settled {
             self.recovery_failures = self.recovery_failures.saturating_add(1);
-            if self.recovery_failures < retry.recovery_pass_limit {
+            if self.recovery_failures < shared.recovery_pass_limit() {
                 shared.mark_retrying(slot, why);
             } else {
                 shared.mark_held(slot, why);
@@ -312,7 +312,7 @@ impl SlotRun {
                 }
                 // A released slot's owed push ends by its own count (`unkept_push`).
                 if self.release.is_none()
-                    && self.recovery_failures >= retry.recovery_pass_limit
+                    && self.recovery_failures >= shared.recovery_pass_limit()
                     && let Some(why) = shared.sup.layout.held_reason(slot)
                     && let Ok(()) = self.archive_failed_recovery(shared, &why)
                 {
@@ -339,7 +339,7 @@ impl SlotRun {
                     .layout
                     .held_reason(slot)
                     .filter(|why| why.starts_with("observation_refusal:"));
-                if self.recovery_failures >= retry.recovery_pass_limit {
+                if self.recovery_failures >= shared.recovery_pass_limit() {
                     let why = if let Some(attempt) = unconfirmed {
                         retention_failure_reason(
                             attempt,

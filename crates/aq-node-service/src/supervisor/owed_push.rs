@@ -194,7 +194,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         attempt: Uuid,
         e: &anyhow::Error,
     ) -> Option<String> {
-        let (slot, limit) = (ctx.slot, self.sup.config.retry.recovery_pass_limit);
+        let (slot, limit) = (ctx.slot, self.recovery_pass_limit());
         let file = failures_file(&ctx.state_dir, attempt);
         let previous = std::fs::read_to_string(&file).unwrap_or_default();
         let failed = (previous.lines().next())
