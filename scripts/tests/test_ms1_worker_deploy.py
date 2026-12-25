@@ -444,6 +444,53 @@ def test_refuses_an_image_whose_worker_reports_another_revision(cfg):
     assert not any(c[0] == "restage" for c in host.calls)
 
 
+@pytest.mark.parametrize("image_has_session_host", [True, False])
+def test_publishes_the_session_host_built_with_the_worker(cfg, image_has_session_host):
+    """R3 (2026-12-20): a worker rolled without its session host failed every launch with
+    "guardian exited before identity". Both come from one image, or nothing is published."""
+    d, host = deployer(cfg)
+    builder = []
+
+    class Docker(wd.Host):
+        def run(self, argv, **_kw):
+            argv = [str(a) for a in argv]
+            if argv[:2] == ["docker", "create"]:
+                return "container\n"
+            if argv[:2] == ["docker", "cp"]:
+                name = argv[2].removeprefix("container:/usr/local/bin/")
+                if name == "aq-session-host" and not image_has_session_host:
+                    raise wd.Failure("docker cp container:/usr/local/bin/aq-session-host exited 1: no such file")
+                Path(argv[3]).write_text(name + " of " + NEW)
+                return ""
+            if argv[-1] == "--version":
+                return "aq-worker 0.5.1+" + NEW + "\n"
+            if any(a.endswith("prepare-worker-install.py") for a in argv):
+                builder.append({flag: Path(argv[argv.index(flag) + 1]).read_text() for flag in ("--worker", "--session-host")})
+                return json.dumps({"installer_sha256": NEW_INSTALLER, "bundle_sha256": "8" * 64, "worker_revision": NEW}) + "\n"
+            return ""
+    docker = Docker(cfg)
+    host.extract_worker, real_restage = docker.extract_worker, docker.restage
+
+    def restage(*args):
+        host.calls.append(("restage",))
+        return real_restage(*args)
+    host.restage = restage
+    cfg.gateway.mkdir()
+    import unittest.mock
+    with unittest.mock.patch.object(wd.subprocess, "run", lambda *a, **_kw: subprocess.CompletedProcess(a, 0, b"", b"")):
+        if image_has_session_host:
+            d.apply()
+        else:
+            with pytest.raises(wd.Failure, match="the image has no session host"):
+                d.apply()
+    if image_has_session_host:
+        assert builder == [{"--worker": "aq-worker of " + NEW, "--session-host": "aq-session-host of " + NEW}]
+        assert versions(host, "laptop") == {"0.5.1+" + NEW}
+    else:
+        assert builder == [] and not any(c[0] in ("restage", "drain", "update", "manifest") for c in host.calls)
+        assert d.load()["published"] == []
+
+
 def test_pruning_keeps_recent_publications_and_the_manifest():
     published = [{"installer_sha256": f"i{n}", "bundle_sha256": f"b{n}"} for n in range(4)]
     manifest = {"installer_sha256": "i0", "bundle_sha256": "b0"}

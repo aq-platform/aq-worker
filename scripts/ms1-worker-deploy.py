@@ -7,10 +7,13 @@
   ms1-worker-deploy.py [--config FILE] reconcile
 
 `apply` is safe to run from a timer. It follows `image` (the `:main` tag worker-image.yml
-moves). For a revision it has not published yet it copies the worker out of the image, checks
-that it reports that revision, and republishes the gateway's current bundle with it and with
-that revision's installer files (prepare-worker-install.py --base-bundle from a `git archive`
-of the revision): the bundle and installer land under `<gateway>/install/<sha256>`. Before it
+moves). For a revision it has not published yet it copies the worker and the session host
+built with it out of the image, checks that the worker reports that revision, and republishes
+the gateway's current bundle with both and with that revision's installer files
+(prepare-worker-install.py --base-bundle from a `git archive` of the revision): the bundle and
+installer land under `<gateway>/install/<sha256>`, and the bundle's native template pins that
+session host. An image without a session host is not published: a worker started with another
+build's session host fails every launch ("guardian exited before identity"). Before it
 publishes, the builder makes the gateway serve the manifest and every blob of the template image
 the bundle's native template names (it rewrites the image routes of `<gateway>/nginx.conf` and
 reloads that nginx) and checks each with a GET through `gateway_url`; if they are not served,
@@ -72,6 +75,7 @@ DEFAULT_CONFIG = Path.home() / ".config/agent-q/ms1-worker-deploy.toml"
 REVISION = "org.opencontainers.image.revision"
 PROVIDER_RECORDS = "io.aq-platform.worker.provider-records"
 WORKER_PATH = "/usr/local/bin/aq-worker"
+SESSION_HOST_PATH = "/usr/local/bin/aq-session-host"
 BUSY_SESSIONS = ("pending", "preparing", "running", "stopping")
 DEFERRED = 75
 ADMISSION_ATTEMPTS = 3
@@ -248,9 +252,15 @@ class Host:
         return found[1]
 
     def extract_worker(self, image_id, dest):
+        """Copies the worker to `dest` and the session host built with it beside it."""
         container = self.run(["docker", "create", image_id]).strip()
         try:
             self.run(["docker", "cp", f"{container}:{WORKER_PATH}", str(dest)])
+            try:
+                self.run(["docker", "cp", f"{container}:{SESSION_HOST_PATH}", str(session_host(dest))])
+            except Failure as error:
+                raise Failure(f"the image has no session host at {SESSION_HOST_PATH}, so its worker is not published "
+                              f"({error})") from None
         finally:
             with contextlib.suppress(Failure):
                 self.run(["docker", "rm", container])
@@ -264,7 +274,8 @@ class Host:
                                      capture_output=True, timeout=self.cfg.command_timeout_secs, check=True).stdout
             subprocess.run(["tar", "-x", "-C", src], input=archive, check=True, timeout=self.cfg.command_timeout_secs)
             argv = [sys.executable, "-I", f"{src}/packaging/service/prepare-worker-install.py", "--base-bundle", str(base),
-                    "--worker", str(worker), "--output", str(self.cfg.gateway), "--manifest", str(manifest),
+                    "--worker", str(worker), "--session-host", str(session_host(worker)),
+                    "--output", str(self.cfg.gateway), "--manifest", str(manifest),
                     "--gateway-url", self.cfg.gateway_url, "--nginx", self.cfg.nginx]
             if self.cfg.max_workspace_bytes is not None:
                 argv += ["--max-workspace-bytes", str(self.cfg.max_workspace_bytes)]
@@ -346,6 +357,11 @@ class Host:
     def wall(self):
         """Survives a process restart, unlike clock(): rollout window deadlines use it."""
         return time.time()
+
+
+def session_host(worker):
+    """Where extract_worker puts the image's session host: beside the worker it was built with."""
+    return Path(worker).with_name("aq-session-host")
 
 
 def eventually(host, timeout, check, what):

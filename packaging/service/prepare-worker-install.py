@@ -511,8 +511,10 @@ def update_restaged_native(args, stage, native, timeout):
 def restage(args):
     """Republish `--base-bundle` with this checkout's worker installer files and `--worker`.
 
-    The base's host-pinned contents (session host, aq-agent, aq-git, tmux, Podman, Codex helpers,
-    native template and definitions, repositories) are kept byte for byte by default. The
+    The base's host-pinned contents (aq-agent, aq-git, tmux, Podman, Codex helpers, native
+    template and definitions, repositories) are kept byte for byte by default. `--session-host`
+    replaces the session host with the one built with `--worker` and pins its digest in the
+    native template: a worker started with another build's session host fails every launch. The
     `--template NAME@VERSION`, `--template-allowlist` and `--template-image` options replace the
     docker_local template with an allowlisted build. `--gateway-url` is required for replacements
     and checks that the gateway serves the new template's manifest and blobs before publication.
@@ -525,7 +527,9 @@ def restage(args):
     if all(given) and not gateway_url:
         raise ValueError("A replacement template requires --gateway-url.")
     timeout = getattr(args, "git_command_timeout_ms", None)
-    update_native = all(given) or getattr(args, "max_workspace_bytes", None) is not None or timeout is not None
+    session_host = getattr(args, "session_host", None)
+    update_native = (all(given) or getattr(args, "max_workspace_bytes", None) is not None or timeout is not None
+                     or session_host is not None)
     download = args.output / "install"
     download.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as temp:
@@ -541,6 +545,12 @@ def restage(args):
         if update_native or gateway_url:
             template_path = stage / "native.json"
             native = json.loads(template_path.read_text())
+            if session_host is not None:
+                shutil.copyfile(session_host, stage / "aq-session-host")
+                (stage / "aq-session-host").chmod(0o755)
+                # The installer resolves the helper's bundle path on each machine; the digest is the pin.
+                pin = native["executor"]["settings"]["host"]["helper"]["artifact"]
+                pin["digest"] = ("sha256:" if pin["digest"].startswith("sha256:") else "") + sha(stage / "aq-session-host")
             if update_native:
                 update_restaged_native(args, stage, native, timeout)
                 template_path.write_text(safe_json(native))
@@ -563,7 +573,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("worker", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    for name in ("runtime", "service", "podman", "base-bundle", "codex-helpers", "tls-cert", "tls-key", "manifest"):
+    for name in ("runtime", "service", "podman", "base-bundle", "session-host", "codex-helpers", "tls-cert", "tls-key", "manifest"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--listen", default="127.0.0.1:28443")
     parser.add_argument("--worker-port", type=int, default=28081)
@@ -577,6 +587,8 @@ if __name__ == "__main__":
     parser.add_argument("--template-allowlist", type=Path, help="the C3b allowlist `aq-worker template build` admitted --template to")
     parser.add_argument("--template-image", help="--template as published to the loopback source registry: 127.0.0.1:PORT/REPO@sha256:...")
     parsed = parser.parse_args()
+    if parsed.session_host and not parsed.base_bundle:
+        parser.error("--session-host replaces the base bundle's session host: give --base-bundle (a full build takes it from --runtime)")
     if parsed.base_bundle:
         restage(parsed)
     elif any(option is not None for option in (parsed.template, parsed.template_allowlist, parsed.template_image)):
