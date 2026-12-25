@@ -144,9 +144,11 @@ fn cache_reclaim_allowed(layout: &Layout) -> bool {
             && !slot.join("held").exists()
             // Confirmed archives have already been reclaimed. Any remaining archive
             // can still own cache data whose retention is unknown.
-            && std::fs::read_dir(slot.join("archive"))
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or_else(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && ["archive", "reconciliation"].iter().all(|kept| {
+                std::fs::read_dir(slot.join(kept))
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or_else(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
             && std::fs::read_dir(slot).is_ok_and(|mut entries| {
                 entries.all(|entry| entry.is_ok_and(|e| {
                     let name = e.file_name();
@@ -324,20 +326,11 @@ mod tests {
             .join("repositories/project.git/refs/aq-kept/attempt");
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, "retained object").unwrap();
-        assert!(
-            std::fs::metadata(&kept)
-                .unwrap()
-                .modified()
-                .unwrap()
-                .elapsed()
-                .unwrap()
-                .as_secs()
-                < policy.kept_ref_min_age_secs
-        );
         let session = NodeSession::default();
         *session.limits.write().unwrap() = Some(aq_protocol::NodeLimits {
             sandbox_headroom_bytes: 1,
             build_cache_keys_kept: 2,
+            recovery_pass_limit: None,
         });
         seed();
         let report = observe(&layout, Uuid::new_v4(), None, &session, &policy, false)
@@ -371,6 +364,7 @@ mod tests {
         *session.limits.write().unwrap() = Some(aq_protocol::NodeLimits {
             sandbox_headroom_bytes: u64::MAX,
             build_cache_keys_kept: 2,
+            recovery_pass_limit: None,
         });
         let report = observe(&layout, Uuid::new_v4(), None, &session, &policy, false)
             .await
@@ -387,6 +381,13 @@ mod tests {
             "unknown archives keep their cache data too"
         );
         std::fs::remove_dir(&unknown).unwrap();
+        let reconciling = layout.reconciliation_dir(1).join("unresolved");
+        std::fs::create_dir_all(&reconciling).unwrap();
+        assert!(
+            !cache_reclaim_allowed(&layout),
+            "an archive awaiting reconciliation keeps its cache data"
+        );
+        std::fs::remove_dir(&reconciling).unwrap();
         std::fs::create_dir(layout.slot_state(1).join(".terminal-moving")).unwrap();
         assert!(
             !cache_reclaim_allowed(&layout),

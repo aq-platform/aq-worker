@@ -25,8 +25,9 @@ DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
 RECEIVER_VERSION = "2"
 HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
 SLOT_RELEASE = "slot_release_v1"
-LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE)
-HOSTED_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
+SLOT_RECOVER = "slot_recover_archive_v1"
+LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE, SLOT_RECOVER)
+HOSTED_RECEIVER_KINDS = (*LOCAL_RECEIVER_KINDS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
 MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
 TEMPLATE_ALLOWLIST = "template-allowlist.json"
@@ -723,12 +724,38 @@ def tighten_slot_worktrees(config):
     return tightened
 
 
+def repin_sibling_session_hosts(config, origin, native):
+    """Gives this machine's other hosted profiles the session host of the worker just installed.
+    They run the same worker file, so each takes the new worker at its next restart, and a worker
+    started with another build's session host fails every launch (2026-12-22). The rest of a
+    sibling's template waits for its own update. Returns the profiles changed and those that
+    could not be read or written: a broken sibling never stops this profile's update."""
+    helper = json.loads(native)["executor"]["settings"]["host"]["helper"]
+    changed, failed = [], []
+    for marker in sorted(config.parent.glob("*/hosted-install.json")):
+        sibling = marker.parent
+        try:
+            if sibling == config or json.loads(marker.read_text()).get("origin") != origin:
+                continue
+            path = Path(read_toml(sibling / "service.toml")["native_template"])
+            template = json.loads(path.read_text())
+            host = template["executor"]["settings"]["host"]
+            if host["helper"] != helper:
+                host["helper"] = helper
+                atomic_text(path, json.dumps(template, indent=2) + "\n")
+                changed.append(sibling.name)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            failed.append(sibling.name)
+    return changed, failed
+
+
 def worker_binary_update(config, installer, origin):
     """Updates the worker to the bundle the pinned installer names, and restarts the worker
     service, so a machine takes a worker fix without anyone running the installer on it. The
     bundle is checked against the checksum the installer pins. The worker binary and the native
     template are replaced, as a full install's update replaces them, and the template's image is
     pulled by its digest first: a worker never runs the new bundle with an older sandbox image.
+    The template pins the bundle's session host; the machine's other hosted profiles get that pin too.
     The bundle's other runtime programs change with a full install.
     """
     pinned = re.search(r"^digest='([a-f0-9]{64})'$", installer, re.M)
@@ -778,12 +805,15 @@ def worker_binary_update(config, installer, origin):
         if not same:
             os.replace(fresh, worker)
         atomic_text(path, native)
+        repinned, not_repinned = repin_sibling_session_hosts(config, origin, native)
     atomic_text(config / "hosted-install.json", json.dumps({"origin": origin, "bundle_sha256": digest}) + "\n")
     released = release_refused_slots(config)
     tightened = tighten_slot_worktrees(config)
     subprocess.run(["systemctl", "--user", "restart", "--no-block", "aq-node@" + config.name + ".service"], check=True, timeout=20, capture_output=True)
     return {"version": version, "bundle_sha256": digest, "image": image, "image_pulled": pulled, "restarted": True, "released_slots": released,
             **({"sandbox_checkpoint_worker": checkpoint_worker} if checkpoint_worker else {}),
+            **({"repinned_session_hosts": repinned} if repinned else {}),
+            **({"session_host_repin_failed": not_repinned} if not_repinned else {}),
             "umask_dropin_installed": umask_dropin, "tightened_worktree_dirs": tightened}
 
 
@@ -1291,10 +1321,12 @@ def service_restart(config, force, slot=1):
     return {"ok": True, "phase": "service_restart", "details": details}
 
 
-def slot_release(config, node, slot, operation):
+def slot_release(config, node, slot, operation, left=False):
     """The server ordered one held slot of this node released. The worker owns the slot's state,
-    so this only leaves the order in the slot's `current`; the worker's next pass over the held
-    slot archives that state and takes work again (`SERVER_RELEASED` in aq-node-service)."""
+    so this leaves the order in the slot's `current` and answers nothing (None) until the worker
+    has acted on it (`left`: the order was left before): ok once that state is archived, which
+    frees the slot (`SERVER_RELEASED` in aq-node-service), not ok when the worker still holds the
+    slot after it, or does not run."""
     if not diagnostic_uint(slot, 1, MAX_NODE_SLOTS):
         raise ValueError("A slot release names a slot from 1 to " + str(MAX_NODE_SLOTS) + ".")
     state = profile_state_root(config)
@@ -1302,16 +1334,65 @@ def slot_release(config, node, slot, operation):
         raise ValueError("The profile's state root is not usable.")
     # Layout::slot_state: a node's first slot is slots/<node>, its others nodes/<node>/slots/<slot>.
     directory = state / "slots" / str(node) if slot == 1 else state / "nodes" / str(node) / "slots" / str(slot)
+    order, current = str(operation), directory / "current"
+
+    def refused(error, **details):
+        return {"ok": False, "phase": "slot_release", "error": error[:1024], "details": {"slot": slot, **details}}
+
     held = directory / "held"
+    marker = current / "server-released"
+    try:
+        ordered = marker.read_text() == order
+    except (FileNotFoundError, NotADirectoryError):
+        ordered = False  # The worker may archive `current` at any moment.
+    if ordered:
+        try:
+            answered, _, reason = (current / "server-release-held").read_text(errors="replace").partition("\n")
+        except OSError:
+            answered, reason = None, ""
+        if answered == order:
+            return refused("The worker still holds the slot after the release: " + reason,
+                           hold_code=reason.split(":", 1)[0][:64])
+        if worker_stopped(config):
+            return refused("The worker service is not running; it applies the release when it starts.")
+        return None
+    if left:
+        # The state that carried the order left `current`: it is archived.
+        return {"ok": True, "phase": "slot_release", "details": {"slot": slot}}
     if not held.is_file():
-        return {"ok": False, "phase": "slot_release", "error": "The worker does not hold this slot.", "details": {"slot": slot}}
-    code = held.read_text(errors="replace").split(":", 1)[0][:64]
-    current = directory / "current"
+        return refused("The worker does not hold this slot.")
     if current.is_dir():
-        atomic_text(current / "server-released", str(operation))
-    else:
-        held.unlink()
-    return {"ok": True, "phase": "slot_release", "details": {"slot": slot, "hold_code": code}}
+        atomic_text(marker, order)
+        return None
+    held.unlink()
+    return {"ok": True, "phase": "slot_release", "details": {"slot": slot}}
+
+
+def worker_stopped(config):
+    try:
+        state = subprocess.run(
+            ["systemctl", "--user", "is-active", "aq-node@" + config.name + ".service"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return state in ("inactive", "failed")
+
+
+def recover_archive(config, node, slot, archive):
+    if not diagnostic_uint(slot, 1, MAX_NODE_SLOTS) or not diagnostic_uuid(archive):
+        raise ValueError("Archive recovery requires a slot and archive ID.")
+    state = profile_state_root(config)
+    if state is None:
+        raise ValueError("The profile's state root is not usable.")
+    directory = state / "slots" / str(node) if slot == 1 else state / "nodes" / str(node) / "slots" / str(slot)
+    retained = directory / "reconciliation" / archive
+    record = json.loads((retained / "reconciliation.json").read_text())
+    if record.get("id") != archive:
+        raise ValueError("Reconciliation archive identity changed.")
+    # The slot supervisor owns the move back to current.
+    atomic_text(retained / "reconciliation-retry", "", durable=True)
+    return {"ok": True, "phase": "archive_recovery_queued", "details": {"slot": slot, "archive_id": archive}}
 
 
 def run_diagnostic(config, job, slot=1):
@@ -1328,7 +1409,9 @@ def run_diagnostic(config, job, slot=1):
         elif job.get("kind") == "service_restart_v1":
             report = service_restart(config, job.get("force", False), slot)
         elif job.get("kind") == SLOT_RELEASE:
-            report = slot_release(config, slot, job.get("slot"), job.get("operation_id"))
+            report = slot_release(config, slot, job.get("slot"), job.get("operation_id"), job.get("left", False))
+        elif job.get("kind") == SLOT_RECOVER:
+            report = recover_archive(config, slot, job.get("slot"), job.get("archive_id"))
         else:
             raise ValueError("This receiver does not support the requested check.")
     except (ValueError, OSError, KeyError, TypeError) as error:
@@ -1594,11 +1677,26 @@ def sync_diagnostics_slot(package, config, slot):
 
 
 def sync_diagnostic(config, slot, request, worker_fd=None):
+    receipt_prefix = "hold-diagnostic" if worker_fd is not None else "diagnostic"
+    receipt = config / f"{receipt_prefix}-receipt-{slot}.json"
+    # A release the worker had not acted on yet. The server need not hand it out again (the slot's
+    # hold may have changed since), so its answer is looked for here first.
+    waiting = config / f"{receipt_prefix}-release-{slot}.json"
+    release = json.loads(waiting.read_text()) if waiting.exists() else None
+    if release is not None:
+        report = run_diagnostic(config, release, slot)
+        if report is not None:
+            atomic_text(receipt, json.dumps({"operation_id": release["operation_id"], "report": report}))
+            waiting.unlink()
+            request({"operation_id": release["operation_id"], "report": report})
+            return
     job = request({})
     if not isinstance(job, dict):
         raise ValueError("Invalid diagnostic job.")
     operation = job.get("operation_id")
     if not operation:
+        return
+    if release is not None and release["operation_id"] == operation:
         return
     local = worker_fd is not None
     kinds = LOCAL_RECEIVER_KINDS if local else HOSTED_RECEIVER_KINDS
@@ -1610,8 +1708,6 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
     if not isinstance(operation, str):
         raise ValueError("Invalid diagnostic operation ID.")
     operation = str(uuid.UUID(operation))
-    receipt_prefix = "hold-diagnostic" if local else "diagnostic"
-    receipt = config / f"{receipt_prefix}-receipt-{slot}.json"
     prior = json.loads(receipt.read_text()) if receipt.exists() else {}
     duplicate = prior.get("operation_id") == operation
     held_slot = job.get("kind") == HELD_SLOT_DIAGNOSIS
@@ -1636,6 +1732,9 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
             report = diagnose_held_slot(config, scope, slot, worker_fd)
         else:
             report = run_diagnostic(config, job, slot)
+            if report is None:
+                atomic_text(waiting, json.dumps({"kind": SLOT_RELEASE, "operation_id": operation, "slot": job.get("slot"), "left": True}))
+                return
         record = {"operation_id": operation, "report": report}
         if held_slot:
             record["held_slot_scope"] = scope

@@ -32,7 +32,7 @@ async fn serve(app: Router, node_id: Uuid) -> (WorkerConfig, tokio::task::JoinHa
 }
 
 #[tokio::test]
-async fn source_transfer_recovers_after_more_than_five_503_passes() {
+async fn a_source_transfer_exhausted_by_503s_recovers_once_its_archive_is_retried() {
     use aq_worker::transfer_client::{TransferClient, TransferHttpError};
     use aq_worker_protocol::{
         CentralRetentionReceipt, NodeIdentity, ObjectAlgorithm, ObjectId, TransferStatus,
@@ -96,8 +96,8 @@ async fn source_transfer_recovers_after_more_than_five_503_passes() {
         assert!(status.receipt.is_some());
         Ok(RecoverOutcome::Salvaged)
     };
-    let expected = RecoverOutcome::RetryHeld(format!(
-        "result_source_retention_failed: attempt {attempt}: source transfer endpoint returned 503 Service Unavailable"
+    let expected = RecoverOutcome::Exhausted(format!(
+        "result_source_retention_failed: attempt {attempt}: {SOURCE_RETRY_BOUND} recovery passes used: source transfer endpoint returned 503 Service Unavailable"
     ));
     for _ in 1..SOURCE_RETRY_BOUND {
         let error = source_retries(dir.path(), attempt, pass())
@@ -109,17 +109,22 @@ async fn source_transfer_recovers_after_more_than_five_503_passes() {
         source_retries(dir.path(), attempt, pass()).await.unwrap(),
         expected
     );
-    // Resume from the untagged file written by the older worker at the same bound.
+    // The untagged file written by the older worker at the same bound is exhausted at once.
+    let failures = dir.path().join(format!("result-source-{attempt}.failures"));
     std::fs::write(
-        dir.path().join(format!("result-source-{attempt}.failures")),
+        &failures,
         "5\nsource transfer endpoint returned 503 Service Unavailable",
     )
     .unwrap();
+    assert_eq!(
+        source_retries(dir.path(), attempt, pass()).await.unwrap(),
+        expected
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), SOURCE_RETRY_BOUND);
+    // A requested archive recovery removes the count; the same transfer then goes on.
+    std::fs::remove_file(&failures).unwrap();
     for _ in SOURCE_RETRY_BOUND..OUTAGE_PASSES {
-        assert_eq!(
-            source_retries(dir.path(), attempt, pass()).await.unwrap(),
-            expected
-        );
+        assert!(source_retries(dir.path(), attempt, pass()).await.is_err());
     }
     assert_eq!(
         source_retries(dir.path(), attempt, pass()).await.unwrap(),
@@ -259,7 +264,9 @@ async fn a_saved_git_403_releases_only_an_attempt_aq_confirms_released() {
         format!("{:#}", refused.unwrap_err()).contains("RecoveryRequired"),
         "a refused reconciliation is an error, not a silent no"
     );
-    assert!(matches!(check().await.unwrap(), RecoverOutcome::Held(why) if why.contains("403")));
+    assert!(
+        matches!(check().await.unwrap(), RecoverOutcome::Exhausted(why) if why.contains("403"))
+    );
     assert_eq!(check().await.unwrap(), RecoverOutcome::Released);
     server.abort();
 }
@@ -274,10 +281,10 @@ fn layout(dir: &Path) -> Layout {
 }
 
 /// Criterion 4: failed passes are retried (with the supervisor's back-off) up to a bound kept
-/// in the slot's state, then held as `result_source_retention_failed`, which `service status`
-/// shows with the attempt and its cause; a pass that recovers is never held.
+/// in the slot's state, then exhausted as `result_source_retention_failed`
+/// with the attempt and its cause.
 #[tokio::test]
-async fn a_failed_source_recovery_is_retried_up_to_its_bound_then_held_with_its_own_reason() {
+async fn a_failed_source_recovery_is_retried_up_to_its_bound_then_exhausted_with_its_own_reason() {
     const {
         assert!(
             SOURCE_RETRY_BOUND > 1 && SOURCE_RETRY_BOUND < aq_node_service::RECOVERY_RETRY_BOUND
@@ -299,9 +306,10 @@ async fn a_failed_source_recovery_is_retried_up_to_its_bound_then_held_with_its_
         source_retries(dir.path(), other, failed()).await.is_err(),
         "counted per attempt"
     );
-    let RecoverOutcome::Held(why) = source_retries(dir.path(), attempt, failed()).await.unwrap()
+    let RecoverOutcome::Exhausted(why) =
+        source_retries(dir.path(), attempt, failed()).await.unwrap()
     else {
-        panic!("held at the bound")
+        panic!("exhausted at the bound")
     };
     assert_eq!(
         why,
@@ -316,7 +324,7 @@ async fn a_failed_source_recovery_is_retried_up_to_its_bound_then_held_with_its_
     })
     .await
     .unwrap();
-    assert_eq!(rechecked, RecoverOutcome::Held(why.clone()));
+    assert_eq!(rechecked, RecoverOutcome::Exhausted(why.clone()));
 
     let layout = layout(dir.path());
     write_private(&layout.slot_held(1), why.as_bytes()).unwrap();
@@ -462,8 +470,8 @@ async fn lfs_checkpoint_transfer_errors_classify_transient_vs_refused_for_recove
     .await
     .unwrap();
     assert!(
-        matches!(outcome, RecoverOutcome::RetryHeld(_)),
-        "transient LFS failures must stay retryable: {outcome:?}"
+        matches!(outcome, RecoverOutcome::Exhausted(_)),
+        "transient LFS failures are bounded: {outcome:?}"
     );
     let refused = Uuid::from_u128(0x702);
     let released = recovery::source_retries(
@@ -483,8 +491,7 @@ async fn lfs_checkpoint_transfer_errors_classify_transient_vs_refused_for_recove
 }
 
 /// aq-worker e6f06260 (attempt 58f6c710): an owed push is ended without landing only on a
-/// refusal of this attempt's publication (HTTP 403) that AQ confirms, by its slot release or
-/// a reconcile that answers `Released` (`recovery::confirmed_release`). A 5xx, a reset or
+/// refusal of this attempt's publication (HTTP 403) that AQ confirms by a reconcile that answers `Released` (`recovery::confirmed_release`). A 5xx, a reset or
 /// refused connection, a timeout and an unconfirmed 403 never end it: the slot stays held.
 #[tokio::test]
 async fn an_owed_push_refusal_is_final_only_when_aq_confirms_the_attempt_gone() {
@@ -512,23 +519,20 @@ async fn an_owed_push_refusal_is_final_only_when_aq_confirms_the_attempt_gone() 
         "git ls-remote failed (Some(128)): fatal: unable to access 'https://aq/': \
          The requested URL returned error: 403",
     ] {
-        for released in [false, true] {
-            let error = anyhow::anyhow!("{ordinary}");
-            assert!(
-                !final_refusal(attempt, &error, released, unasked()).await,
-                "{ordinary} (released: {released})"
-            );
-        }
+        let error = anyhow::anyhow!("{ordinary}");
+        assert!(
+            !final_refusal(attempt, &error, unasked()).await,
+            "{ordinary}"
+        );
     }
     // Another attempt's refusal says nothing about this one.
     let other = refused(Uuid::from_u128(0x1af2_84ff));
-    assert!(!final_refusal(attempt, &other, true, unasked()).await);
+    assert!(!final_refusal(attempt, &other, unasked()).await);
     // A 403 AQ does not confirm (still held, a failed or refused reconcile) is retried.
     let error = refused(attempt);
-    assert!(!final_refusal(attempt, &error, false, async { Ok(false) }).await);
+    assert!(!final_refusal(attempt, &error, async { Ok(false) }).await);
     let lookup = async { anyhow::bail!("the server refused to reconcile: RecoveryRequired") };
-    assert!(!final_refusal(attempt, &error, false, lookup).await);
-    // Confirmed: by a reconcile that answers Released, or by the server's slot release.
-    assert!(final_refusal(attempt, &error, false, async { Ok(true) }).await);
-    assert!(final_refusal(attempt, &error, true, unasked()).await);
+    assert!(!final_refusal(attempt, &error, lookup).await);
+    // Confirmed by a reconcile that answers Released.
+    assert!(final_refusal(attempt, &error, async { Ok(true) }).await);
 }

@@ -117,8 +117,12 @@ fn held_unsealed_or_retained_state_blocks_release_without_mutation() {
     assert!(check().is_err());
     fs::remove_file(journal.join("journal.pending")).unwrap();
     check().unwrap();
-    fs::create_dir_all(view.archive_dir(1).join("unreadable")).unwrap();
-    assert!(check().is_err());
+    for archives in [view.archive_dir(1), view.reconciliation_dir(1)] {
+        fs::create_dir_all(archives.join("unreadable")).unwrap();
+        assert!(check().is_err());
+        fs::remove_dir_all(archives).unwrap();
+        check().unwrap();
+    }
     assert_eq!(fs::read(&sealed).unwrap(), raw);
 }
 

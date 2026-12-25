@@ -21,6 +21,9 @@ from install_fixtures import BINARIES, CODE, ROOT, SCRIPT, downloadable_bundle, 
 # Keep the installer suite and its individual scenarios selectable from this module.
 from install_service_scenarios import (
     login_helper,
+    test_archive_recovery_queues_only_the_named_generation,
+    test_slot_release_leaves_the_order_for_the_worker,
+    test_slot_release_is_ok_only_once_the_slot_is_archived,
     test_server_login_enables_manual_sessions_and_remains_private,
     test_invalid_delivery_writes_no_secrets,
     test_receipt_retry_does_not_restart_twice,
@@ -314,8 +317,8 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
         "--expected-boot-id", job["boot_id"],
     ]]]
     assert len(server["polls"]) == 4
-    features = ("held_slot_diagnosis_v1,slot_release_v1" if config.name == "ms1" else
-                                  "held_slot_diagnosis_v1,slot_release_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
+    features = ("held_slot_diagnosis_v1,slot_release_v1,slot_recover_archive_v1" if config.name == "ms1" else
+                                  "held_slot_diagnosis_v1,slot_release_v1,slot_recover_archive_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
     assert all(headers["x-aq-receiver-version"] == "2" and
                headers["x-aq-receiver-features"] == features and
                headers["x-aq-receiver-id"] == ("local_diagnosis" if config.name == "ms1" else "hosted")
@@ -984,7 +987,7 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     (config / "service.toml").write_text(f'slots = 1\nnative_template = "{original_path}"\n')
     (config / "slots/1/worker.toml").write_text(f'server_url = "{origin}"\n')
     settings = {
-        "opencode": ("1.19.6", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+        "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
         "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
     }
     allowlist = {"schema_version": 1, "entries": [{"name": "aq-tools", "version": "2",
@@ -1111,6 +1114,18 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     target = config / "login-sync.py"
     target.write_text("old_receiver = True\n")
     monkeypatch.setattr(helper, "__file__", str(target))
+    # Two more hosted profiles on this machine run the same worker file; one is another server's.
+    siblings = {}
+    for name, sibling_origin in [("sibling", origin), ("elsewhere", "https://other.example")]:
+        sibling = tmp_path / name
+        sibling.mkdir()
+        (sibling / "hosted-install.json").write_text(json.dumps({"origin": sibling_origin, "bundle_sha256": "a" * 64}))
+        (sibling / "service.toml").write_text(f'profile = "{name}"\nnative_template = "{sibling / "native.json"}"\n')
+        (sibling / "native.json").write_text(json.dumps({"kept": name, "executor": {"settings": {"host": {
+            "root": "kept", "helper": {"path": "/old/aq-session-host", "artifact": {"digest": "0" * 64}}}}}}))
+        siblings[name] = (sibling / "native.json").read_text()
+    (tmp_path / "broken").mkdir()  # no service.toml: reported, and the update still completes
+    (tmp_path / "broken/hosted-install.json").write_text(json.dumps({"origin": origin}))
     # The newer bundle names another image, and the installer that pins it.
     newer = tmp_path / "newer"
     shutil.copytree(package, newer)
@@ -1172,6 +1187,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert (runtime / "aq-worker").read_text() == "old worker"
     assert "rust@sha256:" in native.read_text() and "rust-node" not in native.read_text()
     assert not any("restart" in c for c in commands)
+    assert all((tmp_path / name / "native.json").read_text() == text for name, text in siblings.items())
     # The worker service's UMask=0022 is installed regardless: its next restart takes it.
     dropin = tmp_path / "xdg-config/systemd/user/aq-node@config.service.d/60-worktree-umask.conf"
     assert "[Service]\nUMask=0022\n" in dropin.read_text()
@@ -1219,6 +1235,13 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert entry == {"image": pinned, "digest": "sha256:" + "1" * 64}
     unpacked = tmp_path / "data/agent-q/installer" / bundle_digest
     assert updated["executor"]["settings"]["host"]["helper"]["path"] == str(unpacked / "aq-session-host")
+    # The sibling takes the replaced worker at its next restart, so it gets that worker's session
+    # host now; the rest of its template, and another server's profile, are left alone.
+    assert worker["repinned_session_hosts"] == ["sibling"] and worker["session_host_repin_failed"] == ["broken"]
+    sibling = json.loads((tmp_path / "sibling/native.json").read_text())
+    assert sibling["executor"]["settings"]["host"] == {"root": "kept", "helper": updated["executor"]["settings"]["host"]["helper"]}
+    assert sibling["kept"] == "sibling"
+    assert (tmp_path / "elsewhere/native.json").read_text() == siblings["elsewhere"]
     assert updated["adapter_manifest"] == str(unpacked / "adapter.json")
     assert (unpacked / "adapter.json").stat().st_mode & 0o777 == 0o600
     assert updated["executor"]["settings"]["host"]["docker_local"]["socket"] == str(socket), "the profile's socket is kept"
@@ -1243,7 +1266,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     again = helper.run_diagnostic(config, job)["details"]["worker"]
     assert os.path.samestat(installed, (runtime / "aq-worker").stat())
     assert any(c[:3] == ["systemctl", "--user", "restart"] and c[-1] == "aq-node@config.service" for c in commands)
-    assert again["image_pulled"] is False
+    assert again["image_pulled"] is False and "repinned_session_hosts" not in again
     assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
     assert not any("pull" in c for c in commands)
 
@@ -1423,7 +1446,7 @@ def test_the_remote_check_reports_what_the_worker_service_says_without_secrets(t
                   "helper": {"path": str(present)}, "tmux": {"path": str(present)}}}}}
     (config / "native.json").write_text(json.dumps(native))
     (config / "service.toml").write_text(f'slots = 1\nnative_template = "{config / "native.json"}"\n')
-    log = "attempt failed: No such file or directory\ntoken " + "".join(("sk-", "ant-", "oat01-", "abcDEF_123")) + " seen\n" + "x" * 500 + "\n"
+    log = "attempt failed: No such file or directory\ntoken sk-ant-oat01-abcDEF_123 seen\n" + "x" * 500 + "\n"
     def fake_run(argv, **_):
         out = {"systemctl": "active\n", "journalctl": log}.get(Path(argv[0]).name, "aq-worker 0.5.1+abc\n")
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
@@ -1611,6 +1634,24 @@ def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(ho
         base_bundle=base, worker=worker, output=output, manifest=manifest, max_workspace_bytes=None))
     with tarfile.open(output / "install" / (plain["bundle_sha256"] + ".tar.gz")) as archive:
         assert archive.extractfile("native.json").read() == (original / "native.json").read_bytes()
+
+    # R3 (2026-12-20): the session host built with the worker replaces the base's and is pinned.
+    session_host = host["tmp"] / "new-aq-session-host"
+    session_host.write_text("a session host built with the new worker")
+    rolled = prepare.restage(argparse.Namespace(
+        base_bundle=base, worker=worker, session_host=session_host, output=output, manifest=manifest))
+    with tarfile.open(output / "install" / (rolled["bundle_sha256"] + ".tar.gz")) as archive:
+        shipped = archive.extractfile("aq-session-host").read()
+        assert archive.getmember("aq-session-host").mode & 0o111
+        native = json.loads(archive.extractfile("native.json").read())
+    assert shipped == session_host.read_bytes() != (original / "aq-session-host").read_bytes()
+    helper_pin = native["executor"]["settings"]["host"]["helper"]
+    assert helper_pin["artifact"]["digest"].removeprefix("sha256:") == hashlib.sha256(shipped).hexdigest()
+    base_native = json.loads((original / "native.json").read_text())
+    base_pin = base_native["executor"]["settings"]["host"]["helper"]
+    assert helper_pin["path"] == base_pin["path"] and helper_pin["artifact"]["digest"] != base_pin["artifact"]["digest"]
+    helper_pin["artifact"]["digest"] = base_pin["artifact"]["digest"]
+    assert native == base_native, "nothing else of the template changes"
 
 
 

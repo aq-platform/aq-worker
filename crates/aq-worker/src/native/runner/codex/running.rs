@@ -227,7 +227,12 @@ impl RunningHost {
         let terminal_profile = TerminalProfile::for_attempt(attempt)?;
         let history = attempt.native_host.as_ref().context("native host absent")?;
         tokio::select! {
-            receipt = terminal_profile.report_started(pipeline, id) => { receipt?; },
+            // P19: an outage delays the report; it does not stop the running agent.
+            receipt = aq_node_service::native_transport::resend_while_unreachable(
+                deadline_ns,
+                || terminal_profile.report_started(pipeline, id),
+                crate::native::http::boot_ns,
+            ) => { receipt?; },
             _ = stop_requested(shutdown, deadline_ns) => {
                 anyhow::bail!("stop requested while Started publication outcome is unknown");
             }

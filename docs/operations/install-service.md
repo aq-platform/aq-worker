@@ -84,9 +84,24 @@ in `service.toml`.
 | `offer_pause_max_ms` | 30000 | Ceiling of that pause. It doubles while the same kind of failure repeats and starts again after another kind or a finished attempt. |
 | `fault_backoff_start_ms` | 30000 | After any other failure (the sandbox, the disk, a refused credential) and after a failed recovery. Doubles until an attempt finishes. |
 | `fault_backoff_max_ms` | 300000 | Ceiling of that back-off. |
-| `recovery_pass_limit` | 6 | Failed recovery passes before a hold, with a minimum of 2. Source retention holds one pass earlier and continues retrying transient transfer failures at the capped fault backoff. |
+| `recovery_pass_limit` | 6 | Failed recovery passes, or failed owed pushes, before the attempt's state moves to a reconciliation archive and the slot takes work again. Minimum 2. Source retention, transient transfer failures included, archives one pass earlier. Until then the slot reports `recovery_retry`. The count starts again when the worker build or the server build changes. |
+| `recovery_hold_max_ms` | 1800000 | How long one continuous recovery hold may keep a slot before its state is archived the same way. From one second to one week. |
+
+Neither limit applies while the slot's agent still runs: failed passes are not counted and the
+hold time starts once the agent has ended.
+
+A reconciliation archive (`reconciliation/<archive-id>` in the slot's state) keeps the journal
+and the checkout and is never pruned. The machine report lists it as a recovery incident.
+After the cause is fixed, the server's `slot_recover_archive_v1` order or
+`aq-worker service recover-archive --profile <name> --node <n> --slot <n> --archive-id <id>`
+puts it back into its slot, which recovers it when it is next idle.
 
 A slot that fails as it starts cannot report; it waits the same time without reporting.
+
+When the server's control reply carries `limits.recovery_pass_limit` (its `node-limits`
+Settings value), that value replaces `[retry].recovery_pass_limit` from the next pass on: 0
+never archives a slot for the count of failed passes, and 1 is read as 2. A server that sends
+none leaves the `service.toml` value in force.
 
 ## Install
 
@@ -470,30 +485,43 @@ looks for an outside proof that every process of the lost host is dead:
 
 - `boot_changed`: the machine rebooted since the attempt started (the recorded
   boot id differs from `/proc/sys/kernel/random/boot_id`);
-- `cgroup_teardown`: the service runs under systemd and, when it started, its
-  unit's cgroup held only itself, and the lost guardian started before it on
-  this boot (kernel start times).
+- `cgroup_teardown`: the service runs under systemd, the lost guardian's own
+  process is gone, and the unit's cgroup holds only the service, the live
+  guardians it knows (agents that outlived a service restart) and their
+  descendants. This is checked for the one guardian on each recovery pass, so
+  an agent that still runs does not keep another slot held.
 
 With a proof, the service stops the attempt's sandbox (it is kept, never
-destroyed) and asks the server to release the attempt
+destroyed), copies the sandbox's work back into the attempt's worktree,
+commits it and pushes it, with the commits the agent recorded, to the
+attempt's task branch. It then asks the server to release the attempt
 (`POST /v1/worker/lost-attempts`, with the proof). The server fails it as
 `lost_after_reboot` (not charged to the retry, lineage-time or sandbox-minute
-budgets) or `lost_after_crash` (charged, like any crash) and retries the task
-from its original input: the attempt's unsaved work is not salvaged.
-`lost-ATTEMPT.json` in the slot's archived state records this, and the slot is
-free again. Release the kept sandbox with `service release-sandbox` (below).
+budgets) or `lost_after_crash` (charged, like any crash) and retries the task.
+`lost-ATTEMPT.json` in the slot's archived state records the pushed commit
+(`salvaged`, `work`), and the slot is free again. Release the kept sandbox
+with `service release-sandbox` (below).
 
-Target (2026-11-13, implementation pending): after a crash, kill or reboot the
-service tries once to salvage the lost attempt's unsaved work from the stopped
-sandbox and offers it to the retry as its starting point, told that it
-continues from interrupted, possibly half-finished work. After a successful
-salvage the sandbox is deleted at once. A sandbox whose salvage failed is kept
+While the push cannot land for a passing reason (aq-git or the server is
+unreachable), the slot is held as `lost_attempt_work_unpushed`, nothing is
+released and each recovery pass tries again; after `recovery_hold_max_ms` the
+attempt's state is archived, as for any hold. A push the server refuses (the
+attempt no longer holds its task), or one that failed `recovery_pass_limit`
+times for another reason, does not hold the slot: the attempt is released and
+its commit stays in the worktree, where the slot's owed push keeps it under
+`refs/aq-kept/ATTEMPT`. A sandbox that cannot be copied back (none, no staging
+evidence, a credential in its tree) is left as it is and only the recorded
+commits are pushed.
+
+Target (2026-11-13, implementation pending): after a successful salvage the
+sandbox is deleted at once. A sandbox whose salvage failed is kept
 only for inspection: at most `preserve.max_count` per machine (default 2),
 each for at most `preserve.max_age` (default 3 days), then the service deletes
 it. Both are settings. `service release-sandbox` then only deletes one sooner.
 A planned restart or stop is unchanged. Details: worker spec 0001 §16.
-Without a proof, or if the server refuses the release, the slot is held for
-the owner and the reason is logged.
+Without a proof the slot is held and the proof is looked for again on each
+recovery pass; if the server refuses the release, the slot is held for the
+owner and the reason is logged.
 
 The slot's aq-git was killed too. The restarted service removes the socket it
 left and clears its ownership fence (`aq-git recovery clear-fence`), but only
@@ -648,6 +676,15 @@ and exits non-zero, so no machine is told to update to an image it cannot pull.
 `scripts/ms1-worker-deploy.py` always passes it (`gateway_url` and `nginx` in
 its configuration).
 
+A restage with `--session-host FILE` replaces the base bundle's
+`aq-session-host` and pins its digest in the bundle's `native.json`
+(`executor.settings.host.helper`). `scripts/ms1-worker-deploy.py` always passes
+the session host of the image it took the worker from, and publishes nothing
+when the image has none: a worker started with another build's session host
+fails every launch with "guardian exited before identity". A machine's receiver
+update writes that pin to its own profile and to the machine's other hosted
+profiles, which run the same worker file.
+
 A restage keeps the base bundle's template. To ship a newly built and
 allowlisted template, supply `--template NAME@VERSION`,
 `--template-allowlist ALLOWLIST`, `--template-image IMAGE@DIGEST` and
@@ -693,8 +730,8 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    the current image digest, installer digest and bundle digest for rollback.
    Save the profile's Antigravity and OpenCode opt-in settings before editing them.
 2. Deploy the aq-server catalog and Definitions from the same worker revision
-   first. Confirm that schema 3 control replies request Codex 0.180.0,
-   Antigravity 1.5.25 and OpenCode 1.19.6 by their catalog archive digests.
+   first. Confirm that schema 3 control replies request Codex 0.177.3,
+   Antigravity 1.5.25 and OpenCode 1.18.35 by their catalog archive digests.
    Allow the node to reach the catalog's vendor URLs and confirm the desired
    set's byte limit covers each archive and extracted executable.
    Keep the previous workers eligible for their existing Codex jobs until the
@@ -703,8 +740,8 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    digest, result adapter Definitions and Codex helpers. The catalog's exact
    version 1 image recipes and version 2 bundle recipes for this release are
    accepted by the new worker. The embedded Codex and the packaged helpers
-   must match 0.180.0 for an image launch before a bundle becomes available.
-   If the existing bundle still has the 0.177.3 Definitions, image CLI or helpers,
+   must match 0.177.3 for an image launch before a bundle becomes available.
+   If the existing bundle still has the 0.166.0 Definitions, image CLI or helpers,
    prepare the matching installation using [the CLI update runbook](harness-cli-update.md).
    Select Antigravity and OpenCode where needed using [the profile opt-in steps](template-rollout.md#6-opt-in-a-hosted-profile).
 4. Set `NEW_WORKER_IMAGE` to the reviewed `ghcr.io/aq-platform/aq-worker@sha256:…`
@@ -727,11 +764,11 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    Start Codex and Antigravity attempts and retain the node and attempt IDs,
    CLI startup events and template digest before resuming the deploy timer.
 
-If a schema 3 server still requests Codex 0.177.3, the new node reports Codex
-0.177.3 with `installed: false`, no `bundle_digest`, and
-`harness_bundle_catalog_mismatch` naming 0.180.0 as its own version. It fetches
-no Codex bundle for that request. The 0.177.3 offer also fails the new worker's
-closed Codex recipe, so that node stops taking fresh 0.177.3 Codex work even if
+If a schema 3 server still requests Codex 0.166.0, the new node reports Codex
+0.166.0 with `installed: false`, no `bundle_digest`, and
+`harness_bundle_catalog_mismatch` naming 0.177.3 as its own version. It fetches
+no Codex bundle for that request. The 0.166.0 offer also fails the new worker's
+closed Codex recipe, so that node stops taking fresh 0.166.0 Codex work even if
 the image contains that executable. Keep the old workers serving those offers
 until the matching server catalog is live. A pre-schema-3 server sends no
 desired bundle set, so the worker uses the template executable subject to the
@@ -810,9 +847,16 @@ procedure; the deployer does not replace a locally installed worker binary.
 The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
 On job polls and receipt submissions, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
 the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
-supported job kinds. Both receivers announce `held_slot_diagnosis_v1` and
+supported job kinds. Both receivers announce `held_slot_diagnosis_v1`,
+`slot_recover_archive_v1` (queue a reconciliation archive for recovery) and
 `slot_release_v1`, the server's order to free one held slot: the receiver writes
 `server-released` into the slot's `current` and the worker's next pass archives it.
+The receiver answers the order only once the worker acted on it: `ok` when that
+state is archived, which frees the slot, and not `ok` with the reason when the
+worker still holds the slot (`server-release-held`) or its service is not running.
+A released slot's owed push is tried once; whatever it fails with, the commit is
+kept as `refs/aq-kept/<attempt>` in the node repository, the slot is freed and the
+server is told, which shows the commit and the reason on the task.
 Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and
 `service_restart_v1`.
 

@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Weak,
 };
+mod claim;
 mod creation;
 pub mod history;
 mod pins;
@@ -22,6 +23,8 @@ mod source;
 mod stopped;
 pub mod terminal_retention;
 use aq_agent_client::completion::storage;
+pub(in crate::native) use claim::ReadoptedIntake;
+use claim::{Claim, project_acknowledgment};
 use creation::{ChannelIntent, RecordedChannel};
 use history::*;
 pub use pins::ResultInstallationPins;
@@ -300,76 +303,36 @@ impl InputPipeline {
         if custody.claimed.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(true);
         }
-        let Some(bytes) = custody.storage.read_submission()? else {
+        let Some(claim) = Claim::read(&custody.storage, &custody.binding, &custody.presence)?
+        else {
             return Ok(false);
         };
-        custody
-            .storage
-            .verify_control(&custody.binding, &custody.presence)?;
-        let submission: wire::Submission = wire::decode(&bytes)?;
-        ensure!(
-            submission.binding == custody.binding && wire::encode(&submission)? == bytes,
-            "changed/noncanonical result submission"
-        );
-        let history = self.record_claim(&custody, bytes, submission).await?;
+        let history = self.record_claim(&custody, claim).await?;
         // Closing admission is a safety action; acknowledgement is projected
         // from the fsynced record and cannot be upgraded by client JSON.
         custody
             .claimed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         custody.storage.close_intake();
-        if let Some(ack) = history.acknowledgment()?
-            && custody.storage.write_ack(&ack).is_err()
-        {
-            tracing::warn!(attempt_id=%id,"durable result retained; local acknowledgement projection unavailable");
-        }
+        project_acknowledgment(&custody.storage, id, &history)?;
         Ok(true)
     }
-    async fn record_claim(
-        &self,
-        custody: &Arc<Custody>,
-        bytes: Vec<u8>,
-        submission: wire::Submission,
-    ) -> Result<ResultHistory> {
+    async fn record_claim(&self, custody: &Arc<Custody>, claim: Claim) -> Result<ResultHistory> {
         let id = custody.scope.id;
-        let bytes_digest = Digest::of(&bytes);
-        let submission_digest = submission.digest()?;
         let scope_digest = custody.scope.digest.clone();
         let deadline = custody.scope.deadline;
         let hard = custody.scope.hard;
         let launch = self.launch.clone();
         let kept = custody.clone();
         self.storage(move |owner| {
-            let old = owner.journal.state().result_history(id)?;
-            if let Some(claim) = &old.claim {
-                ensure!(
-                    claim.bytes == bytes
-                        && claim.bytes_digest == bytes_digest
-                        && claim.submission_digest == submission_digest,
-                    "result claim conflict"
-                );
-                return Ok(old.clone());
-            }
-            ensure!(!old.intake_closed, "result intake closed");
-            kept.storage.verify_control(&kept.binding, &kept.presence)?;
-            ensure!(kept.storage.intake_open()?, "result intake owner absent");
-            // Deliberately do not revalidate the initial clean worktree after
-            // tools have edited it. Actual host ownership and execution clocks
-            // remain independently checked under the journal owner.
-            owner
-                .journal
-                .check_native_execution(id, &scope_digest, (deadline, hard))?;
-            launch.result_current(&kept.scope)?;
-            let digest = old.digest()?;
-            owner.journal.update_result(id, &digest, |h, revision| {
-                h.claim = Some(ClaimRecord {
-                    bytes,
-                    bytes_digest,
-                    submission_digest,
-                    recorded_revision: revision,
-                });
-                h.intake_closed = true;
-                Ok(())
+            claim.record(&mut owner.journal, id, |journal| {
+                kept.storage.verify_control(&kept.binding, &kept.presence)?;
+                ensure!(kept.storage.intake_open()?, "result intake owner absent");
+                // Deliberately do not revalidate the initial clean worktree after
+                // tools have edited it. Actual host ownership and execution clocks
+                // remain independently checked under the journal owner.
+                journal.check_native_execution(id, &scope_digest, (deadline, hard))?;
+                launch.result_current(&kept.scope)
             })
         })
         .await

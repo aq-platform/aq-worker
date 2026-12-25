@@ -73,7 +73,6 @@ pub(super) fn check(
     let launch = candidate.guardian.intent.launch_id.to_string();
     let state = view.slot_state(slot);
     let current = view.current(slot);
-    let archive = view.archive_dir(slot);
     check_directory(&view.state_root)?;
     if present(&state)? {
         check_directory(&state)?;
@@ -154,7 +153,10 @@ pub(super) fn check(
         }
         Ok(())
     };
-    if present(&archive)? {
+    for archive in [view.archive_dir(slot), view.reconciliation_dir(slot)] {
+        if !present(&archive)? {
+            continue;
+        }
         check_directory(&archive)?;
         for (index, entry) in fs::read_dir(&archive)?.enumerate() {
             ensure!(index < 256, "slot history scan limit");

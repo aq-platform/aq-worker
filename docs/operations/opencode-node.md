@@ -2,7 +2,7 @@
 
 For the separately tagged, opt-in slim runtime, see [staged slim validation](slim-sandbox.md). The default and its legacy compatibility path remain unchanged.
 
-OpenCode 1.19.6 (`aq_worker::native::adapter::opencode::OPENCODE_CLI_VERSION`)
+OpenCode 1.18.35 (`aq_worker::native::adapter::opencode::OPENCODE_CLI_VERSION`)
 is pinned and installed in the docker-local runtime bundle like Codex and Claude
 Code. A node advertises it to the server only when the node's configuration
 opts in, so the server never offers an OpenCode attempt to a node that has not
@@ -10,10 +10,8 @@ been set up for it.
 
 ## What the template contains
 
-- Pin: `crates/aq-harness-catalog/harness-catalog.json` supplies
-  `packaging/sandbox/pins.json` `inputs.opencode` through catalog materialization:
-  the npm tarball
-  `opencode-linux-x64-1.19.6.tgz` (`archive_sha256`) and its member
+- Pin: `packaging/sandbox/pins.json` `inputs.opencode`: the npm tarball
+  `opencode-linux-x64-1.18.35.tgz` (`archive_sha256`) and its member
   `package/bin/opencode` (`sha256`). `scripts/package-sandbox.py` verifies the
   supplied executable and writes its digest into the build context's
   `SHA256SUMS`; the runtime build checks it again (`sha256sum --check`). The
@@ -30,7 +28,7 @@ been set up for it.
 
 A template image built on this runtime bundle (see
 [`packaging/sandbox/README.md`](../../packaging/sandbox/README.md)) therefore
-lists `"opencode": "1.19.6"` in its allowlist entry's `harness_versions`,
+lists `"opencode": "1.18.35"` in its allowlist entry's `harness_versions`,
 beside `codex` and `claude`.
 
 ## Turning it on for a node
@@ -53,7 +51,7 @@ The adapter Definition uses schema version 1 and profile
 of 67108864. Use the `contract` and `opencode_recipe` from
 `aq-worker ms1-definitions`. The recipe has ID
 `aq.opencode-docker-local-result-local-recipe`, version `1`, and digest
-`dc9fb49a0915b5b85593bdd2fc5924e5306edd0cfccdcbd0456bbd6b9a6a39d0`.
+`e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93`.
 The recipe body and the composite Definition are separate artifacts. Serialize
 the composite as compact JSON with recursively sorted keys and no trailing
 newline. Omit `additional_permission_digests` when empty. Retain the composite
@@ -111,7 +109,7 @@ controls template advertisement. Set
   advertised exactly as the allowlist lists them. An advertised environment
   whose only harness is OpenCode is refused at load.
 - `true`: the allowlist's `opencode` version is advertised, and it must be
-  exactly `1.19.6`; any other version refuses the configuration, so the node
+  exactly `1.18.35`; any other version refuses the configuration, so the node
   never offers a version the I3 recipe does not admit.
 
 ## Enabling the Ollama route on one node
@@ -199,7 +197,7 @@ output into the PR as build evidence.
 docker run --rm --network none -e HOME=/tmp -e OPENCODE_DISABLE_AUTOUPDATE=1 \
   -e npm_config_offline=true \
   --entrypoint /opt/aq/bin/opencode <template-image> --version
-# prints 1.19.6
+# prints 1.18.35
 ```
 
 ## Adding Magnitude to a local OpenCode worker

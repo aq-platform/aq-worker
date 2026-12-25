@@ -84,33 +84,38 @@ pub(super) fn observe(
             }
         }
     }
-    let archive = layout.archive_dir(query.slot);
-    match std::fs::read_dir(&archive) {
-        Ok(entries) => {
-            if archive.canonicalize().ok().as_ref() != Some(&archive) {
+    let archives = [
+        layout.archive_dir(query.slot),
+        layout.reconciliation_dir(query.slot),
+    ];
+    for archive in &archives {
+        match std::fs::read_dir(archive) {
+            Ok(entries) => {
+                if archive.canonicalize().ok().as_ref() != Some(archive) {
+                    evidence.reason = Some("journal_unreadable");
+                    return evidence;
+                }
+                for (index, entry) in entries.take(257).enumerate() {
+                    let Ok(entry) = entry else {
+                        evidence.reason = Some("journal_unreadable");
+                        return evidence;
+                    };
+                    if index == 256 {
+                        evidence.reason = Some("history_scan_limit");
+                        return evidence;
+                    }
+                    roots.push(entry.path());
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && archive
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(_) => {
                 evidence.reason = Some("journal_unreadable");
                 return evidence;
             }
-            for (index, entry) in entries.take(257).enumerate() {
-                let Ok(entry) = entry else {
-                    evidence.reason = Some("journal_unreadable");
-                    return evidence;
-                };
-                if index == 256 {
-                    evidence.reason = Some("history_scan_limit");
-                    return evidence;
-                }
-                roots.push(entry.path());
-            }
-        }
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && archive
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
-        Err(_) => {
-            evidence.reason = Some("journal_unreadable");
-            return evidence;
         }
     }
     let mut matched = None;
@@ -126,7 +131,7 @@ pub(super) fn observe(
                     history_clear &= matches!(
                         gap,
                         "journal_format" | "journal_inconsistent" | "journal_checksum"
-                    ) && root.starts_with(&archive)
+                    ) && archives.iter().any(|archive| root.starts_with(archive))
                         && journal_snapshot::unrelated(
                             &root.join("journal"),
                             query.node_id,

@@ -147,9 +147,10 @@ pub struct RetryConfig {
     pub fault_backoff_start_ms: u64,
     /// Ceiling of that back-off.
     pub fault_backoff_max_ms: u64,
-    /// Consecutive recovery failures before recording a hold. Source retention records
-    /// its own hold one pass earlier and keeps retrying transient transfer failures.
+    /// Consecutive recovery errors before archiving the attempt for reconciliation.
     pub recovery_pass_limit: u32,
+    /// Time a continuous recovery hold may reserve a slot.
+    pub recovery_hold_max_ms: u64,
 }
 impl Default for RetryConfig {
     fn default() -> Self {
@@ -159,6 +160,7 @@ impl Default for RetryConfig {
             fault_backoff_start_ms: crate::supervisor::BACKOFF_START.as_millis() as u64,
             fault_backoff_max_ms: crate::supervisor::BACKOFF_MAX.as_millis() as u64,
             recovery_pass_limit: crate::supervisor::RECOVERY_RETRY_BOUND,
+            recovery_hold_max_ms: 1_800_000,
         }
     }
 }
@@ -394,6 +396,10 @@ impl ServiceConfig {
         ensure!(
             r.recovery_pass_limit >= 2,
             "[retry].recovery_pass_limit must be at least 2"
+        );
+        ensure!(
+            (1_000..=604_800_000).contains(&r.recovery_hold_max_ms),
+            "[retry].recovery_hold_max_ms must be between one second and one week"
         );
         Ok(())
     }

@@ -10,7 +10,6 @@ pub mod enrollment_file;
 pub mod git;
 #[cfg(feature = "provider_records")]
 pub mod harness_bundles;
-pub mod invocation;
 pub mod layout;
 pub mod lifecycle_journal;
 pub mod link;
@@ -23,7 +22,7 @@ pub use config::{AqGitConfig, ManualConfig, ObservationConfig, RetryConfig, Serv
 pub use enrollment_file::{EnrollmentFile, write_private};
 pub use git::AqGit;
 pub use layout::{Layout, ManagedCheckout, write_machine_json};
-pub use link::{LinkError, ServerLink, checked_origin, default_machine_key};
+pub use link::{KeptPushReport, LinkError, ServerLink, checked_origin, default_machine_key};
 pub use os_service::{Preflight, ServiceManager, ServiceState, UnitSpec, detect, preflight};
 pub use supervisor::{
     AdmissionRaceExhausted, AqGitFactory, AttemptOutcome, BACKOFF_MAX, BACKOFF_START,

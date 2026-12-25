@@ -54,6 +54,54 @@ fn result_storage_control_custody_and_first_intake_lock_are_actual() {
     fs2::FileExt::try_lock_shared(&presence).unwrap();
     assert!(ChannelStorage::create(&path, &workspace).is_err()); // Never adopt a previous directory.
 }
+/// R13: the next worker process takes over exactly the published intake, one owner at a time.
+#[test]
+fn a_released_intake_is_reopened_by_one_owner_with_the_original_control_files() {
+    let (_temp, workspace, path) = directories();
+    let storage = ChannelStorage::create(&path, &workspace).unwrap();
+    let pins = storage.pins().clone();
+    let binding = publish(&storage);
+    let bytes = std::fs::read(path.join(wire::PRESENCE_FILE)).unwrap();
+    let presence: wire::Presence = wire::decode(&bytes).unwrap();
+    let reopen = |presence| ChannelStorage::reopen(&path, &pins, &binding, presence);
+    assert!(reopen(&presence).is_err(), "its worker still owns it");
+    drop(storage);
+    let again = reopen(&presence).unwrap();
+    assert!(again.intake_open().unwrap());
+    assert!(reopen(&presence).is_err());
+    drop(again);
+    let mut changed = presence.clone();
+    changed.original_execution_deadline_boot_ns += 1;
+    assert!(reopen(&changed).is_err(), "a restart extends no deadline");
+}
+/// R13: the driver's claim, made while no worker process owns the intake, is not refused: it
+/// waits, and the next worker that reopens the intake finds it.
+#[test]
+fn a_driver_claim_made_between_two_workers_is_taken_by_the_next() {
+    use crate::sandbox_driver::{ClaimOutcome, submit_claim_with};
+    let (_temp, workspace, path) = directories();
+    let storage = ChannelStorage::create(&path, &workspace).unwrap();
+    let pins = storage.pins().clone();
+    let b = binding();
+    let now = aq_agent_client::journal::Stamp::now().unwrap();
+    let presence = wire::Presence {
+        schema_version: 1,
+        binding_digest: b.digest().unwrap(),
+        kernel_boot_id: now.boot_id,
+        original_execution_deadline_boot_ns: (now.boottime_ms + 3_600_000) * 1_000_000,
+        original_hard_deadline_boot_ns: (now.boottime_ms + 3_600_000) * 1_000_000,
+    };
+    storage.publish(&b, &presence).unwrap();
+    drop(storage); // its worker stops
+    let mut next = None;
+    let claimed = submit_claim_with(Some(&path), "Changes: none".into(), || {
+        assert!(next.is_none(), "the claim waits once, for the next worker");
+        next = Some(ChannelStorage::reopen(&path, &pins, &b, &presence).unwrap());
+    });
+    assert_eq!(claimed, ClaimOutcome::Submitted { exit_code: 10 });
+    let next = next.expect("the claim waited for an owner");
+    assert!(next.read_submission().unwrap().is_some());
+}
 #[test]
 fn result_storage_refuses_route_replacement_and_workspace_overlap() {
     let (temp, workspace, path) = directories();

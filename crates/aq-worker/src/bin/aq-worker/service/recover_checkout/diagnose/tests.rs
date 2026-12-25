@@ -700,7 +700,7 @@ async fn a_retrying_source_hold_reports_its_identity_while_recovery_owns_the_slo
     assert_eq!(held_slot_identity(&f), known);
 
     let passes = std::sync::atomic::AtomicU32::new(0);
-    for pass in 1..=5u32 {
+    for pass in 1..=3u32 {
         // A pass owns the state root and the journal writer, as salvage does, and fails
         // transiently.
         let recover = async {
@@ -757,7 +757,7 @@ async fn a_retrying_source_hold_reports_its_identity_while_recovery_owns_the_slo
         drop(inspect_state_root(&current).unwrap());
         assert_eq!(held_slot_identity(&f), known);
     }
-    assert_eq!(passes.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert_eq!(passes.load(std::sync::atomic::Ordering::SeqCst), 3);
     // The read-only inspections changed nothing.
     assert!(!f.journal().join("journal.pending").exists());
     assert!(

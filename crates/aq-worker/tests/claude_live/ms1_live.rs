@@ -29,7 +29,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const DEFAULT_CLI_VERSION: &str = aq_harness_catalog::CLAUDE_CLI_VERSION;
+const DEFAULT_CLI_VERSION: &str = "2.1.318";
 const HARNESS: &str = "claude-code";
 const MATERIAL: &str = "/aq/private/material";
 const OUT: &str = "/aq/work/out";
@@ -147,6 +147,7 @@ impl Live {
     /// interruption provably lands on a running Claude session.
     async fn wait_for_first_turn(&self, sandbox: &SandboxIdentity) -> Duration {
         let started = Instant::now();
+        let deadline = started + FIRST_TURN_TIMEOUT;
         loop {
             let transcript = read(&self.shared, sandbox, &format!("{OUT}/claude.jsonl"))
                 .await
@@ -155,7 +156,7 @@ impl Live {
                 return started.elapsed();
             }
             assert!(
-                started.elapsed() < FIRST_TURN_TIMEOUT,
+                Instant::now() < deadline,
                 "no Claude turn within {FIRST_TURN_TIMEOUT:?}"
             );
             tokio::time::sleep(Duration::from_secs(2)).await;
