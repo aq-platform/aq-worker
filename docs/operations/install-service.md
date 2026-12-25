@@ -87,6 +87,9 @@ in `service.toml`.
 | `recovery_pass_limit` | 6 | Failed recovery passes, or failed owed pushes, before the attempt's state moves to a reconciliation archive and the slot takes work again. Minimum 2. Source retention, transient transfer failures included, archives one pass earlier. Until then the slot reports `recovery_retry`. The count starts again when the worker build or the server build changes. |
 | `recovery_hold_max_ms` | 1800000 | How long one continuous recovery hold may keep a slot before its state is archived the same way. From one second to one week. |
 
+Neither limit applies while the slot's agent still runs: failed passes are not counted and the
+hold time starts once the agent has ended.
+
 A reconciliation archive (`reconciliation/<archive-id>` in the slot's state) keeps the journal
 and the checkout and is never pruned. The machine report lists it as a recovery incident.
 After the cause is fixed, the server's `slot_recover_archive_v1` order or

@@ -78,6 +78,8 @@ struct FakeBackend {
     owed_check_fails: std::sync::atomic::AtomicBool,
     /// The worktree still owes work after its push landed or its commit was kept.
     stays_owed: std::sync::atomic::AtomicBool,
+    /// The slot's agent still runs.
+    host_alive: std::sync::atomic::AtomicBool,
     /// The worker build ("" by default).
     build: String,
     /// Keeping an ended push's commit fails while set.
@@ -274,6 +276,9 @@ impl SlotBackend for FakeBackend {
     }
     fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
         Ok(*self.pending_worktree_claim.lock().unwrap())
+    }
+    fn host_alive(&self, _: &SlotContext) -> bool {
+        self.host_alive.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn build(&self) -> &str {
         &self.build

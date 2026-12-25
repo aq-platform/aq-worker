@@ -239,6 +239,11 @@ pub trait SlotBackend: Send + Sync + 'static {
     async fn runtime_available(&self, _ctx: &SlotContext) -> bool {
         true
     }
+    /// Whether an agent's host of this slot still runs. No failure count and no hold limit
+    /// archives the slot while it does.
+    fn host_alive(&self, _ctx: &SlotContext) -> bool {
+        false
+    }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>>;
     /// All attempts must be stopped, settled and source-retained before sealing an archive.
     /// None means unknown custody and prevents pressure reclamation.
@@ -1066,6 +1071,10 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
 
     fn archive_reconciliation(&self, ctx: &SlotContext, reason: &str) -> Result<()> {
         let layout = &self.sup.layout;
+        anyhow::ensure!(
+            !self.sup.backend.host_alive(ctx),
+            "the slot's agent still runs"
+        );
         self.queue_kept(ctx);
         let attempts = self.sup.backend.retained_attempts(ctx).unwrap_or_default();
         let attempt = match attempts.as_slice() {

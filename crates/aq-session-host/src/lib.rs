@@ -625,6 +625,18 @@ impl SessionHost {
         lost_guardian::know(&handle.identity);
         Ok(handle)
     }
+    /// Whether any host below `root` still runs, by the hosts' own records: this needs no
+    /// journal, so an unreadable journal cannot hide a running agent.
+    pub fn any_running(root: &Path) -> bool {
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                read_json::<GuardianIdentity>(&entry.path().join("identity.json"))
+                    .is_ok_and(|identity| Self::observe_existing(root, &identity).is_ok())
+            })
+    }
 }
 impl SessionHandle {
     pub fn directory(&self) -> &Path {

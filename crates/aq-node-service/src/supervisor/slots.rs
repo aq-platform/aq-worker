@@ -258,8 +258,12 @@ impl SlotRun {
             }
         }
         let settled = shared.settle(slot, self.node_id).await;
+        // A pass that failed while the agent still runs (the server was unreachable, say) uses
+        // up nothing: only a slot without a running agent is given up.
+        let alive = shared.sup.backend.host_alive(&ctx);
+        let failed = u32::from(!alive);
         if let Ok(Settlement::Unconfirmed(why)) = &settled {
-            self.recovery_failures = self.recovery_failures.saturating_add(1);
+            self.recovery_failures = self.recovery_failures.saturating_add(failed);
             if self.recovery_failures < shared.recovery_pass_limit() {
                 shared.mark_retrying(slot, why);
             } else {
@@ -287,6 +291,11 @@ impl SlotRun {
             }
             Ok(Settlement::Held) => {
                 self.recovery_failures = 0;
+                if alive {
+                    // The limit starts once the agent has ended.
+                    self.hold_deadline = None;
+                    return self.await_held(shared, None).await;
+                }
                 let now = tokio::time::Instant::now();
                 let deadline = *self
                     .hold_deadline
@@ -308,7 +317,7 @@ impl SlotRun {
             }
             Ok(outcome @ (Settlement::RetryHeld | Settlement::Unconfirmed(_))) => {
                 if matches!(outcome, Settlement::RetryHeld) {
-                    self.recovery_failures = self.recovery_failures.saturating_add(1);
+                    self.recovery_failures = self.recovery_failures.saturating_add(failed);
                 }
                 // A released slot's owed push ends by its own count (`unkept_push`).
                 if self.release.is_none()
@@ -322,7 +331,7 @@ impl SlotRun {
                 self.await_held(shared, Some(delay)).await
             }
             Err(e) => {
-                self.recovery_failures = self.recovery_failures.saturating_add(1);
+                self.recovery_failures = self.recovery_failures.saturating_add(failed);
                 let unconfirmed = shared
                     .sup
                     .backend

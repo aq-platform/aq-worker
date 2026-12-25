@@ -1388,6 +1388,7 @@ async fn the_control_reply_sets_the_recovery_pass_limit() {
         .lock()
         .unwrap()
         .insert(1, [Err(()), Err(()), Err(())].into());
+    script(&backend, 1, vec![Step::Hang]);
     let mut limited = reply(vec![], None).unwrap();
     limited.limits = Some(aq_protocol::NodeLimits {
         sandbox_headroom_bytes: 1,
@@ -1396,7 +1397,43 @@ async fn the_control_reply_sets_the_recovery_pass_limit() {
     });
     let (handle, tx) = start(&rig, &backend, &control(vec![Ok(limited)]));
     sleep(Duration::from_secs(31)).await;
-    let why = rig.layout.held_reason(1).unwrap();
+    let (_, _, why) = rig.layout.last_reconciliation(1).expect("archived");
     assert!(why.contains("2 recoveries failed"), "{why}");
     stop(handle, tx).await;
+}
+
+/// Runs a slot whose every recovery ends as `outcome`, first with its agent running for a day,
+/// then without: only the second is archived.
+async fn archived_only_after_the_agent_ends(outcome: fn() -> Result<RecoverOutcome, ()>) {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend {
+        host_alive: true.into(),
+        ..Default::default()
+    });
+    let outcomes = std::iter::repeat_with(outcome).take(10_000).collect();
+    backend.recovery.lock().unwrap().insert(1, outcomes);
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    let archives = rig.layout.reconciliation_dir(1);
+    sleep(Duration::from_secs(86_400)).await;
+    assert!(rig.layout.current(1).join("journal").exists());
+    assert_eq!(count(archives.clone()), 0);
+    assert!(!backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+
+    (backend.host_alive).store(false, std::sync::atomic::Ordering::SeqCst);
+    sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(count(archives), 1);
+    assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn passes_with_the_server_unreachable_never_archive_a_running_agent() {
+    archived_only_after_the_agent_ends(|| Err(())).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hold_limit_never_archives_a_running_agent() {
+    archived_only_after_the_agent_ends(|| Ok(RecoverOutcome::Held("sandbox_absent".into()))).await;
 }
