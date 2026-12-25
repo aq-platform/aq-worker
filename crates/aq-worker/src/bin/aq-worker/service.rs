@@ -558,6 +558,9 @@ impl SlotBackend for NativeSlotBackend {
     ) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
         aq_worker::native::runner::reclamation_receipts(&self.native_config(ctx)?, ctx.node_id)
     }
+    fn host_alive(&self, ctx: &SlotContext) -> bool {
+        aq_session_host::SessionHost::any_running(&ctx.host_root)
+    }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
         retained_attempts(&self.native_config(ctx)?, ctx.node_id)
     }

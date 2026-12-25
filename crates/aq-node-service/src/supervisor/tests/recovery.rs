@@ -1375,3 +1375,39 @@ async fn observation_refusal_is_a_retry_with_its_reason_until_attempt_recovers()
     assert_eq!(rig.layout.held_reason(1), None);
     stop(handle, tx).await;
 }
+
+/// Runs a slot whose every recovery ends as `outcome`, first with its agent running for a day,
+/// then without: only the second is archived.
+async fn archived_only_after_the_agent_ends(outcome: fn() -> Result<RecoverOutcome, ()>) {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend {
+        host_alive: true.into(),
+        ..Default::default()
+    });
+    let outcomes = std::iter::repeat_with(outcome).take(10_000).collect();
+    backend.recovery.lock().unwrap().insert(1, outcomes);
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    let archives = rig.layout.reconciliation_dir(1);
+    sleep(Duration::from_secs(86_400)).await;
+    assert!(rig.layout.current(1).join("journal").exists());
+    assert_eq!(count(archives.clone()), 0);
+    assert!(!backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+
+    (backend.host_alive).store(false, std::sync::atomic::Ordering::SeqCst);
+    sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(count(archives), 1);
+    assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn passes_with_the_server_unreachable_never_archive_a_running_agent() {
+    archived_only_after_the_agent_ends(|| Err(())).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hold_limit_never_archives_a_running_agent() {
+    archived_only_after_the_agent_ends(|| Ok(RecoverOutcome::Held("sandbox_absent".into()))).await;
+}
