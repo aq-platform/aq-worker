@@ -730,8 +730,8 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    the current image digest, installer digest and bundle digest for rollback.
    Save the profile's Antigravity and OpenCode opt-in settings before editing them.
 2. Deploy the aq-server catalog and Definitions from the same worker revision
-   first. Confirm that schema 3 control replies request Codex 0.180.0,
-   Antigravity 1.5.25 and OpenCode 1.19.6 by their catalog archive digests.
+   first. Confirm that schema 3 control replies request Codex 0.177.3,
+   Antigravity 1.5.25 and OpenCode 1.18.35 by their catalog archive digests.
    Allow the node to reach the catalog's vendor URLs and confirm the desired
    set's byte limit covers each archive and extracted executable.
    Keep the previous workers eligible for their existing Codex jobs until the
@@ -740,8 +740,8 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    digest, result adapter Definitions and Codex helpers. The catalog's exact
    version 1 image recipes and version 2 bundle recipes for this release are
    accepted by the new worker. The embedded Codex and the packaged helpers
-   must match 0.180.0 for an image launch before a bundle becomes available.
-   If the existing bundle still has the 0.177.3 Definitions, image CLI or helpers,
+   must match 0.177.3 for an image launch before a bundle becomes available.
+   If the existing bundle still has the 0.166.0 Definitions, image CLI or helpers,
    prepare the matching installation using [the CLI update runbook](harness-cli-update.md).
    Select Antigravity and OpenCode where needed using [the profile opt-in steps](template-rollout.md#6-opt-in-a-hosted-profile).
 4. Set `NEW_WORKER_IMAGE` to the reviewed `ghcr.io/aq-platform/aq-worker@sha256:…`
@@ -764,11 +764,11 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    Start Codex and Antigravity attempts and retain the node and attempt IDs,
    CLI startup events and template digest before resuming the deploy timer.
 
-If a schema 3 server still requests Codex 0.177.3, the new node reports Codex
-0.177.3 with `installed: false`, no `bundle_digest`, and
-`harness_bundle_catalog_mismatch` naming 0.180.0 as its own version. It fetches
-no Codex bundle for that request. The 0.177.3 offer also fails the new worker's
-closed Codex recipe, so that node stops taking fresh 0.177.3 Codex work even if
+If a schema 3 server still requests Codex 0.166.0, the new node reports Codex
+0.166.0 with `installed: false`, no `bundle_digest`, and
+`harness_bundle_catalog_mismatch` naming 0.177.3 as its own version. It fetches
+no Codex bundle for that request. The 0.166.0 offer also fails the new worker's
+closed Codex recipe, so that node stops taking fresh 0.166.0 Codex work even if
 the image contains that executable. Keep the old workers serving those offers
 until the matching server catalog is live. A pre-schema-3 server sends no
 desired bundle set, so the worker uses the template executable subject to the

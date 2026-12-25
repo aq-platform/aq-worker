@@ -987,7 +987,7 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     (config / "service.toml").write_text(f'slots = 1\nnative_template = "{original_path}"\n')
     (config / "slots/1/worker.toml").write_text(f'server_url = "{origin}"\n')
     settings = {
-        "opencode": ("1.19.6", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+        "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
         "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
     }
     allowlist = {"schema_version": 1, "entries": [{"name": "aq-tools", "version": "2",
@@ -1446,7 +1446,7 @@ def test_the_remote_check_reports_what_the_worker_service_says_without_secrets(t
                   "helper": {"path": str(present)}, "tmux": {"path": str(present)}}}}}
     (config / "native.json").write_text(json.dumps(native))
     (config / "service.toml").write_text(f'slots = 1\nnative_template = "{config / "native.json"}"\n')
-    log = "attempt failed: No such file or directory\ntoken " + "".join(("sk-", "ant-", "oat01-", "abcDEF_123")) + " seen\n" + "x" * 500 + "\n"
+    log = "attempt failed: No such file or directory\ntoken sk-ant-oat01-abcDEF_123 seen\n" + "x" * 500 + "\n"
     def fake_run(argv, **_):
         out = {"systemctl": "active\n", "journalctl": log}.get(Path(argv[0]).name, "aq-worker 0.5.1+abc\n")
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
