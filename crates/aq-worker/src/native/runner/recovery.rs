@@ -38,6 +38,8 @@ pub enum ReconcileDisposition {
 
 mod closure;
 use closure::closure_request;
+mod lost;
+pub use lost::{LostWork, push_lost_work};
 mod replay;
 #[cfg(test)]
 use replay::Receipt;

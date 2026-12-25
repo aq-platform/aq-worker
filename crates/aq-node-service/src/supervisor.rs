@@ -149,8 +149,9 @@ pub enum RecoverOutcome {
     Clean,
     Reported,
     Salvaged,
-    /// Its host was lost: the server failed it and retries the task (D2 ruling C). Its unsaved
-    /// work was not salvaged; its sandbox is kept for `release-sandbox`. The slot is free.
+    /// Its host was lost: the server failed it and retries the task (D2 ruling C). Its work
+    /// was pushed to its task branch first, when it could be; its sandbox is kept for
+    /// `release-sandbox`. The slot is free.
     Lost,
     /// Server-confirmed custody, ready to move the whole stopped generation.
     TerminalRetained {

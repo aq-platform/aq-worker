@@ -470,30 +470,42 @@ looks for an outside proof that every process of the lost host is dead:
 
 - `boot_changed`: the machine rebooted since the attempt started (the recorded
   boot id differs from `/proc/sys/kernel/random/boot_id`);
-- `cgroup_teardown`: the service runs under systemd and, when it started, its
-  unit's cgroup held only itself, and the lost guardian started before it on
-  this boot (kernel start times).
+- `cgroup_teardown`: the service runs under systemd, the lost guardian's own
+  process is gone, and the unit's cgroup holds only the service, the live
+  guardians it knows (agents that outlived a service restart) and their
+  descendants. This is checked for the one guardian on each recovery pass, so
+  an agent that still runs does not keep another slot held.
 
 With a proof, the service stops the attempt's sandbox (it is kept, never
-destroyed) and asks the server to release the attempt
+destroyed), copies the sandbox's work back into the attempt's worktree,
+commits it and pushes it, with the commits the agent recorded, to the
+attempt's task branch. It then asks the server to release the attempt
 (`POST /v1/worker/lost-attempts`, with the proof). The server fails it as
 `lost_after_reboot` (not charged to the retry, lineage-time or sandbox-minute
-budgets) or `lost_after_crash` (charged, like any crash) and retries the task
-from its original input: the attempt's unsaved work is not salvaged.
-`lost-ATTEMPT.json` in the slot's archived state records this, and the slot is
-free again. Release the kept sandbox with `service release-sandbox` (below).
+budgets) or `lost_after_crash` (charged, like any crash) and retries the task.
+`lost-ATTEMPT.json` in the slot's archived state records the pushed commit
+(`salvaged`, `work`), and the slot is free again. Release the kept sandbox
+with `service release-sandbox` (below).
 
-Target (2026-11-13, implementation pending): after a crash, kill or reboot the
-service tries once to salvage the lost attempt's unsaved work from the stopped
-sandbox and offers it to the retry as its starting point, told that it
-continues from interrupted, possibly half-finished work. After a successful
-salvage the sandbox is deleted at once. A sandbox whose salvage failed is kept
+While the push cannot land for a passing reason (aq-git or the server is
+unreachable), the slot is held as `lost_attempt_work_unpushed`, nothing is
+released and each recovery pass tries again. A push the server refuses (the
+attempt no longer holds its task), or one that failed `recovery_pass_limit`
+times for another reason, does not hold the slot: the attempt is released and
+its commit stays in the worktree, where the slot's owed push keeps it under
+`refs/aq-kept/ATTEMPT`. A sandbox that cannot be copied back (none, no staging
+evidence, a credential in its tree) is left as it is and only the recorded
+commits are pushed.
+
+Target (2026-11-13, implementation pending): after a successful salvage the
+sandbox is deleted at once. A sandbox whose salvage failed is kept
 only for inspection: at most `preserve.max_count` per machine (default 2),
 each for at most `preserve.max_age` (default 3 days), then the service deletes
 it. Both are settings. `service release-sandbox` then only deletes one sooner.
 A planned restart or stop is unchanged. Details: worker spec 0001 §16.
-Without a proof, or if the server refuses the release, the slot is held for
-the owner and the reason is logged.
+Without a proof the slot is held and the proof is looked for again on each
+recovery pass; if the server refuses the release, the slot is held for the
+owner and the reason is logged.
 
 The slot's aq-git was killed too. The restarted service removes the socket it
 left and clears its ownership fence (`aq-git recovery clear-fence`), but only
