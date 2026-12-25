@@ -517,10 +517,11 @@ impl Recovery<'_> {
         proof: Option<aq_protocol::StopProof>,
         why: String,
     ) -> Result<RecoverOutcome> {
-        // R15: the proof is asked for again on each pass. It holds once nothing of the dead
-        // guardian is left in the unit, whoever else still runs there.
+        // R15: a held slot is rechecked, and the proof asked for again. It holds once nothing of
+        // the dead guardian is left in the unit, whoever else still runs there. Not a failed
+        // pass: what is left may be the agent, which no pass count may give up.
         let Some(proof) = proof else {
-            return Ok(RecoverOutcome::RetryHeld(why));
+            return Ok(RecoverOutcome::Held(why));
         };
         let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
             &self.cfg.executor

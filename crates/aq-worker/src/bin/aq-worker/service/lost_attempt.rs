@@ -60,9 +60,9 @@ pub(super) async fn release_lost(
             "the lost attempt's sandbox could not be stopped: {e:#}; {why}"
         ));
     }
-    let work = match saved_work(save().await, state_dir, attempt, push_limit) {
+    let work = match saved_work(save().await, state_dir, attempt, push_limit, why) {
         Ok(work) => work,
-        Err(unpushed) => return RecoverOutcome::RetryHeld(format!("{unpushed}; {why}")),
+        Err(held) => return held,
     };
     let proof = match sent_proof(state_dir, attempt, proof) {
         Ok(proof) => proof,
@@ -92,15 +92,17 @@ pub(super) async fn release_lost(
 }
 
 /// What became of the lost attempt's work, for its record, once it may be released. Until
-/// then, the hold reason: a push that failed is tried again on the next recovery pass, without
-/// end while the failure is transient and `limit` times otherwise. After that the attempt is
-/// released without it: its commit stays in the worktree for the slot's owed push to keep.
+/// then, the hold and its reason: a push that failed is tried again on the next recovery pass.
+/// A transient failure is an ordinary hold and no failed pass, so a server that is slower to
+/// come back than this machine does not use up the pass limit; any other failure is counted
+/// and tried `limit` times. After that the attempt is released without it: its commit stays in the worktree for the slot's owed push to keep.
 fn saved_work(
     saved: Result<LostWork>,
     state_dir: &Path,
     attempt: Uuid,
     limit: u32,
-) -> Result<serde_json::Value, String> {
+    lost: &str,
+) -> Result<serde_json::Value, RecoverOutcome> {
     use serde_json::json;
     let e = match saved {
         Ok(LostWork::None) => return Ok(json!({"pushed": false})),
@@ -113,7 +115,8 @@ fn saved_work(
         }
         Err(e) => bounded_cause(&format!("{e:#}")),
     };
-    if SourceFailure::classify(&e) != SourceFailure::Transient {
+    let transient = SourceFailure::classify(&e) == SourceFailure::Transient;
+    if !transient {
         let file = state_dir.join(format!("lost-work-{attempt}.failures"));
         let failed = (std::fs::read_to_string(&file).ok())
             .and_then(|n| n.trim().parse::<u32>().ok())
@@ -127,10 +130,14 @@ fn saved_work(
             return Ok(json!({"pushed": false, "failed_pushes": failed, "error": e}));
         }
     }
-    Err(format!(
-        "{}: its work is not on its task branch yet, the push is tried again: {e}",
+    let why = format!(
+        "{}: its work is not on its task branch yet, the push is tried again: {e}; {lost}",
         held_attempt("lost_attempt_work_unpushed", attempt)
-    ))
+    );
+    Err(match transient {
+        true => RecoverOutcome::Held(why),
+        false => RecoverOutcome::RetryHeld(why),
+    })
 }
 
 fn loss_record(

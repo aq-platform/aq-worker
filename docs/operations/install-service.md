@@ -100,7 +100,7 @@ A slot that fails as it starts cannot report; it waits the same time without rep
 
 When the server's control reply carries `limits.recovery_pass_limit` (its `node-limits`
 Settings value), that value replaces `[retry].recovery_pass_limit` from the next pass on: 0
-never holds a slot for the count of failed passes, and 1 is read as 2. A server that sends
+never archives a slot for the count of failed passes, and 1 is read as 2. A server that sends
 none leaves the `service.toml` value in force.
 
 ## Install
@@ -504,7 +504,8 @@ with `service release-sandbox` (below).
 
 While the push cannot land for a passing reason (aq-git or the server is
 unreachable), the slot is held as `lost_attempt_work_unpushed`, nothing is
-released and each recovery pass tries again. A push the server refuses (the
+released and each recovery pass tries again; after `recovery_hold_max_ms` the
+attempt's state is archived, as for any hold. A push the server refuses (the
 attempt no longer holds its task), or one that failed `recovery_pass_limit`
 times for another reason, does not hold the slot: the attempt is released and
 its commit stays in the worktree, where the slot's owed push keeps it under

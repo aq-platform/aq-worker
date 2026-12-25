@@ -335,14 +335,14 @@ pub struct NodeLimits {
     pub sandbox_headroom_bytes: u64,
     /// Build-cache toolchain keys kept per project; older idle ones are deleted.
     pub build_cache_keys_kept: u32,
-    /// Failed recovery passes before a slot is held instead of retried; 0 never holds for the
-    /// count. Absent (an older server): the node's own `[retry].recovery_pass_limit`.
+    /// Failed recovery passes before a slot's state is archived and the slot freed; 0 never
+    /// archives for the count. Absent (an older server): the node's own `[retry].recovery_pass_limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_pass_limit: Option<u32>,
 }
 impl NodeLimits {
     /// The pass limit in force: the server's, else `configured`. The node needs at least two
-    /// passes (source retention holds one pass earlier).
+    /// passes (source retention gives up one pass earlier).
     pub fn recovery_pass_limit(limits: Option<&Self>, configured: u32) -> u32 {
         match limits.and_then(|limits| limits.recovery_pass_limit) {
             None => configured,

@@ -190,7 +190,7 @@ async fn a_rebooted_attempts_work_is_pushed_before_its_release() {
     for _ in 0..3 {
         let held = pass(Err(anyhow::anyhow!("push: connection refused"))).await;
         assert!(
-            matches!(&held, RecoverOutcome::RetryHeld(why)
+            matches!(&held, RecoverOutcome::Held(why)
                 if why.starts_with("lost_attempt_work_unpushed: attempt ") && why.contains("connection refused")),
             "{held:?}"
         );

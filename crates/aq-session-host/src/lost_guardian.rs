@@ -90,6 +90,17 @@ fn gone(process: &ProcessEvidence) -> bool {
     }
 }
 
+/// Whether the agent (its pane's process) below `directory` still runs, whatever became of its
+/// guardian: a killed guardian leaves it running. The tmux server alone is no agent.
+pub(crate) fn left_running(directory: &Path, guardian: &GuardianIdentity) -> bool {
+    supervisor::machine()
+        .is_ok_and(|(boot, ns)| boot == guardian.machine_boot_id && ns == guardian.pid_namespace)
+        && read_json::<HostObservation>(&directory.join("state.json"))
+            .ok()
+            .and_then(|state| state.pane)
+            .is_some_and(|pane| !gone(&pane.pane))
+}
+
 /// The unit's attestation for one guardian of this boot, as things are now: the systemd
 /// invocation and unit that hold none of its processes.
 fn unit_proof(guardian: &GuardianIdentity) -> Option<(String, String)> {
@@ -328,6 +339,36 @@ mod tests {
         let mut alive = guardian(NOW, own.start_ticks);
         (alive.process, alive.pid_namespace) = (own, supervisor::machine().unwrap().1);
         assert_eq!(unit_proof(&alive), None);
+    }
+    #[test]
+    fn an_agent_that_outlived_its_guardian_still_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (boot, namespace) = supervisor::machine().unwrap();
+        let mut state = running(&boot, 500);
+        // No process has this pid: the guardian is dead.
+        state.guardian.process.pid = 4_000_000_000;
+        state.guardian.pid_namespace = namespace;
+        let directory = root
+            .path()
+            .join(state.guardian.intent.launch_id.to_string());
+        std::fs::create_dir(&directory).unwrap();
+        let mut any_running = |pane: ProcessEvidence| {
+            state.pane.as_mut().unwrap().pane = pane;
+            let write = |name, bytes| std::fs::write(directory.join(name), bytes).unwrap();
+            write(
+                "identity.json",
+                serde_json::to_vec(&state.guardian).unwrap(),
+            );
+            write("state.json", serde_json::to_vec(&state).unwrap());
+            SessionHost::any_running(root.path())
+        };
+        let own = ownership::process_evidence(std::process::id()).unwrap();
+        let reused = ProcessEvidence {
+            start_ticks: own.start_ticks + 1,
+            ..own.clone()
+        };
+        assert!(any_running(own));
+        assert!(!any_running(reused));
     }
     #[test]
     fn recovery_uses_stored_observation_only_when_journal_observation_is_absent() {
