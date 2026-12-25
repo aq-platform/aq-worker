@@ -579,6 +579,7 @@ impl SessionHost {
         );
         let identity: GuardianIdentity = read_json(&directory.join("identity.json"))?;
         ensure!(identity.intent == *expected, "recovery guardian mismatch");
+        lost_guardian::know(&identity);
         let handle = SessionHandle {
             directory,
             identity,
@@ -621,6 +622,7 @@ impl SessionHost {
                 "observed host process no longer live"
             );
         }
+        lost_guardian::know(&handle.identity);
         Ok(handle)
     }
 }

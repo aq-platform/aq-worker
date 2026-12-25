@@ -1,5 +1,5 @@
 //! An absent journal only prompts a search for independent evidence. Only the
-//! long-lived daemon can use the startup cgroup attestation on this boot.
+//! long-lived daemon can attest what its unit's cgroup holds on this boot.
 use super::*;
 use aq_protocol::{LostAttemptRelease, LostReason};
 use aq_session_host::{GuardianIdentity, lost_guardian::service_stop_proof};

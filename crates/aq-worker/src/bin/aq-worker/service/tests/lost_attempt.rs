@@ -1,20 +1,23 @@
 use super::guardian::running;
 use super::*;
+use aq_worker::native::runner::LostWork;
 
 /// D2 under the proof-format ruling, in the service's terms: a lost guardian is held,
 /// never reported stopped. The reason names the outside proof found from real facts: a
-/// changed boot id, or the unit teardown attested from a cgroup holding only this process
-/// (a fake cgroup file); with a foreign pid there is no teardown proof.
+/// changed boot id, or the unit holding only this process and live guardians (a fake cgroup
+/// file); with a foreign pid there is no proof. R15: a guardian that outlived the service
+/// restart is such a foreign pid only until the service has met it again.
 #[test]
 fn a_lost_guardian_is_held_and_names_its_outside_proof() {
-    use aq_node_service::invocation::{holds_only, own_cgroup_procs, unit_of};
-    use aq_session_host::lost_guardian::{PriorGone, recover_stopped_with};
+    use aq_session_host::lost_guardian::recover_stopped_with;
+    use aq_session_host::lost_guardian::unit::{holds_only, own_cgroup_procs, unit_of};
     const OLD: &str = "00000000-0000-4000-8000-00000000000a";
     const NOW: &str = "00000000-0000-4000-8000-00000000000b";
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("runtime-wiped");
-    let held = |last: &aq_session_host::HostObservation, prior: Option<&PriorGone>| {
-        let result = recover_stopped_with(&gone, &last.guardian.intent, Some(last), NOW, prior);
+    let held = |last: &aq_session_host::HostObservation, unit: Option<(String, String)>| {
+        let intent = &last.guardian.intent;
+        let result = recover_stopped_with(&gone, intent, Some(last), NOW, |_| unit);
         let (proof, why) = unproven(&result).unwrap();
         assert_eq!(
             proof.is_some(),
@@ -27,15 +30,13 @@ fn a_lost_guardian_is_held_and_names_its_outside_proof() {
     std::fs::create_dir_all(&unit_dir).unwrap();
     let procs = own_cgroup_procs("0::/app.slice/aq-node@t.service\n", dir.path()).unwrap();
     let own = std::process::id();
-    let attested = |listed: &str| {
+    let attested = |listed: &str, live: &[u32]| {
         std::fs::write(&procs, listed).unwrap();
         let read = std::fs::read_to_string(&procs).unwrap();
-        let gone = holds_only(&read, own, |pid| (pid == own + 1).then_some(own));
-        gone.then(|| PriorGone {
-            boot: NOW.into(),
-            start_ticks: 900,
-            invocation_id: "0123456789abcdef0123456789abcdef".into(),
-            unit: unit_of(&procs).unwrap(),
+        let clear = holds_only(&read, own, live, |pid| (pid == own + 1).then_some(own));
+        clear.then(|| {
+            let invocation = "0123456789abcdef0123456789abcdef";
+            (invocation.to_owned(), unit_of(&procs).unwrap())
         })
     };
     let rebooted = held(&running(OLD), None);
@@ -43,17 +44,21 @@ fn a_lost_guardian_is_held_and_names_its_outside_proof() {
         rebooted.contains("\"proof_kind\":\"boot_changed\""),
         "{rebooted}"
     );
-    let ours = attested(&format!("{own}\n{}\n", own + 1));
-    let torn = held(&running(NOW), ours.as_ref());
+    let ours = attested(&format!("{own}\n{}\n", own + 1), &[]);
+    let torn = held(&running(NOW), ours);
     assert!(
         torn.contains("\"proof_kind\":\"cgroup_teardown\""),
         "{torn}"
     );
     assert!(torn.contains("aq-node@t.service"), "{torn}");
-    let foreign = attested(&format!("{own}\n1\n"));
-    assert!(foreign.is_none(), "a foreign pid: no attestation");
-    let none = held(&running(NOW), foreign.as_ref());
+    // Another slot's guardian survived the restart (pid 1 stands in for it).
+    let survivor = format!("{own}\n1\n");
+    let foreign = attested(&survivor, &[]);
+    assert!(foreign.is_none(), "a foreign pid: no proof");
+    let none = held(&running(NOW), foreign);
     assert!(none.contains("host stop unproven"), "{none}");
+    let readopted = held(&running(NOW), attested(&survivor, &[1]));
+    assert!(readopted.contains("cgroup_teardown"), "{readopted}");
     assert!(unproven(&Ok::<_, anyhow::Error>(())).is_none());
 }
 
@@ -63,7 +68,11 @@ fn test_loss(attempt: Uuid, proof: aq_protocol::StopProof) -> LostAttempt<'stati
         proof,
         claim_unreported: false,
         why: "lost",
+        push_limit: 2,
     }
+}
+async fn no_work() -> Result<LostWork> {
+    Ok(LostWork::None)
 }
 
 fn teardown(invocation: &str) -> aq_protocol::StopProof {
@@ -102,6 +111,7 @@ async fn a_proven_lost_attempt_is_released_and_frees_the_slot() {
             stopped.store(true, SeqCst);
             Ok(())
         },
+        no_work,
         async |r| {
             anyhow::ensure!(stopped.load(SeqCst), "stopped before the post");
             *posted.lock().unwrap() = Some(r.clone());
@@ -125,6 +135,7 @@ async fn a_proven_lost_attempt_is_released_and_frees_the_slot() {
     );
     let refused = release_lost(
         async || Ok(()),
+        no_work,
         async |_| anyhow::bail!("409 lost_attempt_effects_present"),
         dir.path(),
         test_loss(Uuid::from_u128(78), proof.clone()),
@@ -133,6 +144,7 @@ async fn a_proven_lost_attempt_is_released_and_frees_the_slot() {
     assert!(matches!(refused, RecoverOutcome::Held(why) if why.contains("refused")));
     let unstoppable = release_lost(
         async || anyhow::bail!("docker down"),
+        async || panic!("never copied back while the sandbox may run"),
         async |_| panic!("never posted while the sandbox may run"),
         dir.path(),
         test_loss(Uuid::from_u128(79), proof),
@@ -141,6 +153,99 @@ async fn a_proven_lost_attempt_is_released_and_frees_the_slot() {
     assert!(
         matches!(unstoppable, RecoverOutcome::Held(why) if why.contains("could not be stopped"))
     );
+}
+
+/// R15: after a reboot, the lost attempt's work is pushed to its branch once its sandbox is
+/// stopped and before the server is asked to release it. While the push cannot land for a
+/// passing reason, every pass tries it again and nothing is released.
+#[tokio::test]
+async fn a_rebooted_attempts_work_is_pushed_before_its_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let attempt = Uuid::from_u128(90);
+    let rebooted = aq_protocol::StopProof::BootChanged {
+        old_boot_id: Uuid::from_u128(1),
+        new_boot_id: Uuid::from_u128(2),
+    };
+    let steps = std::sync::Mutex::new(vec![]);
+    let step = |name| steps.lock().unwrap().push(name);
+    let pass = async |saved: Result<LostWork>| {
+        release_lost(
+            async || {
+                step("stop");
+                Ok(())
+            },
+            async || {
+                step("save");
+                saved
+            },
+            async |r| {
+                step("release");
+                Ok(answer(&r, true))
+            },
+            dir.path(),
+            test_loss(attempt, rebooted.clone()),
+        )
+        .await
+    };
+    for _ in 0..3 {
+        let held = pass(Err(anyhow::anyhow!("push: connection refused"))).await;
+        assert!(
+            matches!(&held, RecoverOutcome::RetryHeld(why)
+                if why.starts_with("lost_attempt_work_unpushed: attempt ") && why.contains("connection refused")),
+            "{held:?}"
+        );
+    }
+    assert_eq!(*steps.lock().unwrap(), ["stop", "save"].repeat(3));
+    assert!(!preserved_sandbox_record(dir.path(), attempt).exists());
+    let pushed = LostWork::Pushed {
+        commit: "c0ffee".into(),
+        copied: true,
+    };
+    assert_eq!(pass(Ok(pushed)).await, RecoverOutcome::Lost);
+    assert_eq!(steps.lock().unwrap()[6..], ["stop", "save", "release"]);
+    let record = record(dir.path(), attempt);
+    assert_eq!(record["salvaged"], true);
+    assert_eq!(record["reason"], "lost_after_reboot");
+    assert_eq!(
+        record["work"],
+        serde_json::json!({"pushed": true, "commit": "c0ffee", "sandbox_copied": true})
+    );
+}
+
+/// A push that can never land does not hold the slot: after `push_limit` failed pushes, or at
+/// once when the server refuses it, the attempt is released and its record says its work is
+/// not on its branch.
+#[tokio::test]
+async fn a_lost_attempts_unpushable_work_does_not_hold_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (broken, refused) = (Uuid::from_u128(91), Uuid::from_u128(92));
+    let pass = async |attempt, saved: Result<LostWork>| {
+        release_lost(
+            async || Ok(()),
+            async || saved,
+            async |r| Ok(answer(&r, true)),
+            dir.path(),
+            test_loss(attempt, teardown("a")),
+        )
+        .await
+    };
+    let grant = || {
+        Err(anyhow::anyhow!(
+            "worktree still exists but its grant is missing"
+        ))
+    };
+    assert!(matches!(
+        pass(broken, grant()).await,
+        RecoverOutcome::RetryHeld(_)
+    ));
+    assert_eq!(pass(broken, grant()).await, RecoverOutcome::Lost);
+    let record_of = |attempt| record(dir.path(), attempt);
+    assert_eq!(record_of(broken)["salvaged"], false);
+    assert_eq!(record_of(broken)["work"]["failed_pushes"], 2);
+    let work = LostWork::Refused { copied: true };
+    assert_eq!(pass(refused, Ok(work)).await, RecoverOutcome::Lost);
+    assert_eq!(record_of(refused)["salvaged"], false);
+    assert_eq!(record_of(refused)["work"]["sandbox_copied"], true);
 }
 
 /// #51 review I1: the first proof is stored before the post and reused by every retry and
@@ -153,6 +258,7 @@ async fn a_lost_release_retry_reuses_its_first_proof() {
     let sent = std::sync::Mutex::new(vec![]);
     let refused = release_lost(
         async || Ok(()),
+        no_work,
         async |r| {
             sent.lock().unwrap().push(r.proof.clone());
             anyhow::bail!("server unreachable")
@@ -165,6 +271,7 @@ async fn a_lost_release_retry_reuses_its_first_proof() {
     // After a restart the service attests a new invocation: the first proof is still sent.
     let again = release_lost(
         async || Ok(()),
+        no_work,
         async |r| {
             sent.lock().unwrap().push(r.proof.clone());
             Ok(answer(&r, true))
@@ -177,6 +284,7 @@ async fn a_lost_release_retry_reuses_its_first_proof() {
     assert_eq!(*sent.lock().unwrap(), [teardown("a"), teardown("a")]);
     let other = release_lost(
         async || Ok(()),
+        no_work,
         async |_| anyhow::bail!("409 conflict: lost_attempt_released_with_another_proof"),
         dir.path(),
         test_loss(Uuid::from_u128(81), teardown("c")),
@@ -193,6 +301,7 @@ async fn a_budget_held_lost_release_keeps_the_slot_held() {
     let attempt = Uuid::from_u128(82);
     let outcome = release_lost(
         async || Ok(()),
+        no_work,
         async |r| Ok(answer(&r, false)),
         dir.path(),
         test_loss(attempt, teardown("a")),
@@ -214,6 +323,7 @@ async fn a_lost_attempt_with_a_claim_keeps_its_sandbox() {
     let (lost, claimed) = (Uuid::from_u128(83), Uuid::from_u128(84));
     let outcome = release_lost(
         async || Ok(()),
+        no_work,
         async |r| Ok(answer(&r, true)),
         dir.path(),
         LostAttempt {
@@ -292,7 +402,8 @@ fn a_lost_guardian_release_fits_half_a_worker_stack() {
             let attempt = Uuid::from_u128(80);
             let post = async |r: aq_protocol::LostAttemptRelease| Ok(answer(&r, true));
             let proof = teardown("b");
-            let released = release_lost(async || Ok(()), post, &state, test_loss(attempt, proof));
+            let loss = test_loss(attempt, proof);
+            let released = release_lost(async || Ok(()), no_work, post, &state, loss);
             (Box::pin(released).await, record(&state, attempt))
         }))
         .unwrap()
@@ -355,6 +466,7 @@ async fn an_unwritten_lost_record_holds_the_slot() {
     std::fs::create_dir(preserved_sandbox_record(dir.path(), attempt)).unwrap();
     let outcome = release_lost(
         async || Ok(()),
+        no_work,
         async |r| Ok(answer(&r, true)),
         dir.path(),
         LostAttempt {

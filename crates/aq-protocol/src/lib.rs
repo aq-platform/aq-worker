@@ -444,9 +444,9 @@ pub enum StopProof {
         old_boot_id: Uuid,
         new_boot_id: Uuid,
     },
-    /// The service's systemd unit was torn down before this invocation: when invocation
-    /// `invocation_id` of `unit` started, its cgroup held only that invocation's processes,
-    /// and the guardian started before it on the same boot.
+    /// No process of the guardian is left in the service's systemd unit: invocation
+    /// `invocation_id` of `unit` found the guardian's own process gone and its cgroup holding
+    /// only the service, live guardians and their descendants, on the guardian's boot.
     CgroupTeardown { invocation_id: String, unit: String },
 }
 impl StopProof {
@@ -502,8 +502,9 @@ fn is_service_unit(unit: &str) -> bool {
 /// POST /v1/worker/lost-attempts (swarm phase 1, D2 ruling C). A restarted node asks the
 /// server to release the hold on one of its attempts whose host was lost (its guardian cannot
 /// prove the stop) and to retry the task. `proof` is the outside fact that every process of the
-/// lost host is dead: `boot_changed` or `cgroup_teardown`, never `guardian`. The attempt's
-/// unsaved work is not salvaged; its preserved sandbox stays for the operator.
+/// lost host is dead: `boot_changed` or `cgroup_teardown`, never `guardian`. The node has
+/// pushed the attempt's work to its task branch before it asks; its preserved sandbox stays
+/// for the operator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LostAttemptRelease {
