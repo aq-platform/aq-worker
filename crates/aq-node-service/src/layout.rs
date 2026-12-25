@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod reconciliation;
 mod terminal;
 pub use terminal::ManagedCheckout;
 
@@ -316,12 +317,16 @@ impl Layout {
         self.slot_state(slot)
             .join(format!("terminal-{attempt}-{generation}"))
     }
-    /// Present only while the slot's recovery is held for the owner: the reason, which
-    /// `service status` reports for the slot.
     /// Declines of attempts that failed before launch, kept until the server answers.
     pub fn slot_declines(&self, slot: u32) -> PathBuf {
         self.slot_state(slot).join("declines")
     }
+    /// Reports of commits kept on this node instead of pushed, kept until the server answers.
+    pub fn slot_kept(&self, slot: u32) -> PathBuf {
+        self.slot_state(slot).join("kept")
+    }
+    /// Present only while the slot's recovery is held for the owner: the reason, which
+    /// `service status` reports for the slot.
     pub fn slot_held(&self, slot: u32) -> PathBuf {
         self.slot_state(slot).join("held")
     }

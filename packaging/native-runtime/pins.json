@@ -14,8 +14,8 @@
     "aq-git-source.tar.gz": {
       "version": "0.2.0",
       "repository": "https://github.com/aq-platform/aq-git",
-      "source_revision": "71a9f7bd3edf807403d548492361b75c4c70a89e",
-      "sha256": "711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225"
+      "source_revision": "1b13a48ca41847a02314bad6d500d61cda753e0d",
+      "sha256": "13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857"
     },
     "git-2.56.0.tar.xz": {
       "version": "2.56.0",

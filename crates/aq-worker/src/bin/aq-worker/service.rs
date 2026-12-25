@@ -74,6 +74,17 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
+    /// Queue a retained reconciliation archive after its recovery failure is fixed.
+    RecoverArchive {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        node: u32,
+        #[arg(long)]
+        slot: u32,
+        #[arg(long)]
+        archive_id: Uuid,
+    },
     /// Verify this worker's digest and checkpoint command in a pinned sandbox image.
     #[cfg(feature = "provider_records")]
     CheckSandboxWorker {
@@ -123,6 +134,22 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
+        ServiceCmd::RecoverArchive {
+            profile,
+            node,
+            slot,
+            archive_id,
+        } => {
+            let (machine, _) = loaded(&profile)?;
+            ensure!(
+                machine.enrolled_nodes().contains(&node)
+                    && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&slot),
+                "unknown node or slot"
+            );
+            machine
+                .for_node(node)
+                .request_archived_recovery(slot, archive_id)
+        }
         #[cfg(feature = "provider_records")]
         ServiceCmd::CheckSandboxWorker { socket, image } => {
             use aq_sandbox_archive::docker_engine::{Api, UnixSocketTransport, validate_socket};
@@ -531,6 +558,9 @@ impl SlotBackend for NativeSlotBackend {
     ) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
         aq_worker::native::runner::reclamation_receipts(&self.native_config(ctx)?, ctx.node_id)
     }
+    fn host_alive(&self, ctx: &SlotContext) -> bool {
+        aq_session_host::SessionHost::any_running(&ctx.host_root)
+    }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
         retained_attempts(&self.native_config(ctx)?, ctx.node_id)
     }
@@ -545,6 +575,9 @@ impl SlotBackend for NativeSlotBackend {
         let kept = recovery::terminal_retention::released(&ctx.state_dir)?;
         Ok(pending.filter(|attempt| kept.as_ref().is_none_or(|k| k.attempt_id != *attempt)))
     }
+    fn build(&self) -> &str {
+        env!("AQ_WORKER_VERSION")
+    }
     async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         self.owed_source_push(ctx).await
     }
@@ -556,9 +589,8 @@ impl SlotBackend for NativeSlotBackend {
         ctx: &SlotContext,
         attempt: Uuid,
         error: &anyhow::Error,
-        released: bool,
     ) -> bool {
-        (self.owed_push_refused_for_good(ctx, attempt, error, released)).await
+        self.owed_push_refused_for_good(ctx, attempt, error).await
     }
     async fn keep_owed(
         &self,

@@ -515,11 +515,88 @@ def test_slot_release_leaves_the_order_for_the_worker(tmp_path, monkeypatch):
     for directory in (state / 'nodes/2/slots/3', state / 'slots/2'):
         (directory / 'current').mkdir(parents=True)
         (directory / 'held').write_text('recovery_exhausted: attempt x: 404')
-    report = helper.run_diagnostic(config, job, 2)
-    assert report == {'ok': True, 'phase': 'slot_release', 'details': {'slot': 3, 'hold_code': 'recovery_exhausted'}}
+    assert helper.run_diagnostic(config, job, 2) is None, 'nothing is answered before the worker acts'
     assert (state / 'nodes/2/slots/3/current/server-released').read_text() == 'op'
     # The node's first slot lives at slots/<node>; another slot's order never reaches it.
     assert not (state / 'slots/2/current/server-released').exists()
-    assert helper.run_diagnostic(config, {**job, 'slot': 1}, 2)['ok']
+    assert helper.run_diagnostic(config, {**job, 'slot': 1}, 2) is None
     assert (state / 'slots/2/current/server-released').exists()
     assert helper.run_diagnostic(config, {**job, 'slot': 0}, 2)['phase'] == 'receiver'
+
+
+def test_archive_recovery_queues_only_the_named_generation(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    helper = login_helper()
+    state = tmp_path / "state"
+    monkeypatch.setattr(helper, "profile_state_root", lambda _: state)
+    archive = "e1d71380-4b83-4877-801d-21a1dea48aae"
+    slot = state / "nodes" / "2" / "slots" / "3"
+    retained = slot / "reconciliation" / archive
+    retained.mkdir(parents=True)
+    (retained / "reconciliation.json").write_text(json.dumps({"id": archive}))
+    current = slot / "current"
+    current.mkdir()
+    (current / "journal").write_text("new assignment")
+    job = {"kind": "slot_recover_archive_v1", "slot": 3, "archive_id": archive}
+
+    for _ in range(2):
+        assert helper.run_diagnostic(config, job, 2) == {
+            "ok": True, "phase": "archive_recovery_queued",
+            "details": {"slot": 3, "archive_id": archive},
+        }
+    assert (retained / "reconciliation-retry").is_file()
+    assert (current / "journal").read_text() == "new assignment"
+    assert not helper.run_diagnostic(config, {**job, "slot": 1}, 2)["ok"]
+    assert not helper.run_diagnostic(config, {**job, "archive_id": ".."}, 2)["ok"]
+
+
+def test_slot_release_is_ok_only_once_the_slot_is_archived(tmp_path, monkeypatch):
+    import uuid
+    helper = login_helper(); package, config = login_profile(tmp_path)
+    state = tmp_path / 'state'; slot = state / 'nodes/2/slots/3'; current = slot / 'current'
+    monkeypatch.setattr(helper, 'profile_state_root', lambda _: state)
+    stopped = []
+    monkeypatch.setattr(helper, 'worker_stopped', lambda _: bool(stopped))
+    current.mkdir(parents=True)
+    (slot / 'held').write_text('result_source_retention_failed: attempt x: 403')
+    first, second, third = (str(uuid.UUID(int=n)) for n in (1, 2, 3))
+    jobs, receipts = [], []
+    def request(_config, body, _slot):
+        if body:
+            receipts.append(body)
+            return {'operation_id': None}
+        return jobs.pop(0) if jobs else {'operation_id': None}
+    monkeypatch.setattr(helper, 'diagnostic_request', request)
+    poll = lambda: helper.sync_diagnostics_slot(package, config, 2)
+    order = lambda operation: jobs.append({'kind': 'slot_release_v1', 'operation_id': operation, 'slot': 3, 'installer_sha256': None})
+
+    order(first)
+    poll()
+    assert (current / 'server-released').read_text() == first
+    order(first)  # The server hands a running order out again.
+    poll()
+    assert receipts == [], 'the worker has not acted on the order'
+    # The worker's pass kept the slot: the order failed, with the reason.
+    (current / 'server-release-held').write_text(first + '\nterminal_detach_failed: attempt x: disk')
+    poll()
+    assert [(r['operation_id'], r['report']['ok']) for r in receipts] == [(first, False)]
+    assert 'terminal_detach_failed' in receipts[0]['report']['error']
+    # A new order is not answered by the old pass; a stopped worker answers it.
+    order(second)
+    poll()
+    assert len(receipts) == 1
+    stopped.append(True)
+    poll()
+    assert (receipts[1]['operation_id'], receipts[1]['report']['ok']) == (second, False)
+    stopped.clear()
+    # Archived: ok, although the server hands nothing out any more.
+    order(third)
+    poll()
+    (slot / 'archive').mkdir()
+    current.rename(slot / 'archive/20261224T000000Z-abcd')
+    (slot / 'held').unlink()
+    poll()
+    assert (receipts[2]['operation_id'], receipts[2]['report']) == (
+        third, {'ok': True, 'phase': 'slot_release', 'details': {'slot': 3}})
+    poll()
+    assert len(receipts) == 3

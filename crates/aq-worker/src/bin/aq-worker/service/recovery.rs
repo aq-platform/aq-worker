@@ -123,6 +123,7 @@ impl Default for SlotRecovery {
 impl SlotRecovery {
     pub(super) fn add(&mut self, recovered: Result<RecoverOutcome>) {
         match recovered {
+            Ok(exhausted @ RecoverOutcome::Exhausted(_)) => self.held = Some(exhausted),
             Ok(held @ (RecoverOutcome::Held(_) | RecoverOutcome::RetryHeld(_))) => {
                 self.held.get_or_insert(held);
             }
@@ -255,7 +256,7 @@ pub(super) async fn source_retries(
         std::fs::File::open(state)?.sync_all()?;
         Ok(())
     };
-    let (passes, kind, cause, error) = if passes >= limit && kind != SourceFailure::Transient {
+    let (passes, kind, cause, error) = if passes >= limit {
         let cause = if cause.is_empty() {
             "last pass interrupted"
         } else {
@@ -305,10 +306,9 @@ pub(super) async fn source_retries(
         return Err(e);
     }
     let code = held_attempt("result_source_retention_failed", attempt);
-    Ok(match kind {
-        SourceFailure::Transient => RecoverOutcome::RetryHeld(format!("{code}: {cause}")),
-        _ => RecoverOutcome::Held(format!("{code}: {limit} recovery passes used: {cause}")),
-    })
+    Ok(RecoverOutcome::Exhausted(format!(
+        "{code}: {limit} recovery passes used: {cause}"
+    )))
 }
 
 fn bounded_cause(cause: &str) -> String {
@@ -549,8 +549,9 @@ impl Recovery<'_> {
     }
 }
 
-/// Whether the server confirms it released the slot journal's stopped `attempt` (a reconcile
-/// under its original IDs answers `Released`).
+/// Whether the server confirms it released the slot journal's ended `attempt` (a reconcile
+/// under its original IDs answers `Released`). The answer is the proof: no local stop record is
+/// needed, so an attempt whose guardian was lost can be confirmed too.
 pub(super) async fn stopped_attempt_released(
     cfg: &NativeConfig,
     worker: &WorkerConfig,
@@ -568,11 +569,6 @@ pub(super) async fn stopped_attempt_released(
             .attempts
             .get(&attempt)
             .context("native recovery attempt absent")?;
-        ensure!(
-            source_retention_unknown(a)
-                || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
-            "expected a stopped attempt"
-        );
         let host = a
             .native_host
             .as_ref()

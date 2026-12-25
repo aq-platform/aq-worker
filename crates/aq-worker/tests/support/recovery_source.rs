@@ -1136,6 +1136,18 @@ async fn an_unpushed_stopped_worktree_is_an_owed_push_until_it_lands() {
     };
     publish(attempt.clone());
 
+    // An attempt that never launched an agent owes no push, whatever its worktree's HEAD
+    // (attempt 03ac9b03, never granted, held desktop slot 1 for 13 hours).
+    let mut never_launched = attempt.clone();
+    (never_launched.native_host, never_launched.result) = (None, None);
+    publish(never_launched);
+    assert!(
+        owed_source_candidates(&config, worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    publish(attempt.clone());
+
     let owed = owed_source_candidates(&config, worker.node_id).unwrap();
     assert_eq!(owed.len(), 1);
     let owed = owed.into_iter().next().unwrap();

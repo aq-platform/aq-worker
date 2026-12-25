@@ -11,6 +11,19 @@ pub struct SlotAvailability {
     pub boot_id: Uuid,
     pub observed_at_ms: u64,
     pub unavailable: Vec<UnavailableSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_incidents: Vec<RecoveryIncident>,
+}
+
+/// Bounded recovery evidence, independent of whether the slot is now available.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryIncident {
+    pub slot: u32,
+    pub attempt_id: Option<Uuid>,
+    pub archive_id: Option<Uuid>,
+    pub code: String,
+    pub cause: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +65,8 @@ impl Default for HeldSlotIdentity {
 pub struct SlotHistory {
     observed: BTreeMap<u32, Option<UnavailableSlot>>,
     last_report: Option<u64>,
+    current_failures: BTreeMap<u32, RecoveryIncident>,
+    archived_failures: BTreeMap<u32, RecoveryIncident>,
 }
 
 impl SlotHistory {
@@ -64,6 +79,9 @@ impl SlotHistory {
         if !(1..=1024).contains(&slot) {
             return;
         }
+        if reason.is_none() {
+            self.current_failures.remove(&slot);
+        }
         let state = self.observed.entry(slot).or_default();
         let code = reason.map(public_code);
         if state.as_ref().map(|s| s.code.as_str()) != code {
@@ -74,6 +92,19 @@ impl SlotHistory {
                 identity: HeldSlotIdentity::default(),
             });
         }
+    }
+
+    pub fn clear_archive(&mut self, slot: u32) {
+        self.archived_failures.remove(&slot);
+    }
+
+    pub fn incident(&mut self, incident: RecoveryIncident) {
+        let entries = if incident.archive_id.is_some() {
+            &mut self.archived_failures
+        } else {
+            &mut self.current_failures
+        };
+        entries.insert(incident.slot, incident);
     }
 
     pub fn snapshot(
@@ -102,6 +133,12 @@ impl SlotHistory {
             boot_id,
             observed_at_ms: now,
             unavailable,
+            recovery_incidents: self
+                .current_failures
+                .values()
+                .chain(self.archived_failures.values())
+                .cloned()
+                .collect(),
         })
     }
 }

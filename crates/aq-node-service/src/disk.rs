@@ -84,7 +84,7 @@ pub fn usage(layout: &Layout) -> aq_machine_load::disk::DiskUsage {
             })
             .map(|p| bytes(p))
             .sum::<u64>();
-        usage.slot_archives += bytes(&slot.join("archive"));
+        usage.slot_archives += bytes(&slot.join("archive")) + bytes(&slot.join("reconciliation"));
     }
     usage.harness_bundles = bytes(&layout.state_root.join("harnesses"));
     usage.logs = bytes(&layout.state_root.join("logs"))
