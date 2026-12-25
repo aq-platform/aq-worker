@@ -877,7 +877,11 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let released = current.join(SERVER_RELEASED).exists()
             || matches!(recovered, Ok(RecoverOutcome::Released));
         let recovered = match recovered {
-            Ok(RecoverOutcome::Held(why) | RecoverOutcome::RetryHeld(why)) if released => {
+            Ok(
+                RecoverOutcome::Held(why)
+                | RecoverOutcome::RetryHeld(why)
+                | RecoverOutcome::Exhausted(why),
+            ) if released => {
                 tracing::warn!(
                     slot,
                     "the server released this slot while recovery was held: {why}"

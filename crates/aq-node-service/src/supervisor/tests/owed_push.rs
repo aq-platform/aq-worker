@@ -340,22 +340,26 @@ async fn a_push_the_server_refuses_for_good_keeps_its_commit_and_frees_the_slot(
 /// a confirmation of the refusal.
 #[tokio::test(start_paused = true)]
 async fn a_server_release_ends_a_refused_owed_push() {
-    let rig = rig(1);
-    journal(&rig, 1);
-    let backend = refused(false);
-    let held = || Ok(RecoverOutcome::Held("journal_inconsistent".into()));
-    (backend.recovery.lock().unwrap()).insert(1, [held(), held()].into());
-    write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
-    script(&backend, 1, vec![Step::Hang]);
-    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
-    sleep(Duration::from_secs(1)).await;
-    assert_eq!(calls(&backend), ["recover:1", "push:1", "keep:1", "run:1"]);
-    assert_eq!(rig.layout.held_reason(1), None);
-    let record = kept_record(&rig);
-    assert_eq!(record["disposition"], "superseded_push_retained_locally");
-    assert_eq!(record["reference"], format!("refs/aq-kept/{ATTEMPT}"));
-    assert_eq!(record["server_released"], true);
-    stop(handle, tx).await;
+    for ended in [
+        RecoverOutcome::Held("journal_inconsistent".into()),
+        RecoverOutcome::Exhausted("result_source_retention_failed: passes used".into()),
+    ] {
+        let rig = rig(1);
+        journal(&rig, 1);
+        let backend = refused(false);
+        (backend.recovery.lock().unwrap()).insert(1, [Ok(ended)].into());
+        write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
+        script(&backend, 1, vec![Step::Hang]);
+        let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(calls(&backend), ["recover:1", "push:1", "keep:1", "run:1"]);
+        assert_eq!(rig.layout.held_reason(1), None);
+        let record = kept_record(&rig);
+        assert_eq!(record["disposition"], "superseded_push_retained_locally");
+        assert_eq!(record["reference"], format!("refs/aq-kept/{ATTEMPT}"));
+        assert_eq!(record["server_released"], true);
+        stop(handle, tx).await;
+    }
 }
 
 /// A 403 the server does not confirm, and any refusal whose commit could not be kept, is not
