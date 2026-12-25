@@ -685,7 +685,7 @@ async fn hold_environments(
         tracing::error!(%node, "admitted environments not held: {e:#}");
     }
 }
-/// Self-repair P47: runs the node's qualification jobs (the projects' `sandbox_check`) in
+/// Self-repair P47, R16: runs the node's qualification jobs (the projects' `node_check`) in
 /// sandboxes set up as its attempts' are, from the same live settings a slot admits with.
 #[cfg(feature = "project_environments")]
 async fn qualify_node(
@@ -743,10 +743,13 @@ async fn qualify_node(
                 boot_id: boot,
                 attempt_id: job.job_id,
             };
-            // An environment the node does not hold yet: the job stays open until it is pulled.
+            // An environment the node does not hold is the job's failure, with that reason.
+            let limit =
+                (job.limit_secs > 0).then(|| std::time::Duration::from_secs(job.limit_secs));
             let (driver, _lease) = driver_config(&settings, owner, &job, tree)?;
             let connect = DockerLocalBackend::connect_unix;
-            aq_worker::sandbox_driver::qualify::run(&driver, &job.commands, connect, stop).await
+            let commands = &job.commands;
+            aq_worker::sandbox_driver::qualify::run(&driver, commands, limit, connect, stop).await
         }
     };
     if let Err(e) = qualify::run(&server, git, work, interval, stop.clone(), sandbox).await {
