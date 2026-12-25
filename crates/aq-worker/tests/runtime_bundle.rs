@@ -200,15 +200,15 @@ fn assert_harness_pins(pins: &Value) {
     );
     assert_eq!(opencode_pin["archive_member"], "package/bin/opencode");
     assert_digests(opencode_pin, "opencode", &["archive_sha256", "sha256"]);
-    // Verified against the 1.19.6 npm archive and its native executable.
+    // Verified against the 1.18.35 npm archive and its native executable.
     // Checking exact bytes also rejects a different, well-formed digest.
     assert_eq!(
         opencode_pin["archive_sha256"],
-        "378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff"
+        "e5c8997d5d0024d9686a849f20d462766d83646e74d9751dfb172715f2216133"
     );
     assert_eq!(
         opencode_pin["sha256"],
-        "aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173"
+        "77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa"
     );
     let antigravity = &pins["inputs"]["antigravity"];
     assert_eq!(
@@ -488,7 +488,7 @@ mod opencode_advertisement {
 
     #[test]
     fn opencode_is_advertised_only_when_the_node_configures_it() {
-        assert_eq!(OPENCODE_CLI_VERSION, "1.19.6");
+        assert_eq!(OPENCODE_CLI_VERSION, "1.18.35");
         let list = allowlist(OPENCODE_CLI_VERSION);
         let without = pairs(&[
             ("claude", aq_harness_catalog::CLAUDE_CLI_VERSION),
@@ -500,7 +500,7 @@ mod opencode_advertisement {
             pairs(&[
                 ("claude", aq_harness_catalog::CLAUDE_CLI_VERSION),
                 ("codex", aq_codex_mapper::CODEX_CLI_VERSION),
-                ("opencode", "1.19.6")
+                ("opencode", "1.18.35")
             ])
         );
         // Codex and Claude advertisement is the same with or without OpenCode.
@@ -511,7 +511,7 @@ mod opencode_advertisement {
         assert!(advertisements(&list, &[select("opencode-only")], false, false).is_err());
         assert_eq!(
             advertised(&list, "opencode-only", true),
-            pairs(&[("opencode", "1.19.6")])
+            pairs(&[("opencode", "1.18.35")])
         );
         // The node opts in with `"opencode": true`; absent means not configured.
         let config = |doc| serde_json::from_value::<TemplateAllowlistConfig>(doc).unwrap();

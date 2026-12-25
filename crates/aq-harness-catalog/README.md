@@ -7,12 +7,12 @@ shared by mappers and admission policies. Model minimums and release feeds also 
 records and harness, route and observation lookups. Gemini has no executor and is deliberately absent.
 
 `python3 scripts/package-admission.py` publishes a deterministic companion
-archive and hash manifest under `protocol/releases/aq-harness-catalog-0.1.6.*`.
+archive and hash manifest under `protocol/releases/aq-harness-catalog-0.1.5.*`.
 Keep published versions immutable; future catalog changes need a new package
 version, matching admission dependency and publication-script entry.
 
-To vendor into aq-server, run `python3 scripts/vendor-harness-catalog.py --output /tmp/aq-server-vendor/aq-harness-catalog-0.1.6`, then install the resulting complete crate into
-`vendor/aq-harness-catalog-0.1.6`, then use a version-pinned path dependency (or
+To vendor into aq-server, run `python3 scripts/vendor-harness-catalog.py --output /tmp/aq-server-vendor/aq-harness-catalog-0.1.5`, then install the resulting complete crate into
+`vendor/aq-harness-catalog-0.1.5`, then use a version-pinned path dependency (or
 crates.io patch), as for aq-admission. Keep the JSON in the vendored copy: it is
 embedded by `include_str!`. No workspace-inherited manifest fields or worker
 crates are needed. Server catalog/compiled-recipe checks belong in aq-server.
@@ -70,9 +70,3 @@ admission 0.3.9 (Claude Code 2.1.357). Only the Codex bundle pins
 and the recipe digests derived from its version change; IDs, routes, models and
 the `gpt-6.3-astra` 0.177.3 floor are unchanged. Earlier publications remain
 byte-identical. Deploy the matching server catalog and worker together.
-
-Catalog 0.1.6 and admission 0.3.11 pin OpenCode 1.19.6 on top of catalog 0.1.5 and
-admission 0.3.10 (Codex 0.180.0, Claude Code 2.1.357). Only the OpenCode bundle pins
-and the recipe digests derived from its version change; IDs, routes and models are
-unchanged. Earlier publications remain byte-identical. Deploy the matching server
-catalog and worker together.
