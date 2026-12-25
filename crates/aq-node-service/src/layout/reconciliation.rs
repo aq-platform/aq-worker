@@ -13,7 +13,8 @@ struct Record {
 }
 
 impl Layout {
-    pub(super) fn reconciliation_dir(&self, slot: u32) -> PathBuf {
+    /// Generations archived with unresolved custody. Nothing prunes them.
+    pub fn reconciliation_dir(&self, slot: u32) -> PathBuf {
         self.slot_state(slot).join("reconciliation")
     }
 

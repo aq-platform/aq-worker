@@ -321,14 +321,64 @@ impl NodeSession {
     }
 }
 
-/// Lock an existing slot state root without opening or changing its journal.
-pub fn lock_state_root(path: &std::path::Path) -> Result<std::fs::File> {
+/// How often, and how long in total, an owner retries while only brief read-only
+/// inspections (shared locks) hold the state root.
+const INSPECTION_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+const INSPECTION_RETRIES: u32 = 400;
+
+fn open_state_root(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let held = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    fs2::FileExt::try_lock_exclusive(&held).context("native state scope already owned")?;
+        .open(path)
+}
+
+/// Lock an existing slot state root without opening or changing its journal.
+///
+/// The lock is exclusive and a competing owner is refused at once. A read-only inspection
+/// ([`inspect_state_root`], e.g. a machine report reading a held slot) holds only a shared
+/// lock for a moment; the owner waits for it to end instead of failing on its cadence.
+pub fn lock_state_root(path: &std::path::Path) -> Result<std::fs::File> {
+    lock_state_root_waiting(path, INSPECTION_RETRIES, || {
+        std::thread::sleep(INSPECTION_RETRY)
+    })
+}
+
+fn lock_state_root_waiting(
+    path: &std::path::Path,
+    retries: u32,
+    mut wait: impl FnMut(),
+) -> Result<std::fs::File> {
+    let held = open_state_root(path)?;
+    let mut left = retries;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&held) {
+            Ok(()) => break,
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock || left == 0 => {
+                return Err(e).context("native state scope already owned");
+            }
+            Err(e) => {
+                // Only shared holders let this probe in; an exclusive owner refuses it.
+                if fs2::FileExt::try_lock_shared(&held).is_err() {
+                    return Err(e).context("native state scope already owned");
+                }
+                fs2::FileExt::unlock(&held).context("release the inspection probe")?;
+            }
+        }
+        left -= 1;
+        wait();
+    }
+    check_state_root(path, &held)?;
+    Ok(held)
+}
+
+/// Lock an existing slot state root for a brief read-only inspection. The shared lock
+/// yields to an owner: it fails (`WouldBlock`) while recovery or an attempt holds the root,
+/// and an owner waits for it to be released (see [`lock_state_root`]).
+pub fn inspect_state_root(path: &std::path::Path) -> Result<std::fs::File> {
+    let held = open_state_root(path)?;
+    fs2::FileExt::try_lock_shared(&held).context("native state scope already owned")?;
     check_state_root(path, &held)?;
     Ok(held)
 }
@@ -354,6 +404,56 @@ fn orderly_scope_release_allows_recovery_while_an_inherited_descriptor_is_open()
     assert!(own_state_root(dir.path()).is_err());
     drop(successor);
     own_state_root(dir.path()).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_obtains_the_slot_after_a_brief_inspection_releases_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let would_block = |e: &anyhow::Error| {
+        e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)
+            == Some(std::io::ErrorKind::WouldBlock)
+    };
+    // A machine report inspects the held slot while recovery tries to take it.
+    let mut inspection = Some(inspect_state_root(dir.path()).unwrap());
+    let mut waits = 0;
+    let owner = lock_state_root_waiting(dir.path(), 3, || {
+        waits += 1;
+        // The inspection is still running on the first retry, then ends.
+        if waits == 2 {
+            drop(inspection.take());
+        }
+    })
+    .unwrap();
+    assert_eq!(waits, 2);
+    // The owner is exclusive: a report yields, and a competing owner is refused at once.
+    assert!(would_block(&inspect_state_root(dir.path()).unwrap_err()));
+    let mut competing_waits = 0;
+    let competing = lock_state_root_waiting(dir.path(), 3, || competing_waits += 1);
+    assert!(would_block(&competing.unwrap_err()));
+    assert_eq!(competing_waits, 0);
+    drop(owner);
+    // An inspection that outlasts the bounded wait still refuses the owner.
+    let inspection = inspect_state_root(dir.path()).unwrap();
+    let concurrent = inspect_state_root(dir.path()).unwrap();
+    let mut bounded = 0;
+    let refused = lock_state_root_waiting(dir.path(), 2, || bounded += 1);
+    assert!(would_block(&refused.unwrap_err()));
+    assert_eq!(bounded, 2);
+    drop((inspection, concurrent));
+    // The state-root checks still apply to both lock kinds.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(inspect_state_root(dir.path()).is_err());
+    assert!(lock_state_root(dir.path()).is_err());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().with_extension("link");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    assert!(inspect_state_root(&link).is_err());
+    assert!(lock_state_root(&link).is_err());
+    std::fs::remove_file(link).unwrap();
+    lock_state_root(dir.path()).unwrap();
 }
 
 /// Verify a held directory descriptor still names the same private state root.

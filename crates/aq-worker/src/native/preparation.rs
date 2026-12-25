@@ -16,6 +16,7 @@ struct InputAttempt {
 }
 type Phase = super::http::preparation_v2::AcceptedPreparation;
 type Refresh = super::http::preparation_refresh_v1::AcceptedPreparation;
+mod admission_race;
 mod context;
 mod runner_prepare;
 mod runner_refresh;
@@ -204,6 +205,12 @@ impl InputPipeline {
             Ok(())
         })
         .await
+    }
+    pub(crate) fn open_mail(
+        &self,
+        host: &super::launch::LocalPhaseHost,
+    ) -> Result<super::runner::sandbox::mail::MailLoop> {
+        host.open_mail(self.client.clone())
     }
     /// MS1/B3: read this attempt's pending cancellation from the node's own
     /// poll. A zero-capacity poll asks for no offers; the server answers

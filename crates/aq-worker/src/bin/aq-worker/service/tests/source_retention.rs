@@ -484,3 +484,54 @@ async fn lfs_checkpoint_transfer_errors_classify_transient_vs_refused_for_recove
     .unwrap();
     assert_eq!(released, RecoverOutcome::Released);
 }
+
+/// aq-worker e6f06260 (attempt 58f6c710): an owed push is ended without landing only on a
+/// refusal of this attempt's publication (HTTP 403) that AQ confirms, by its slot release or
+/// a reconcile that answers `Released` (`recovery::confirmed_release`). A 5xx, a reset or
+/// refused connection, a timeout and an unconfirmed 403 never end it: the slot stays held.
+#[tokio::test]
+async fn an_owed_push_refusal_is_final_only_when_aq_confirms_the_attempt_gone() {
+    use owed_push::final_refusal;
+    let attempt = Uuid::from_u128(0x58f6_c710);
+    let refused = |of: Uuid| {
+        anyhow::Error::from(aq_node_git::PublicationRefused {
+            attempt: of,
+            target: "refs/heads/aq/b9df5a1c".into(),
+        })
+        .context(format!("owed push of attempt {of}"))
+    };
+    let unasked = || async { panic!("only a 403 refusal asks AQ") };
+    for ordinary in [
+        "push to refs/heads/aq/b9df5a1c failed 3 times: error: RPC failed; HTTP 500 curl 22 \
+         The requested URL returned error: 500",
+        "git ls-remote failed (Some(128)): fatal: unable to access 'https://aq/': \
+         The requested URL returned error: 503",
+        "push to refs/heads/aq/b9df5a1c failed 3 times: Recv failure: Connection reset by peer",
+        "git ls-remote failed (Some(128)): fatal: unable to access 'https://aq/': \
+         Failed to connect to aq port 443: Connection refused",
+        "push to refs/heads/aq/b9df5a1c failed 3 times: Operation timed out after 30000 \
+         milliseconds with 0 bytes received",
+        // A 403 in text only (an edge refusal, say) is not the typed publication refusal.
+        "git ls-remote failed (Some(128)): fatal: unable to access 'https://aq/': \
+         The requested URL returned error: 403",
+    ] {
+        for released in [false, true] {
+            let error = anyhow::anyhow!("{ordinary}");
+            assert!(
+                !final_refusal(attempt, &error, released, unasked()).await,
+                "{ordinary} (released: {released})"
+            );
+        }
+    }
+    // Another attempt's refusal says nothing about this one.
+    let other = refused(Uuid::from_u128(0x1af2_84ff));
+    assert!(!final_refusal(attempt, &other, true, unasked()).await);
+    // A 403 AQ does not confirm (still held, a failed or refused reconcile) is retried.
+    let error = refused(attempt);
+    assert!(!final_refusal(attempt, &error, false, async { Ok(false) }).await);
+    let lookup = async { anyhow::bail!("the server refused to reconcile: RecoveryRequired") };
+    assert!(!final_refusal(attempt, &error, false, lookup).await);
+    // Confirmed: by a reconcile that answers Released, or by the server's slot release.
+    assert!(final_refusal(attempt, &error, false, async { Ok(true) }).await);
+    assert!(final_refusal(attempt, &error, true, unasked()).await);
+}

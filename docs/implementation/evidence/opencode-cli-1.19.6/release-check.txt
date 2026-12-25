@@ -1,0 +1,31 @@
+claude: pinned=2.1.357 latest=2.1.358
+{
+  "cli_version": "2.1.358",
+  "bundle": {
+    "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.358.tgz",
+    "archive_sha256": "2da49c7c61ec87f27789f9f2e0cbd40b39a1dffa156f10df74c3e674cd83368a",
+    "binary_sha256": "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5",
+    "installed_size_bytes": 326460080
+  }
+}
+codex: pinned=0.177.3 latest=0.180.0
+{
+  "cli_version": "0.180.0",
+  "bundle": {
+    "url": "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz",
+    "archive_sha256": "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008",
+    "binary_sha256": "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b",
+    "installed_size_bytes": 317412152
+  }
+}
+opencode: pinned=1.18.35 latest=1.19.6
+{
+  "cli_version": "1.19.6",
+  "bundle": {
+    "url": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz",
+    "archive_sha256": "378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff",
+    "binary_sha256": "aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173",
+    "installed_size_bytes": 215845040
+  }
+}
+antigravity: pinned=1.5.25 latest=unavailable (no public release feed configured)

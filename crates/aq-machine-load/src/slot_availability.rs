@@ -32,6 +32,30 @@ pub struct UnavailableSlot {
     pub slot: u32,
     pub code: String,
     pub since_ms: u64,
+    /// The held journal's session, which can precede the reporting boot.
+    #[serde(default)]
+    pub identity: HeldSlotIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HeldSlotIdentity {
+    Known {
+        attempt_id: Uuid,
+        assignment_generation: u64,
+        boot_id: Uuid,
+    },
+    Unknown {
+        missing_evidence: String,
+    },
+}
+
+impl Default for HeldSlotIdentity {
+    fn default() -> Self {
+        Self::Unknown {
+            missing_evidence: "identity_not_observed".into(),
+        }
+    }
 }
 
 /// Observations belong to a single node session and start empty on every boot. They are
@@ -65,6 +89,7 @@ impl SlotHistory {
                 slot,
                 code: code.into(),
                 since_ms: now,
+                identity: HeldSlotIdentity::default(),
             });
         }
     }
@@ -128,6 +153,7 @@ pub fn public_code(reason: &str) -> &'static str {
         Some("journal_unreadable") => "journal_unreadable",
         Some("prepare_disposition_unknown") => "prepare_disposition_unknown",
         Some("recovery_retry") => "recovery_retry",
+        Some("observation_refusal") => "observation_refusal",
         Some("recovery_exhausted") => "recovery_exhausted",
         Some("result_source_retention_failed") => "result_source_retention_failed",
         Some("result_source_workspace_missing") => "result_source_workspace_missing",
@@ -159,7 +185,8 @@ mod tests {
             vec![UnavailableSlot {
                 slot: 2,
                 code: "copy_back_refused".into(),
-                since_ms: 5
+                since_ms: 5,
+                identity: HeldSlotIdentity::default(),
             }]
         );
         assert!(h.snapshot(node, boot, 2, 9).is_none());

@@ -332,9 +332,9 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
 
 @pytest.mark.parametrize(("case", "status", "invocations"), [
     ("node", "stale_node", 0),
-    ("boot", "stale_boot", 1),
-    ("attempt", "stale_attempt", 1),
-    ("generation", "wrong_generation", 1),
+    ("boot", "assignment_mismatch", 1),
+    ("attempt", "assignment_mismatch", 1),
+    ("generation", "assignment_mismatch", 1),
     ("journal_missing", "unavailable", 1),
     ("older_worker", "unsupported", 1),
     ("extra_command", "invalid_scope", 0),
@@ -371,6 +371,12 @@ def test_held_slot_diagnosis_reports_only_scoped_evidence(
     elif case == "bad_output":
         diagnosis["journal_attempt"]["stopped_receipt_digest"] = str(worker)
     expected = {"status": status}
+    if status == "assignment_mismatch":
+        journal = diagnosis["journal_attempt"]
+        expected["expected_identity"] = {
+            "status": "known", "attempt_id": journal["attempt_id"],
+            "assignment_generation": journal["generation"], "boot_id": journal["boot_id"],
+        }
     if status == "unavailable":
         expected["missing_evidence"] = {
             "journal_missing": "journal_missing",
@@ -413,6 +419,23 @@ def test_held_slot_projects_recovery_failures(held_slot_receiver):
     details = poll(diagnosis)["report"]["details"]
     assert details["missing_evidence"] == "recovery_in_progress"
     assert details["diagnosis"] == diagnosis
+
+
+def test_held_slot_diagnosis_while_recovery_owns_the_slot_answers_with_its_identity(held_slot_receiver):
+    # The worker answers from the published binding while a source-recovery pass holds
+    # the slot lock: the reported identity, with the typed busy gap and retry action.
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(hold_code="result_source_retention_failed",
+                     missing_evidence="recovery_in_progress", recovery_owner="aq_owner",
+                     recovery_failures={"count": 8, "last_cause": "source_transport_unconfirmed"})
+    journal = diagnosis["journal_attempt"]
+    assert (journal["attempt_id"], journal["generation"], journal["boot_id"]) == (
+        job["expected_attempt_id"], job["expected_generation"], job["boot_id"])
+    report = poll({**diagnosis, "next_action": "retry_inspection"})["report"]
+    assert report == {"ok": True, "phase": "held_slot_diagnosis",
+                      "details": {"status": "observed", "diagnosis": diagnosis}}
+    assert report["details"]["diagnosis"]["missing_evidence"] == "recovery_in_progress"
+    assert len(calls()) == 1
 
 
 def test_receiver_handles_v1_diagnostic_poll(held_slot_receiver):
@@ -962,7 +985,7 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     (config / "service.toml").write_text(f'slots = 1\nnative_template = "{original_path}"\n')
     (config / "slots/1/worker.toml").write_text(f'server_url = "{origin}"\n')
     settings = {
-        "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+        "opencode": ("1.19.6", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
         "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
     }
     allowlist = {"schema_version": 1, "entries": [{"name": "aq-tools", "version": "2",
@@ -1401,7 +1424,7 @@ def test_the_remote_check_reports_what_the_worker_service_says_without_secrets(t
                   "helper": {"path": str(present)}, "tmux": {"path": str(present)}}}}}
     (config / "native.json").write_text(json.dumps(native))
     (config / "service.toml").write_text(f'slots = 1\nnative_template = "{config / "native.json"}"\n')
-    log = "attempt failed: No such file or directory\ntoken sk-ant-oat01-abcDEF_123 seen\n" + "x" * 500 + "\n"
+    log = "attempt failed: No such file or directory\ntoken " + "".join(("sk-", "ant-", "oat01-", "abcDEF_123")) + " seen\n" + "x" * 500 + "\n"
     def fake_run(argv, **_):
         out = {"systemctl": "active\n", "journalctl": log}.get(Path(argv[0]).name, "aq-worker 0.5.1+abc\n")
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
@@ -2144,3 +2167,33 @@ def test_lfs_hosted_update_selects_bundled_git_and_keeps_enrollment(tmp_path):
     once = service.read_bytes()
     helper.configure(package, config, 'https://worker.example', '/usr/bin/podman', 1, 'a' * 64)
     assert service.read_bytes() == once
+
+
+@pytest.mark.parametrize("mismatch", ["attempt", "generation", "boot", "unknown"])
+def test_held_slot_reported_identity_can_retry_assignment_mismatch(held_slot_receiver, mismatch):
+    _, job, diagnosis, _, poll, _ = held_slot_receiver
+    journal = diagnosis["journal_attempt"].copy()
+    identity = {"status": "known", "attempt_id": journal["attempt_id"],
+                "assignment_generation": journal["generation"], "boot_id": journal["boot_id"]}
+    if mismatch in ("attempt", "unknown"):
+        job["expected_attempt_id"] = diagnosis["expected_attempt_id"] = str(uuid.uuid4())
+    elif mismatch == "generation":
+        job["expected_generation"] = diagnosis["expected_generation"] = journal["generation"] + 1
+    else:
+        job["boot_id"] = str(uuid.uuid4())
+    if mismatch == "unknown":
+        diagnosis["journal_attempt"] = None
+        diagnosis["missing_evidence"] = "journal_missing"
+    details = poll(diagnosis)["report"]["details"]
+    assert details == {"status": "assignment_mismatch", "expected_identity": (
+        {"status": "unknown", "missing_evidence": "journal_missing"}
+        if mismatch == "unknown" else identity
+    )}
+    # A later observation of a previously unknown journal uses the same wire identity.
+    diagnosis["journal_attempt"] = journal
+    job["operation_id"] = str(uuid.uuid4())
+    job["expected_attempt_id"] = diagnosis["expected_attempt_id"] = identity["attempt_id"]
+    job["expected_generation"] = diagnosis["expected_generation"] = identity["assignment_generation"]
+    job["boot_id"] = identity["boot_id"]
+    diagnosis["missing_evidence"] = None
+    assert poll(diagnosis)["report"]["details"]["status"] == "observed"

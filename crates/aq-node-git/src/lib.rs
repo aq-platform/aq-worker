@@ -22,7 +22,7 @@ pub mod lfs;
 pub mod managed;
 mod owed_push;
 pub use fetch_ref::{FetchRefused, fetched_alias};
-pub use owed_push::OWED_PUSHED;
+pub use owed_push::{KeptOwed, OWED_KEPT, OWED_PUSHED, kept_ref};
 #[cfg(feature = "environment-try")]
 mod record_merge;
 #[cfg(feature = "environment-try")]
@@ -1828,7 +1828,7 @@ impl NodeGit {
         self.discard(worktree.grant.repository_id, &main_view(&worktree.path))?;
         self.discard(worktree.grant.repository_id, &worktree.path)?;
         std::fs::remove_file(record(&worktree.path))?;
-        for kept in [PUSH_FAILED, PUSH_LFS, OWED_PUSHED] {
+        for kept in [PUSH_FAILED, PUSH_LFS, OWED_PUSHED, OWED_KEPT] {
             let kept = worktree.path.with_extension(kept);
             if kept.exists() {
                 std::fs::remove_file(kept)?;

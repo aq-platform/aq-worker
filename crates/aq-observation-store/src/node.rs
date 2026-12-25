@@ -87,6 +87,8 @@ pub struct NodeLimits {
     /// First pause after a failed server call; doubles up to `retry_max`.
     pub retry_start: Duration,
     pub retry_max: Duration,
+    /// Maximum continuous transport outage before attempts stop running blind.
+    pub refusal_window: Duration,
     /// How long a finished source may keep draining its transcript.
     pub finish_drain: Duration,
 }
@@ -103,6 +105,7 @@ impl Default for NodeLimits {
             poll: Duration::from_millis(250),
             retry_start: Duration::from_secs(1),
             retry_max: Duration::from_secs(30),
+            refusal_window: Duration::from_secs(60),
             finish_drain: Duration::from_secs(5),
         }
     }
@@ -240,11 +243,28 @@ enum Command {
     Finish(Uuid),
 }
 
+/// Shared deadline lets an attempt detect expiry even while the synchronous
+/// peer is waiting for its (separately bounded) HTTP response.
+#[derive(Default)]
+struct UploadHealth {
+    deadline: Mutex<Option<Instant>>,
+    announced: AtomicBool,
+}
+impl UploadHealth {
+    fn expired(&self) -> bool {
+        self.deadline
+            .lock()
+            .unwrap()
+            .is_some_and(|at| Instant::now() >= at)
+    }
+}
+
 /// Registers sources with a running node service. Cheap to clone.
 #[derive(Clone)]
 pub struct Observations {
     commands: mpsc::Sender<Command>,
     statuses: Statuses,
+    upload_refused: Arc<UploadHealth>,
 }
 impl Observations {
     /// Starts observing one attempt's transcript and returns at once; collection
@@ -280,6 +300,10 @@ pub struct SourceHandle {
     observations: Observations,
 }
 impl SourceHandle {
+    /// Node transport loss is independent of transcript collection/activity.
+    pub fn upload_refused(&self) -> bool {
+        self.observations.upload_refused.expired()
+    }
     pub fn source_id(&self) -> Uuid {
         self.id
     }
@@ -326,7 +350,8 @@ impl Node {
                 && (1..=4096).contains(&limits.discovery_entries)
                 && !limits.poll.is_zero()
                 && !limits.retry_start.is_zero()
-                && limits.retry_start <= limits.retry_max,
+                && limits.retry_start <= limits.retry_max
+                && !limits.refusal_window.is_zero(),
             "observation limits out of range"
         );
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -338,6 +363,7 @@ impl Node {
         let root = std::fs::canonicalize(directory)?.join(node_id.to_string());
         let (commands, inbox) = mpsc::channel();
         let statuses = Statuses::default();
+        let upload_refused = Arc::new(UploadHealth::default());
         let stop = Arc::new(AtomicBool::new(false));
         let mut service = Service {
             root,
@@ -353,6 +379,7 @@ impl Node {
             peer,
             log: Box::new(log),
             statuses: statuses.clone(),
+            upload_refused: upload_refused.clone(),
             sources: BTreeMap::new(),
             orphans: BTreeMap::new(),
             released: BTreeSet::new(),
@@ -367,7 +394,11 @@ impl Node {
             .name("aq-node-observations".into())
             .spawn(move || service.run(&inbox, &stopped))?;
         Ok(Self {
-            observations: Observations { commands, statuses },
+            observations: Observations {
+                commands,
+                statuses,
+                upload_refused,
+            },
             stop,
             thread: Some(thread),
         })
@@ -401,6 +432,7 @@ struct Orphan {
 struct Retry {
     at: Option<Instant>,
     pause: Duration,
+    first_failure: Option<Instant>,
 }
 impl Retry {
     fn due(&self) -> bool {
@@ -408,7 +440,11 @@ impl Retry {
     }
     fn failed(&mut self, limits: &NodeLimits) {
         self.pause = (self.pause * 2).clamp(limits.retry_start, limits.retry_max);
-        self.at = Some(Instant::now() + self.pause);
+        self.first_failure.get_or_insert_with(Instant::now);
+        // UUID entropy avoids synchronizing every node after load shedding.
+        let jitter = u64::from(Uuid::new_v4().as_bytes()[0]);
+        let delay = self.pause.mul_f64(0.75 + jitter as f64 / 1020.0);
+        self.at = Some(Instant::now() + delay);
     }
 }
 
@@ -434,6 +470,7 @@ struct Service<P> {
     peer: P,
     log: Box<dyn Fn(String) + Send>,
     statuses: Statuses,
+    upload_refused: Arc<UploadHealth>,
     sources: BTreeMap<Uuid, Tracked>,
     /// Store rows no handle owns: sources of earlier boots, waiting to be
     /// registered again (resumed) or, after `resume_grace`, fenced and released.
@@ -461,7 +498,9 @@ impl<P: NodePeer> Service<P> {
             while let Ok(command) = inbox.try_recv() {
                 self.command(command);
             }
-            if self.round(&mut intent) {
+            let busy = self.round(&mut intent);
+            self.check_upload_health();
+            if busy {
                 continue;
             }
             match inbox.recv_timeout(self.node.poll) {
@@ -470,6 +509,25 @@ impl<P: NodePeer> Service<P> {
                 // Every registrar and handle is gone: nothing can be observed.
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
+        }
+    }
+    fn check_upload_health(&mut self) {
+        *self.upload_refused.deadline.lock().unwrap() =
+            [self.transport.first_failure, self.delivery.first_failure]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|at| at + self.node.refusal_window);
+        let refused = self.upload_refused.expired();
+        if self
+            .upload_refused
+            .announced
+            .swap(refused, Ordering::SeqCst)
+            != refused
+        {
+            self.note(if refused {
+                "observation_refusal: observation upload recovery window exhausted; attempts must stop".into()
+            } else { "observation upload recovered".into() });
         }
     }
     fn command(&mut self, command: Command) {
@@ -764,11 +822,13 @@ impl<P: NodePeer> Service<P> {
                     }
                 }
                 self.delivery = Retry::default();
+                self.check_upload_health();
                 self.note("transport owner active".into());
                 Ok(true)
             }
             Err(error) => {
                 self.delivery.failed(&self.node);
+                self.check_upload_health();
                 self.note(format!("delivery failing, batch kept: {error:#}"));
                 Ok(false)
             }

@@ -84,7 +84,14 @@ in `service.toml`.
 | `offer_pause_max_ms` | 30000 | Ceiling of that pause. It doubles while the same kind of failure repeats and starts again after another kind or a finished attempt. |
 | `fault_backoff_start_ms` | 30000 | After any other failure (the sandbox, the disk, a refused credential) and after a failed recovery. Doubles until an attempt finishes. |
 | `fault_backoff_max_ms` | 300000 | Ceiling of that back-off. |
-| `recovery_pass_limit` | 6 | Failed recovery passes before a hold, with a minimum of 2. Source retention holds one pass earlier and continues retrying transient transfer failures at the capped fault backoff. |
+| `recovery_pass_limit` | 6 | Failed recovery passes, or failed owed pushes, before the attempt's state moves to a reconciliation archive and the slot takes work again. Minimum 2. Source retention, transient transfer failures included, archives one pass earlier. |
+| `recovery_hold_max_ms` | 1800000 | How long one continuous recovery hold may keep a slot before its state is archived the same way. From one second to one week. |
+
+A reconciliation archive (`reconciliation/<archive-id>` in the slot's state) keeps the journal
+and the checkout and is never pruned. The machine report lists it as a recovery incident.
+After the cause is fixed, the server's `slot_recover_archive_v1` order or
+`aq-worker service recover-archive --profile <name> --node <n> --slot <n> --archive-id <id>`
+puts it back into its slot, which recovers it when it is next idle.
 
 A slot that fails as it starts cannot report; it waits the same time without reporting.
 
@@ -336,12 +343,20 @@ report with the server's historical node, boot, slot, attempt and generation.
 
 The acknowledgement uses the existing `operation_id` and `report` envelope.
 The report has phase `held_slot_diagnosis` and a `details.status` of
-`observed`, `stale_node`, `stale_boot`, `stale_attempt`, `wrong_generation`,
-`unavailable`, `unsupported` or `invalid_scope`. `ok` is true for
+`observed`, `stale_node`, `assignment_mismatch`, `unavailable`, `unsupported`
+or `invalid_scope`. A held-slot identity mismatch includes the bounded
+`details.expected_identity` described in [the held-slot identity contract](held-slot-identity.md). `ok` is true for
 `observed`. Read `details.diagnosis.missing_evidence` for evidence gaps even
 when the journal identity matches. Every `unavailable` report also includes a
 nonempty `details.missing_evidence`, including setup errors and
-`recovery_in_progress` when a recovery pass owns the current slot. A hold naming
+`recovery_in_progress` when a recovery pass owns the current slot before any
+binding is durable. Once a binding is published, a request with the reported
+identity is answered while recovery owns the slot: `observed` with the journal
+identity from the published snapshot, and
+`missing_evidence = "recovery_in_progress"`. Identity mismatches are still
+reported as such, and the local `diagnose-hold` output also gives
+`next_action = "retry_inspection"`. The workspace that pass may be changing is
+not observed. A hold naming
 the requested attempt can include `recovery_failures.count` and
 `recovery_failures.last_cause` from its saved failures file. The last cause is a
 bounded category; private diagnostics stay on the node. Repeating a pending
@@ -685,8 +700,8 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    the current image digest, installer digest and bundle digest for rollback.
    Save the profile's Antigravity and OpenCode opt-in settings before editing them.
 2. Deploy the aq-server catalog and Definitions from the same worker revision
-   first. Confirm that schema 3 control replies request Codex 0.177.3,
-   Antigravity 1.5.25 and OpenCode 1.18.35 by their catalog archive digests.
+   first. Confirm that schema 3 control replies request Codex 0.180.0,
+   Antigravity 1.5.25 and OpenCode 1.19.6 by their catalog archive digests.
    Allow the node to reach the catalog's vendor URLs and confirm the desired
    set's byte limit covers each archive and extracted executable.
    Keep the previous workers eligible for their existing Codex jobs until the
@@ -695,8 +710,8 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    digest, result adapter Definitions and Codex helpers. The catalog's exact
    version 1 image recipes and version 2 bundle recipes for this release are
    accepted by the new worker. The embedded Codex and the packaged helpers
-   must match 0.177.3 for an image launch before a bundle becomes available.
-   If the existing bundle still has the 0.166.0 Definitions, image CLI or helpers,
+   must match 0.180.0 for an image launch before a bundle becomes available.
+   If the existing bundle still has the 0.177.3 Definitions, image CLI or helpers,
    prepare the matching installation using [the CLI update runbook](harness-cli-update.md).
    Select Antigravity and OpenCode where needed using [the profile opt-in steps](template-rollout.md#6-opt-in-a-hosted-profile).
 4. Set `NEW_WORKER_IMAGE` to the reviewed `ghcr.io/aq-platform/aq-worker@sha256:…`
@@ -719,11 +734,11 @@ Rerun setup when updating the checkout so supervisors inherit rollout fixes.
    Start Codex and Antigravity attempts and retain the node and attempt IDs,
    CLI startup events and template digest before resuming the deploy timer.
 
-If a schema 3 server still requests Codex 0.166.0, the new node reports Codex
-0.166.0 with `installed: false`, no `bundle_digest`, and
-`harness_bundle_catalog_mismatch` naming 0.177.3 as its own version. It fetches
-no Codex bundle for that request. The 0.166.0 offer also fails the new worker's
-closed Codex recipe, so that node stops taking fresh 0.166.0 Codex work even if
+If a schema 3 server still requests Codex 0.177.3, the new node reports Codex
+0.177.3 with `installed: false`, no `bundle_digest`, and
+`harness_bundle_catalog_mismatch` naming 0.180.0 as its own version. It fetches
+no Codex bundle for that request. The 0.177.3 offer also fails the new worker's
+closed Codex recipe, so that node stops taking fresh 0.177.3 Codex work even if
 the image contains that executable. Keep the old workers serving those offers
 until the matching server catalog is live. A pre-schema-3 server sends no
 desired bundle set, so the worker uses the template executable subject to the
@@ -802,7 +817,8 @@ procedure; the deployer does not replace a locally installed worker binary.
 The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
 On job polls and receipt submissions, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
 the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
-supported job kinds. Both receivers announce `held_slot_diagnosis_v1` and
+supported job kinds. Both receivers announce `held_slot_diagnosis_v1`,
+`slot_recover_archive_v1` (queue a reconciliation archive for recovery) and
 `slot_release_v1`, the server's order to free one held slot: the receiver writes
 `server-released` into the slot's `current` and the worker's next pass archives it.
 Hosted receivers also announce `sandbox_startup_v1`, `receiver_update_v1` and

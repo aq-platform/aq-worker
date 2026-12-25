@@ -1,0 +1,30 @@
+Merged tree: AQ-prepared merge of main e9e0fde7, then main d6d92ea6 (disk-reclamation only) applied; all commands below rerun on the final tree with identical outcomes (node-service: 155 filtered out). Build budget also passed against an export of main d6d92ea6.
+$ cargo test -p aq-harness-catalog --locked --lib  -> exit 0, 3 passed
+$ cargo test -p aq-worker --locked --no-default-features --test runtime_bundle --test native_cli  -> exit 101
+called `Result::unwrap()` on an `Err` value: upgrade_required: /v1/agent/workspace/commits needs a worker built with project_environments; upgrade the worker image (project_environments=false, channel_environment_try=false)
+test docker_local_executor::native_commands_name_missing_installation_paths ... FAILED
+test docker_local_executor::opencode_offer_uses_preflighted_native_executor_pins ... FAILED
+test result: FAILED. 33 passed; 2 failed; 2 ignored; 0 measured; 0 filtered out; finished in 10.23s
+$ cargo test -p aq-worker --locked --no-default-features --features provider_records --test runtime_bundle --test native_cli  -> exit 101
+called `Result::unwrap()` on an `Err` value: upgrade_required: /v1/agent/workspace/commits needs a worker built with project_environments; upgrade the worker image (project_environments=false, channel_environment_try=false)
+test docker_local_executor::native_commands_name_missing_installation_paths ... FAILED
+test docker_local_executor::opencode_offer_uses_preflighted_native_executor_pins ... FAILED
+test result: FAILED. 34 passed; 2 failed; 2 ignored; 0 measured; 0 filtered out; finished in 12.17s
+$ cargo test -p aq-worker --locked --no-default-features [--features provider_records] --test runtime_bundle  -> exit 0, 7 passed each
+$ cargo test -p aq-worker --locked --no-default-features --features project_environments --test native_cli docker_local_executor::  -> exit 0, 11 passed, 2 ignored
+$ cargo test -p aq-node-service --locked --features provider_records --lib harness_bundles  -> exit 0
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 154 filtered out; finished in 0.83s
+$ cargo test -p aq-protocol --locked --lib  -> exit 0
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+$ python3 -B -m unittest discover -s scripts/tests -p test_harness_tools.py -v  -> exit 0
+Ran 10 tests in 0.625s
+OK
+$ python3 -B -m unittest discover -s scripts/tests -p test_package_sandbox.py -v  -> exit 0
+Ran 20 tests in 2.042s
+OK
+$ python3 -B scripts/package-admission.py && python3 -B scripts/package-admission.py --check  -> exit 0
+aq-admission-0.3.11: sha256=c0741bbb388a11f288e7c5d6b0d93d1722088be78ac7d34d22d969389e9a0f2e, 120 files
+aq-harness-catalog-0.1.6: sha256=167fe28dad6536414dbdea9a98a69b42cf01e710e68b2684f5491588b716f270, 5 files
+$ python3 -B scripts/check-worker-image-recipes.py <definitions-bundle.json>  -> exit 0 (claude, codex, opencode, antigravity verified)
+$ cargo fmt --all -- --check  -> exit 0
+$ python3 -B scripts/build-budget.py --base-dir /aq/main  -> exit 0, 105 binaries (limit 105, ceiling 105), full comparison, main e9e0fde7

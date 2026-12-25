@@ -283,7 +283,8 @@ async fn failed_admitted_attempt_stays_for_recovery() {
 /// their recovery holds.
 #[tokio::test(start_paused = true)]
 async fn all_slots_held_keeps_the_service_running() {
-    let rig = rig(2);
+    let mut rig = rig(2);
+    rig.config.retry.recovery_hold_max_ms = 604_800_000;
     let backend = Arc::new(FakeBackend::default());
     for slot in 1..=2 {
         journal(&rig, slot);
@@ -799,8 +800,14 @@ async fn an_unchanged_hold_is_archived_even_when_the_runtime_stays_unavailable()
     journal(&rig, 1);
     let backend = Arc::new(FakeBackend::default());
     let held = || Ok(RecoverOutcome::Held("result_scope_absent".into()));
-    backend.recovery.lock().unwrap().insert(1, [held(), held()].into());
-    backend.runtime_down.store(true, std::sync::atomic::Ordering::SeqCst);
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [held(), held()].into());
+    backend
+        .runtime_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     script(&backend, 1, vec![Step::Hang]);
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
     sleep(Duration::from_secs(16)).await;
@@ -1275,4 +1282,111 @@ async fn a_released_claim_moves_to_reconciliation_and_other_claims_still_require
         assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
         stop(handle, tx).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retention_check_error_names_the_journal_attempt() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let attempt = Uuid::new_v4();
+    let backend = Arc::new(FakeBackend {
+        retained_identity: Some(attempt),
+        retention_check_error: true,
+        ..Default::default()
+    });
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    let why = rig.layout.held_reason(1).unwrap();
+    assert!(
+        why.starts_with(&format!(
+            "result_source_retention_failed: attempt {attempt}:"
+        )),
+        "{why}"
+    );
+    assert!(
+        why.contains("could not verify source retention receipt"),
+        "{why}"
+    );
+    assert!(!why.contains(&Uuid::nil().to_string()));
+    assert!(rig.layout.current(1).join("journal").exists());
+    stop(handle, tx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_pass_limit_preserves_the_real_retention_attempt() {
+    let mut rig = rig(1);
+    rig.config.retry.recovery_pass_limit = 2;
+    journal(&rig, 1);
+    let attempt = Uuid::new_v4();
+    // A known journal identity takes precedence over a stale held file.
+    write_private(
+        &rig.layout.slot_held(1),
+        format!(
+            "result_source_retention_failed: attempt {}: old",
+            Uuid::new_v4()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let backend = Arc::new(FakeBackend {
+        retained_identity: Some(attempt),
+        retention_check_error: true,
+        ..Default::default()
+    });
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Err(()), Err(()), Err(())].into());
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(31)).await;
+    assert_eq!(rig.layout.held_reason(1), None, "the slot is freed");
+    let (_, archived_attempt, why) = rig.layout.last_reconciliation(1).unwrap();
+    assert_eq!(archived_attempt, Some(attempt));
+    assert!(
+        why.starts_with(&format!(
+            "result_source_retention_failed: attempt {attempt}:"
+        )),
+        "{why}"
+    );
+    assert!(why.contains("2 recoveries failed"), "{why}");
+    assert!(!why.contains(&Uuid::nil().to_string()));
+    stop(handle, tx).await;
+}
+
+/// The worker's bounded upload alarm must reach the machine report rather
+/// than becoming a generic retry while the stopped attempt awaits recovery.
+#[tokio::test(start_paused = true)]
+async fn observation_refusal_is_reported_as_held_until_attempt_recovers() {
+    let mut rig = rig(1);
+    rig.config.retry.fault_backoff_start_ms = 5_000;
+    rig.config.retry.fault_backoff_max_ms = 10_000;
+    let backend = Arc::new(FakeBackend {
+        retained_empty: true,
+        ..Default::default()
+    });
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Err(()), Err(()), Ok(RecoverOutcome::Salvaged)].into());
+    script(&backend, 1, vec![Step::ObservationRefused, Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    let mut unavailable = reported_slot_codes(&rig);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(unavailable(), [(1, "observation_refusal".to_owned())]);
+    assert!(
+        rig.layout
+            .held_reason(1)
+            .unwrap()
+            .starts_with("observation_refusal:")
+    );
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(unavailable(), [(1, "observation_refusal".to_owned())]);
+    assert!(rig.layout.current(1).join("journal").exists());
+    sleep(Duration::from_secs(22)).await;
+    assert!(unavailable().is_empty());
+    assert_eq!(rig.layout.held_reason(1), None);
+    stop(handle, tx).await;
 }

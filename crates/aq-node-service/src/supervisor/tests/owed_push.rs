@@ -285,3 +285,105 @@ async fn a_stopped_attempt_keeps_its_slot_listed_until_its_result_and_push_land(
     assert_eq!(listed(&rig, at + 3), [], "settled: the slot is free");
     stop(handle, tx).await;
 }
+
+/// aq-worker e6f06260 (attempt 58f6c710, desktop-pg slot 6): the server settled the attempt and
+/// admitted a replacement, so every owed push was refused with 403 and the slot stayed held for
+/// good. A refusal the server confirms (the attempt no longer holds its task) is final: the
+/// commit is kept under `refs/aq-kept/<attempt>`, the disposition is recorded with the ref and
+/// commit, and the slot is freed.
+const REFUSED: &str = "publication of refs/heads/aq/task refused (HTTP 403)";
+fn refused(confirmed: bool) -> Arc<FakeBackend> {
+    let backend = owing(u32::MAX);
+    *backend.push_error.lock().unwrap() = Some(REFUSED);
+    (backend.superseded).store(confirmed, std::sync::atomic::Ordering::SeqCst);
+    backend
+}
+fn kept_record(rig: &Rig) -> serde_json::Value {
+    let archived = (rig.layout.archive_dir(1).read_dir().unwrap())
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record = archived.join(format!("owed-push-{ATTEMPT}.kept.json"));
+    serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_push_the_server_refuses_for_good_keeps_its_commit_and_frees_the_slot() {
+    let rig = rig(1);
+    let backend = refused(true);
+    script(&backend, 1, vec![Step::Finished, Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        calls(&backend),
+        ["run:1", "recover:1", "push:1", "keep:1", "run:1"]
+    );
+    assert_eq!(rig.layout.held_reason(1), None, "the slot is freed");
+    assert_eq!(count(rig.layout.archive_dir(1)), 1);
+    let record = kept_record(&rig);
+    assert_eq!(record["attempt_id"], ATTEMPT.to_string());
+    assert_eq!(record["disposition"], "superseded_push_retained_locally");
+    assert_eq!(record["kept_in"], "local_ref");
+    assert_eq!(record["reference"], format!("refs/aq-kept/{ATTEMPT}"));
+    assert_eq!(record["commit"], "86b330a0".repeat(5));
+    assert_eq!(record["server_released"], false);
+    assert!(
+        (record["refusal"].as_str()).is_some_and(|r| r.contains("HTTP 403")),
+        "{record}"
+    );
+    stop(handle, tx).await;
+}
+
+/// The server's slot release (operation 63d0b449) for an attempt whose owed push it refuses
+/// ends the owed push the same way: the commit is kept and the slot freed, without waiting for
+/// a confirmation of the refusal.
+#[tokio::test(start_paused = true)]
+async fn a_server_release_ends_a_refused_owed_push() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = refused(false);
+    let held = || Ok(RecoverOutcome::Held("journal_inconsistent".into()));
+    (backend.recovery.lock().unwrap()).insert(1, [held(), held()].into());
+    write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(calls(&backend), ["recover:1", "push:1", "keep:1", "run:1"]);
+    assert_eq!(rig.layout.held_reason(1), None);
+    let record = kept_record(&rig);
+    assert_eq!(record["disposition"], "superseded_push_retained_locally");
+    assert_eq!(record["reference"], format!("refs/aq-kept/{ATTEMPT}"));
+    assert_eq!(record["server_released"], true);
+    stop(handle, tx).await;
+}
+
+/// A 403 the server does not confirm, and any refusal whose commit could not be kept, is not
+/// final: the slot stays held, names the attempt and retries the push.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_or_unkept_refusal_keeps_the_slot_and_retries() {
+    for keep_fails in [false, true] {
+        let rig = rig(1);
+        let backend = refused(keep_fails);
+        (backend.keep_fails).store(keep_fails, std::sync::atomic::Ordering::SeqCst);
+        script(&backend, 1, vec![Step::Finished, Step::Hang]);
+        let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+        sleep(Duration::from_secs(1)).await;
+        let held = rig.layout.held_reason(1).expect("a recorded hold");
+        assert!(
+            held.starts_with(&format!(
+                "result_source_retention_failed: attempt {ATTEMPT}: owed source push failed (1 of"
+            )) && held.contains("HTTP 403"),
+            "{held}"
+        );
+        assert_eq!(keep_fails, held.contains("node repository unwritable"));
+        assert!(rig.layout.current(1).join("journal").exists());
+        assert_eq!(count(rig.layout.archive_dir(1)), 0);
+        sleep(Duration::from_secs(35)).await;
+        let pushes = calls(&backend).iter().filter(|c| *c == "push:1").count();
+        assert_eq!(pushes, 2, "retried with the fault backoff");
+        assert_eq!(runs(&backend), 1, "not freed");
+        assert!(rig.layout.held_reason(1).is_some());
+        stop(handle, tx).await;
+    }
+}

@@ -178,12 +178,19 @@ pub struct KeptConfig {
     pub max_age_days: u32,
     /// The most all archives together may take, in MiB.
     pub max_mb: u64,
+    /// Begin pressure reclamation this many bytes above the launch floor.
+    pub reclaim_margin_bytes: u64,
+    /// Kept Git refs younger than this age must never be collected.
+    /// The current collector conservatively keeps older refs as well.
+    pub kept_ref_min_age_secs: u64,
 }
 impl Default for KeptConfig {
     fn default() -> Self {
         Self {
             max_age_days: 14,
             max_mb: 20_000,
+            reclaim_margin_bytes: 8 << 30,
+            kept_ref_min_age_secs: 14 * 24 * 60 * 60,
         }
     }
 }

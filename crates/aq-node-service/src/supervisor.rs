@@ -127,6 +127,17 @@ fn hold_log_key(reason: &str) -> (&str, &str) {
     }
     ("", reason)
 }
+/// Admission retries ended without attempting a harness launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionRaceExhausted {
+    pub attempt: Uuid,
+}
+impl std::fmt::Display for AdmissionRaceExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("admission_race_exhausted")
+    }
+}
+impl std::error::Error for AdmissionRaceExhausted {}
 /// Attached by the backend to the error of an attempt that failed before its launch: the slot
 /// declines it at once with the error's text, so the server closes it now, not at its deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +153,13 @@ impl std::fmt::Display for LaunchFailure {
 impl LaunchFailure {
     /// The decline of the failure `e` carries, if any; its text leaves out this context.
     pub fn decline(e: &anyhow::Error) -> Option<WorkerDecline> {
+        if let Some(race) = e.downcast_ref::<AdmissionRaceExhausted>() {
+            return Some(WorkerDecline::new(
+                race.attempt,
+                "admission_race_exhausted",
+                &format!("{e:#}"),
+            ));
+        }
         let failure = e.downcast_ref::<Self>()?;
         let marker = failure.to_string();
         let text = (e.chain().map(ToString::to_string))
@@ -180,6 +198,13 @@ enum Settlement {
     RetryHeld,
     Archived,
 }
+/// Where [`SlotBackend::keep_owed`] kept an owed push's commit: `reference` in the node
+/// repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptPush {
+    pub reference: String,
+    pub commit: String,
+}
 #[async_trait::async_trait]
 pub trait SlotBackend: Send + Sync + 'static {
     /// Runs independently of slot recovery, including when all slots are held.
@@ -204,6 +229,14 @@ pub trait SlotBackend: Send + Sync + 'static {
         true
     }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>>;
+    /// All attempts must be stopped, settled and source-retained before sealing an archive.
+    /// None means unknown custody and prevents pressure reclamation.
+    fn reclamation_receipts(
+        &self,
+        _ctx: &SlotContext,
+    ) -> Result<Option<Vec<crate::disk::RetainedSource>>> {
+        Ok(None)
+    }
     /// Returns an attempt in `ctx.state_dir` whose source retention receipt (or result report
     /// custody) is still unconfirmed. While this returns `Some(_)` or `Err(_)`, the supervisor
     /// must neither archive `current` nor remove the slot from the held report (except on
@@ -229,6 +262,25 @@ pub trait SlotBackend: Send + Sync + 'static {
     /// worktree's HEAD to the task ref under the attempt's lease. Never forces.
     async fn push_owed(&self, _ctx: &SlotContext, _attempt: Uuid) -> Result<()> {
         Ok(())
+    }
+    /// Whether `attempt`'s failed owed push (`error`) is final: the server refused it because
+    /// the attempt no longer holds its task (superseded or settled), as a typed refusal the
+    /// server confirms, or as one after the server `released` the slot (aq-worker e6f06260).
+    /// A network error, timeout, 5xx or any other failure is never final: it is retried.
+    async fn owed_push_final(
+        &self,
+        _ctx: &SlotContext,
+        _attempt: Uuid,
+        _error: &anyhow::Error,
+        _released: bool,
+    ) -> bool {
+        false
+    }
+    /// Ends a finally refused owed push without a push: keeps the unpushed commit durably
+    /// (`refs/aq-kept/<attempt>` in the node repository) and says where. After it,
+    /// [`SlotBackend::owed_push`] no longer names `attempt`.
+    async fn keep_owed(&self, _ctx: &SlotContext, attempt: Uuid) -> Result<KeptPush> {
+        anyhow::bail!("no local custody for the unpushed work of attempt {attempt}")
     }
     /// Destroys the leftover stopped sandboxes of the slot's claimed attempts (their work is in
     /// the worktree): the driver can be killed between its claim and the node's destroy.
@@ -726,6 +778,30 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             hold: Duration::ZERO,
         }
     }
+    /// Prefer typed context and current journal identity to an earlier held report.
+    fn known_attempt(&self, ctx: &SlotContext, error: Option<&anyhow::Error>) -> Uuid {
+        error
+            .and_then(|e| e.downcast_ref::<RecoveringAttempt>().map(|a| a.0))
+            .filter(|id| !id.is_nil())
+            .or_else(|| {
+                self.sup
+                    .backend
+                    .retained_attempts(ctx)
+                    .ok()
+                    .and_then(|ids| match ids.as_slice() {
+                        [id] if !id.is_nil() => Some(*id),
+                        _ => None,
+                    })
+            })
+            .or_else(|| {
+                self.sup.layout.held_reason(ctx.slot).and_then(|why| {
+                    why.split_once(": attempt ")
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .and_then(|id| Uuid::parse_str(id.trim_end_matches(':')).ok())
+                })
+            })
+            .unwrap_or_else(Uuid::nil)
+    }
     fn archive(&self, ctx: &SlotContext) {
         let empty = self
             .sup
@@ -736,11 +812,14 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 tracing::warn!(slot = ctx.slot, "{e:#}");
                 false
             });
+        let receipts = self.sup.backend.reclamation_receipts(ctx).ok().flatten();
         let l = &self.sup.layout;
-        if let Err(e) = l
-            .archive_current(ctx.slot, empty)
-            .and_then(|_| l.prune_empty(ctx.slot))
-        {
+        if let Err(e) = l.archive_current(ctx.slot, empty).and_then(|archive| {
+            if let (Some(path), Some(receipts)) = (archive, receipts) {
+                crate::disk::seal_archive(&path, &receipts)?;
+            }
+            l.prune_empty(ctx.slot)
+        }) {
             tracing::warn!(slot = ctx.slot, "archive failed: {e:#}");
         }
         // Off the slot's path: the first pass over a long-unpruned state root reads a lot.
@@ -861,7 +940,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 "recovery ended without confirmed source retention receipt",
             )),
             Err(e) => Some(retention_failure_reason(
-                Uuid::nil(),
+                self.known_attempt(ctx, Some(&e)),
                 &format!("could not verify source retention receipt: {e:#}"),
             )),
         };
@@ -1016,7 +1095,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             Ok(attempt) => attempt,
             Err(e) => {
                 tracing::warn!(slot, "check retention confirmation: {e:#}");
-                Some(Uuid::nil())
+                Some(self.known_attempt(&ctx, Some(&e)))
             }
         };
         // A stopped attempt whose work is not on its task branch yet keeps `current`: settle

@@ -119,6 +119,7 @@ struct Inputs {
     inline_release: Arc<tokio::sync::Semaphore>,
     inline_max_active: Arc<AtomicUsize>,
     grant_mode: Arc<AtomicU8>,
+    admission_refusals: Arc<Mutex<std::collections::VecDeque<(u16, String)>>>,
     grant_window_ms: Arc<AtomicU64>,
     scoped_calls: Arc<Mutex<Vec<(String, Value)>>>,
     scoped_mode: Arc<AtomicU8>,
@@ -479,6 +480,7 @@ impl Inputs {
         offered.validate().unwrap();
         let mut capacity = limits();
         capacity.disk_bytes = 64 * 1024 * 1024 * 1024;
+        let poll_offer = offered.clone();
         let mut journal = Journal::create_identity(&root, identity(), capacity).unwrap();
         let id = journal
             .reserve_with_workspaces(
@@ -963,12 +965,18 @@ impl Inputs {
         let phase_execution_root = dir.path().join("journal");
         let phase_execution_window = grant_window_ms.clone();
         let phase_execution_mode = grant_mode.clone();
+        let admission_refusals = Arc::new(Mutex::new(std::collections::VecDeque::<(u16, String)>::new()));
+        let admission_errors = admission_refusals.clone();
         let phase_execution_route =
             move |headers: HeaderMap, Json(doc): Json<phase::Document>| {
                 let root = phase_execution_root.clone();
                 let window = phase_execution_window.clone();
                 let mode = phase_execution_mode.clone();
+                let refusals = admission_errors.clone();
                 async move {
+                    if let Some((status, reason)) = refusals.lock().unwrap().pop_front() {
+                        return (axum::http::StatusCode::from_u16(status).unwrap(), Json(json!({"code":"Conflict", "reason":reason}))).into_response();
+                    }
                     let phase::Document::Prepare(q) = doc else {
                         panic!("phase Prepare")
                     };
@@ -985,7 +993,7 @@ impl Inputs {
                     }
                     Json(phase::Document::ExecutionDelivery(
                         Box::new(delivery),
-                    ))
+                    )).into_response()
                 }
             };
         let host_report_mode = Arc::new(AtomicU8::new(0));
@@ -1111,7 +1119,29 @@ impl Inputs {
                     ([("aq-phase-terminal-api-version", "1")], Json(receipt)).into_response()
                 }
             };
+        let poll_calls = scoped_calls.clone();
+        let poll_route = move |Json(q): Json<aq_admission::transport::Poll>| {
+            let offer = poll_offer.clone();
+            let calls = poll_calls.clone();
+            async move {
+                calls.lock().unwrap().push(("poll".into(), serde_json::to_value(&q).unwrap()));
+                Json(ControlReply::Poll(aq_admission::control::NativePollPage {
+                    schema_version: 1, operation_id: q.operation_id, identity: q.identity,
+                    server_time_ms: offer.offered.clock.server_time_ms, offers: vec![offer], cancellations: vec![], next_after: None,
+                }))
+            }
+        };
+        let decline_calls = scoped_calls.clone();
+        let decline_route = move |Json(q): Json<aq_protocol::WorkerDecline>| {
+            let calls = decline_calls.clone();
+            async move {
+                calls.lock().unwrap().push(("decline".into(), serde_json::to_value(q).unwrap()));
+                Json(json!({"released":true}))
+            }
+        };
         let router = Router::new()
+            .route("/v1/worker/profiled/poll", post(poll_route))
+            .route("/v2/worker/launch-failure", post(decline_route))
             .route("/v1/worker/profiled/started", post(host_started_route))
             .route(
                 "/v1/worker/profiled-v2/{terminal_path}",
@@ -1191,6 +1221,7 @@ impl Inputs {
             inline_release,
             inline_max_active,
             grant_mode,
+            admission_refusals,
             grant_window_ms,
             scoped_calls,
             scoped_mode,
@@ -1311,7 +1342,9 @@ impl GitPeer {
                         serde_json::from_slice(&fs::read(journal.join("journal.json")).unwrap())
                             .unwrap();
                     assert!(
-                        snapshot.state.attempts[&m.attempt.attempt_id]
+                        matches!(operation, "workspace.retire" | "retention.release")
+                        || (operation == "retention.inspect" && req["operation_id"].is_null())
+                        || snapshot.state.attempts[&m.attempt.attempt_id]
                             .source
                             .as_ref()
                             .unwrap()
@@ -1359,6 +1392,7 @@ impl GitPeer {
                         imported.clone()
                     }
                     "workspace.create" => {
+                        fs::create_dir_all(&work).unwrap();
                         if created.is_null() {
                             created = json!({"workspace_id":wid,"repository_id":m.source.repository_id,"binding_generation":1,"generation":1,"base":m.source.base.hex,"path":work,"lifecycle":"active","allocating_operation":req["operation_id"],"last_checkpoint":null,"retiring_operation":null,"config_digest":"a".repeat(64)});
                         }
@@ -1370,6 +1404,8 @@ impl GitPeer {
                     "workspace.inspect" => {
                         json!({"workspace":created,"head":if faults.load(Ordering::SeqCst)==3{json!({"algorithm":"sha1","hex":"b".repeat(40)})}else{serde_json::to_value(&m.source.base).unwrap()},"clean":true})
                     }
+                    "workspace.retire" => { fs::remove_dir_all(&work).unwrap(); created = Value::Null; imported = Value::Null; json!({"retired":true}) }
+                    "retention.release" => json!({"released":true}),
                     other => panic!("unexpected native Git action {other}"),
                 };
                 let mut reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":result});

@@ -167,9 +167,9 @@ impl SlotRun {
             Ok(Settlement::Held) => {
                 self.recovery_failures = 0;
                 let now = tokio::time::Instant::now();
-                let deadline = *self.hold_deadline.get_or_insert_with(|| {
-                    now + Duration::from_millis(retry.recovery_hold_max_ms)
-                });
+                let deadline = *self
+                    .hold_deadline
+                    .get_or_insert_with(|| now + Duration::from_millis(retry.recovery_hold_max_ms));
                 if now >= deadline {
                     if let Some(why) = shared.sup.layout.held_reason(slot)
                         && self.archive_failed_recovery(shared, &why).is_ok()
@@ -210,6 +210,11 @@ impl SlotRun {
                     .layout
                     .held_reason(slot)
                     .filter(|why| why.starts_with("result_source_retention_failed"));
+                let observation_hold = shared
+                    .sup
+                    .layout
+                    .held_reason(slot)
+                    .filter(|why| why.starts_with("observation_refusal:"));
                 if self.recovery_failures >= retry.recovery_pass_limit {
                     let why = if let Some(attempt) = unconfirmed {
                         retention_failure_reason(
@@ -221,14 +226,24 @@ impl SlotRun {
                         )
                     } else if retention_hold.is_some() {
                         retention_failure_reason(
-                            e.downcast_ref::<RecoveringAttempt>()
-                                .map_or(Uuid::nil(), |a| a.0),
+                            shared.known_attempt(&ctx, Some(&e)),
                             &format!(
                                 "{} recoveries failed, the last: {e:#}",
                                 self.recovery_failures
                             ),
                         )
+                    } else if let Some(why) = &observation_hold {
+                        format!(
+                            "{why}; recovery exhausted after {} passes",
+                            self.recovery_failures
+                        )
                     } else {
+                        let attempt = shared.known_attempt(&ctx, Some(&e));
+                        let e = if attempt.is_nil() {
+                            e
+                        } else {
+                            e.context(RecoveringAttempt(attempt))
+                        };
                         exhausted_reason(&e, self.recovery_failures)
                     };
                     return match self.archive_failed_recovery(shared, &why) {
@@ -239,7 +254,7 @@ impl SlotRun {
                 if let Some(attempt) = unconfirmed {
                     let why = retention_failure_reason(attempt, &format!("{e:#}"));
                     shared.mark_held(slot, &why);
-                } else if let Some(why) = retention_hold {
+                } else if let Some(why) = retention_hold.or(observation_hold) {
                     shared.observe_slot(slot, Some(&why));
                 } else {
                     let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
@@ -358,6 +373,15 @@ impl SlotRun {
                     shared.keep_decline(slot, &decline);
                 }
                 let text = format!("{e:#}");
+                if e.chain()
+                    .any(|cause| cause.to_string().starts_with("observation_refusal:"))
+                {
+                    let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
+                    let attempt = shared.known_attempt(&ctx, Some(&e));
+                    shared.mark_held(slot, &format!(
+                        "observation_refusal: attempt {attempt}: upload recovery window exhausted"
+                    ));
+                }
                 let kind = FailureKind::of(&text);
                 let delay = self.failures.pause(kind, &shared.sup.config.retry);
                 tracing::warn!(

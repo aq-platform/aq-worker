@@ -36,19 +36,33 @@ pub(super) fn machine_reporter(
 pub(super) async fn report_node(
     node: Uuid,
     primary: bool,
+    layout: Layout,
+    storage: disk::Reporting,
     session: Arc<NodeSession>,
     link: Arc<ServerLink>,
     mut samples: watch::Receiver<Option<aq_machine_load::MachineReport>>,
 ) {
+    let disk::Reporting { config, policy } = storage;
     let mut legacy_until = None;
     let mut legacy_recovery_until = None;
+    let mut startup = true;
     while samples.changed().await.is_ok() {
         let Some(mut report) = samples.borrow_and_update().clone() else {
             continue;
         };
+        report.disk_capacity =
+            disk::observe(&layout, node, config.as_ref(), &session, &policy, startup).await;
+        startup = false;
         let now = tokio::time::Instant::now();
         if legacy_until.is_none_or(|until| now >= until) {
             report.slot_availability = session.slot_availability(node, report.observed_at_ms);
+        }
+        if let Some(availability) = &mut report.slot_availability {
+            enrich_held_slots(
+                availability,
+                &layout,
+                config.as_ref().map(|c| c.capacity.clone()),
+            );
         }
         // The primary keeps machine-wide load visible while boot registration or coverage is pending.
         if report.slot_availability.is_none() && !primary {
@@ -88,6 +102,22 @@ pub(super) async fn report_node(
             Ok(()) => {}
             Err(e) => tracing::warn!(%node, "machine report failed: {e:#}"),
         }
+    }
+}
+
+pub(super) fn enrich_held_slots(
+    report: &mut aq_machine_load::slot_availability::SlotAvailability,
+    layout: &Layout,
+    limits: Option<aq_worker::native::journal::Limits>,
+) {
+    for slot in &mut report.unavailable {
+        slot.identity = recover_checkout::diagnose::held_identity(
+            layout,
+            report.node_id,
+            slot.slot,
+            limits.clone(),
+            &slot.code,
+        );
     }
 }
 
@@ -132,7 +162,25 @@ mod tests {
             .observe(1, Some("recovery_retry"), 1);
         let node = Uuid::new_v4();
         let (samples, rx) = watch::channel(None);
-        let reporter = tokio::spawn(report_node(node, true, session.clone(), Arc::new(link), rx));
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            node: Some(1),
+            config_dir: dir.path().join("config"),
+            state_root: dir.path().join("state"),
+            runtime_root: dir.path().join("run"),
+        };
+        let reporter = tokio::spawn(report_node(
+            node,
+            true,
+            layout,
+            disk::Reporting {
+                config: None,
+                policy: Default::default(),
+            },
+            session.clone(),
+            Arc::new(link),
+            rx,
+        ));
         let mut report: aq_machine_load::MachineReport = serde_json::from_value(json!({
             "schema_version":1,"machine":{"kind":"local"},"observed_at_ms":10,"source":"linux",
             "host_probe":"not_applicable","logical_cpus":2,"memory_total_bytes":100,"memory_used_bytes":20,"cpu_busy_bps":10

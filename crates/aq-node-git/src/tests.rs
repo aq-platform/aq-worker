@@ -2294,12 +2294,62 @@ fn an_owed_push_is_found_retried_and_settled_on_the_task_ref() {
     assert!(!node.owes_push(&path, attempt, true).unwrap());
 }
 
+/// aq-worker e6f06260 (attempt 58f6c710): an owed push the server refused for good (403, the
+/// attempt superseded) is kept under `refs/aq-kept/<attempt>` in the node repository instead
+/// of pushed; the worktree owes nothing more, and the kept commit outlives the worktree.
+#[test]
+fn a_finally_refused_owed_push_is_kept_under_a_local_ref() {
+    let central = Central::start();
+    let state = tempfile::tempdir().unwrap();
+    let node = node(&state.path().join("repositories"));
+    let remote = remote(&central);
+    let (attempt, path) = (Uuid::from_u128(63), at(state.path(), 63));
+    let wt = node
+        .start(&remote, &central.grant("c63", None), attempt, &path)
+        .unwrap();
+    std::fs::write(path.join("t.txt"), "test\n").unwrap();
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "Recorded"]);
+    let recorded = git(&path, &["rev-parse", "HEAD"]);
+    // The claimed copy-back is uncommitted: the keep commits it as the push would.
+    std::fs::write(path.join("a.txt"), "claimed\n").unwrap();
+    assert!(node.owes_push(&path, attempt, true).unwrap());
+    central.refuse.store(true, Ordering::SeqCst);
+    let refused = node
+        .push_owed(&remote, &path, attempt, true, None)
+        .unwrap_err();
+    assert!(refused.is::<PublicationRefused>(), "{refused:#}");
+    assert!(node.owes_push(&path, attempt, true).unwrap(), "still owed");
+
+    let kept = node.keep_owed(&path, attempt, true, None).unwrap();
+    assert_eq!(kept.reference, format!("refs/aq-kept/{attempt}"));
+    assert_eq!(kept.reference, kept_ref(attempt));
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    assert_eq!(kept.commit, head);
+    assert_eq!(git(&path, &["rev-parse", &format!("{head}^")]), recorded);
+    assert_eq!(git(&wt.repository, &["rev-parse", &kept.reference]), head);
+    assert!(
+        !node.owes_push(&path, attempt, true).unwrap(),
+        "kept, not owed"
+    );
+    assert_eq!(central.head("refs/heads/aq/c63"), None, "nothing pushed");
+    // Repeating it is harmless; a kept ref is never moved to another commit.
+    assert_eq!(node.keep_owed(&path, attempt, true, None).unwrap(), kept);
+    std::fs::write(path.join("b.txt"), "later\n").unwrap();
+    assert!(node.keep_owed(&path, attempt, true, None).is_err());
+    assert_eq!(git(&wt.repository, &["rev-parse", &kept.reference]), head);
+
+    // The kept commit outlives the worktree and its records.
+    node.end(&wt).unwrap();
+    assert!(!path.with_extension(OWED_KEPT).exists());
+    assert_eq!(git(&wt.repository, &["rev-parse", &kept.reference]), head);
+}
+
 /// An unsuccessful update-ref can mean that its effect landed before the reply
 /// was lost. Re-read HEAD for both outcomes and retry the identical snapshot.
 #[cfg(feature = "environment-try")]
 #[test]
 fn unconfirmed_record_rereads_ref_and_retry_is_idempotent() {
-    use std::os::unix::fs::PermissionsExt;
     for mode in ["before", "after", "unreadable"] {
         let central = Central::start();
         let state = tempfile::tempdir().unwrap();
@@ -2312,10 +2362,10 @@ fn unconfirmed_record_rereads_ref_and_retry_is_idempotent() {
         let wrapper = state.path().join("git-wrapper");
         let marker = state.path().join("confirm-failed");
         let real = git_executable();
-        std::fs::write(
-            &wrapper,
-            format!(
-                r#"#!/bin/sh
+        // A child writes the script: a writable descriptor held by this multithreaded test
+        // process can leak into another test's fork and make exec fail with ETXTBSY.
+        let body = format!(
+            r#"#!/bin/sh
 case " $* " in
   *" update-ref --no-deref HEAD "*)
     if [ '{mode}' != before ]; then '{real}' "$@" || exit; fi
@@ -2326,11 +2376,19 @@ case " $* " in
 esac
 exec '{real}' "$@"
 "#,
-                marker = marker.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            marker = marker.display()
+        );
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "sh",
+            ])
+            .arg(&body)
+            .arg(&wrapper)
+            .status()
+            .unwrap();
+        assert!(written.success());
         node.git = wrapper;
         let fill =
             |tree: &Path| -> Result<()> { Ok(std::fs::write(tree.join("new.txt"), "snapshot\n")?) };

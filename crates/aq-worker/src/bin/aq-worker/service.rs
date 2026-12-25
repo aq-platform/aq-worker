@@ -1,5 +1,6 @@
 //! `aq-worker run --service-config` and `aq-worker service ...` (spec 0007 phase 1):
 //! the glue between `aq-node-service` and the native pipeline.
+mod disk;
 mod enrollment;
 mod journal_snapshot;
 mod lost_attempt;
@@ -236,6 +237,7 @@ fn start_observations(
             poll: ms(o.poll_ms),
             retry_start: ms(o.retry_start_ms),
             retry_max: ms(o.retry_max_ms),
+            refusal_window: std::time::Duration::from_secs(60),
             finish_drain: ms(o.finish_drain_ms),
         };
         let directory = config.state_root.join("observations");
@@ -550,6 +552,12 @@ impl SlotBackend for NativeSlotBackend {
         let root = &settings.host.root;
         destroy_claimed_sandboxes(&mut backend, root, ctx.node_id, &claimed).await
     }
+    fn reclamation_receipts(
+        &self,
+        ctx: &SlotContext,
+    ) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+        aq_worker::native::runner::reclamation_receipts(&self.native_config(ctx)?, ctx.node_id)
+    }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
         retained_attempts(&self.native_config(ctx)?, ctx.node_id)
     }
@@ -557,16 +565,34 @@ impl SlotBackend for NativeSlotBackend {
         unconfirmed_retention_attempt(&self.native_config(ctx)?, ctx.node_id)
     }
     fn unconfirmed_worktree_claim(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
-        aq_worker::native::runner::unconfirmed_worktree_claim(
+        let pending = aq_worker::native::runner::unconfirmed_worktree_claim(
             &self.native_config(ctx)?,
             ctx.node_id,
-        )
+        )?;
+        let kept = recovery::terminal_retention::released(&ctx.state_dir)?;
+        Ok(pending.filter(|attempt| kept.as_ref().is_none_or(|k| k.attempt_id != *attempt)))
     }
     async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         self.owed_source_push(ctx).await
     }
     async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
         self.push_owed_source(ctx, attempt).await
+    }
+    async fn owed_push_final(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+        error: &anyhow::Error,
+        released: bool,
+    ) -> bool {
+        (self.owed_push_refused_for_good(ctx, attempt, error, released)).await
+    }
+    async fn keep_owed(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+    ) -> Result<aq_node_service::KeptPush> {
+        self.keep_owed_source(ctx, attempt).await
     }
 }
 

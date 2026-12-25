@@ -7,9 +7,22 @@
 //! ([`SlotBackend::push_owed`]). A failed push holds the slot as
 //! `result_source_retention_failed` and is retried with the fault backoff. After
 //! `recovery_pass_limit` failed pushes the give-up is recorded (the hold reason and
-//! `owed-push-<attempt>.given-up.json` beside the journal) and the workspace stays in
-//! a reconciliation archive. The supervisor may retry the archived generation after a fix.
+//! `owed-push-<attempt>.given-up.json` beside the journal), the workspace moves to a
+//! reconciliation archive and the slot is freed. The supervisor may retry the archived
+//! generation after a fix. Before that the slot is freed only after a push lands, or once the
+//! server refused it for good (aq-worker e6f06260).
+//!
+//! A refusal is final only when the attempt no longer holds its task (superseded or settled):
+//! the backend says so ([`SlotBackend::owed_push_final`]) for a typed refusal the server
+//! confirms, or one after the server released the slot. The unpushed commit is then kept
+//! durably ([`SlotBackend::keep_owed`]: `refs/aq-kept/<attempt>` in the node repository), the
+//! disposition `superseded_push_retained_locally` is logged and recorded
+//! (`owed-push-<attempt>.kept.json`, archived with `current`), and the slot is freed. A network
+//! error, timeout, 5xx or unconfirmed refusal is never final.
 use super::*;
+
+/// The disposition of an owed push the server refused for good, its commit kept locally.
+pub(super) const SUPERSEDED_PUSH_RETAINED_LOCALLY: &str = "superseded_push_retained_locally";
 
 /// Owed pushes one settle pass works through before it gives the slot back to its backoff.
 const PUSHES_PER_PASS: usize = 8;
@@ -20,6 +33,10 @@ fn failures_file(state_dir: &Path, attempt: Uuid) -> PathBuf {
 /// Where a give-up is recorded, in `current` (and so in its archive once a push lands).
 fn given_up_record(state_dir: &Path, attempt: Uuid) -> PathBuf {
     state_dir.join(format!("owed-push-{attempt}.given-up.json"))
+}
+/// Where a finally refused push's disposition is recorded, in `current` (and so its archive).
+fn kept_record(state_dir: &Path, attempt: Uuid) -> PathBuf {
+    state_dir.join(format!("owed-push-{attempt}.kept.json"))
 }
 
 impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
@@ -33,22 +50,74 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 Ok(Some(attempt)) => attempt,
                 Err(e) => {
                     let e = e.context("could not check for an owed source push");
-                    return Some(self.owed_push_failed(ctx, Uuid::nil(), &e));
+                    return Some(self.owed_push_failed(ctx, self.known_attempt(ctx, Some(&e)), &e));
                 }
             };
             if settled == Some(attempt) {
-                let e = anyhow::anyhow!("the push landed but the work is still owed");
+                let e = anyhow::anyhow!("the push was settled but the work is still owed");
                 return Some(self.owed_push_failed(ctx, attempt, &e));
             }
             if let Err(e) = backend.push_owed(ctx, attempt).await {
-                return Some(self.owed_push_failed(ctx, attempt, &e));
+                match self.keep_refused_push(ctx, attempt, &e).await {
+                    Ok(true) => {}
+                    Ok(false) => return Some(self.owed_push_failed(ctx, attempt, &e)),
+                    Err(kept) => {
+                        let kept = kept.context(format!("final push refusal ({e:#}) not kept"));
+                        return Some(self.owed_push_failed(ctx, attempt, &kept));
+                    }
+                }
+            } else {
+                tracing::info!(slot = ctx.slot, %attempt, "owed source push landed");
             }
             let _ = std::fs::remove_file(failures_file(&ctx.state_dir, attempt));
-            tracing::info!(slot = ctx.slot, %attempt, "owed source push landed");
             settled = Some(attempt);
         }
         let e = anyhow::anyhow!("more than {PUSHES_PER_PASS} owed source pushes");
-        Some(self.owed_push_failed(ctx, Uuid::nil(), &e))
+        Some(self.owed_push_failed(
+            ctx,
+            settled.unwrap_or_else(|| self.known_attempt(ctx, Some(&e))),
+            &e,
+        ))
+    }
+
+    /// Ends a push the server refused for good (true): its commit is kept locally and the
+    /// disposition recorded. False, changing nothing, while the refusal is not final.
+    async fn keep_refused_push(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+        refusal: &anyhow::Error,
+    ) -> Result<bool> {
+        let backend = &self.sup.backend;
+        let released = ctx.state_dir.join(SERVER_RELEASED).exists();
+        if !(backend.owed_push_final(ctx, attempt, refusal, released)).await {
+            return Ok(false);
+        }
+        let kept = backend.keep_owed(ctx, attempt).await?;
+        let record = serde_json::json!({
+            "schema_version": 1,
+            "attempt_id": attempt,
+            "disposition": SUPERSEDED_PUSH_RETAINED_LOCALLY,
+            "kept_in": "local_ref",
+            "reference": kept.reference,
+            "commit": kept.commit,
+            "server_released": released,
+            "refusal": format!("{refusal:#}"),
+        });
+        let path = kept_record(&ctx.state_dir, attempt);
+        write_private(&path, record.to_string().as_bytes())?;
+        std::fs::File::open(&ctx.state_dir)?.sync_all()?;
+        tracing::warn!(
+            slot = ctx.slot,
+            %attempt,
+            disposition = SUPERSEDED_PUSH_RETAINED_LOCALLY,
+            reference = %kept.reference,
+            commit = %kept.commit,
+            server_released = released,
+            "the server refused the owed source push for good (the attempt no longer holds its \
+             task); its commit is kept locally and the slot is freed: {refusal:#}"
+        );
+        Ok(true)
     }
 
     /// Counts the failed push (durably, in `current`) and holds the slot: retried with the
