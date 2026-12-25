@@ -1344,10 +1344,11 @@ async fn recovery_pass_limit_preserves_the_real_retention_attempt() {
     stop(handle, tx).await;
 }
 
-/// The worker's bounded upload alarm must reach the machine report rather
-/// than becoming a generic retry while the stopped attempt awaits recovery.
+/// The worker's bounded upload alarm is recorded as the hold's reason while the stopped attempt
+/// awaits recovery. It is reported as a retry until the pass limit: the server gives the attempt's
+/// work up on a hold code, and the next pass can still report it.
 #[tokio::test(start_paused = true)]
-async fn observation_refusal_is_reported_as_held_until_attempt_recovers() {
+async fn observation_refusal_is_a_retry_with_its_reason_until_attempt_recovers() {
     let mut rig = rig(1);
     rig.config.retry.fault_backoff_start_ms = 5_000;
     rig.config.retry.fault_backoff_max_ms = 10_000;
@@ -1363,16 +1364,16 @@ async fn observation_refusal_is_reported_as_held_until_attempt_recovers() {
     script(&backend, 1, vec![Step::ObservationRefused, Step::Hang]);
     let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
     let mut unavailable = reported_slot_codes(&rig);
-    sleep(Duration::from_secs(1)).await;
-    assert_eq!(unavailable(), [(1, "observation_refusal".to_owned())]);
-    assert!(
-        rig.layout
-            .held_reason(1)
-            .unwrap()
-            .starts_with("observation_refusal:")
-    );
-    sleep(Duration::from_secs(6)).await;
-    assert_eq!(unavailable(), [(1, "observation_refusal".to_owned())]);
+    for seconds in [1, 6] {
+        sleep(Duration::from_secs(seconds)).await;
+        assert_eq!(unavailable(), [(1, "recovery_retry".to_owned())]);
+        assert!(
+            rig.layout
+                .held_reason(1)
+                .unwrap()
+                .starts_with("observation_refusal:")
+        );
+    }
     assert!(rig.layout.current(1).join("journal").exists());
     sleep(Duration::from_secs(22)).await;
     assert!(unavailable().is_empty());

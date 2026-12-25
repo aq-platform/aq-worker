@@ -73,6 +73,10 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
                 }
             };
             if settled == Some(attempt) {
+                if released {
+                    // Pushed or kept already; the rest of the workspace is archived with the slot.
+                    return None;
+                }
                 let e = anyhow::anyhow!("the push was settled but the work is still owed");
                 return Some(self.owed_push_failed(ctx, attempt, &e));
             }
@@ -86,7 +90,6 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             } else {
                 tracing::info!(slot = ctx.slot, %attempt, "owed source push landed");
             }
-            let _ = std::fs::remove_file(failures_file(&ctx.state_dir, attempt));
             settled = Some(attempt);
         }
         let e = anyhow::anyhow!("more than {PUSHES_PER_PASS} owed source pushes");

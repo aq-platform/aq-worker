@@ -76,6 +76,8 @@ struct FakeBackend {
     superseded: std::sync::atomic::AtomicBool,
     /// Checking whether a push is owed fails while set.
     owed_check_fails: std::sync::atomic::AtomicBool,
+    /// The worktree still owes work after its push landed or its commit was kept.
+    stays_owed: std::sync::atomic::AtomicBool,
     /// The worker build ("" by default).
     build: String,
     /// Keeping an ended push's commit fails while set.
@@ -311,7 +313,9 @@ impl SlotBackend for FakeBackend {
         if self.keep_fails.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("node repository unwritable");
         }
-        assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        if !self.stays_owed.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        }
         Ok(KeptPush {
             reference: format!("refs/aq-kept/{attempt}"),
             commit: "86b330a0".repeat(5),

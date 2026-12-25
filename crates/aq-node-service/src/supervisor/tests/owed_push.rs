@@ -387,8 +387,8 @@ async fn after_a_server_release_any_owed_push_failure_keeps_the_commit_and_frees
     }
 }
 
-/// A released slot whose commit cannot be kept says so to the receiver (the release did not free
-/// it), and after the pass limit is freed with its whole workspace archived.
+/// A released slot whose commit cannot be kept is freed after the pass limit with its whole
+/// workspace archived. Until then the order is still being carried out, not failed.
 #[tokio::test(start_paused = true)]
 async fn a_released_slot_whose_commit_cannot_be_kept_is_freed_with_its_workspace_archived() {
     let mut rig = rig(1);
@@ -402,10 +402,9 @@ async fn a_released_slot_whose_commit_cannot_be_kept_is_freed_with_its_workspace
     let ctl = control(vec![reply(vec![], None)]);
     let (handle, tx) = start(&rig, &backend, &ctl);
     sleep(Duration::from_secs(1)).await;
-    let note = std::fs::read_to_string(current.join(RELEASE_HELD)).unwrap();
-    let (order, why) = note.split_once('\n').unwrap();
-    assert_eq!(order, "op");
+    let why = rig.layout.held_reason(1).unwrap();
     assert!(why.contains("node repository unwritable"), "{why}");
+    assert!(!current.join(RELEASE_HELD).exists(), "not answered yet");
     assert_eq!(runs(&backend), 0);
     sleep(Duration::from_secs(35)).await;
     assert_eq!(runs(&backend), 1, "{:?}", calls(&backend));
@@ -414,6 +413,50 @@ async fn a_released_slot_whose_commit_cannot_be_kept_is_freed_with_its_workspace
     assert_eq!(record["kept_in"], "slot_archive");
     let kept = ctl.kept.lock().unwrap().clone();
     assert_eq!((kept.len(), &kept[0].1.commit), (1, &None));
+    stop(handle, tx).await;
+}
+
+/// A released slot whose worktree still owes work after its commit was kept (a tree the commit
+/// cannot take) is freed: the commit is kept and the rest is in the archive.
+#[tokio::test(start_paused = true)]
+async fn a_released_slot_that_still_owes_after_its_commit_was_kept_is_freed() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let backend = owing(u32::MAX);
+    (backend.stays_owed).store(true, std::sync::atomic::Ordering::SeqCst);
+    write_private(&rig.layout.current(1).join(SERVER_RELEASED), b"op").unwrap();
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(runs(&backend), 1, "{:?}", calls(&backend));
+    assert_eq!(rig.layout.held_reason(1), None);
+    assert_eq!(kept_record(&rig)["kept_in"], "local_ref");
+    stop(handle, tx).await;
+}
+
+/// A pass that began with a release order and ended in a hold answers the order, with the reason.
+#[tokio::test(start_paused = true)]
+async fn a_release_that_ends_in_a_hold_answers_its_order_with_the_reason() {
+    let rig = rig(1);
+    journal(&rig, 1);
+    let current = rig.layout.current(1);
+    let taken = rig.layout.terminal_custody(1, ATTEMPT, 1);
+    std::fs::create_dir_all(taken.join("other")).unwrap();
+    let backend = Arc::new(FakeBackend::default());
+    let retained = RecoverOutcome::TerminalRetained {
+        attempt: ATTEMPT,
+        generation: 1,
+        managed: None,
+    };
+    (backend.recovery.lock().unwrap()).insert(1, [Ok(retained)].into());
+    write_private(&current.join(SERVER_RELEASED), b"op").unwrap();
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(1)).await;
+    let note = std::fs::read_to_string(current.join(RELEASE_HELD)).unwrap();
+    let (order, why) = note.split_once('\n').unwrap();
+    assert_eq!(order, "op");
+    assert!(why.starts_with("terminal_detach_failed:"), "{why}");
     stop(handle, tx).await;
 }
 

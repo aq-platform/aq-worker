@@ -256,7 +256,9 @@ impl SlotRun {
         }
         if let Some(order) = &self.release {
             match &settled {
-                Ok(Settlement::Ready) => {}
+                // A retried push frees a released slot by itself, at the latest at the pass limit:
+                // the order is still being carried out.
+                Ok(Settlement::Ready | Settlement::RetryHeld) => {}
                 Ok(_) => {
                     let why = shared.sup.layout.held_reason(slot).unwrap_or_default();
                     shared.note_release_held(&ctx, order, &why);
@@ -339,10 +341,8 @@ impl SlotRun {
                 if let Some(attempt) = unconfirmed {
                     let why = retention_failure_reason(attempt, &format!("{e:#}"));
                     shared.mark_retrying(slot, &why);
-                } else if let Some(why) = observation_hold {
-                    shared.observe_slot(slot, Some(&why));
                 } else {
-                    if retention_hold.is_none() {
+                    if retention_hold.is_none() && observation_hold.is_none() {
                         let _ = std::fs::remove_file(shared.sup.layout.slot_held(slot));
                     }
                     shared.observe_slot(slot, Some("recovery_retry"));
@@ -444,7 +444,7 @@ impl SlotRun {
                 {
                     let ctx = shared.ctx(slot, self.node_id, shared.sup.layout.current(slot));
                     let attempt = shared.known_attempt(&ctx, Some(&e));
-                    shared.mark_held(slot, &format!(
+                    shared.mark_retrying(slot, &format!(
                         "observation_refusal: attempt {attempt}: upload recovery window exhausted"
                     ));
                 }

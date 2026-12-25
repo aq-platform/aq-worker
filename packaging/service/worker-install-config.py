@@ -1311,7 +1311,11 @@ def slot_release(config, node, slot, operation, left=False):
 
     held = directory / "held"
     marker = current / "server-released"
-    if marker.is_file() and marker.read_text() == order:
+    try:
+        ordered = marker.read_text() == order
+    except (FileNotFoundError, NotADirectoryError):
+        ordered = False  # The worker may archive `current` at any moment.
+    if ordered:
         try:
             answered, _, reason = (current / "server-release-held").read_text(errors="replace").partition("\n")
         except OSError:
