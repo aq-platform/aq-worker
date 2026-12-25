@@ -114,11 +114,3 @@ serialized, so every earlier request, report and digest is unchanged. The field
 is `#[schemars(skip)]`: the published schemas, and with them the negotiated
 phase-terminal contract digest, stay as they are. aq-server's
 `crates/aq-admission` must carry the same two fields with the same attributes.
-
-
-## Claude Code 2.1.357 and catalog 0.1.4
-
-Advance the active legacy vendor's exact catalog dependency to 0.1.4 and
-refresh Claude's image recipe digest to match the worker's compiled Definition.
-The catalog supplies the CLI version. Server admission and Definitions must
-use the same release. Wire schemas and transport contract digests are unchanged.

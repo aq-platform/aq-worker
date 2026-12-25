@@ -33,7 +33,7 @@ pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [
         adapter: "aq.claude-result-local-adapter",
         profile: "claude-docker-local-result-local-v1",
         recipe_id: "aq.claude-docker-local-result-local-recipe",
-        recipe_digest: Some("464d2e58fc3f09e07e71d5657ed1530aaeb36d6a83d511ae1f97ffccf5d58d53"),
+        recipe_digest: Some("972038fd5b294628a3667d0c67c8aa431e899a03547db9972519f33c6e5b96ae"),
     },
     // aq-worker W1: `aq_codex_mapper::docker_local::recipe_artifact()`
     // (`codex_recipe` in `aq-worker ms1-definitions`).

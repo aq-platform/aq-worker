@@ -215,7 +215,7 @@ pub(super) fn manifest(claude: bool) -> LaunchManifest {
         return manifest;
     }
     manifest.harness.harness = Text::new("claude").unwrap();
-    manifest.harness.cli_version = Text::new(aq_harness_catalog::CLAUDE_CLI_VERSION).unwrap();
+    manifest.harness.cli_version = Text::new("2.1.318").unwrap();
     manifest
         .harness
         .required_capabilities

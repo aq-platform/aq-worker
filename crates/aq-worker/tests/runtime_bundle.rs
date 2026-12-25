@@ -4,7 +4,7 @@ use std::{fs, path::Path, process::Command};
 
 /// The Claude Code CLI the C6a recipe (`adapter/claude.rs` `CLAUDE_CLI_VERSION`)
 /// admits; any other manifest `cli_version` is refused there.
-const CLAUDE_CLI_VERSION: &str = aq_harness_catalog::CLAUDE_CLI_VERSION;
+const CLAUDE_CLI_VERSION: &str = "2.1.318";
 const GEMINI_CLI_VERSION: &str = aq_worker::native::adapter::gemini::GEMINI_CLI_VERSION;
 
 /// A CLI bump must change the catalog, never create another production version pin.
@@ -463,12 +463,12 @@ mod opencode_advertisement {
         let digest = |c: &str| format!("sha256:{}", c.repeat(64));
         serde_json::to_vec(&json!({"schema_version": 1, "entries": [
             {"name": "docker-local", "version": "1", "image_digest": digest("1"),
-             "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": aq_harness_catalog::CLAUDE_CLI_VERSION,
+             "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": "2.1.318",
                                   "opencode": opencode_version}},
             {"name": "opencode-only", "version": "1", "image_digest": digest("2"),
              "harness_versions": {"opencode": opencode_version}},
             {"name": "codex-claude", "version": "1", "image_digest": digest("3"),
-             "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": aq_harness_catalog::CLAUDE_CLI_VERSION}}]}))
+             "harness_versions": {"codex": aq_codex_mapper::CODEX_CLI_VERSION, "claude": "2.1.318"}}]}))
         .unwrap()
     }
 
@@ -491,14 +491,14 @@ mod opencode_advertisement {
         assert_eq!(OPENCODE_CLI_VERSION, "1.18.35");
         let list = allowlist(OPENCODE_CLI_VERSION);
         let without = pairs(&[
-            ("claude", aq_harness_catalog::CLAUDE_CLI_VERSION),
+            ("claude", "2.1.318"),
             ("codex", aq_codex_mapper::CODEX_CLI_VERSION),
         ]);
         assert_eq!(advertised(&list, "docker-local", false), without);
         assert_eq!(
             advertised(&list, "docker-local", true),
             pairs(&[
-                ("claude", aq_harness_catalog::CLAUDE_CLI_VERSION),
+                ("claude", "2.1.318"),
                 ("codex", aq_codex_mapper::CODEX_CLI_VERSION),
                 ("opencode", "1.18.35")
             ])
@@ -535,7 +535,7 @@ mod opencode_advertisement {
             assert_eq!(
                 advertised(&bytes, "docker-local", false),
                 pairs(&[
-                    ("claude", aq_harness_catalog::CLAUDE_CLI_VERSION),
+                    ("claude", "2.1.318"),
                     ("codex", aq_codex_mapper::CODEX_CLI_VERSION)
                 ])
             );
@@ -562,7 +562,7 @@ mod opencode_advertisement {
         assert_eq!(
             advertised(&list, "docker-local", false),
             pairs(&[
-                ("claude", aq_harness_catalog::CLAUDE_CLI_VERSION),
+                ("claude", "2.1.318"),
                 ("codex", aq_codex_mapper::CODEX_CLI_VERSION)
             ])
         );
