@@ -61,13 +61,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     find crates vendor protocol tools -type f -exec touch {} + \
     && AQ_SOURCE_REVISION="$AQ_SOURCE_REVISION" cargo build --locked --release -p aq-worker --bin aq-worker \
       ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
-    && install -Dm755 target/release/aq-worker /out/aq-worker
+    && cargo build --locked --release -p aq-session-host --bin aq-session-host \
+    && install -Dm755 target/release/aq-worker /out/aq-worker \
+    && install -Dm755 target/release/aq-session-host /out/aq-session-host
 
 FROM git-lfs-check
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /config /state /run/aq-sandbox
-COPY --from=build /out/aq-worker /usr/local/bin/aq-worker
+# The session host ships with the worker it was built with: a worker roll takes both from this image.
+COPY --from=build /out/aq-worker /out/aq-session-host /usr/local/bin/
 COPY --from=harnesses /opt/aq/ /opt/aq/
 COPY --from=harnesses /inputs/antigravity.version /tmp/antigravity.version
 # Exercise the native dependency closure without npm or network access.
