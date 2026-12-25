@@ -271,8 +271,14 @@ fn write_bundle(root: &Path, pins: &Value) -> Value {
     ] {
         fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
         fs::write(root.join(path), contents).unwrap();
+        if path == "bin/aq" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
-    fs::write(root.join("pins.json"), serde_json::to_vec(pins).unwrap()).unwrap();
+    let mut pins = pins.clone();
+    pins["inputs"]["aqv2"]["sha256"] = serde_json::json!(format!("{:x}", Sha256::digest(b"aq")));
+    fs::write(root.join("pins.json"), serde_json::to_vec(&pins).unwrap()).unwrap();
     let source = serde_json::json!({
         "revision": "a".repeat(40),
         "runner_version": env!("CARGO_PKG_VERSION"),
@@ -367,6 +373,7 @@ fn assert_binary_manifest(manifest: &Value, pins: &Value) {
     );
     // B7's "never ship aq" check, inverted (spec 0006 owner decision 5).
     assert_eq!(manifest["agent_client"]["name"], "aq");
+    assert_eq!(manifest["agent_client"]["mode"], "0755");
     assert_eq!(
         manifest["agent_client"]["version"],
         pins["inputs"]["aqv2"]["version"]
