@@ -328,6 +328,7 @@ mod tests {
         *session.limits.write().unwrap() = Some(aq_protocol::NodeLimits {
             sandbox_headroom_bytes: 1,
             build_cache_keys_kept: 2,
+            recovery_pass_limit: None,
         });
         seed();
         let report = observe(&layout, Uuid::new_v4(), None, &session, &policy, false)
@@ -361,6 +362,7 @@ mod tests {
         *session.limits.write().unwrap() = Some(aq_protocol::NodeLimits {
             sandbox_headroom_bytes: u64::MAX,
             build_cache_keys_kept: 2,
+            recovery_pass_limit: None,
         });
         let report = observe(&layout, Uuid::new_v4(), None, &session, &policy, false)
             .await

@@ -188,7 +188,7 @@ impl SlotRun {
                     .layout
                     .held_reason(slot)
                     .filter(|why| why.starts_with("observation_refusal:"));
-                if self.recovery_failures >= retry.recovery_pass_limit {
+                if self.recovery_failures >= shared.recovery_pass_limit() {
                     // Bounded: a specific, recorded reason instead of `recovery_retry` for
                     // good. Like any hold it keeps the slot's state and the attempt's
                     // sandbox (settle archived and released nothing), and is rechecked.

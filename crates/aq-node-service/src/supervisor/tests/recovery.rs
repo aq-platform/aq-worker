@@ -1386,3 +1386,28 @@ async fn observation_refusal_is_reported_as_held_until_attempt_recovers() {
     assert_eq!(rig.layout.held_reason(1), None);
     stop(handle, tx).await;
 }
+
+/// R24: the server's `limits.recovery_pass_limit` replaces `[retry].recovery_pass_limit`.
+#[tokio::test(start_paused = true)]
+async fn the_control_reply_sets_the_recovery_pass_limit() {
+    let rig = rig(1);
+    assert_eq!(rig.config.retry.recovery_pass_limit, 6);
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend::default());
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Err(()), Err(()), Err(())].into());
+    let mut limited = reply(vec![], None).unwrap();
+    limited.limits = Some(aq_protocol::NodeLimits {
+        sandbox_headroom_bytes: 1,
+        build_cache_keys_kept: 2,
+        recovery_pass_limit: Some(2),
+    });
+    let (handle, tx) = start(&rig, &backend, &control(vec![Ok(limited)]));
+    sleep(Duration::from_secs(31)).await;
+    let why = rig.layout.held_reason(1).unwrap();
+    assert!(why.contains("2 recoveries failed"), "{why}");
+    stop(handle, tx).await;
+}

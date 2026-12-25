@@ -123,7 +123,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
     /// Counts the failed push (durably, in `current`) and holds the slot: retried with the
     /// fault backoff until the pass limit, then a recorded give-up that keeps the workspace.
     fn owed_push_failed(&self, ctx: &SlotContext, attempt: Uuid, e: &anyhow::Error) -> Settlement {
-        let (slot, limit) = (ctx.slot, self.sup.config.retry.recovery_pass_limit);
+        let (slot, limit) = (ctx.slot, self.recovery_pass_limit());
         let file = failures_file(&ctx.state_dir, attempt);
         let previous = std::fs::read_to_string(&file).unwrap_or_default();
         let failed = (previous.lines().next())

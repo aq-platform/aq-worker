@@ -335,6 +335,21 @@ pub struct NodeLimits {
     pub sandbox_headroom_bytes: u64,
     /// Build-cache toolchain keys kept per project; older idle ones are deleted.
     pub build_cache_keys_kept: u32,
+    /// Failed recovery passes before a slot is held instead of retried; 0 never holds for the
+    /// count. Absent (an older server): the node's own `[retry].recovery_pass_limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_pass_limit: Option<u32>,
+}
+impl NodeLimits {
+    /// The pass limit in force: the server's, else `configured`. The node needs at least two
+    /// passes (source retention holds one pass earlier).
+    pub fn recovery_pass_limit(limits: Option<&Self>, configured: u32) -> u32 {
+        match limits.and_then(|limits| limits.recovery_pass_limit) {
+            None => configured,
+            Some(0) => u32::MAX,
+            Some(limit) => limit.max(2),
+        }
+    }
 }
 impl ControlResponse {
     /// The node's slot count; one when the server names none.
@@ -609,6 +624,23 @@ mod tests {
         assert_eq!(serde_json::from_str::<ApiError>(&json).unwrap(), e);
     }
 
+    #[test]
+    fn the_server_pass_limit_replaces_the_configured_one() {
+        let limits = |extra: &str| -> NodeLimits {
+            serde_json::from_str(&format!(
+                r#"{{"sandbox_headroom_bytes":1,"build_cache_keys_kept":2{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let limit = |limits: &NodeLimits| NodeLimits::recovery_pass_limit(Some(limits), 6);
+        assert_eq!(NodeLimits::recovery_pass_limit(None, 6), 6);
+        assert_eq!(limit(&limits("")), 6, "an older server sends none");
+        assert_eq!(limit(&limits(r#","recovery_pass_limit":9"#)), 9);
+        assert_eq!(limit(&limits(r#","recovery_pass_limit":1"#)), 2);
+        assert_eq!(limit(&limits(r#","recovery_pass_limit":0"#)), u32::MAX);
+        let json = serde_json::to_string(&limits("")).unwrap();
+        assert!(!json.contains("recovery_pass_limit"), "{json}");
+    }
     #[test]
     fn machine_fixture_round_trips() {
         fn rt<T: Serialize + serde::de::DeserializeOwned>(v: &serde_json::Value) {

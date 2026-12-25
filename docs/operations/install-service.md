@@ -88,6 +88,11 @@ in `service.toml`.
 
 A slot that fails as it starts cannot report; it waits the same time without reporting.
 
+When the server's control reply carries `limits.recovery_pass_limit` (its `node-limits`
+Settings value), that value replaces `[retry].recovery_pass_limit` from the next pass on: 0
+never holds a slot for the count of failed passes, and 1 is read as 2. A server that sends
+none leaves the `service.toml` value in force.
+
 ## Install
 
 ```sh

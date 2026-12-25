@@ -45,6 +45,7 @@ impl Project {
             aq_protocol::NodeLimits {
                 sandbox_headroom_bytes: 32,
                 build_cache_keys_kept: 2,
+                recovery_pass_limit: None,
             },
         )))));
         Self {
@@ -201,6 +202,7 @@ async fn native_shortfall_rechecks_storage_after_reclaiming_from_a_kept_key() {
             aq_protocol::NodeLimits {
                 sandbox_headroom_bytes: u64::MAX,
                 build_cache_keys_kept: 2,
+                recovery_pass_limit: None,
             },
         )))));
     let daemon = DaemonCache::default();
