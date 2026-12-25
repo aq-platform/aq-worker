@@ -114,3 +114,12 @@ serialized, so every earlier request, report and digest is unchanged. The field
 is `#[schemars(skip)]`: the published schemas, and with them the negotiated
 phase-terminal contract digest, stay as they are. aq-server's
 `crates/aq-admission` must carry the same two fields with the same attributes.
+
+## 0.1.13 provider limit and started head (self-repair R11, R12)
+
+Mirror of aq-server `crates/aq-admission` after sr2/s7: `ResultReport` gains two
+optional members outside its schema, like `agent_turns`: `provider_limit`
+(`ProviderLimit { reset_at_ms }`, the typed provider-limit stop) and
+`started_head` (the head the agent started from after the worker's own merge
+of main). `result_record::validate_report` requires `started_head` to be a
+commit id. A report without them is byte-identical to before.

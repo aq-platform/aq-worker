@@ -239,6 +239,15 @@ fn reports_without_agent_turns_still_parse_with_their_digests() {
         Some(0)
     );
 
+    // Self-repair R11, R12: the typed provider limit and the started head are sent the same way.
+    assert!(report.provider_limit.is_none() && report.started_head.is_none());
+    report.provider_limit = Some(aq_admission::transport::ProviderLimit { reset_at_ms: None });
+    report.started_head = Some("a".repeat(40));
+    result_record::validate_report(&report).unwrap();
+    let sent = serde_json::to_value(&report).unwrap();
+    assert_eq!(sent["provider_limit"], serde_json::json!({}));
+    assert_eq!(sent["started_head"], "a".repeat(40));
+
     let old = vendor("stopped.fixture.json");
     let mut request: stopped::Request = serde_json::from_value(old.clone()).unwrap();
     assert_eq!(request.agent_turns, None);

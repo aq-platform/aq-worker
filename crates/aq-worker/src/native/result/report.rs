@@ -89,6 +89,19 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
     else {
         anyhow::bail!("result worker identity absent")
     };
+    // The harness's typed provider-limit stop, never a successful turn that mentions one.
+    let failed = !matches!(
+        stop.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    );
+    let provider_limit = aq_handoff_note::provider_limit(claim.conclusion.as_str())
+        .filter(|_| failed)
+        .map(|wait| aq_admission::transport::ProviderLimit {
+            reset_at_ms: wait.map(|wait| {
+                let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                aq_handoff_note::now_ms().saturating_add(wait)
+            }),
+        });
     let report = ResultReport {
         schema_version: 1,
         operation_id: c.operation_id,
@@ -104,6 +117,8 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         pending_effect_ids: vec![],
         conclusion: Label::new(h.source.result_conclusion(claim.conclusion.as_str()))?,
         agent_turns: stopped.agent_turns,
+        provider_limit,
+        started_head: h.source.started_head.clone(),
     };
     result_record::validate_report(&report)?;
     Ok(report)

@@ -1605,6 +1605,8 @@ async fn recover_legacy_claim(archived: bool) {
         )
         .unwrap(),
         agent_turns: stop.agent_turns,
+        provider_limit: None,
+        started_head: None,
     };
     let digest = result_record::report_digest(&report).unwrap();
     let bytes = serde_json::to_vec(&report).unwrap();
