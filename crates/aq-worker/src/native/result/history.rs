@@ -79,6 +79,18 @@ pub struct ScopeRecord {
     pub artifact_limit_bytes: u64,
     pub operations: SourceOperations,
 }
+impl ScopeRecord {
+    /// The presence file of this scope's channel, as its first owner published it.
+    pub fn presence(&self) -> Result<local::Presence> {
+        Ok(local::Presence {
+            schema_version: 1,
+            binding_digest: self.binding.digest()?,
+            kernel_boot_id: self.kernel_boot_id,
+            original_execution_deadline_boot_ns: self.original_deadline_ns,
+            original_hard_deadline_boot_ns: self.original_hard_deadline_ns,
+        })
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimRecord {

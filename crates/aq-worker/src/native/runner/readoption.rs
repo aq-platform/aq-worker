@@ -1,10 +1,14 @@
 //! P18: a session host still running when the service starts is re-adopted, not stopped. The
 //! server is asked whether its attempt is current; while it is, the worker renews the host's
-//! permit until the host ends by itself. Recovery then reports its result as for any stopped
-//! host. A host the server closed, or one that died while the worker was away, follows
-//! today's recovery (stop and salvage).
+//! permit, serves its channel and takes its result claim, as the launching worker did, until
+//! the claim is recorded or the host ends. Recovery then stops the host and reports its result.
+//! A host the server closed, or one that died while the worker was away, follows today's
+//! recovery (stop and salvage).
 use super::*;
-use crate::native::journal::launch::NativeLaunchIntent;
+use crate::native::{
+    journal::launch::{NativeHostHistory, NativeLaunchIntent},
+    result::{ReadoptedIntake, ResultStopCause, history::ScopeRecord},
+};
 use aq_admission_sandbox::{
     sandbox::{LiveSandbox, ReadoptionRequest, ReadoptionResult},
     transport::WorkerIdentity,
@@ -23,8 +27,14 @@ pub enum Authority {
     Closed,
 }
 
+/// An attempt whose re-adoption ended. Held until its host is stopped: the agent takes its
+/// recorded claim for refused once no worker owns the intake.
+pub struct Readopted {
+    _intake: Option<ReadoptedIntake>,
+}
+
 /// A retained attempt whose host reached Running and has no recorded stop.
-struct LiveHost {
+pub(super) struct LiveHost {
     attempt: Uuid,
     intent: NativeLaunchIntent,
     guardian: GuardianIdentity,
@@ -32,40 +42,40 @@ struct LiveHost {
     previous: WorkerIdentity,
     current: WorkerIdentity,
     registration: Option<relay::Registration>,
+    /// Absent for an attempt launched without a local result channel.
+    scope: Option<ScopeRecord>,
+    #[cfg(feature = "project_environments")]
+    managed_source: bool,
+}
+impl LiveHost {
+    fn deadline_ns(&self) -> u64 {
+        self.intent.deadline_ns.min(self.intent.hard_deadline_ns)
+    }
 }
 
 /// Re-adopts `attempt` when its host still runs, this is a later service start than the one
 /// that launched it (`current_boot`), and the server answers that the attempt is current. It
-/// then keeps the host alive until the host ends or the server closes the attempt, and
-/// returns true. False leaves the attempt to today's recovery at once.
+/// then keeps the host alive until its claim is recorded, it ends or the server closes the
+/// attempt; the caller then recovers it. None leaves the attempt to today's recovery at once.
 pub async fn readopt_running(
     worker: &WorkerConfig,
     config: &NativeConfig,
     attempt: Uuid,
     current_boot: Uuid,
-) -> Result<bool> {
+) -> Result<Option<Readopted>> {
     let Some(live) = live_host(config, worker.node_id, attempt, current_boot)? else {
-        return Ok(false);
+        return Ok(None);
     };
     // Only a host whose guardian, tmux and pane are alive and unexpired is re-adopted.
     let Ok(handle) = SessionHost::observe_existing(&live.intent.host_root, &live.guardian) else {
-        return Ok(false);
+        return Ok(None);
     };
     let client = NativeClient::from_config(worker)?;
     let Authority::Current(through) = ask(&client, &live).await? else {
         tracing::warn!(%attempt, "the server closed this running attempt; it is stopped");
-        return Ok(false);
+        return Ok(None);
     };
     tracing::warn!(%attempt, "re-adopted a running agent after the service started again");
-    // The agent's `aq` commands reach the server again through its channel, opened in the
-    // directory its sandbox has mounted. Without it the agent runs on; its calls fail.
-    let channel = match reopen_channel(worker, config, &live).await {
-        Ok(channel) => channel,
-        Err(error) => {
-            tracing::warn!(%attempt, "re-adopted agent's channel not reopened: {error:#}");
-            None
-        }
-    };
     let relay = relay_output(worker, &handle, &live, through);
     let relaying = async {
         match relay {
@@ -74,13 +84,14 @@ pub async fn readopt_running(
         }
     };
     let sequence = std::sync::atomic::AtomicU64::new(handle.observe()?.permit_sequence);
+    let running = || {
+        handle
+            .observe()
+            .is_ok_and(|s| s.phase == HostPhase::Running)
+    };
     let kept = keep_alive(
         crate::native::launch::renewal_interval(&live.resources),
-        || {
-            handle
-                .observe()
-                .is_ok_and(|s| s.phase == HostPhase::Running)
-        },
+        running,
         || {
             // A sequence a crashed renewal may have taken is skipped, never reused.
             let next = sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -118,26 +129,124 @@ pub async fn readopt_running(
     )
     .inspect_err(|_| tracing::warn!("re-adopted mail journal unavailable"))
     .ok();
-    tokio::select! {
+    let kept = async {
+        tokio::select! {
+            () = kept => {}
+            () = relaying => {}
+        }
+    };
+    let readopted = tokio::select! {
         () = async {
             let Some(mail) = &mut mail else { return std::future::pending::<()>().await; };
             mail.run_inbox(|| {
                 let suspended = crate::native::launch::claude_driver_dir(&live.intent.host_root, live.intent.launch_id).join("suspension");
                 sandbox::mail::AttemptInput::for_host(
-                    handle.observe().is_ok_and(|o| o.phase == HostPhase::Running), Some(&suspended),
+                    running(), Some(&suspended),
                 )
             }).await;
         } => unreachable!(),
-        () = kept => {}
-        () = relaying => {}
-    }
+        readopted = serve_agent(worker, config, &live, running, kept) => readopted,
+    };
     if let Some(mail) = &mut mail {
         mail.reject_pending().await;
+    }
+    Ok(Some(readopted))
+}
+
+/// Serves the agent's channel and takes its claim until `kept` ends, the claim is recorded,
+/// the host ends or its deadline passes. Dropped before that (the service stops), it leaves the
+/// channel directory and the result intake for the next service start.
+pub(super) async fn serve_agent(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    live: &LiveHost,
+    running: impl Fn() -> bool,
+    kept: impl std::future::Future<Output = ()>,
+) -> Readopted {
+    let attempt = live.attempt;
+    let (mut channel, mut intake) = (None, None);
+    tokio::select! {
+        () = kept => {}
+        cause = take_claim(worker, config, live, running, &mut intake) => {
+            tracing::info!(%attempt, ?cause, "re-adopted agent finished");
+        }
+        () = async {
+            channel = channel_again(worker, config, live).await;
+            std::future::pending().await
+        } => {}
     }
     if let Some(channel) = channel {
         let _ = channel.stop().await;
     }
-    Ok(true)
+    Readopted { _intake: intake }
+}
+
+/// The run loop of a launched host, without its launch: a failed look at the claim is said once
+/// and looked at again, so it never ends an agent that still works.
+async fn take_claim(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    live: &LiveHost,
+    running: impl Fn() -> bool,
+    intake: &mut Option<ReadoptedIntake>,
+) -> ResultStopCause {
+    let mut said = String::new();
+    loop {
+        let poll = async {
+            let Some(scope) = &live.scope else {
+                return Ok(false);
+            };
+            if intake.is_none() {
+                *intake = Some(ReadoptedIntake::open(live.attempt, scope)?);
+            }
+            (intake.as_ref().context("result intake absent")?)
+                .poll(|| own_journal(config, worker.node_id))
+        };
+        let stop = super::codex::loop_stop_cause(
+            false,
+            || Ok(crate::native::http::boot_ns()? >= live.deadline_ns()),
+            || Ok(running()),
+            Some(poll),
+        )
+        .await;
+        match stop {
+            Ok(Some(cause)) => return cause,
+            Ok(None) => {}
+            Err(error) => {
+                let error = format!("{error:#}");
+                if error != said {
+                    tracing::warn!(attempt = %live.attempt, "re-adopted agent's result not taken yet: {error}");
+                    said = error;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The agent's `aq` commands reach the server again through its channel, opened in the
+/// directory its sandbox has mounted. Until it opens the agent runs on and its calls fail, so
+/// an outage at the service start is waited out.
+async fn channel_again(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    live: &LiveHost,
+) -> Option<aq_agent_channel::AgentChannel> {
+    let mut tries = 0;
+    loop {
+        let error = match reopen_channel(worker, config, live).await {
+            Ok(channel) => return channel,
+            Err(error) => error,
+        };
+        tracing::warn!(attempt = %live.attempt, tries, "re-adopted agent's channel not reopened: {error:#}");
+        let now = crate::native::http::boot_ns().ok()?;
+        let wait = aq_node_service::native_transport::unreachable_wait(
+            &mut tries,
+            live.deadline_ns(),
+            now,
+        )?;
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// The terminal output relay, resumed above `through`. Without that sequence the relay
@@ -197,8 +306,7 @@ async fn reopen_channel(
         session_id,
         generation: assignment_generation,
     };
-    let deadline_ns = live.intent.deadline_ns.min(live.intent.hard_deadline_ns);
-    let left_ms = deadline_ns.saturating_sub(crate::native::http::boot_ns()?) / 1_000_000;
+    let left_ms = (live.deadline_ns()).saturating_sub(crate::native::http::boot_ns()?) / 1_000_000;
     let link = aq_agent_channel::NodeLink::new(
         &worker.server_url,
         &worker.credential,
@@ -207,7 +315,30 @@ async fn reopen_channel(
     )?;
     let directory = settings.host.channel_root().join(attempt_id.to_string());
     let not_after_ms = aq_handoff_note::now_ms().saturating_add(left_ms);
-    Ok(Some(link.open(identity, directory, not_after_ms).await?))
+    let mut channel = link.open(identity, directory, not_after_ms).await?;
+    channel.keep_directory();
+    #[cfg(feature = "project_environments")]
+    match (config.git_node(worker), &live.scope) {
+        (Some(node), Some(scope)) if !live.managed_source => {
+            let owner = crate::backend::Ownership {
+                node_id,
+                // The sandbox's labels keep the boot that launched it.
+                boot_id: live.previous.boot_id,
+                attempt_id,
+            };
+            crate::native::launch::claude_docker::serve_worktree(
+                &channel,
+                &settings.host.docker_local,
+                node,
+                (owner, scope.workspace.path.clone()),
+                scope.git_author.clone(),
+            );
+        }
+        // shortcut: a managed clone's recorder needs its launch owner; re-create it here if
+        // agents of a node without node_git must record commits after a restart.
+        _ => tracing::warn!(attempt = %live.attempt, "re-adopted agent cannot record commits"),
+    }
+    Ok(Some(channel))
 }
 
 /// Removes the agent channel directory of an attempt that recovery stops instead of
@@ -248,7 +379,7 @@ pub(crate) async fn keep_alive<F>(
 
 /// The server's answer for one re-adopted attempt. The slot attempt is named in the
 /// existing re-adoption contract: its grant as the permit, its launch as the sandbox.
-async fn ask(client: &NativeClient, live: &LiveHost) -> Result<Authority> {
+pub(super) async fn ask(client: &NativeClient, live: &LiveHost) -> Result<Authority> {
     let request = ReadoptionRequest {
         schema_version: 1,
         operation_id: Uuid::new_v4(),
@@ -280,26 +411,19 @@ fn authority(results: &[ReadoptionResult], launch: Uuid) -> Result<Authority> {
     }
 }
 
-fn live_host(
+pub(super) fn live_host(
     config: &NativeConfig,
     node: Uuid,
     attempt: Uuid,
     current_boot: Uuid,
 ) -> Result<Option<LiveHost>> {
-    let _held = aq_node_service::session::own_state_root(&config.state_dir)?;
-    let journal = Journal::open(
-        &config.state_dir.join("journal"),
-        node,
-        config.capacity.clone(),
-    )?;
+    let (_held, journal) = own_journal(config, node)?;
     let state = journal.state();
     let Some(a) = state.attempts.get(&attempt) else {
         return Ok(None);
     };
     let previous = &state.identity;
-    let host = a.native_host.as_ref().filter(|h| {
-        h.running.is_some() && h.stopped.is_none() && h.closure.is_none() && h.uncertain.is_none()
-    });
+    let host = (a.native_host.as_ref()).filter(|h| NativeHostHistory::may_run(h));
     let (Some(host), Some(guardian)) = (host, host.and_then(|h| h.guardian.clone())) else {
         return Ok(None);
     };
@@ -323,7 +447,23 @@ fn live_host(
         registration: crate::native::launch::adopted_registration(a)
             .inspect_err(|error| tracing::warn!(%attempt, "relay registration: {error:#}"))
             .ok(),
+        scope: a.result.as_ref().map(|r| r.scope.clone()),
+        #[cfg(feature = "project_environments")]
+        managed_source: (a.source.as_ref()).is_some_and(|s| s.worktree.is_none()),
     }))
+}
+
+fn own_journal(
+    config: &NativeConfig,
+    node: Uuid,
+) -> Result<(aq_node_service::owner_lock::OwnerLock, Journal)> {
+    let held = aq_node_service::session::own_state_root(&config.state_dir)?;
+    let journal = Journal::open(
+        &config.state_dir.join("journal"),
+        node,
+        config.capacity.clone(),
+    )?;
+    Ok((held, journal))
 }
 
 #[cfg(test)]

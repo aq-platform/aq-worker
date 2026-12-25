@@ -54,6 +54,26 @@ fn result_storage_control_custody_and_first_intake_lock_are_actual() {
     fs2::FileExt::try_lock_shared(&presence).unwrap();
     assert!(ChannelStorage::create(&path, &workspace).is_err()); // Never adopt a previous directory.
 }
+/// R13: the next worker process takes over exactly the published intake, one owner at a time.
+#[test]
+fn a_released_intake_is_reopened_by_one_owner_with_the_original_control_files() {
+    let (_temp, workspace, path) = directories();
+    let storage = ChannelStorage::create(&path, &workspace).unwrap();
+    let pins = storage.pins().clone();
+    let binding = publish(&storage);
+    let bytes = std::fs::read(path.join(wire::PRESENCE_FILE)).unwrap();
+    let presence: wire::Presence = wire::decode(&bytes).unwrap();
+    let reopen = |presence| ChannelStorage::reopen(&path, &pins, &binding, presence);
+    assert!(reopen(&presence).is_err(), "its worker still owns it");
+    drop(storage);
+    let again = reopen(&presence).unwrap();
+    assert!(again.intake_open().unwrap());
+    assert!(reopen(&presence).is_err());
+    drop(again);
+    let mut changed = presence.clone();
+    changed.original_execution_deadline_boot_ns += 1;
+    assert!(reopen(&changed).is_err(), "a restart extends no deadline");
+}
 #[test]
 fn result_storage_refuses_route_replacement_and_workspace_overlap() {
     let (temp, workspace, path) = directories();

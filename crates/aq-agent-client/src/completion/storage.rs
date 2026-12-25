@@ -136,6 +136,28 @@ impl ChannelStorage {
             pid: std::process::id(),
         })
     }
+    /// Takes over the published intake of an earlier worker process, whose agent still runs.
+    pub fn reopen(
+        root_path: &Path,
+        pins: &StoragePins,
+        binding: &wire::Binding,
+        presence: &wire::Presence,
+    ) -> Result<Self> {
+        let (root, submissions) = retained_directories(root_path, pins)?;
+        let storage = Self {
+            root,
+            submissions,
+            root_path: root_path.into(),
+            submissions_path: root_path.join(wire::SUBMISSIONS_DIRECTORY),
+            pins: pins.clone(),
+            owner_lock: Mutex::new(None),
+            accepting: AtomicBool::new(false),
+            pid: std::process::id(),
+        };
+        storage.verify_control(binding, presence)?;
+        storage.own_intake()?;
+        Ok(storage)
+    }
     pub fn pins(&self) -> &StoragePins {
         &self.pins
     }
@@ -173,6 +195,9 @@ impl ChannelStorage {
     pub fn publish(&self, binding: &wire::Binding, presence: &wire::Presence) -> Result<()> {
         self.write_control_new(c"binding.json", &wire::encode(binding)?)?;
         self.write_control_new(c"presence.json", &wire::encode(presence)?)?;
+        self.own_intake()
+    }
+    fn own_intake(&self) -> Result<()> {
         let file = member(&self.root, c"owner.lock", false, 0o400)?;
         file.try_lock_exclusive()
             .context("result intake already owned")?;
