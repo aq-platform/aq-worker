@@ -3,7 +3,7 @@
 This is the supported packaging entrypoint for the current worker's native
 interactive runner. It builds worker, session host and the result-capable agent
 client from one committed aq-worker tree and the locked Cargo dependency closure.
-It installs aq-git 0.2.0 at `71a9f7bd` (see below), Git 2.56.0, Git LFS 3.8.1, the actual Codex 0.180.0 musl
+It installs aq-git 0.2.0 at `1b13a48c` (see below), Git 2.56.0, Git LFS 3.8.1, the actual Codex 0.180.0 musl
 ELF and its tool-execution companions, tmux 3.4 with the pinned VS16 padding patch, Git HTTPS helpers, CA certificates, ncurses terminfo, bash,
 bubblewrap, Python, procps, ripgrep and tini. Only `linux/amd64` is supported.
 
@@ -17,11 +17,13 @@ Use Python 3.12+ and Git to create the context, and Docker with BuildKit to buil
 Prepare a directory containing **only public artifacts** (the packager reads only
 the names pinned in `pins.json`, including the nested Codex paths):
 
-- `aq-git-source.tar.gz`: `git archive --format=tar.gz 71a9f7bd3edf807403d548492361b75c4c70a89e`
+- `aq-git-source.tar.gz`: `git archive --format=tar.gz 1b13a48ca41847a02314bad6d500d61cda753e0d`
   from <https://github.com/aq-platform/aq-git> (made with Git 2.56.0; SHA256
-  `711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`). This is the
-  M8 aq-git revision requested for the worker runtime; aq-git main CI run
-  `50299512293` passed. It retains both workspace source capabilities.
+  `13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857`). This is
+  aq-git main at its pull request 59: stale ref locks are cleared, stuck ref writers are
+  stopped, observation refs are pruned, and admission limits come from the caller
+  (`service.limits`) instead of `git_limits.json`. aq-git main CI run `51736795282`
+  passed. It retains both workspace source capabilities.
   The packager refuses an archive whose hash differs or whose embedded
   `git archive` commit comment is not the pinned `source_revision`.
 - `git-2.56.0.tar.xz`, `git-lfs-linux-amd64-v3.8.1.tar.gz`, and `tmux-3.4.tar.gz`:
@@ -194,7 +196,7 @@ credentials. This change does not enable agent Git hooks or repository filters.
 
 ## Workspace source capabilities (`lfs_v1`, `submodule_v1`)
 
-The image pins aq-git `71a9f7bd`, version 0.2.0. aq-git v0.2.0 (tag, November
+The image pins aq-git `1b13a48c`, version 0.2.0. aq-git v0.2.0 (tag, November
 2026) reports the same version string but lacks the workspace source contract,
 so a version match is never accepted alone. `smoke.py` runs the installed
 `aq-git --state-dir <new dir> --json capabilities` offline and refuses
