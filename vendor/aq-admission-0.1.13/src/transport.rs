@@ -555,6 +555,24 @@ pub struct ResultReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub agent_turns: Option<u32>,
+    /// The stop was the provider refusing more use of the account (a rate or
+    /// quota limit), as the harness typed it. Outside the schema, like `agent_turns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub provider_limit: Option<ProviderLimit>,
+    /// The commit the agent started from, when the worker's own start-up merge
+    /// of main moved it past the leased head. Outside the schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub started_head: Option<String>,
+}
+/// A provider limit that ended an attempt. `reset_at_ms` is when the provider
+/// said the limit ends (milliseconds since the Unix epoch), when it said so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderLimit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

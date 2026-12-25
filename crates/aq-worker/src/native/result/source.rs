@@ -196,6 +196,8 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         )
         .await?
     };
+    // Only tells the server a zero-turn stop pushed nothing of the agent's: never blocks.
+    let started_head = node.started_head(path.clone(), id).await.ok().flatten();
     // A legacy report is immutable. Repair its source without changing its conclusion.
     let tree_changed = if needs_tree_observation {
         Some(
@@ -214,6 +216,7 @@ async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
             h.source.commit_tree_changed = Some(tree_changed);
         }
         h.source.pushed = Some(pushed);
+        h.source.started_head = started_head;
         Ok(())
     })
     .await?;

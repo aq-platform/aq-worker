@@ -150,6 +150,10 @@ pub struct SourceHistory {
     /// Whether the final pushed commit's tree differs from the admitted base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_tree_changed: Option<bool>,
+    /// The head the agent started from after the node's own start-up merge of main
+    /// (`aq_node_git::Worktree::prepared`); the report's `started_head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_head: Option<String>,
     /// Server-confirmed terminal-retention receipt reference for a pushed worktree
     /// attempt (`POST /v1/worker/profiled/terminal-retention`), durably persisted
     /// before the result report or slot release.

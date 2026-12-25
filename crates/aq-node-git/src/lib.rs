@@ -788,6 +788,20 @@ impl Node {
         .await
     }
 
+    /// The head the attempt's agent started from when the node's own start-up update
+    /// from main moved it ([`Worktree::prepared`]); None: it started at its lease.
+    pub async fn started_head(&self, path: PathBuf, attempt: Uuid) -> Result<Option<String>> {
+        blocking(move || {
+            let tree = NodeGit::open(&path)?;
+            ensure!(
+                tree.attempt == attempt,
+                "worktree belongs to another attempt"
+            );
+            Ok(tree.prepared)
+        })
+        .await
+    }
+
     /// Compare the published result's tree with the base from its original grant.
     pub async fn result_tree_changed(
         &self,
