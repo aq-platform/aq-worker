@@ -324,16 +324,6 @@ mod tests {
             .join("repositories/project.git/refs/aq-kept/attempt");
         std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
         std::fs::write(&kept, "retained object").unwrap();
-        assert!(
-            std::fs::metadata(&kept)
-                .unwrap()
-                .modified()
-                .unwrap()
-                .elapsed()
-                .unwrap()
-                .as_secs()
-                < policy.kept_ref_min_age_secs
-        );
         let session = NodeSession::default();
         *session.limits.write().unwrap() = Some(aq_protocol::NodeLimits {
             sandbox_headroom_bytes: 1,

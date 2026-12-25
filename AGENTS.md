@@ -52,6 +52,12 @@ sessions and in AQ task sessions.
   a new `tests/*.rs` file: each one is another executable that links the whole
   library and all its dependencies. CI rejects an increase in the number of
   test binaries (see the budgets below).
+- **No test asserts how long something took.** `assert!(started.elapsed() <
+  limit)` fails on a busy machine, not on wrong code. Wait on a condition, or
+  use a fake clock (`#[tokio::test(start_paused = true)]`, or
+  `native::http::test_clock::TestClock` for the boot clock) and `assert_eq!`
+  the exact time. `python3 scripts/check-timing-assertions.py` refuses such an
+  assert in CI; a wait loop (`if started.elapsed() < RUN_TIMEOUT`) passes.
 - **Serialization.** A `static` mutex serializes tests only inside one test
   process. If tests must never run concurrently under a per-process runner
   such as nextest, declare a nextest test group (`.config/nextest.toml`), as

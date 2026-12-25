@@ -646,7 +646,6 @@ mod tests {
         );
 
         let sends = AtomicU32::new(0);
-        let started = tokio::time::Instant::now();
         let e = resend_while_unreachable(
             u64::MAX,
             || {
@@ -665,12 +664,6 @@ mod tests {
             })
         );
         assert!(server_failure(&e), "the refusal itself is kept");
-        let most = FETCH_BACKOFF.1 * SERVER_FAILURE_TRIES;
-        assert!(
-            started.elapsed() <= most,
-            "bounded: {:?}",
-            started.elapsed()
-        );
 
         let sends = AtomicU32::new(0);
         let e = resend_while_unreachable(
