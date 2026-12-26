@@ -366,6 +366,68 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn completion_rust_receipts_pass_the_receiver_validator() {
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = uuid::Uuid::new_v4();
+        let journal = WaitJournal::at(dir.path(), attempt);
+        for wait in [
+            Wait::Notify,
+            Wait::CopyBack,
+            Wait::OutcomeClaim,
+            Wait::SourceRetention,
+            Wait::StopReport,
+            Wait::ReconcileNative,
+            Wait::NativeUpload,
+        ] {
+            for state in ["started", "completed", "bound_exceeded", "failed"] {
+                journal.record(wait, state).unwrap();
+            }
+        }
+        let script = r#"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("receiver", sys.argv[1])
+receiver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(receiver)
+entries = [json.loads(line) for line in open(sys.argv[2])]
+attempt = entries[0]["attempt_id"]
+scope = dict(node_id=attempt, boot_id=attempt, slot=1,
+             expected_attempt_id=attempt, expected_generation=1)
+value = dict(schema_version=1, node_id=attempt, slot=1, observed_at_ms=1,
+             expected_attempt_id=attempt, expected_generation=1,
+             hold_code=None, hold_attempt_id=attempt, journal_attempt=dict(
+                 boot_id=attempt, journal_revision=0, attempt_id=attempt,
+                 generation=1, task_id=attempt, physical_stop_recorded=True,
+                 stopped_receipt_digest=None, result_scope_recorded=True,
+                 result_receipt_recorded=False, report_intent_recorded=True,
+                 result_failure=None), missing_evidence=None, recovery_owner="aq_owner")
+assert {entry["wait"] for entry in entries} == {
+    "notify", "copy_back", "outcome_claim", "source_retention", "stop_report",
+    "reconcile_native", "native_upload"}
+for entry in entries:
+    value["completion_waits"] = [entry]
+    report = receiver.report_hold_evidence(json.dumps(value), scope, ["post_stop_v1"])
+    assert report["ok"], report
+    assert report["details"]["diagnosis"]["completion_waits"] == [entry]
+"#;
+        let result = Command::new("python3")
+            .args(["-B", "-c", script])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../packaging/service/worker-install-config.py"
+            ))
+            .arg(dir.path().join("wait-journal.jsonl"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(completion_evidence(dir.path(), attempt).len(), 7);
+    }
     #[tokio::test(start_paused = true)]
     async fn completion_requires_a_matching_turn_and_a_full_grace_period() {
         let dir = tempfile::tempdir().unwrap();

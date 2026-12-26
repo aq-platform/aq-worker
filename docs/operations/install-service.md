@@ -419,13 +419,26 @@ projects its existing fields, so collect the local JSON from the service owner
 and keep it with the disposition evidence.
 
 For a stopped driver that owes source, `completion_waits` contains the latest
-allowlisted receipt per stage from its private wait journal: notify, copy-back,
-outcome claim, stop, source retention, native upload and reconciliation. These
-receipts are bound to the original journal's boot, attempt and generation and
-can be read while recovery owns the writer. The enrolled receiver projects them
-along with `report_intent_recorded` and `result_failure`; no transcript text or
-local paths are included. Local diagnosis receivers poll enrolled nodes
-independently so a slow sibling does not delay another node's reply.
+allowlisted receipt per stage from its private wait journal: `notify`, `copy_back`,
+`outcome_claim`, `source_retention`, `stop_report`, `reconcile_native`, `native_upload`.
+These receipts are bound to the original journal's boot, attempt and generation and
+can be read while recovery owns the writer. The enrolled receiver sends them
+along with `journal_attempt.report_intent_recorded` and `journal_attempt.result_failure`
+only when the server's `held_slot_diagnosis_v1` job includes
+`"accepted_sections": ["post_stop_v1"]`. Without that explicit acceptance, the
+server-bound body retains the legacy v1 shape, including on receipt replay.
+Unknown section names grant no acceptance. Local Rust diagnosis retains the
+receipts regardless of server support; no transcript text or local paths are included.
+`completion_waits` is an optional, non-null array of at most seven entries, one
+latest entry per stage, read from at most the last 16 KiB of the wait journal.
+Each entry has `attempt_id` (the scoped UUID string), `wait` (one of the stages
+above), `state` (`started`, `completed`, `bound_exceeded`, `failed`) and
+`observed_at_ms` (a u64 integer, including zero). Empty local evidence omits the
+array. The optional journal fields are `report_intent_recorded` (non-null boolean)
+and `result_failure` (null or `owner_unavailable`, `execution_unavailable`,
+`storage_uncertain`, `stop_unknown`, `source_retention_unknown`, `report_unknown`,
+`report_upload_pending`, `scope_changed`). Older workers may omit either field.
+Local diagnosis receivers poll enrolled nodes independently so a slow sibling does not delay another node's reply.
 
 The node owner fences a driver that exceeds 300 seconds after notify completed,
 including a driver stuck in synchronous claim I/O or copy-back. Copy-back's
