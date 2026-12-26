@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Configure worker installations and run their service-owner control receivers."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import shutil
 import tarfile
@@ -1503,6 +1504,18 @@ def held_slot_report(status, diagnosis=None, reason=None):
 
 def project_hold_journal(value):
     evidence = {key: value[key] for key in HOLD_JOURNAL_FIELDS}
+    if "report_intent_recorded" in value:
+        if type(value["report_intent_recorded"]) is not bool:
+            raise ValueError("Invalid report intent evidence.")
+        evidence["report_intent_recorded"] = value["report_intent_recorded"]
+    if "result_failure" in value:
+        if value["result_failure"] not in {
+            None, "owner_unavailable", "execution_unavailable", "storage_uncertain",
+            "stop_unknown", "source_retention_unknown", "report_unknown",
+            "report_upload_pending", "scope_changed",
+        }:
+            raise ValueError("Invalid result failure evidence.")
+        evidence["result_failure"] = value["result_failure"]
     digest = evidence["stopped_receipt_digest"]
     if (
         all(diagnostic_uuid(evidence[key]) for key in ("boot_id", "attempt_id", "task_id"))
@@ -1547,6 +1560,21 @@ def report_hold_evidence(output, scope):
             }):
             return held_slot_report("unavailable", reason="recovery_failures_invalid")
         diagnosis["recovery_failures"] = {key: failures[key] for key in ("count", "last_cause")}
+    if "completion_waits" in value:
+        waits = value["completion_waits"]
+        stages = {"notify", "copy_back", "outcome_claim", "source_retention", "stop_report", "reconcile_native", "native_upload"}
+        if (not isinstance(waits, list) or len(waits) > len(stages)
+            or any(not isinstance(entry, dict)
+                   or entry.get("attempt_id") != scope["expected_attempt_id"]
+                   or entry.get("wait") not in stages
+                   or entry.get("state") not in {"started", "completed", "bound_exceeded", "failed"}
+                   or not diagnostic_uint(entry.get("observed_at_ms"), minimum=0)
+                   for entry in waits)):
+            return held_slot_report("unavailable", reason="diagnosis_evidence_invalid")
+        diagnosis["completion_waits"] = [
+            {key: entry[key] for key in ("attempt_id", "wait", "state", "observed_at_ms")}
+            for entry in waits
+        ]
     if "available_slot" in value:
         return report_available_evidence(value["available_slot"], diagnosis, scope)
     journal = diagnosis["journal_attempt"]
@@ -2127,26 +2155,31 @@ def supported_service_worker(config, profile):
 def sync_hold_receiver(config):
     profile, slots = local_hold_profile(config)
     worker_fd = supported_service_worker(config, profile)
-    failed = False
+    def receive(slot):
+        try:
+            enrollment = read_toml(config / f"slots/{slot}/worker.toml")
+            origin = enrollment["server_url"]
+            if isinstance(origin, str):
+                origin = origin.removesuffix("/")
+
+            def request(body):
+                return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT,
+                                        announce_receiver=True,
+                                        local_diagnostics=True)
+
+            sync_diagnostic(config, slot, request, worker_fd)
+            return True
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):
+            return False
+
     try:
-        for slot in slots:
-            try:
-                enrollment = read_toml(config / f"slots/{slot}/worker.toml")
-                origin = enrollment["server_url"]
-                if isinstance(origin, str):
-                    origin = origin.removesuffix("/")
-
-                def request(body):
-                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT,
-                                            announce_receiver=True,
-                                            local_diagnostics=True)
-
-                sync_diagnostic(config, slot, request, worker_fd)
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):
-                failed = True
+        # Each enrolled node owns its own receipt files. A slow sibling must
+        # not consume a claimed diagnosis's 60s delivery window.
+        with ThreadPoolExecutor(max_workers=max(1, len(slots))) as receivers:
+            outcomes = list(receivers.map(receive, slots))
     finally:
         os.close(worker_fd)
-    if failed:
+    if not all(outcomes):
         raise ValueError("Held-slot diagnostic delivery failed for an enrolled node.")
 
 

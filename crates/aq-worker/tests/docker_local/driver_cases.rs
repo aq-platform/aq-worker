@@ -1062,3 +1062,67 @@ async fn sandbox_driver_stalled_copy_back_records_its_own_typed_failure() {
             .any(|v| v["wait"] == "copy_back" && v["state"] == "bound_exceeded")
     );
 }
+
+/// Both harnesses have finished their turn and physically stopped, but source
+/// transfer stalls before any outcome claim. Keep the exact changed sandbox.
+#[tokio::test(start_paused = true)]
+async fn sandbox_driver_claude_and_codex_stopped_source_stall_keeps_custody() {
+    use aq_worker::sandbox_driver::DriverHarness;
+    for harness in [DriverHarness::Claude, DriverHarness::Codex] {
+        let run = run_driver_with_docker(DONE,
+            &[("/aq/work/retained.txt", b"stopped source".to_vec())], (b"", b""),
+            |config, docker| {
+                config.harness = harness;
+                if harness == DriverHarness::Claude {
+                    std::fs::write(&config.token_file, b"fixture-claude-login").unwrap();
+                    docker.on_start_write("/aq/out/stop.json", json!({
+                        "hook_event_name":"Stop", "last_assistant_message": DONE,
+                        "stop_hook_active": false
+                    }).to_string().into_bytes());
+                }
+                config.docker_local.api_timeout_ms = 600_000;
+                docker.script(Rule {
+                    method: DockerMethod::Get,
+                    path_prefix: "/v1.44/containers/aq-00000000000000000000000000000001-00000000000000000000000000000003/archive?path=%2Faq%2Fwork".into(),
+                    effect: Effect::StallBeforeApply,
+                });
+            }).await;
+        assert_eq!(run.code, 3, "{harness:?}");
+        let private = run.dir.path().join("private");
+        assert!(private.join("preserved").exists());
+        assert!(aq_handoff_note::platform_failed(&private.join("exit.json")));
+        let name = run.docker.container_names().remove(0);
+        let container = run.docker.container(&name).unwrap();
+        assert_eq!(container.status, "exited");
+        assert!(run.docker.volume_names().iter().any(|name| run.docker.volume(name).unwrap().files.get("/retained.txt").is_some_and(|file| file.data == b"stopped source")));
+        let entries = aq_worker::sandbox_driver::completion_evidence(&private, Uuid::from_u128(3));
+        assert!(entries.iter().any(|e| e.wait == "notify" && e.state == "completed"));
+        assert!(entries.iter().any(|e| e.wait == "copy_back" && e.state == "bound_exceeded"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_driver_claude_completed_transcript_without_stop_is_a_typed_failure() {
+    use aq_worker::sandbox_driver::DriverHarness;
+    let run = run_driver_with_docker("", &[("/aq/work/retained.txt", b"source".to_vec())],
+        (b"", b""), |config, _| {
+            config.harness = DriverHarness::Claude;
+            std::fs::write(&config.token_file, b"fixture-claude-login").unwrap();
+            let directory = &config.docker_local.transcript.as_ref().unwrap().0;
+            std::fs::write(directory.join("session.jsonl"), format!("{}\n{}\n",
+                json!({"type":"user","message":{"role":"user","content":"work"}}),
+                json!({"type":"assistant","message":{"role":"assistant",
+                    "stop_reason":"end_turn", "content":[{"type":"text","text": DONE}]}})
+            )).unwrap();
+        }).await;
+    assert_eq!(run.code, 3);
+    let private = run.dir.path().join("private");
+    assert!(private.join("preserved").exists());
+    assert!(aq_handoff_note::platform_failed(&private.join("exit.json")));
+    let entries = aq_worker::sandbox_driver::completion_evidence(&private, Uuid::from_u128(3));
+    assert!(entries.iter().any(|e| e.wait == "notify" && e.state == "bound_exceeded"));
+    let name = run.docker.container_names().remove(0);
+    let container = run.docker.container(&name).unwrap();
+    assert_eq!(container.status, "exited");
+    assert!(run.docker.volume_names().iter().any(|name| run.docker.volume(name).unwrap().files.get("/retained.txt").is_some_and(|file| file.data == b"source")));
+}

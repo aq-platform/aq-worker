@@ -2237,3 +2237,56 @@ def test_held_slot_reported_identity_can_retry_assignment_mismatch(held_slot_rec
     job["boot_id"] = identity["boot_id"]
     diagnosis["missing_evidence"] = None
     assert poll(diagnosis)["report"]["details"]["status"] == "observed"
+
+
+def test_hold_diagnosis_projects_only_scoped_completion_receipts():
+    helper = login_helper()
+    attempt, boot, node, task = (str(uuid.uuid4()) for _ in range(4))
+    scope = {"node_id": node, "boot_id": boot, "slot": 1,
+             "expected_attempt_id": attempt, "expected_generation": 1}
+    journal = dict(boot_id=boot, journal_revision=1, attempt_id=attempt,
+                   generation=1, task_id=task, physical_stop_recorded=True,
+                   stopped_receipt_digest=None, result_scope_recorded=True,
+                   result_receipt_recorded=False)
+    journal.update(report_intent_recorded=True, result_failure="report_upload_pending")
+    entry = dict(attempt_id=attempt, wait="source_retention", state="bound_exceeded",
+                 observed_at_ms=1, private_path="must not escape")
+    diagnosis = dict(schema_version=1, node_id=node, slot=1, observed_at_ms=1,
+                     expected_attempt_id=attempt, expected_generation=1,
+                     hold_code="result_source_retention_failed", hold_attempt_id=attempt,
+                     journal_attempt=journal, missing_evidence="recovery_in_progress",
+                     recovery_owner="aq_owner", completion_waits=[entry])
+    report = helper.report_hold_evidence(json.dumps(diagnosis), scope)
+    assert report["ok"]
+    assert report["details"]["diagnosis"]["journal_attempt"]["report_intent_recorded"] is True
+    assert report["details"]["diagnosis"]["journal_attempt"]["result_failure"] == "report_upload_pending"
+    projected = report["details"]["diagnosis"]["completion_waits"]
+    assert projected == [{key: entry[key] for key in
+                          ("attempt_id", "wait", "state", "observed_at_ms")}]
+    for field, invalid in (("attempt_id", str(uuid.uuid4())), ("wait", "private text"),
+                           ("state", "private text"), ("observed_at_ms", -1)):
+        diagnosis["completion_waits"] = [{**entry, field: invalid}]
+        assert not helper.report_hold_evidence(json.dumps(diagnosis), scope)["ok"]
+
+
+def test_hold_receiver_polls_nodes_independently(monkeypatch, tmp_path):
+    import threading
+    helper = login_helper()
+    monkeypatch.setattr(helper, "local_hold_profile", lambda _: ("local", [1, 2]))
+    monkeypatch.setattr(helper, "supported_service_worker",
+                        lambda *_: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setattr(helper, "read_toml", lambda _: {"server_url": "https://worker.example"})
+    both = threading.Barrier(2)
+    observed = set()
+    lock = threading.Lock()
+
+    def sync(config, node, request, worker_fd):
+        # Neither receiver can finish until both have begun. A serial receiver
+        # fails at the barrier; no elapsed-time performance assertion is used.
+        both.wait(5)
+        with lock:
+            observed.add(node)
+
+    monkeypatch.setattr(helper, "sync_diagnostic", sync)
+    helper.sync_hold_receiver(tmp_path)
+    assert observed == {1, 2}

@@ -25,6 +25,9 @@ impl Layout {
         reason: &str,
     ) -> Result<PathBuf> {
         let current = self.current(slot);
+        // A completion bound may have returned while its original owner still
+        // drains queued Git/fsync effects. Keep its route and runtime in place.
+        let _held = crate::session::own_state_root(&current)?;
         let archived = self.reconciliation_dir(slot);
         private_dir(&archived)?;
         wipe_materials(&current)?;
@@ -119,6 +122,18 @@ mod tests {
         std::fs::create_dir_all(&current).unwrap();
         std::fs::write(current.join("journal"), b"kept journal").unwrap();
         std::fs::write(current.join("result-source-test.failures"), b"5").unwrap();
+        let owner = crate::session::own_state_root(&current).unwrap();
+        assert!(
+            layout
+                .archive_for_reconciliation(1, None, "completion pending")
+                .is_err()
+        );
+        assert!(
+            current.exists(),
+            "a pending source owner keeps its original route"
+        );
+        assert!(!current.join(RECORD).exists());
+        drop(owner);
         let archive = layout
             .archive_for_reconciliation(1, None, "retention failed")
             .unwrap();

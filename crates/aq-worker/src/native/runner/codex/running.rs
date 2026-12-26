@@ -7,6 +7,7 @@ use crate::native::{
         publish_output::{ControlPublisher, OutputPublisher},
     },
 };
+use crate::sandbox_driver::completion::{self, Wait};
 use crate::transfer_client::TransferClient;
 use aq_session_host::terminal_io::QualifiedClock;
 use std::time::Duration;
@@ -119,6 +120,7 @@ impl RunningHost {
         let stops_on_shutdown = !options.local_renewal;
         let operation = tokio::select! {
             result = self.observe(relay, &mut shutdown, &mut state) => result,
+            error = completion::watch_driver(driver_dir.as_deref(), self.host.attempt_id()) => Err(error),
             () = async {
                 let Some(mail) = &mut mail else { return std::future::pending::<()>().await; };
                 mail.run_inbox(|| {
@@ -161,7 +163,8 @@ impl RunningHost {
         // retention and the best-effort comment have finished; no new authority.
         let comment_channel = self.host.take_stopped_comment_channel()?;
         let intake = tokio::select! {
-            stopped = self.stop(options.pre_stop) => stopped?,
+            stopped = completion::bounded(driver_dir.as_deref(), self.host.attempt_id(),
+                Wait::StopReport, self.stop(options.pre_stop)) => stopped?,
             () = async {
                 if let Some(mail) = &mut mail {
                     mail.run_inbox(|| crate::native::runner::sandbox::mail::AttemptInput::Rejecting).await;
@@ -171,41 +174,46 @@ impl RunningHost {
         if let Some(mail) = &mut mail {
             mail.reject_pending().await;
         }
-        // Flush even after an operation error. Preserve the earliest error if the flush also fails.
-        let flush = match state.control {
-            Some(control) => control.flush_control_receipts().await,
-            None => Ok(()),
-        };
-        let operation = operation.and(flush);
-        let stopped = self.report_stopped(state.gate_pending).await;
-        let mut unclaimed = if let Some(transfer) = options.transfer {
-            self.record_result(
-                cause,
-                &transfer,
-                (stopped, intake),
-                options.before_unclaimed_retention,
-            )
-            .await?
-        } else {
-            intake?;
-            stopped?;
-            None
-        };
-        if let Some(report) = &mut unclaimed {
-            let root = comment_channel
-                .as_ref()
-                .and_then(|c| c.directory().parent())
-                .map(|p| p.to_owned());
-            super::super::final_message::complete_report(
-                report,
-                root,
-                self.host.stopped_comment_transcript(),
-            )
-            .await;
-        }
-        drop(comment_channel);
-        operation.map(|()| unclaimed)
+        let attempt = self.host.attempt_id();
+        completion::bounded_owned(driver_dir, attempt, Wait::SourceRetention, async move {
+            // Flush even after an operation error. Preserve the earliest error if the flush also fails.
+            let flush = match state.control {
+                Some(control) => control.flush_control_receipts().await,
+                None => Ok(()),
+            };
+            let operation = operation.and(flush);
+            let stopped = self.report_stopped(state.gate_pending).await;
+            let mut unclaimed = if let Some(transfer) = options.transfer {
+                self.record_result(
+                    cause,
+                    &transfer,
+                    (stopped, intake),
+                    options.before_unclaimed_retention,
+                )
+                .await?
+            } else {
+                intake?;
+                stopped?;
+                None
+            };
+            if let Some(report) = &mut unclaimed {
+                let root = comment_channel
+                    .as_ref()
+                    .and_then(|c| c.directory().parent())
+                    .map(|p| p.to_owned());
+                super::super::final_message::complete_report(
+                    report,
+                    root,
+                    self.host.stopped_comment_transcript(),
+                )
+                .await;
+            }
+            drop(comment_channel);
+            operation.map(|()| unclaimed)
+        })
+        .await
     }
+
     async fn observe(
         &self,
         relay_client: RelayHttp,
@@ -419,7 +427,14 @@ impl RunningHost {
                 .await;
         }
         source?;
-        let report = pipeline.record_result_report(&result).await;
+        let directory = self.host.claude_driver_dir();
+        let report = completion::bounded(
+            directory.as_deref(),
+            id,
+            Wait::NativeUpload,
+            pipeline.record_result_report(&result),
+        )
+        .await;
         if let Err(error) = &report {
             // A retryable refusal that outlasted the resends is `ReportUploadPending`: the
             // journaled report is sent again by the next recovery or restart.

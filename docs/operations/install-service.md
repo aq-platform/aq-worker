@@ -418,6 +418,27 @@ identity, permissions and any redirected route. The enrolled v1 receiver
 projects its existing fields, so collect the local JSON from the service owner
 and keep it with the disposition evidence.
 
+For a stopped driver that owes source, `completion_waits` contains the latest
+allowlisted receipt per stage from its private wait journal: notify, copy-back,
+outcome claim, stop, source retention, native upload and reconciliation. These
+receipts are bound to the original journal's boot, attempt and generation and
+can be read while recovery owns the writer. The enrolled receiver projects them
+along with `report_intent_recorded` and `result_failure`; no transcript text or
+local paths are included. Local diagnosis receivers poll enrolled nodes
+independently so a slow sibling does not delay another node's reply.
+
+The node owner fences a driver that exceeds 300 seconds after notify completed,
+including a driver stuck in synchronous claim I/O or copy-back. Copy-back's
+network bound remains 120 seconds and native upload's bound remains 120 seconds.
+Native stop, completion and recovery passes each have a 300-second bound and
+emit a typed failure. Stopped completion effects keep their original custody
+owner until in-flight Git and filesystem work finishes; recovery retries a busy
+owner, and reconciliation archiving refuses its locked state root. A timeout
+never authorizes destroying the sandbox or releasing unretained source. Claude
+final handoffs whose transcript ends without a Stop marker receive the same
+30-second grace as Codex. Intentional Claude yields without a final handoff
+continue waiting for their original background work.
+
 Before requesting a terminal disposition, the enrolled host owner and the AQ
 owner must establish that the attempt's output is absent. Tie the evidence to
 the original assignment and stopped receipt. Check the local checkout,
