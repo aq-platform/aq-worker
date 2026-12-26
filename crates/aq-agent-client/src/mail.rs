@@ -1,9 +1,9 @@
-//! Local pin of the additive agent-access v1 supervisor mail shapes.
+//! Local pin of additive agent-access v1 supervisor and system mail shapes.
 //!
 //! Vendored aq-agent-api 0.1.0 knows only task/session recipients and
 //! owner/session senders. The server already uses these supervisor shapes for
 //! the global supervisor conversation; until the contract publishes them, the
-//! two new `oneOf` branches are pinned here exactly and every other part of a
+//! additive branches are pinned here exactly and every other part of a
 //! document is still checked by the vendored schema. Drop this extension when
 //! aq-agent-api is re-vendored with them.
 use anyhow::{Result, bail, ensure};
@@ -49,6 +49,20 @@ pub fn supervisor_sender(value: &Value) -> bool {
                 .is_some_and(|g| (1..=i64::MAX as u64).contains(&g))
     })
 }
+/// Only the components pinned for this worker rollout may supply notices.
+/// The deployed stall sender literal is from aq-server f80e1f10,
+/// crates/aq-server/src/agent_access/messaging.rs:434 (derived line number;
+/// verify system_send_in_tx). The execution_deadline component follows the
+/// pinned server task 40cab3fa. Extra keys, missing components, and future
+/// component names fail closed.
+pub fn system_sender(value: &Value) -> bool {
+    exact(value, "system", &["component"]).is_some_and(|o| {
+        matches!(
+            o["component"].as_str(),
+            Some("execution_deadline" | "stall_ladder")
+        )
+    })
+}
 fn substitute(value: &mut Value) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(substitute),
@@ -57,7 +71,7 @@ fn substitute(value: &mut Value) {
                 if key == "recipient" && supervisor_mailbox(v) {
                     let id = json!(Uuid::from_u128(1));
                     *v = json!({"kind":"task","workspace_id":id,"project_id":id,"task_id":id});
-                } else if key == "sender" && supervisor_sender(v) {
+                } else if key == "sender" && (supervisor_sender(v) || system_sender(v)) {
                     *v = json!({"kind":"owner","user_id":Uuid::from_u128(1)});
                 } else {
                     substitute(v);
@@ -67,13 +81,17 @@ fn substitute(value: &mut Value) {
         _ => {}
     }
 }
-/// The vendored schema plus the pinned supervisor recipient/sender branches.
+/// The vendored schema plus the pinned supervisor and system mail branches.
 pub fn valid(name: &str, value: &Value) -> bool {
     if aq_agent_api::valid(name, value) {
         return true;
     }
     let mut pinned = value.clone();
-    substitute(&mut pinned);
+    if name == "MessageSender" && (supervisor_sender(value) || system_sender(value)) {
+        pinned = json!({"kind":"owner","user_id":Uuid::from_u128(1)});
+    } else {
+        substitute(&mut pinned);
+    }
     pinned != *value && aq_agent_api::valid(name, &pinned)
 }
 pub fn check_body(body: &str) -> Result<()> {
