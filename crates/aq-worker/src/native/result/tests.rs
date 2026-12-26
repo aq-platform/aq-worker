@@ -78,7 +78,7 @@ fn a_released_intake_is_reopened_by_one_owner_with_the_original_control_files() 
 /// waits, and the next worker that reopens the intake finds it.
 #[test]
 fn a_driver_claim_made_between_two_workers_is_taken_by_the_next() {
-    use crate::sandbox_driver::{ClaimOutcome, submit_claim_with};
+    use crate::sandbox_driver::{ClaimOutcome, submit_claim_now, submit_claim_with};
     let (_temp, workspace, path) = directories();
     let storage = ChannelStorage::create(&path, &workspace).unwrap();
     let pins = storage.pins().clone();
@@ -93,6 +93,14 @@ fn a_driver_claim_made_between_two_workers_is_taken_by_the_next() {
     };
     storage.publish(&b, &presence).unwrap();
     drop(storage); // its worker stops
+    // A completion timeout must end even when the peer stays absent. It must
+    // not enter the ordinary claim's one-hour owner-recovery wait below.
+    let failed = submit_claim_now(Some(&path), "Runner failure: notify_wait_exceeded".into());
+    assert!(matches!(&failed, ClaimOutcome::Refused(why) if why.contains("owner_unavailable")));
+    assert_eq!(
+        failed.exit_code(3),
+        crate::sandbox_driver::CLAIM_REFUSED_EXIT
+    );
     let mut next = None;
     let claimed = submit_claim_with(Some(&path), "Changes: none".into(), || {
         assert!(next.is_none(), "the claim waits once, for the next worker");

@@ -990,3 +990,75 @@ async fn sandbox_driver_preserves_final_message_and_sandbox_when_copy_back_fails
         Some(final_message.as_str())
     );
 }
+
+/// The PR tool has returned and the rollout closes the turn, but notify never
+/// publishes stop.json and the interactive Codex process remains alive.
+#[tokio::test(start_paused = true)]
+async fn sandbox_driver_codex_completed_rollout_without_notify_is_a_typed_failure() {
+    let run = run_driver_with_docker("", &[], (b"", b""), |config, _docker| {
+        let directory = &config.docker_local.transcript.as_ref().unwrap().0;
+        let events = [
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output",
+                "call_id":"open-pr","output":"PR #1159 opened; checks passing"}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1",
+                "last_agent_message":DONE}}),
+        ]
+        .map(|event| format!("{event}\n"))
+        .concat();
+        std::fs::write(directory.join("rollout.jsonl"), events).unwrap();
+    })
+    .await;
+    assert_eq!(run.code, 3);
+    assert!(run.dir.path().join("private/preserved").exists());
+    assert!(aq_handoff_note::platform_failed(
+        &run.dir.path().join("private/exit.json")
+    ));
+    let entries =
+        std::fs::read_to_string(run.dir.path().join("private/wait-journal.jsonl")).unwrap();
+    let entries: Vec<Value> = entries
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|v| v["wait"] == "notify" && v["state"] == "bound_exceeded")
+    );
+    assert!(!entries.iter().any(|v| v["wait"] == "copy_back"));
+    let name = &run.docker.container_names()[0];
+    assert_eq!(run.docker.container(name).unwrap().status, "exited");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_driver_stalled_copy_back_records_its_own_typed_failure() {
+    let run = run_driver_with_docker(DONE, &[], (b"", b""), |config, docker| {
+        config.docker_local.api_timeout_ms = 180_000;
+        docker.script(Rule {
+            method: DockerMethod::Get,
+            path_prefix: "/v1.44/containers/aq-00000000000000000000000000000001-00000000000000000000000000000003/archive?path=%2Faq%2Fwork".into(),
+            effect: Effect::StallBeforeApply,
+        });
+    }).await;
+    assert_eq!(run.code, 3);
+    assert!(run.dir.path().join("private/preserved").exists());
+    assert!(aq_handoff_note::platform_failed(
+        &run.dir.path().join("private/exit.json")
+    ));
+    let entries =
+        std::fs::read_to_string(run.dir.path().join("private/wait-journal.jsonl")).unwrap();
+    let entries: Vec<Value> = entries
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|v| v["wait"] == "notify" && v["state"] == "completed")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|v| v["wait"] == "copy_back" && v["state"] == "bound_exceeded")
+    );
+}
