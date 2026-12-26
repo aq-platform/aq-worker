@@ -892,6 +892,31 @@ async fn model_capabilities_follow_verified_installation_and_restart() {
     }
 }
 
+/// A thread forking elsewhere in the test process can briefly hold a write
+/// descriptor to a freshly written script, so exec of the launcher (an `Err`) or
+/// of its payload (the shell exits 126) fails with ETXTBSY until that child execs.
+fn run_past_text_file_busy(entry: &std::path::Path) -> std::process::Output {
+    let mut last = None;
+    for _ in 0..200 {
+        match std::process::Command::new(entry)
+            .arg("--version")
+            .env_clear()
+            .output()
+        {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {}
+            Ok(output)
+                if output.status.code() == Some(126)
+                    && String::from_utf8_lossy(&output.stderr).contains("Text file busy") =>
+            {
+                last = Some(output)
+            }
+            result => return result.unwrap(),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    last.expect("launcher stayed busy")
+}
+
 #[test]
 fn host_launchers_force_update_suppression() {
     let dir = tempfile::tempdir().unwrap();
@@ -922,12 +947,8 @@ fn host_launchers_force_update_suppression() {
         let link = dir.path().join(format!("{executable}-link"));
         std::os::unix::fs::symlink(&path, &link).unwrap();
         for entry in [path, link] {
-            let output = std::process::Command::new(entry)
-                .arg("--version")
-                .env_clear()
-                .output()
-                .unwrap();
-            assert!(output.status.success());
+            let output = run_past_text_file_busy(&entry);
+            assert!(output.status.success(), "{output:?}");
             assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
         }
     }
