@@ -10,7 +10,6 @@ struct Double {
     reports: Vec<Value>,
     /// Send the list as a stream, without Content-Length.
     chunked: bool,
-    reject_checks: bool,
 }
 
 async fn serve(double: Arc<StdMutex<Double>>) -> Server {
@@ -30,13 +29,8 @@ async fn serve(double: Arc<StdMutex<Double>>) -> Server {
         use axum::response::IntoResponse as _;
         let mut d = double.lock().unwrap();
         d.reports.push(body.clone());
-        if d.reject_checks && body.get("checks").is_some() {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                Json(json!({"error": "unknown checks field"})),
-            )
-                .into_response();
-        }
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        assert!(body.get("ready").unwrap().is_array());
         Json(body).into_response()
     };
     let app = Router::new()
@@ -144,14 +138,14 @@ async fn admitted_environments_are_pulled_and_reported_ready() {
     let reports = double.lock().unwrap().reports.clone();
     assert_eq!(reports[0]["ready"], json!([digest('a')]));
     assert_eq!(reports[1], reports[0]);
-    let checks = &reports[0]["checks"];
+    assert_eq!(reports[0], json!({"ready": [digest('a')]}));
+    let checks = serde_json::to_value(held.report()).unwrap();
     assert_eq!(checks[0]["state"], "pulled");
     assert_eq!(checks[1]["state"], "not_pulled");
     assert_eq!(
         checks[1]["failure"],
         json!({"kind": "failed", "error": "pull refused"})
     );
-    assert_eq!(serde_json::to_value(held.report()).unwrap(), *checks);
     let pulled = puller.pulled.lock().unwrap().clone();
     assert_eq!(pulled.iter().filter(|d| **d == digest('a')).count(), 1);
     assert!(pulled.iter().filter(|d| **d == digest('e')).count() >= 2);
@@ -183,10 +177,7 @@ async fn a_template_an_attempt_still_uses_is_not_dropped_when_it_leaves_the_list
     refresh(&client, &held, POLL, &mut daemon, &mut retired)
         .await
         .unwrap();
-    assert_eq!(
-        double.lock().unwrap().reports[1],
-        json!({"ready": [], "checks": []})
-    );
+    assert_eq!(double.lock().unwrap().reports[1], json!({"ready": []}));
     assert!(held.get(&definition(&web)).is_some(), "still in use");
     assert!(held.get(&definition(&api)).is_none(), "unused, so dropped");
     // The unused image is removed; the leased one is kept.
@@ -300,14 +291,8 @@ async fn replies_over_the_configured_caps_are_refused_with_the_bytes_seen() {
     };
     let client = Client::new(&tight).unwrap();
     // The claim, complete and ready replies are read up to `max_reply_bytes`.
-    let reply = json!({"ready": [digest('a')], "checks": []})
-        .to_string()
-        .len();
-    let refused = client
-        .ready(&[digest('a')], &[])
-        .await
-        .unwrap_err()
-        .to_string();
+    let reply = json!({"ready": [digest('a')]}).to_string().len();
+    let refused = client.ready(&[digest('a')]).await.unwrap_err().to_string();
     assert!(
         refused.contains(&format!("is {reply} bytes, over the cap of 8 bytes")),
         "{refused}"
@@ -420,7 +405,11 @@ async fn uncertain_checks_are_reported_then_cleared_on_recovery_and_removal() {
         .unwrap();
     let report = double.lock().unwrap().reports[0].clone();
     assert_eq!(report["ready"], json!([]));
-    assert_eq!(report["checks"][0]["failure"]["kind"], "uncertain");
+    assert_eq!(report, json!({"ready": []}));
+    assert_eq!(
+        serde_json::to_value(held.report()).unwrap()[0]["failure"]["kind"],
+        "uncertain"
+    );
     assert!(held.get(&definition(&admitted("web", 'a'))).is_none());
     let mut daemon = Daemon::default();
     refresh(&client, &held, POLL, &mut daemon, &mut retired)
@@ -435,19 +424,16 @@ async fn uncertain_checks_are_reported_then_cleared_on_recovery_and_removal() {
 }
 
 #[tokio::test]
-async fn older_ready_schemas_keep_receiving_ready_digests_without_repeated_probes() {
-    let double = Arc::new(StdMutex::new(Double {
-        reject_checks: true,
-        ..Double::default()
-    }));
+async fn ready_requests_contain_only_ready_without_probes() {
+    let double = Arc::new(StdMutex::new(Double::default()));
     let client = Client::new(&serve(Arc::clone(&double)).await).unwrap();
-    client.ready(&[digest('a')], &[]).await.unwrap();
-    client.ready(&[digest('a')], &[]).await.unwrap();
+    client.ready(&[digest('a')]).await.unwrap();
+    client.ready(&[]).await.unwrap();
     let reports = &double.lock().unwrap().reports;
-    assert_eq!(reports.len(), 3);
-    assert_eq!(reports[0], json!({"ready": [digest('a')], "checks": []}));
-    assert_eq!(reports[1], json!({"ready": [digest('a')]}));
-    assert_eq!(reports[2], reports[1]);
+    assert_eq!(
+        reports.as_slice(),
+        [json!({"ready": [digest('a')]}), json!({"ready": []})]
+    );
 }
 
 #[tokio::test]

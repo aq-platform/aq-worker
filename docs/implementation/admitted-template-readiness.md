@@ -47,83 +47,64 @@ The poll's backend suppresses per-call timeout warnings so connection and image
 query timeouts also use this backoff. Other callers retain their existing timeout
 logging. A paused-clock tracing test verifies both paths.
 
-The node sends these checks with its `/v1/worker/environments/ready` report:
+The typed snapshot stays worker-local through `Held::report`; failure logs include
+structured digest, image, state and failure fields. The ready request contains
+only `{"ready": [...]}`. The current server's `Ready` schema uses
+`deny_unknown_fields`, so no checks field or compatibility probe is sent.
+A separate server extension for accepting, retaining and displaying typed checks
+is a follow-up; live desktop confirmation is also a separate follow-up task.
 
-```json
-{
-  "ready": [],
-  "checks": [{
-    "digest": "<admitted digest>",
-    "image": "<admitted image reference>",
-    "state": "not_pulled",
-    "failure": {"kind": "uncertain", "error": "GET <image inspect route>: HTTP 500"}
-  }]
-}
-```
+`admitted_template_reference_succeeds_when_bare_digest_inspect_is_404` additionally
+proves that a bare digest lookup can return 404 while the configured launch
+reference succeeds. This is a tested reference mismatch hypothesis, not evidence
+that the desktop daemon has that mismatch.
 
-Success has `state: "pulled"`; failure kinds are `absent`, `uncertain` and
-`failed`. `Held::report` also exposes the typed snapshot locally. A server that
-refuses the additive field with HTTP 400/422 receives the legacy ready payload;
-the worker logs that incompatibility once and stops probing until restart.
-Server acceptance, persistence and display of `checks` require integration
-verification: server source is not part of this authorized workspace. The local
-HTTP double verifies the emitted report and the older-schema fallback.
+## Verification in this attempt
 
-## Verification outcomes
-
-Cargo artifacts and downloads were kept outside the worktree:
-
-```sh
-export CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo CARGO_INCREMENTAL=1
-```
-
-The sandbox's shell compiler shim drops hyphenated environment variable names,
-including `CARGO_BIN_EXE_aq-worker`. The first broad test attempt therefore failed
-compilation. The completed retry used the bundled compiler and rustdoc directly,
-after restoring the runner's `/aq/in/env`:
-
-```sh
-export RUSTC=/opt/aq-rust/sdk/opt/rust/bin/rustc
-export RUSTDOC=/opt/aq-rust/sdk/opt/rust/bin/rustdoc
-```
+Artifacts and downloads are outside the worktree. Cargo commands use
+`CARGO_TARGET_DIR=/tmp/aq-target` and `CARGO_HOME=/tmp/aq-cargo`.
 
 - `cargo test -p aq-environment-builder --locked --all-features --lib node::`:
-  exit 0, 11 passed.
-- `cargo test -p aq-worker --locked --all-features --test docker_local_backend admitted_template_`:
-  exit 0, 5 passed. All five also passed in the broad retry.
-- `cargo test -p aq-worker -p aq-environment-builder --locked --all-features --no-fail-fast`:
-  exit 101 in the completed direct-compiler retry; 1,116 passed, 2 failed,
-  61 ignored across 46 top-level result groups (nested child test summaries
-  excluded). Environment-builder's full suite passed all 23 tests. The worker
-  library passed 443 tests and its main binary passed 116 tests.
+  exit 0, all 11 tests passed (including backoff and ready-only HTTP bodies).
 - `cargo fmt -- --check`: exit 0.
 - `rustfmt --edition 2024 --check crates/aq-worker/tests/docker_local/launch_policy.rs`:
-  exit 0; this file is included by a macro, so it is checked explicitly.
+  exit 0.
 - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`:
   exit 0.
-- `python3 scripts/build-budget.py --base-dir /aq/main`: exit 0, full comparison
-  against `/aq/main`, 105 integration test binaries, limit 105 and ceiling 105.
-  Supplied and freshly fetched main:
+- `python3 scripts/build-budget.py --base-dir /aq/main`: exit 0, 105 integration
+  binaries, limit/ceiling 105; full comparison with `/aq/main` at
   `ac0bfbc55f2f28a1417212eef0f87ec7cfb4817c`.
 
-The two runtime failures are in unchanged tests, confirmed identical to main:
+The first broad test command hit the sandbox compiler wrapper's loss of
+`CARGO_BIN_EXE_aq-worker`. Retrying with
+`RUSTC=/opt/aq-rust/sdk/opt/rust/bin/rustc` and
+`RUSTDOC=/opt/aq-rust/sdk/opt/rust/bin/rustdoc` completed:
 
-- `docker_local_backend::refuses_socket_not_owned_by_current_user`,
-  `tests/docker_local/admission.rs:35`: "no root-owned socket available on this
-  host to test the owner check".
-- `sandbox_security::agent_user_cannot_read_permit_or_proxy_key`,
-  `tests/sandbox_security.rs:201`: `scripts/test-b6b-root.sh` cannot execute
-  `docker` (`docker: not found`).
+`cargo test -p aq-worker -p aq-environment-builder --locked --all-features --no-fail-fast`
+exited 101. All six `admitted_template_` tests passed, as did the worker's 443
+library tests and all 23 environment-builder tests. Four targets had failures:
 
-Neither fixture was changed or bypassed. The broad suites need rerunning in an
-environment with these prerequisites. Ignored live qualifications were not run.
-The Git-dependent timing script could not enumerate this Git-free worktree; its
-same assertion detector passed a Git-free scan of all 1,014 non-vendored Rust
-files. The scoped source scan found no conflict markers, trailing whitespace or
-unexpected files; `build-budget.toml` is unchanged.
+- `host_terminal::tests::real_host_shell_survives_detach_resizes_and_ends_only_its_own_socket`:
+  host home absent. The isolated retry with
+  `cargo test -p aq-worker --locked --all-features --bin aq-worker host_terminal::tests::real_host_shell_survives_detach_resizes_and_ends_only_its_own_socket`
+  also exited 101 with the same error.
+- `service_enroll_refuses_an_invalid_machine_key_before_any_request`: HOME not
+  set. `cargo test -p aq-worker --locked --all-features --test controller_cli service_enroll_refuses_an_invalid_machine_key_before_any_request`
+  passed with `XDG_CONFIG_HOME=/tmp/aq-cli-config`,
+  `XDG_STATE_HOME=/tmp/aq-cli-state`, `XDG_CACHE_HOME=/tmp/aq-cli-cache`, and
+  `XDG_RUNTIME_DIR=/tmp/aq-cli-runtime`.
+- `refuses_socket_not_owned_by_current_user`: no root-owned socket available.
+- `agent_user_cannot_read_permit_or_proxy_key`: docker not found.
 
-AQ's final main fetch returned the supplied revision, which is already an
-ancestor of the task head. There is no pending merge or unresolved conflict path
-at handoff. No task commit, push, PR publication or hosted CI was performed here.
-Desktop incident confirmation and server retention/display of the typed checks
-remain unverified; the supervisor requests were unanswered at handoff.
+All four failing test source files are byte-for-byte identical to supplied main;
+no test fixtures were bypassed or changed. This attempt did not execute a separate
+main build. The previous attempt also reported the socket and Docker failures.
+Hosted CI with the required prerequisites remains pending.
+
+The supplied main is already an ancestor of retained head (`git -c
+safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor main head`,
+exit 0). No unresolved conflict paths were found in changed source. This is a
+managed checkout: AQ retains edits and handles commits/publication and any newer
+main integration. No commit, push or hosted CI was performed here.
+
+Live desktop confirmation and the server extension remain separate follow-ups.

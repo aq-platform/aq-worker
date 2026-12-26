@@ -377,6 +377,31 @@ async fn admitted_template_already_launchable_needs_no_registry_call() {
 
 #[cfg(feature = "project_environments")]
 #[tokio::test]
+async fn admitted_template_reference_succeeds_when_bare_digest_inspect_is_404() {
+    let mut h = harness().await;
+    h.backend.pull_template(&digest()).await.unwrap();
+    let response = h
+        .docker
+        .send(DockerRequest {
+            method: DockerMethod::Get,
+            path: format!("/v1.44/images/{}/json", digest().as_str()),
+            content_type: None,
+            body: Vec::new().into(),
+            max_response_bytes: 4096,
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.status, 404);
+    h.docker.clear_requests();
+    h.backend.ensure_template(&digest()).await.unwrap();
+    assert_eq!(
+        h.docker.requests(),
+        [(DockerMethod::Get, format!("/v1.44/images/{}/json", image()))]
+    );
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
 async fn admitted_template_absence_pulls_and_inspects_before_reporting_ready() {
     let mut h = harness().await;
     h.backend.ensure_template(&digest()).await.unwrap();

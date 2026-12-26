@@ -55,7 +55,7 @@ pub enum TemplateState {
     NotPulled { failure: PullError },
 }
 
-/// One admitted-template check in the node's ready report.
+/// One admitted-template check in the worker-local node snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TemplateCheck {
     pub digest: String,
@@ -140,7 +140,7 @@ impl Held {
         if record.update(check, now)
             && let TemplateState::NotPulled { failure } = &record.check.state
         {
-            tracing::warn!(digest = %environment.digest, image = %environment.image,
+            tracing::warn!(digest = %environment.digest, image = %environment.image, state = "not_pulled", failure = ?failure,
                 "admitted template not pulled: {failure}");
         }
     }
@@ -312,7 +312,7 @@ pub(crate) async fn refresh(
         pulled.push(environment);
     }
     retired.extend(held.replace(pulled));
-    let ready = client.ready(&held.ready(), &held.report()).await;
+    let ready = client.ready(&held.ready()).await;
     let mut kept = Vec::new();
     for environment in std::mem::take(retired) {
         let (digest, image) = (&environment.digest, &environment.image);
