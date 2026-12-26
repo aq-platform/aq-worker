@@ -2,10 +2,12 @@
 use crate::Server;
 use crate::client::{Client, Refused};
 use aq_session_protocol::ArtifactRef;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HarnessVersion {
@@ -27,7 +29,63 @@ pub struct AdmittedEnvironment {
 
 /// The admitted environments this node has pulled, shared by the poll and every launch.
 #[derive(Clone, Debug, Default)]
-pub struct Held(Arc<Mutex<Vec<Entry>>>);
+pub struct Held(Arc<Mutex<Vec<Entry>>>, Arc<Mutex<CheckRecords>>);
+
+/// Safe backend diagnostics: no registry response bodies or credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "error", rename_all = "snake_case")]
+pub enum PullError {
+    Absent(String),
+    Uncertain(String),
+    Failed(String),
+}
+impl std::fmt::Display for PullError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent(e) | Self::Uncertain(e) | Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+impl std::error::Error for PullError {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TemplateState {
+    Pulled,
+    NotPulled { failure: PullError },
+}
+
+/// One admitted-template check in the node's ready report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TemplateCheck {
+    pub digest: String,
+    pub image: String,
+    #[serde(flatten)]
+    pub state: TemplateState,
+}
+
+type CheckRecords = BTreeMap<(String, String), CheckRecord>;
+
+#[derive(Debug)]
+struct CheckRecord {
+    check: TemplateCheck,
+    next_log: Instant,
+}
+// One initial warning, then at most two reminders per hour for an identical failure.
+const LOG_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+impl CheckRecord {
+    fn update(&mut self, check: TemplateCheck, now: Instant) -> bool {
+        let changed = self.check != check;
+        self.check = check;
+        let warn = matches!(self.check.state, TemplateState::NotPulled { .. })
+            && (changed || now >= self.next_log);
+        if warn {
+            self.next_log = now + LOG_BACKOFF;
+        }
+        warn
+    }
+}
 // Runtime state, not configuration: any two are equal, so a config compares as before.
 impl PartialEq for Held {
     fn eq(&self, _: &Self) -> bool {
@@ -55,6 +113,36 @@ impl Held {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// The most recent typed checks, including failures that are not launchable.
+    pub fn report(&self) -> Vec<TemplateCheck> {
+        self.1
+            .lock()
+            .unwrap()
+            .values()
+            .map(|r| r.check.clone())
+            .collect()
+    }
+    fn record(&self, environment: &AdmittedEnvironment, state: TemplateState) {
+        let check = TemplateCheck {
+            digest: environment.digest.clone(),
+            image: environment.image.clone(),
+            state,
+        };
+        let now = Instant::now();
+        let mut records = self.1.lock().unwrap();
+        let record = records
+            .entry((environment.digest.clone(), environment.image.clone()))
+            .or_insert_with(|| CheckRecord {
+                check: check.clone(),
+                next_log: now,
+            });
+        if record.update(check, now)
+            && let TemplateState::NotPulled { failure } = &record.check.state
+        {
+            tracing::warn!(digest = %environment.digest, image = %environment.image,
+                "admitted template not pulled: {failure}");
+        }
     }
     /// The held environment whose definition an offer names.
     pub fn get(&self, definition: &ArtifactRef) -> Option<AdmittedEnvironment> {
@@ -201,18 +289,30 @@ pub(crate) async fn refresh(
     retired: &mut Vec<AdmittedEnvironment>,
 ) -> Result<(), Refused> {
     let mut pulled = Vec::new();
-    for environment in client.admitted(poll.max_list_bytes).await? {
-        if !held.holds(&environment.digest)
-            && let Err(error) = templates.pull(&environment).await
-        {
-            let digest = &environment.digest;
-            tracing::warn!(%digest, "admitted template not pulled: {error:#}");
+    let admitted = client.admitted(poll.max_list_bytes).await?;
+    held.1.lock().unwrap().retain(|(digest, image), _| {
+        admitted
+            .iter()
+            .any(|e| e.digest == *digest && e.image == *image)
+    });
+    for environment in admitted {
+        let already_pulled = held.entries().iter().any(|entry| {
+            entry.environment.digest == environment.digest
+                && entry.environment.image == environment.image
+        });
+        if !already_pulled && let Err(error) = templates.pull(&environment).await {
+            let failure = error
+                .downcast_ref::<PullError>()
+                .cloned()
+                .unwrap_or_else(|| PullError::Failed(format!("{error:#}")));
+            held.record(&environment, TemplateState::NotPulled { failure });
             continue;
         }
+        held.record(&environment, TemplateState::Pulled);
         pulled.push(environment);
     }
     retired.extend(held.replace(pulled));
-    let ready = client.ready(&held.ready()).await;
+    let ready = client.ready(&held.ready(), &held.report()).await;
     let mut kept = Vec::new();
     for environment in std::mem::take(retired) {
         let (digest, image) = (&environment.digest, &environment.image);

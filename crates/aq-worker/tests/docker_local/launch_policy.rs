@@ -351,3 +351,169 @@ async fn advertises_no_vm_nested_or_snapshot() {
         vec![Capability::PersistentDiskDuringAttempt]
     );
 }
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_already_launchable_needs_no_registry_call() {
+    let mut h = harness().await;
+    h.backend.pull_template(&digest()).await.unwrap();
+    h.docker.script(Rule {
+        method: DockerMethod::Post,
+        path_prefix: "/v1.44/images/create".into(),
+        effect: Effect::DropReplyAfterApply,
+    });
+    assert_eq!(
+        h.backend.pull_template(&digest()).await,
+        Err(BackendError::Uncertain(UnconfirmedReason::BackendFailure)),
+        "the old readiness path fails on a lost pull reply despite local presence"
+    );
+    h.docker.clear_requests();
+    h.backend.ensure_template(&digest()).await.unwrap();
+    assert_eq!(
+        h.docker.requests(),
+        [(DockerMethod::Get, format!("/v1.44/images/{}/json", image()))]
+    );
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_absence_pulls_and_inspects_before_reporting_ready() {
+    let mut h = harness().await;
+    h.backend.ensure_template(&digest()).await.unwrap();
+    assert_eq!(
+        h.docker.requests(),
+        [
+            (DockerMethod::Get, format!("/v1.44/images/{}/json", image())),
+            (
+                DockerMethod::Post,
+                format!(
+                    "/v1.44/images/create?fromImage=docker.io%2Flibrary%2Fbusybox%40sha256%3A{HEX}"
+                )
+            ),
+            (DockerMethod::Get, format!("/v1.44/images/{}/json", image())),
+        ]
+    );
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_errors_preserve_the_backend_call_and_status() {
+    use aq_environment_builder::node::PullError;
+    let mut h = harness().await;
+    h.docker.script(Rule {
+        method: DockerMethod::Get,
+        path_prefix: "/v1.44/images/".into(),
+        effect: Effect::FailBefore(500),
+    });
+    let error = h.backend.ensure_template(&digest()).await.unwrap_err();
+    assert_eq!(
+        error,
+        PullError::Uncertain(format!("GET /v1.44/images/{}/json: HTTP 500", image()))
+    );
+    assert!(posts(&h.docker).is_empty(), "uncertainty is not absence");
+    for (status, absent) in [(201, true), (403, false), (500, false)] {
+        let mut h = harness().await;
+        h.docker.script(Rule {
+            method: DockerMethod::Post,
+            path_prefix: "/v1.44/images/create".into(),
+            effect: if absent {
+                Effect::LieOkWithoutApply
+            } else {
+                Effect::FailBefore(status)
+            },
+        });
+        let error = h.backend.ensure_template(&digest()).await.unwrap_err();
+        assert!(error.to_string().contains(&format!("POST /v1.44/images/create?fromImage=docker.io%2Flibrary%2Fbusybox%40sha256%3A{HEX}: HTTP {status}; image inspect returned HTTP 404")));
+        match status {
+            201 => assert!(matches!(error, PullError::Absent(_))),
+            403 => assert!(matches!(error, PullError::Failed(_))),
+            500 => assert!(matches!(error, PullError::Uncertain(_))),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_lost_pull_reply_is_resolved_by_local_inspect() {
+    let mut h = harness().await;
+    h.docker.script(Rule {
+        method: DockerMethod::Post,
+        path_prefix: "/v1.44/images/create".into(),
+        effect: Effect::DropReplyAfterApply,
+    });
+    h.backend.ensure_template(&digest()).await.unwrap();
+    assert!(h.docker.has_image(&image()));
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test(start_paused = true)]
+async fn admitted_template_timeouts_leave_logging_to_the_poll_backoff() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+    struct Warnings(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Warnings(count.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let h = harness().await;
+    let mut checker =
+        DockerLocalBackend::connect_template_checker(h.backend.config().clone(), h.docker.clone())
+            .await
+            .unwrap();
+    h.docker.script(Rule {
+        method: DockerMethod::Get,
+        path_prefix: "/v1.44/images/".into(),
+        effect: Effect::StallBeforeApply,
+    });
+    let error = checker.ensure_template(&digest()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        aq_environment_builder::node::PullError::Uncertain(_)
+    ));
+    assert!(error.to_string().ends_with(": Timeout"));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    h.docker.script(Rule {
+        method: DockerMethod::Get,
+        path_prefix: "/v1.44/info".into(),
+        effect: Effect::StallBeforeApply,
+    });
+    assert!(
+        DockerLocalBackend::connect_template_checker(h.backend.config().clone(), h.docker.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "connection warnings also use the poll backoff"
+    );
+    h.docker.script(Rule {
+        method: DockerMethod::Get,
+        path_prefix: "/v1.44/info".into(),
+        effect: Effect::StallBeforeApply,
+    });
+    assert!(
+        DockerLocalBackend::connect(h.backend.config().clone(), h.docker.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "launch timeout logging is unchanged"
+    );
+}

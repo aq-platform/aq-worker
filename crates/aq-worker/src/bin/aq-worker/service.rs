@@ -678,9 +678,25 @@ impl aq_environment_builder::node::Templates for NodeTemplates {
         let mut docker = self.0.clone();
         docker.admit(std::slice::from_ref(environment))?;
         let digest = aq_worker::backend::TemplateDigest::parse(environment.digest.clone())?;
+        let transport =
+            aq_worker::backend::docker_local::UnixSocketTransport::new(docker.socket.clone());
         let mut backend =
-            aq_worker::backend::docker_local::DockerLocalBackend::connect_unix(docker).await?;
-        Ok(backend.pull_template(&digest).await?)
+            aq_worker::backend::docker_local::DockerLocalBackend::connect_template_checker(
+                docker, transport,
+            )
+            .await
+            .map_err(|error| {
+                use aq_environment_builder::node::PullError;
+                use aq_worker::backend::BackendError;
+                let detail = format!("connect sandbox daemon: {error}");
+                match error {
+                    BackendError::Uncertain(_) | BackendError::Unavailable(_) => {
+                        PullError::Uncertain(detail)
+                    }
+                    _ => PullError::Failed(detail),
+                }
+            })?;
+        Ok(backend.ensure_template(&digest).await?)
     }
     async fn remove(
         &mut self,

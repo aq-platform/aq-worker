@@ -3,6 +3,7 @@
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The worker API origin and the node's credentials (from its worker config).
@@ -67,6 +68,7 @@ pub(crate) struct Client {
     http: reqwest::Client,
     base: String,
     reply_cap: u64,
+    ready_checks_supported: AtomicBool,
 }
 
 fn secret(value: &str) -> anyhow::Result<HeaderValue> {
@@ -108,6 +110,7 @@ impl Client {
             http,
             base,
             reply_cap,
+            ready_checks_supported: AtomicBool::new(true),
         })
     }
 
@@ -231,13 +234,43 @@ impl Client {
         }
     }
 
-    /// `POST /v1/worker/environments/ready`: replaces the node's ready set.
-    pub(crate) async fn ready(&self, digests: &[String]) -> Result<(), Refused> {
-        let body = serde_json::to_vec(&serde_json::json!({ "ready": digests }))
-            .map_err(|e| Refused::Other(e.to_string()))?;
-        match self.post("/v1/worker/environments/ready", body).await? {
-            (StatusCode::OK, _) => Ok(()),
-            (status, _) => Err(Refused::Other(format!("ready: server returned {status}"))),
+    /// `POST /v1/worker/environments/ready`: replaces the node's ready set and check report.
+    pub(crate) async fn ready(
+        &self,
+        digests: &[String],
+        checks: &[crate::node::TemplateCheck],
+    ) -> Result<(), Refused> {
+        let legacy = serde_json::json!({ "ready": digests });
+        let send_checks = self.ready_checks_supported.load(Ordering::Relaxed);
+        let mut report = legacy.clone();
+        if send_checks {
+            report["checks"] =
+                serde_json::to_value(checks).map_err(|e| Refused::Other(e.to_string()))?;
+        }
+        let encode =
+            |body: &Value| serde_json::to_vec(body).map_err(|e| Refused::Other(e.to_string()));
+        let (mut status, _) = self
+            .post("/v1/worker/environments/ready", encode(&report)?)
+            .await?;
+        if send_checks
+            && matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            )
+        {
+            // Older ready schemas may refuse additive fields. Preserve their ready
+            // set and stop probing until restart; the typed local report remains available.
+            self.ready_checks_supported.store(false, Ordering::Relaxed);
+            tracing::warn!(
+                "server rejected admitted-template checks; reporting ready digests only"
+            );
+            (status, _) = self
+                .post("/v1/worker/environments/ready", encode(&legacy)?)
+                .await?;
+        }
+        match status {
+            StatusCode::OK => Ok(()),
+            status => Err(Refused::Other(format!("ready: server returned {status}"))),
         }
     }
 }
