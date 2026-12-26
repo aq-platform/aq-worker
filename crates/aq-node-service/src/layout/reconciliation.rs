@@ -119,7 +119,7 @@ mod tests {
             runtime_root: temp.path().join("run"),
         };
         let current = layout.current(1);
-        std::fs::create_dir_all(&current).unwrap();
+        private_dir(&current).unwrap();
         std::fs::write(current.join("journal"), b"kept journal").unwrap();
         std::fs::write(current.join("result-source-test.failures"), b"5").unwrap();
         let owner = crate::session::own_state_root(&current).unwrap();

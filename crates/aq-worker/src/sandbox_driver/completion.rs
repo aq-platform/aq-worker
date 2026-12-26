@@ -564,9 +564,13 @@ for entry in entries:
     }
     #[tokio::test(start_paused = true)]
     async fn completion_timeout_keeps_the_source_owner_until_pending_effects_finish() {
+        use std::os::unix::fs::DirBuilderExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("owned");
-        std::fs::create_dir(&root).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let held = aq_node_service::session::own_state_root(&root).unwrap();
         let (release, released) = tokio::sync::oneshot::channel();
         let (done, finished) = tokio::sync::oneshot::channel();
