@@ -39,8 +39,18 @@ fn boot_ns() -> u64 {
     );
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
+/// Synthetic-ms expiries for the non-`short` fixture. The vendored fixture's
+/// clocks leave 300 ms (preparation delivery, 1600..1900) and 400 ms (material
+/// lease, 1600..2000) of real CLOCK_BOOTTIME between `plan()` and the end of
+/// `install()`, which a loaded CI runner overruns ("material publication
+/// expired"). These stay within the protocol's 120 s TTL bounds.
+const WIDE_PLAN_EXPIRES_MS: u64 = 61_600;
+const WIDE_LEASE_EXPIRES_MS: u64 = 101_000;
+/// Local accept cap for the non-`short` fixture (the `short` path keeps 2 s).
+const WIDE_ACCEPT_CAP_NS: u64 = 60_000_000_000;
 struct Peer {
     client: NativeClient,
+    short: bool,
     accept: Accept,
     lease: MaterialLease,
     operation: Uuid,
@@ -89,8 +99,17 @@ impl Peer {
             serde_json::from_value(fixture()["requests"]["accept"].clone()).unwrap();
         let mut reply: PreparationDelivery =
             serde_json::from_value(fixture()["replies"][1]["body"].clone()).unwrap();
+        if !short {
+            let server_time = reply.original.clock.server_time_ms;
+            reply.original.clock = DeliveryClock::new(server_time, WIDE_PLAN_EXPIRES_MS).unwrap();
+            let server_time = reply.delivery.clock.server_time_ms;
+            reply.delivery.clock = DeliveryClock::new(server_time, WIDE_PLAN_EXPIRES_MS).unwrap();
+        }
         let bytes = Arc::new(b"synthetic provider material\n\x00literal".to_vec());
         let lease = &mut reply.original.materials[0];
+        if !short {
+            lease.expires_at_ms = WIDE_LEASE_EXPIRES_MS;
+        }
         lease.lease_id = lease_id;
         lease.material_bytes = bytes.len() as u64;
         lease.material_digest = Digest::of(&bytes);
@@ -128,6 +147,7 @@ impl Peer {
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self {
             client: NativeClient::from_config(&config).unwrap(),
+            short,
             accept,
             lease,
             operation: Uuid::new_v4(),
@@ -135,8 +155,13 @@ impl Peer {
         }
     }
     async fn plan(&self) -> Preparation {
+        let cap_ns = if self.short {
+            2_000_000_000
+        } else {
+            WIDE_ACCEPT_CAP_NS
+        };
         self.client
-            .accept(&self.accept, boot_ns() + 2_000_000_000, None)
+            .accept(&self.accept, boot_ns() + cap_ns, None)
             .await
             .unwrap()
     }
