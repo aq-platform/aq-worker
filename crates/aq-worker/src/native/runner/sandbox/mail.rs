@@ -90,7 +90,29 @@ struct Received {
 #[derive(Serialize, Deserialize)]
 struct Outcome {
     disposition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal: Option<SenderRefusal>,
     ack_op: Uuid,
+}
+
+/// A sender refusal is local to one delivery and survives runner restarts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SenderRefusal {
+    UnknownSystemComponent,
+    MalformedSender,
+}
+fn sender_refusal(sender: &Value) -> Option<SenderRefusal> {
+    if mail::valid("MessageSender", sender) {
+        None
+    } else if sender["kind"] == "system"
+        && sender.as_object().is_some_and(|o| o.len() == 2)
+        && sender["component"].is_string()
+    {
+        Some(SenderRefusal::UnknownSystemComponent)
+    } else {
+        Some(SenderRefusal::MalformedSender)
+    }
 }
 
 pub struct MailLoop {
@@ -235,12 +257,13 @@ impl MailLoop {
         self.receive(delivery_id, message_id, digest)?;
         self.write(delivery_id, "intent", &json!({"message_id":message_id}))
     }
-    fn decide(&self, id: Uuid, disposition: &str) -> Result<()> {
+    fn decide(&self, id: Uuid, disposition: &str, refusal: Option<SenderRefusal>) -> Result<()> {
         self.write(
             id,
             "outcome",
             &Outcome {
                 disposition: disposition.to_owned(),
+                refusal,
                 ack_op: Uuid::new_v4(),
             },
         )
@@ -311,8 +334,21 @@ impl MailLoop {
             .await?;
         let batch: Value = serde_json::from_slice(&bytes).context("mail poll batch")?;
         let deliveries = batch["deliveries"].as_array().cloned().unwrap_or_default();
+        // Validate all envelope fields strictly, but classify sender failures per
+        // delivery below. A malformed sender must not poison unrelated mail.
+        let mut envelope = batch.clone();
+        if let Some(items) = envelope.get_mut("deliveries").and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(object) = item.as_object_mut() {
+                    object.insert(
+                        "sender".to_owned(),
+                        json!({"kind":"owner","user_id":Uuid::from_u128(1)}),
+                    );
+                }
+            }
+        }
         ensure!(
-            mail::valid("MessageNodeBatch", &batch)
+            mail::valid("MessageNodeBatch", &envelope)
                 && batch["attempt"] == self.attempt
                 && deliveries.len() <= POLL_LIMIT,
             "mail poll batch refused"
@@ -351,16 +387,27 @@ impl MailLoop {
             return Ok(None);
         }
         if !self.has(id, "outcome") {
-            let receipt =
-                if input == AttemptInput::Accepting && matches!(delivery, Delivery::Native(_)) {
-                    self.ack_deferred(id).await?
-                } else {
-                    None
-                };
-            let Some(disposition) = self.attempt_delivery(item, input, delivery)? else {
-                return Ok(receipt);
+            let refusal = sender_refusal(&item.delivery["sender"]);
+            let receipt = if refusal.is_none()
+                && input == AttemptInput::Accepting
+                && matches!(delivery, Delivery::Native(_))
+            {
+                self.ack_deferred(id).await?
+            } else {
+                None
             };
-            self.decide(id, disposition)?;
+            // The published node ack contract has no `refused` disposition.
+            // `stale` is its terminal non-delivery receipt; keep the typed
+            // refusal in the journal rather than inventing a wire value.
+            let disposition = if refusal.is_some() {
+                "stale"
+            } else {
+                let Some(disposition) = self.attempt_delivery(item, input, delivery)? else {
+                    return Ok(receipt);
+                };
+                disposition
+            };
+            self.decide(id, disposition, refusal)?;
         }
         let outcome: Outcome = self.read(id, "outcome")?;
         let disposition = disposition(&outcome.disposition)?;
