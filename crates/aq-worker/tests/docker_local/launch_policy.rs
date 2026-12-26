@@ -542,3 +542,98 @@ async fn admitted_template_timeouts_leave_logging_to_the_poll_backoff() {
         "launch timeout logging is unchanged"
     );
 }
+
+/// Mirrors aq-server 62546762 worker.rs::a_report_with_checks_parses_them_typed
+/// and valid_checks; the shared fixture is also checked with that exact source
+/// by scripts/check-ready-server-contract.py.
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_ready_request_matches_server_contract_fixture() {
+    use aq_environment_builder::node::{
+        self, AdmittedEnvironment, Held, PullError, Removal, Templates,
+    };
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+
+    struct Checks;
+    impl Templates for Checks {
+        async fn pull(&mut self, environment: &AdmittedEnvironment) -> anyhow::Result<()> {
+            match environment.id.as_str() {
+                "present" => Ok(()),
+                "absent" => Err(PullError::Absent("local inspect: HTTP 404".into()).into()),
+                _ => Err(PullError::Uncertain("local inspect: HTTP 500".into()).into()),
+            }
+        }
+        async fn remove(&mut self, _: &AdmittedEnvironment) -> anyhow::Result<Removal> {
+            unreachable!()
+        }
+    }
+    let environments: Vec<_> = [('a', "present"), ('b', "absent"), ('c', "backend-error")]
+        .into_iter()
+        .map(|(c, id)| {
+            json!({
+                "id": id, "version": "1", "digest": format!("sha256:{}", c.to_string().repeat(64)),
+                "image": format!("registry.example/{id}"), "harnesses": [], "warm": [],
+                "definition": {"id": id, "version": "1", "digest": c.to_string().repeat(64)}
+            })
+        })
+        .collect();
+    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v1/worker/environments",
+            get(move || async move { Json(json!({"environments": environments})) }),
+        )
+        .route(
+            "/v1/worker/environments/ready",
+            post(move |Json(body): Json<Value>| {
+                let send = send.clone();
+                async move {
+                    send.send(body).unwrap();
+                    Json(json!({"ready": []}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = aq_environment_builder::Server {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        credential: "node-secret".into(),
+        cf_access: None,
+        max_reply_bytes: 1 << 20,
+    };
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let held = Held::default();
+    let snapshot = held.clone();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let polling = tokio::spawn(async move {
+        node::hold(
+            &server,
+            held,
+            node::Poll {
+                interval: Duration::from_secs(60),
+                max_list_bytes: 1 << 20,
+            },
+            shutdown,
+            Checks,
+        )
+        .await
+    });
+    let mut body = bounded(received.recv()).await.unwrap();
+    stop.send_replace(true);
+    bounded(polling).await.unwrap().unwrap();
+    serving.abort();
+    assert_eq!(snapshot.report().len(), 3);
+    // Epoch values are runtime data. Validate them before canonicalizing them
+    // to the fixture's epoch; every other byte of JSON structure is compared.
+    for check in body["checks"].as_array_mut().unwrap() {
+        assert!(check["first_seen_ms"].as_i64().unwrap() > 0);
+        assert_eq!(check["last_seen_ms"], check["first_seen_ms"]);
+        check["first_seen_ms"] = json!(1);
+        check["last_seen_ms"] = json!(1);
+    }
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/environments-ready.json")).unwrap();
+    assert_eq!(body, fixture);
+}

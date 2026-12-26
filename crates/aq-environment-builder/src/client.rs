@@ -3,6 +3,7 @@
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The worker API origin and the node's credentials (from its worker config).
@@ -67,6 +68,7 @@ pub(crate) struct Client {
     http: reqwest::Client,
     base: String,
     reply_cap: u64,
+    ready_only: AtomicBool,
 }
 
 fn secret(value: &str) -> anyhow::Result<HeaderValue> {
@@ -108,6 +110,7 @@ impl Client {
             http,
             base,
             reply_cap,
+            ready_only: AtomicBool::new(false),
         })
     }
 
@@ -232,12 +235,35 @@ impl Client {
     }
 
     /// `POST /v1/worker/environments/ready`: replaces the node's ready set.
-    pub(crate) async fn ready(&self, digests: &[String]) -> Result<(), Refused> {
-        let body = serde_json::to_vec(&serde_json::json!({ "ready": digests }))
-            .map_err(|e| Refused::Other(e.to_string()))?;
-        match self.post("/v1/worker/environments/ready", body).await? {
-            (StatusCode::OK, _) => Ok(()),
-            (status, _) => Err(Refused::Other(format!("ready: server returned {status}"))),
+    pub(crate) async fn ready(
+        &self,
+        digests: &[String],
+        checks: &[crate::node::ready_report::WireCheck],
+    ) -> Result<(), Refused> {
+        let with_checks = !self.ready_only.load(Ordering::Relaxed);
+        let mut report = serde_json::json!({ "ready": digests });
+        if with_checks {
+            report["checks"] =
+                serde_json::to_value(checks).map_err(|e| Refused::Other(e.to_string()))?;
+        }
+        let body = serde_json::to_vec(&report).map_err(|e| Refused::Other(e.to_string()))?;
+        let (mut status, _) = self.post("/v1/worker/environments/ready", body).await?;
+        // Older servers deny unknown fields with 400. Use their ready-only
+        // compatibility path once, then latch it for this client's lifetime.
+        // Never inspect/log a server response body to identify the refusal.
+        if with_checks && status == StatusCode::BAD_REQUEST {
+            if !self.ready_only.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "ready checks refused; using ready-only reports until worker restart"
+                );
+            }
+            let body = serde_json::to_vec(&serde_json::json!({ "ready": digests }))
+                .map_err(|e| Refused::Other(e.to_string()))?;
+            status = self.post("/v1/worker/environments/ready", body).await?.0;
+        }
+        match status {
+            StatusCode::OK => Ok(()),
+            status => Err(Refused::Other(format!("ready: server returned {status}"))),
         }
     }
 }

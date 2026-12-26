@@ -20,6 +20,18 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+// The server deadline body is not published yet (supervisor relay 80dd882f).
+// This synthetic body exercises transparent delivery of the requested notice.
+const SYNTHETIC_DEADLINE_NOTICE: &str =
+    "Execution deadline in 900 seconds. Commit, push and send your result report now.";
+
+fn stall_sender() -> Value {
+    serde_json::from_str(include_str!(
+        "../../aq-agent-client/tests/fixtures/stall-ladder-sender.json"
+    ))
+    .unwrap()
+}
+
 #[derive(Default)]
 struct Mail {
     batch: Mutex<Vec<Value>>,
@@ -114,7 +126,7 @@ async fn inbox(State(m): State<Arc<Mail>>, Json(request): Json<Value>) -> Json<V
             .filter(|delivery| delivery["recipient"] == request["recipient"])
             .map(|delivery| {
                 let mut message = fixture("mailbox-page")["messages"][0].clone();
-                for key in ["message_id", "recipient", "body", "payload_digest"] {
+                for key in ["message_id", "recipient", "body", "payload_digest", "sender"] {
                     message[key] = delivery[key].clone();
                 }
                 if let Some(ack) = m.acks.lock().unwrap().iter().rev().find(|ack| ack["delivery_id"] == delivery["delivery_id"]) {
@@ -406,6 +418,8 @@ async fn running_attempt_polls_mail_while_renewal_is_held_and_rejects_on_stop() 
             // Send after Running with the renewal request held.
             let mut message = delivery(1, 'a');
             message["recipient"] = recipient.clone();
+            message["sender"] = json!({"kind":"system","component":"execution_deadline"});
+            message["body"] = json!(SYNTHETIC_DEADLINE_NOTICE);
             rig.serve(vec![message]);
             rig.mail.acked.notified().await;
         })
@@ -435,7 +449,11 @@ async fn running_attempt_polls_mail_while_renewal_is_held_and_rejects_on_stop() 
             page["messages"][0]["message_id"],
             json!(Uuid::from_u128(0x501))
         );
-        assert_eq!(page["messages"][0]["body"], "Review é界🙂 safely.");
+        assert_eq!(
+            page["messages"][0]["sender"],
+            json!({"kind":"system","component":"execution_deadline"})
+        );
+        assert_eq!(page["messages"][0]["body"], SYNTHETIC_DEADLINE_NOTICE);
         assert_eq!(
             page["messages"][0]["delivery"]["disposition"],
             "received_by_node"
@@ -583,5 +601,195 @@ async fn suspension_during_a_held_poll_rejects_the_returned_delivery() {
         assert_eq!(rig.acks(), vec![(json!(id(1)), json!("stale"))]);
     };
     tokio::select! { () = driving => unreachable!(), () = suspend => {} }
+    rig.server.abort();
+}
+
+#[tokio::test]
+async fn system_notices_share_the_mail_boundary_and_restart_fence() {
+    let rig = Rig::new().await;
+    let mut deadline = delivery(1, 'a');
+    deadline["sender"] = json!({"kind":"system","component":"execution_deadline"});
+    deadline["body"] = json!(SYNTHETIC_DEADLINE_NOTICE);
+    let mut stall = delivery(2, 'b');
+    stall["sender"] = stall_sender();
+    stall["body"] = json!("Please report progress now.");
+    let mut owner = delivery(3, 'c');
+    owner["sender"] = json!({"kind":"owner","user_id":Uuid::from_u128(1)});
+    let session = delivery(4, 'd');
+    let mut supervisor = delivery(5, 'e');
+    supervisor["sender"] = json!({"kind":"central_supervisor","actor_id":Uuid::from_u128(1),
+        "generation":1,"session_id":Uuid::from_u128(2),"conversation_id":Uuid::from_u128(3)});
+    let expected = vec![deadline, stall, owner, session, supervisor];
+    rig.serve(expected.clone());
+    let mut sink = Sink::new();
+    sink.journal = Some(rig.f.dir.path().join("mail"));
+    sink.ready = false;
+    let mut mail = rig.open();
+    assert_eq!(sink.poll(&mut mail).await.unwrap().len(), 5);
+    assert!(sink.seen.is_empty());
+    drop(mail);
+    let mut mail = rig.open();
+    sink.ready = true;
+    assert_eq!(
+        sink.poll(&mut mail).await.unwrap(),
+        (1..=5)
+            .map(|n| (id(n), "handed_to_harness"))
+            .collect::<Vec<_>>()
+    );
+    // The boundary receives the original envelopes, including bodies and
+    // owner/session/supervisor sender bytes, without substitution or rewording.
+    assert_eq!(sink.seen, expected);
+    drop(mail);
+    let mut mail = rig.open();
+    assert!(sink.poll(&mut mail).await.unwrap().is_empty());
+    assert_eq!(sink.seen, expected);
+
+    // An interrupted system injection has the same durable no-retry fence.
+    let mut interrupted = delivery(6, 'a');
+    interrupted["sender"] = json!({"kind":"system","component":"execution_deadline"});
+    mail.record_intent(id(6), Uuid::from_u128(0x506), &"a".repeat(64))
+        .unwrap();
+    drop(mail);
+    let mut mail = rig.open();
+    rig.serve(vec![interrupted]);
+    assert_eq!(
+        sink.poll(&mut mail).await.unwrap(),
+        vec![(id(6), "delivery_unknown")]
+    );
+    assert_eq!(sink.seen, expected);
+    rig.server.abort();
+}
+
+#[tokio::test]
+async fn invalid_senders_are_journaled_and_refused_individually() {
+    let rig = Rig::new().await;
+    let invalid = [
+        json!({"kind":"system","component":"future_component"}),
+        json!({"kind":"system"}),
+        json!({"kind":"system","component":42}),
+        json!({"kind":"system","component":"execution_deadline","extra":true}),
+        Value::Null,
+        json!({"kind":"owner"}),
+        json!({"kind":"session","binding":{}}),
+        json!({"kind":"central_supervisor","generation":0}),
+    ];
+    let mut batch = vec![delivery(1, 'a')];
+    for (index, sender) in invalid.into_iter().enumerate() {
+        let mut item = delivery(index as u128 + 2, 'b');
+        item["sender"] = sender;
+        batch.push(item);
+    }
+    let mut missing = delivery(10, 'c');
+    missing.as_object_mut().unwrap().remove("sender");
+    batch.push(missing);
+    let mut owner = delivery(11, 'd');
+    owner["sender"] = json!({"kind":"owner","user_id":Uuid::from_u128(1)});
+    batch.push(owner);
+    rig.serve(batch);
+    let mut sink = Sink::new();
+    let mut mail = rig.open();
+    let acked = sink.poll(&mut mail).await.unwrap();
+    assert_eq!(acked.len(), 11);
+    assert_eq!(sink.ids(), vec![json!(id(1)), json!(id(11))]);
+    for n in 2..=10 {
+        // `stale` is the server's existing terminal rejection receipt.
+        assert!(acked.contains(&(id(n), "stale")));
+        let dir = rig.f.dir.path().join("mail");
+        let outcome: Value = serde_json::from_slice(
+            &std::fs::read(dir.join(format!("{}.outcome.json", id(n)))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome["refusal"],
+            if n == 2 {
+                "unknown_system_component"
+            } else {
+                "malformed_sender"
+            }
+        );
+        assert!(dir.join(format!("{}.acked.json", id(n))).is_file());
+        assert!(!dir.join(format!("{}.intent.json", id(n))).exists());
+    }
+    drop(mail);
+    let mut mail = rig.open();
+    assert!(sink.poll(&mut mail).await.unwrap().is_empty());
+    assert_eq!(sink.seen.len(), 2);
+    rig.server.abort();
+}
+
+#[tokio::test]
+async fn invalid_system_sender_does_not_relax_other_envelope_validation() {
+    let rig = Rig::new().await;
+    let mut item = delivery(2, 'b');
+    item["sender"] = json!({"kind":"system","component":"future_component"});
+    item["body"] = json!(42);
+    rig.serve(vec![delivery(1, 'a'), item]);
+    let mut sink = Sink::new();
+    assert!(sink.poll(&mut rig.open()).await.is_err());
+    assert!(sink.seen.is_empty());
+    assert!(rig.acks().is_empty());
+    rig.server.abort();
+}
+
+#[tokio::test]
+async fn system_notices_use_the_production_inbox_path_once() {
+    let rig = Rig::new().await;
+    let mut expected = vec![
+        delivery(1, 'a'),
+        delivery(2, 'b'),
+        delivery(3, 'c'),
+        delivery(4, 'd'),
+    ];
+    expected[0]["sender"] = json!({"kind":"system","component":"execution_deadline"});
+    expected[0]["body"] = json!(SYNTHETIC_DEADLINE_NOTICE);
+    expected[1]["sender"] = stall_sender();
+    expected[2]["sender"] = json!({"kind":"owner","user_id":Uuid::from_u128(1)});
+    rig.serve(expected.clone());
+    let mut mail = rig.open();
+    assert_eq!(
+        mail.poll_once(AttemptInput::Accepting, Delivery::Inbox)
+            .await
+            .unwrap(),
+        (1..=4)
+            .map(|n| (id(n), "received_by_node"))
+            .collect::<Vec<_>>()
+    );
+    // Production keeps the complete stored message available over the agent
+    // channel; receipt does not consume or rewrite the server's notice body.
+    let page: Value = reqwest::Client::new()
+        .post(format!(
+            "{}/v1/agent/messages/inbox",
+            rig.f.worker.server_url
+        ))
+        .json(&fixture("exclusive-thread-cursor"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(aq_agent_client::mail::valid("MessageInboxResponse", &page));
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    for (message, original) in messages.iter().zip(&expected) {
+        for key in ["message_id", "sender", "body", "payload_digest"] {
+            assert_eq!(message[key], original[key]);
+        }
+        assert_eq!(message["delivery"]["disposition"], "received_by_node");
+    }
+    drop(mail);
+    let mut mail = rig.open();
+    assert!(
+        mail.poll_once(AttemptInput::Accepting, Delivery::Inbox)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(rig.acks().len(), 4);
+    for n in 1..=4 {
+        let dir = rig.f.dir.path().join("mail");
+        assert!(dir.join(format!("{}.acked.json", id(n))).is_file());
+        assert!(!dir.join(format!("{}.intent.json", id(n))).exists());
+    }
     rig.server.abort();
 }

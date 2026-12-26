@@ -522,3 +522,68 @@ async fn actual_cli_preserves_operation_states_and_safe_error_output() {
     assert_eq!(value["cached"], true);
     assert_eq!(value["live_authority"], false);
 }
+
+#[test]
+fn system_sender_contract_is_exact_for_poll_and_inbox() {
+    use aq_agent_client::mail;
+    // Verbatim deployed server sender literal, relayed by the supervisor in
+    // messages 80dd882f/22871c4f: aq-server f80e1f10bf5650eda4e277d17418c3b781548881,
+    // crates/aq-server/src/agent_access/messaging.rs:434 (derived line number;
+    // verify by function name system_send_in_tx).
+    // Main has no SystemMessageSender schema yet. The deadline example is
+    // synthetic, following the exact component requested by this task.
+    let stall: Value =
+        serde_json::from_str(include_str!("fixtures/stall-ladder-sender.json")).unwrap();
+    for component in ["execution_deadline", "stall_ladder"] {
+        let sender = if component == "stall_ladder" {
+            stall.clone()
+        } else {
+            json!({"kind":"system","component":component})
+        };
+        assert!(mail::system_sender(&sender));
+        assert!(mail::valid("MessageSender", &sender));
+        let mut batch = messaging("node-batch");
+        batch["deliveries"][0]["sender"] = sender.clone();
+        assert!(mail::valid("MessageNodeBatch", &batch));
+        let mut page = messaging("mailbox-page");
+        page["messages"][0]["sender"] = sender.clone();
+        assert!(mail::valid("MessageInboxResponse", &page));
+        assert!(mail::reply_recipient(&sender).is_err());
+        for bad in [
+            json!({"kind":"system","component":"unknown"}),
+            json!({"kind":"system","component":"question_answer"}),
+            json!({"kind":"system","component":null}),
+            json!({"kind":"system"}),
+            json!({"kind":"system","component":component,"extra":true}),
+        ] {
+            assert!(!mail::system_sender(&bad));
+            assert!(!mail::valid("MessageSender", &bad));
+            batch["deliveries"][0]["sender"] = bad.clone();
+            page["messages"][0]["sender"] = bad;
+            assert!(!mail::valid("MessageNodeBatch", &batch));
+            assert!(!mail::valid("MessageInboxResponse", &page));
+        }
+    }
+}
+
+#[tokio::test]
+async fn system_notices_are_readable_through_the_agent_inbox() {
+    for (mode, component) in [(24, "execution_deadline"), (25, "stall_ladder")] {
+        let (url, _peer, server) = peer(mode).await;
+        let root = TempDir::new().unwrap();
+        install(root.path(), &url, base()["context"].clone());
+        let client = AgentClient::open(root.path()).unwrap();
+        let request = client.inbox_request(true, "0", 8, None);
+        let page = client.message(MessageRoute::Inbox, request).await.unwrap();
+        assert_eq!(page.exit_code, 0);
+        assert_eq!(
+            page.value["messages"][0]["sender"],
+            json!({"kind":"system","component":component})
+        );
+        assert_eq!(
+            page.value["messages"][0]["body"],
+            messaging("mailbox-page")["messages"][0]["body"]
+        );
+        server.abort();
+    }
+}

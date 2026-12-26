@@ -339,10 +339,14 @@ async fn run(
         )),
     );
     let (stop, signal) = watch::channel(false);
+    // All progress producers use notify_one, which stores a permit even if
+    // this future has not been polled yet. Create it before starting the service.
+    let progressed = progress.notified();
     let service = tokio::spawn(sup.run(signal));
-    tokio::time::timeout(std::time::Duration::from_secs(10), progress.notified())
+    // Real Git and polling can be slow under CI load; this is only a hang guard.
+    tokio::time::timeout(std::time::Duration::from_secs(60), progressed)
         .await
-        .unwrap();
+        .expect("terminal-retention service did not report progress within 60 seconds");
     stop.send_replace(true);
     service.await.unwrap().unwrap();
     backend.reserved.lock().unwrap().take()

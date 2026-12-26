@@ -284,7 +284,7 @@ pub enum State {
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub state: State,
-    /// Blob-less (seeded) rather than a full repository an attempt cloned.
+    /// Uses the blob:none promisor configuration (some blobs may be hydrated).
     pub partial: bool,
     pub bytes: u64,
     /// Unix seconds: the last time the server named it or an attempt fetched it.
@@ -678,7 +678,10 @@ impl NodeGit {
     /// under [`Scope::Seed`], in the steps of [`NodeGit::seed_steps`], stopping as
     /// soon as `interrupt` holds or anything else of this process waits for the
     /// repository. A new repository is blob-less; one an attempt cloned in full stays
-    /// as it is.
+    /// as it is. Adoption never deletes blobs, refs or worktrees to save space;
+    /// its report remains `partial=false`. A partial report describes the
+    /// blob:none promisor configuration, not a promise that no checkout has
+    /// hydrated any blobs.
     pub fn seed(&self, remote: &Remote, id: Uuid, interrupt: &dyn Fn() -> bool) -> Result<Seeded> {
         if interrupt() {
             return Ok(Seeded::Interrupted);
@@ -709,6 +712,16 @@ impl NodeGit {
             record = None;
         }
         let partial = self.partial(&repo)?;
+        if partial {
+            // Persist the partial-clone contract, but never the scoped URL or
+            // credentials. This also upgrades legacy extension-only seeds.
+            self.ok(&repo, &["config", "remote.central.promisor", "true"], None)?;
+            self.ok(
+                &repo,
+                &["config", "remote.central.partialclonefilter", "blob:none"],
+                None,
+            )?;
+        }
         let mut record = record.unwrap_or(Record {
             state: State::Seeding,
             partial,

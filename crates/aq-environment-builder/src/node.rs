@@ -1,4 +1,6 @@
 //! Spec 0017 §6.5: any node runs the server's admitted environments.
+pub(crate) mod ready_report;
+
 use crate::Server;
 use crate::client::{Client, Refused};
 use aq_session_protocol::ArtifactRef;
@@ -70,13 +72,29 @@ type CheckRecords = BTreeMap<(String, String), CheckRecord>;
 struct CheckRecord {
     check: TemplateCheck,
     next_log: Instant,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    repeat_count: i64,
 }
 // One initial warning, then at most two reminders per hour for an identical failure.
 const LOG_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 impl CheckRecord {
     fn update(&mut self, check: TemplateCheck, now: Instant) -> bool {
+        self.update_at(check, now, ready_report::epoch_ms())
+    }
+
+    fn update_at(&mut self, check: TemplateCheck, now: Instant, observed_ms: i64) -> bool {
         let changed = self.check != check;
+        let observed_ms = observed_ms.max(1).max(self.last_seen_ms);
+        let state_changed =
+            ready_report::state(&self.check.state) != ready_report::state(&check.state);
+        if state_changed || self.repeat_count == 0 {
+            self.first_seen_ms = observed_ms;
+            self.repeat_count = 0;
+        }
+        self.last_seen_ms = observed_ms;
+        self.repeat_count = self.repeat_count.saturating_add(1);
         self.check = check;
         let warn = matches!(self.check.state, TemplateState::NotPulled { .. })
             && (changed || now >= self.next_log);
@@ -136,6 +154,9 @@ impl Held {
             .or_insert_with(|| CheckRecord {
                 check: check.clone(),
                 next_log: now,
+                first_seen_ms: 0,
+                last_seen_ms: 0,
+                repeat_count: 0,
             });
         if record.update(check, now)
             && let TemplateState::NotPulled { failure } = &record.check.state
@@ -312,7 +333,7 @@ pub(crate) async fn refresh(
         pulled.push(environment);
     }
     retired.extend(held.replace(pulled));
-    let ready = client.ready(&held.ready()).await;
+    let ready = client.ready(&held.ready(), &held.wire_checks()).await;
     let mut kept = Vec::new();
     for environment in std::mem::take(retired) {
         let (digest, image) = (&environment.digest, &environment.image);

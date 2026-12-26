@@ -1102,6 +1102,27 @@ impl NodeGit {
         if !repo.join("HEAD").exists() {
             return Ok(false);
         }
+        // Git's current partial-clone format uses per-remote settings. Do not
+        // mistake it for a full repository and omit the filter on later fetches.
+        let promisor = self.run(
+            repo,
+            &["config", "--bool", "--get", "remote.central.promisor"],
+            None,
+        )?;
+        let filter = self.run(
+            repo,
+            &["config", "--get", "remote.central.partialclonefilter"],
+            None,
+        )?;
+        if promisor.ok
+            && promisor.stdout.trim() == "true"
+            && filter.ok
+            && filter.stdout.trim() == "blob:none"
+        {
+            return Ok(true);
+        }
+        // Older worker seeds used only the legacy extension. Keep them partial;
+        // seed() persists the per-remote settings on their next refresh.
         let out = self.run(repo, &["config", "--get", "extensions.partialclone"], None)?;
         Ok(out.ok && out.stdout.trim() == PROMISOR)
     }
