@@ -55,6 +55,9 @@ use uuid::Uuid;
 struct Owned {
     journal: Journal,
     materials: MaterialStore,
+    // Keep the admission's flock description through outstanding completion and
+    // storage jobs, even after the live executor returns a typed wait failure.
+    _state_root: Option<std::fs::File>,
 }
 /// One admitted storage job and one admitted bulk operation. A cancelled async
 /// caller does not cancel an already-running fsync or release its lane permit.
@@ -128,7 +131,11 @@ impl InputPipeline {
         let retained = granted::RetainedOwners::new(journal.state());
         let launch = Arc::new(launch::Registry::new(journal.state()));
         Self {
-            owned: Arc::new(Mutex::new(Owned { journal, materials })),
+            owned: Arc::new(Mutex::new(Owned {
+                journal,
+                materials,
+                _state_root: None,
+            })),
             storage_slots: Arc::new(Semaphore::new(1)),
             bulk_slots: Arc::new(Semaphore::new(1)),
             client,
@@ -139,6 +146,13 @@ impl InputPipeline {
             inventory: Arc::default(),
             node_slot: None,
         }
+    }
+    pub(crate) fn retain_state_root(&self, held: std::fs::File) -> Result<()> {
+        self.owned
+            .lock()
+            .map_err(|_| anyhow::anyhow!("native storage owner poisoned"))?
+            ._state_root = Some(held);
+        Ok(())
     }
     pub(crate) fn with_node_slot(
         mut self,

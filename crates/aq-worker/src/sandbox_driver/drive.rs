@@ -303,10 +303,10 @@ impl<T: DockerTransport> Drive<'_, T> {
                 let _ = backend.stop_or_kill(sandbox).await;
                 break (exit, Vec::new());
             }
-            if config.harness == DriverHarness::Codex
+            if matches!(config.harness, DriverHarness::Codex | DriverHarness::Claude)
                 && let Some((directory, _)) = &config.docker_local.transcript
             {
-                turns.poll(directory)?;
+                turns.poll_for(directory, config.harness)?;
                 if turns.overdue(tokio::time::Instant::now(), NOTIFY_GRACE) {
                     return Err(journal.exceeded(Wait::Notify)?.into());
                 }

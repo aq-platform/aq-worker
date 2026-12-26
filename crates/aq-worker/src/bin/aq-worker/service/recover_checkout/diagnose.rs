@@ -95,6 +95,7 @@ impl DiagnoseHold {
             hold_attempt_id: None,
             recovery_failures: None,
             journal_attempt: None,
+            completion_waits: Vec::new(),
             available_slot: None,
             source_workspace: None,
             missing_evidence: Some(reason),
@@ -229,6 +230,31 @@ impl DiagnoseHold {
                 );
             }
         };
+        // The sealed journal binds the launch directory even while recovery owns
+        // the writer. Read only fixed, bounded completion stage receipts.
+        if let Some(found) = journal.attempts.get(&self.expected_attempt_id)
+            && self.expected_boot_id == Some(journal.identity.boot_id)
+            && self.expected_generation
+                == Some(
+                    found
+                        .reservation
+                        .offer
+                        .offered
+                        .offer
+                        .binding
+                        .assignment_generation,
+                )
+            && let Some(host) = &found.native_host
+        {
+            let directory = aq_worker::native::launch::claude_driver_dir(
+                &host.intent.host_root,
+                host.intent.launch_id,
+            );
+            diagnosis.completion_waits = aq_worker::sandbox_driver::completion_evidence(
+                &directory,
+                self.expected_attempt_id,
+            );
+        }
         // The validated one-slot journal has at most one attempt. Report it for
         // comparison even when the hold does not name that attempt.
         let found = journal
@@ -252,6 +278,8 @@ impl DiagnoseHold {
                 .map_err(|_| "stopped_receipt_invalid")?,
             result_scope_recorded: found.result.is_some(),
             result_receipt_recorded: found.result.as_ref().is_some_and(|h| h.receipt.is_some()),
+            report_intent_recorded: found.result.as_ref().is_some_and(|h| h.report.is_some()),
+            result_failure: found.result.as_ref().and_then(|h| h.failure.clone()),
             output_transfer: found.result.as_ref().and_then(|h| {
                 let export = h.source.export.as_ref()?;
                 let upload = h.source.upload.as_ref();
@@ -443,6 +471,8 @@ struct Diagnosis {
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery_failures: Option<RecoveryFailures>,
     journal_attempt: Option<AttemptEvidence>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    completion_waits: Vec<aq_worker::sandbox_driver::CompletionEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     available_slot: Option<available::Evidence>,
     // The enrolled receiver projects the fixed v1 fields. This observation is
@@ -497,6 +527,8 @@ struct AttemptEvidence {
     stopped_receipt_digest: Option<Digest>,
     result_scope_recorded: bool,
     result_receipt_recorded: bool,
+    report_intent_recorded: bool,
+    result_failure: Option<aq_agent_result_local::RecoveryCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_transfer: Option<OutputEvidence>,
 }

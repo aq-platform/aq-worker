@@ -142,7 +142,10 @@ impl DriverConfig {
     }
 }
 
-mod completion;
+pub(crate) mod completion;
+pub use completion::{
+    CompletionEvidence, WaitExceeded as CompletionWaitExceeded, completion_evidence,
+};
 mod drive;
 mod outcome;
 #[cfg(feature = "project_environments")]
@@ -287,7 +290,17 @@ where
     drove.write_transcript(config_path, &config);
     let stopped = backend.stop_or_kill(&sandbox).await;
     // A claim lets the node destroy the stopped sandbox; without one it is kept for salvage.
+    let journal = completion::WaitJournal::new(&config);
+    journal.record(completion::Wait::OutcomeClaim, "started")?;
     let code = drove.claim(config_path, &config, note);
+    journal.record(
+        completion::Wait::OutcomeClaim,
+        if code == CLAIM_REFUSED_EXIT {
+            "failed"
+        } else {
+            "completed"
+        },
+    )?;
     println!(
         "aq-sandbox-harness: sandbox {} stopped={}; changed: {}",
         sandbox.backend_id,

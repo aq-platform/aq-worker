@@ -268,6 +268,40 @@ fn attempts_where(
 pub async fn reconcile_native(
     worker: &WorkerConfig,
     config: &NativeConfig,
+    attempt: Uuid,
+) -> Result<ReconcileDisposition> {
+    let directory = completion_directory(worker, config, attempt);
+    let (worker, config) = (worker.clone(), config.clone());
+    crate::sandbox_driver::completion::bounded_owned(
+        directory,
+        attempt,
+        crate::sandbox_driver::completion::Wait::ReconcileNative,
+        async move { Box::pin(reconcile_inner(&worker, &config, attempt)).await },
+    )
+    .await
+}
+
+fn completion_directory(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    attempt: Uuid,
+) -> Option<std::path::PathBuf> {
+    let state = Journal::inspect(
+        &config.state_dir.join("journal"),
+        worker.node_id,
+        config.capacity.clone(),
+    )
+    .ok()?;
+    let host = state.attempts.get(&attempt)?.native_host.as_ref()?;
+    Some(crate::native::launch::claude_driver_dir(
+        &host.intent.host_root,
+        host.intent.launch_id,
+    ))
+}
+
+async fn reconcile_inner(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
     attempt_id: Uuid,
 ) -> Result<ReconcileDisposition> {
     config.validate()?;
@@ -527,7 +561,23 @@ pub async fn salvage_interrupted(
     config: &NativeConfig,
     attempt: Uuid,
 ) -> Result<SalvageDisposition> {
-    if let Some(done) = settled(Box::pin(reconcile_native(worker, config, attempt)).await?) {
+    let directory = completion_directory(worker, config, attempt);
+    let (worker, config) = (worker.clone(), config.clone());
+    crate::sandbox_driver::completion::bounded_owned(
+        directory,
+        attempt,
+        crate::sandbox_driver::completion::Wait::ReconcileNative,
+        async move { Box::pin(salvage_inner(&worker, &config, attempt)).await },
+    )
+    .await
+}
+
+async fn salvage_inner(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    attempt: Uuid,
+) -> Result<SalvageDisposition> {
+    if let Some(done) = settled(Box::pin(reconcile_inner(worker, config, attempt)).await?) {
         return Ok(done);
     }
     let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &config.executor

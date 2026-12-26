@@ -152,6 +152,7 @@ print((root / "answer.json").read_text())
                 assert set(body) == {"operation_id", "report"}
                 for header in ("x-aq-receiver-id", "x-aq-receiver-version", "x-aq-receiver-features"):
                     assert headers[header] == server["polls"][-1][header]
+                server.setdefault("report_bytes", []).append(request.data)
                 server["reports"].append(body)
                 if server["lose_ack"]:
                     server["lose_ack"] = False
@@ -2237,3 +2238,144 @@ def test_held_slot_reported_identity_can_retry_assignment_mismatch(held_slot_rec
     job["boot_id"] = identity["boot_id"]
     diagnosis["missing_evidence"] = None
     assert poll(diagnosis)["report"]["details"]["status"] == "observed"
+
+
+def test_hold_diagnosis_projects_only_scoped_completion_receipts():
+    helper = login_helper()
+    attempt, boot, node, task = (str(uuid.uuid4()) for _ in range(4))
+    scope = {"node_id": node, "boot_id": boot, "slot": 1,
+             "expected_attempt_id": attempt, "expected_generation": 1}
+    journal = dict(boot_id=boot, journal_revision=1, attempt_id=attempt,
+                   generation=1, task_id=task, physical_stop_recorded=True,
+                   stopped_receipt_digest=None, result_scope_recorded=True,
+                   result_receipt_recorded=False)
+    journal.update(report_intent_recorded=True, result_failure="report_upload_pending")
+    entry = dict(attempt_id=attempt, wait="source_retention", state="bound_exceeded",
+                 observed_at_ms=1, private_path="must not escape")
+    diagnosis = dict(schema_version=1, node_id=node, slot=1, observed_at_ms=1,
+                     expected_attempt_id=attempt, expected_generation=1,
+                     hold_code="result_source_retention_failed", hold_attempt_id=attempt,
+                     journal_attempt=journal, missing_evidence="recovery_in_progress",
+                     recovery_owner="aq_owner", completion_waits=[entry])
+    report = helper.report_hold_evidence(json.dumps(diagnosis), scope, ["post_stop_v1"])
+    assert report["ok"]
+    assert report["details"]["diagnosis"]["journal_attempt"]["report_intent_recorded"] is True
+    assert report["details"]["diagnosis"]["journal_attempt"]["result_failure"] == "report_upload_pending"
+    projected = report["details"]["diagnosis"]["completion_waits"]
+    assert projected == [{key: entry[key] for key in
+                          ("attempt_id", "wait", "state", "observed_at_ms")}]
+    for field, invalid in (("attempt_id", str(uuid.uuid4())), ("wait", "private text"),
+                           ("state", "private text"), ("observed_at_ms", -1),
+                           ("observed_at_ms", True), ("observed_at_ms", 2**64)):
+        diagnosis["completion_waits"] = [{**entry, field: invalid}]
+        assert not helper.report_hold_evidence(json.dumps(diagnosis), scope, ["post_stop_v1"])["ok"]
+    for waits in (None, {}, [entry] * 8):
+        diagnosis["completion_waits"] = waits
+        assert not helper.report_hold_evidence(json.dumps(diagnosis), scope, ["post_stop_v1"])["ok"]
+    for waits in ([], [{**entry, "observed_at_ms": 0}],
+                  [{**entry, "observed_at_ms": 2**64 - 1}]):
+        diagnosis["completion_waits"] = waits
+        assert helper.report_hold_evidence(json.dumps(diagnosis), scope, ["post_stop_v1"])["ok"]
+
+
+@pytest.mark.parametrize("sections", [None, [], ["future_section"], ["post_stop_v1"]])
+def test_held_slot_post_stop_sections_follow_server_acceptance(held_slot_receiver, sections):
+    server, job, diagnosis, _, poll, calls = held_slot_receiver
+    if sections is not None:
+        job["accepted_sections"] = sections
+    # Capture the legacy main projection before adding the locally recorded fields.
+    legacy = json.dumps({"operation_id": job["operation_id"], "report": {
+        "ok": True, "phase": "held_slot_diagnosis",
+        "details": {"status": "observed", "diagnosis": diagnosis},
+    }}).encode()
+    diagnosis["journal_attempt"].update(report_intent_recorded=True,
+                                        result_failure="report_upload_pending")
+    diagnosis["completion_waits"] = [{
+        "attempt_id": job["expected_attempt_id"], "wait": "native_upload",
+        "state": "bound_exceeded", "observed_at_ms": 123,
+    }]
+    report = poll(diagnosis)
+    if sections == ["post_stop_v1"]:
+        assert report["report"]["details"]["diagnosis"] == diagnosis
+    else:
+        assert server["report_bytes"][-1] == legacy
+    # Replays must use the same projection as a fresh observation.
+    assert poll({"not": "read on duplicate"}) == report
+    assert len(calls()) == 1
+    # An operation replay after the server changes its acceptance must reprobe.
+    job["accepted_sections"] = [] if sections == ["post_stop_v1"] else ["post_stop_v1"]
+    changed = poll(diagnosis)
+    if not job["accepted_sections"]:
+        assert server["report_bytes"][-1] == legacy
+    else:
+        assert changed["report"]["details"]["diagnosis"] == diagnosis
+    assert len(calls()) == 2
+
+
+def test_held_slot_legacy_cached_receipt_drops_unnegotiated_fields(held_slot_receiver):
+    server, job, diagnosis, _, poll, calls = held_slot_receiver
+    expected = poll(diagnosis)
+    legacy = server["report_bytes"][-1]
+    prefix = "hold-diagnostic" if server["config"].name == "ms1" else "diagnostic"
+    path = server["config"] / f"{prefix}-receipt-2.json"
+    cached = json.loads(path.read_text())
+    cached.pop("accepted_sections")
+    evidence = cached["report"]["details"]["diagnosis"]
+    evidence["completion_waits"] = []
+    evidence["journal_attempt"].update(report_intent_recorded=True, result_failure=None)
+    path.write_text(json.dumps(cached))
+    assert poll({"not": "read on duplicate"}) == expected
+    assert server["report_bytes"][-1] == legacy
+    assert len(calls()) == 1
+    # Acceptance cannot authorize reusing this operation under another identity.
+    job["accepted_sections"] = ["post_stop_v1"]
+    job["slot"] += 1
+    assert poll(diagnosis)["report"]["details"] == {"status": "invalid_scope"}
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("report_intent_recorded", None), ("report_intent_recorded", 1),
+    ("result_failure", "unknown_failure"),
+])
+def test_hold_diagnosis_validates_only_accepted_post_stop_journal_fields(
+    held_slot_receiver, field, value,
+):
+    _, job, diagnosis, _, poll, _ = held_slot_receiver
+    diagnosis["journal_attempt"][field] = value
+    assert poll(diagnosis)["report"]["ok"]
+    job["accepted_sections"] = ["post_stop_v1"]
+    assert poll(diagnosis)["report"]["details"] == {
+        "status": "unavailable", "missing_evidence": "diagnosis_output_invalid",
+    }
+
+
+@pytest.mark.parametrize("sections", [None, "post_stop_v1", [1], True])
+def test_held_slot_refuses_malformed_acceptance(held_slot_receiver, sections):
+    _, job, diagnosis, _, poll, calls = held_slot_receiver
+    job["accepted_sections"] = sections
+    assert poll(diagnosis)["report"]["details"] == {"status": "invalid_scope"}
+    assert not calls()
+
+
+def test_hold_receiver_polls_nodes_independently(monkeypatch, tmp_path):
+    import threading
+    helper = login_helper()
+    monkeypatch.setattr(helper, "local_hold_profile", lambda _: ("local", [1, 2]))
+    monkeypatch.setattr(helper, "supported_service_worker",
+                        lambda *_: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setattr(helper, "read_toml", lambda _: {"server_url": "https://worker.example"})
+    both = threading.Barrier(2)
+    observed = set()
+    lock = threading.Lock()
+
+    def sync(config, node, request, worker_fd):
+        # Neither receiver can finish until both have begun. A serial receiver
+        # fails at the barrier; no elapsed-time performance assertion is used.
+        both.wait(5)
+        with lock:
+            observed.add(node)
+
+    monkeypatch.setattr(helper, "sync_diagnostic", sync)
+    helper.sync_hold_receiver(tmp_path)
+    assert observed == {1, 2}

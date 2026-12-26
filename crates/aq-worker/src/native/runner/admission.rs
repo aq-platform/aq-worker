@@ -110,6 +110,7 @@ impl Admission {
         let materials =
             MaterialStore::open(&config.state_dir.join("materials"), identity.clone(), 32)?;
         let mut pipeline = InputPipeline::new(journal, materials, client.clone());
+        pipeline.retain_state_root(held.try_clone()?)?;
         if let Some((node, slot)) = &node {
             pipeline = pipeline
                 .with_inventory(node.inventory.clone())
