@@ -22,7 +22,7 @@ pub const OPENCODE_DOCKER_LOCAL_PROFILE: DockerLocalProfile = DockerLocalProfile
     adapter: "aq.opencode-result-local-adapter",
     profile: "opencode-docker-local-result-local-v1",
     recipe_id: "aq.opencode-docker-local-result-local-recipe",
-    recipe_digest: Some("2a8c0a3ea607043f7620bbd3b84bc285abef8d640a52469387a70e5eeb71d845"),
+    recipe_digest: Some("dc9fb49a0915b5b85593bdd2fc5924e5306edd0cfccdcbd0456bbd6b9a6a39d0"),
 };
 
 pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [
@@ -33,7 +33,7 @@ pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [
         adapter: "aq.claude-result-local-adapter",
         profile: "claude-docker-local-result-local-v1",
         recipe_id: "aq.claude-docker-local-result-local-recipe",
-        recipe_digest: Some("972038fd5b294628a3667d0c67c8aa431e899a03547db9972519f33c6e5b96ae"),
+        recipe_digest: Some("464d2e58fc3f09e07e71d5657ed1530aaeb36d6a83d511ae1f97ffccf5d58d53"),
     },
     // aq-worker W1: `aq_codex_mapper::docker_local::recipe_artifact()`
     // (`codex_recipe` in `aq-worker ms1-definitions`).
@@ -43,7 +43,7 @@ pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [
         adapter: "aq.codex-docker-result-local-adapter",
         profile: "codex-docker-local-result-local-v1",
         recipe_id: "aq.codex-docker-local-result-local-recipe",
-        recipe_digest: Some("05bbccef4776ce81fa09bd79c38f8df0d43c61ce67abe7811923f192cd4ce197"),
+        recipe_digest: Some("6c899d207145f8e9ac8e7bf795f55258efe9d2d66a7e6cbd1e3a968535e6dfdd"),
     },
     // aq-worker Antigravity mapper (`antigravity_recipe` in `aq-worker ms1-definitions`).
     DockerLocalProfile {
