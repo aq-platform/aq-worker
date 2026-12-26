@@ -559,7 +559,13 @@ fn driver(rig: &Rig, slot: u32, attempt: Uuid) -> PathBuf {
 }
 
 fn journal(rig: &Rig, slot: u32) {
-    std::fs::create_dir_all(rig.layout.current(slot)).unwrap();
+    // Match fresh_current: recovery takes an owner lock on a private state root,
+    // even when the test process has a permissive umask.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(rig.layout.current(slot))
+        .unwrap();
     std::fs::write(rig.layout.current(slot).join("journal"), b"j").unwrap();
 }
 

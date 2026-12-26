@@ -103,7 +103,7 @@ impl ConfiguredPreparation {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeConfig {
     pub schema_version: u32,

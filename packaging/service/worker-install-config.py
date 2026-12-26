@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Configure worker installations and run their service-owner control receivers."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import shutil
 import tarfile
@@ -1470,7 +1471,10 @@ def diagnostic_uint(value, minimum=1, maximum=MAX_U64):
 
 
 def held_slot_scope(job):
-    if set(job) != {"kind", "operation_id", *HOLD_SCOPE_FIELDS}:
+    if set(job) - {"accepted_sections"} != {"kind", "operation_id", *HOLD_SCOPE_FIELDS}:
+        return None
+    sections = job.get("accepted_sections", [])
+    if not isinstance(sections, list) or any(not isinstance(item, str) for item in sections):
         return None
     if (
         all(diagnostic_uuid(job[key]) for key in ("operation_id", "node_id", "boot_id", "expected_attempt_id"))
@@ -1501,8 +1505,20 @@ def held_slot_report(status, diagnosis=None, reason=None):
     return {"ok": status == "observed", "phase": "held_slot_diagnosis", "details": details}
 
 
-def project_hold_journal(value):
+def project_hold_journal(value, accepted_sections=()):
     evidence = {key: value[key] for key in HOLD_JOURNAL_FIELDS}
+    if "post_stop_v1" in accepted_sections and "report_intent_recorded" in value:
+        if type(value["report_intent_recorded"]) is not bool:
+            raise ValueError("Invalid report intent evidence.")
+        evidence["report_intent_recorded"] = value["report_intent_recorded"]
+    if "post_stop_v1" in accepted_sections and "result_failure" in value:
+        if value["result_failure"] not in {
+            None, "owner_unavailable", "execution_unavailable", "storage_uncertain",
+            "stop_unknown", "source_retention_unknown", "report_unknown",
+            "report_upload_pending", "scope_changed",
+        }:
+            raise ValueError("Invalid result failure evidence.")
+        evidence["result_failure"] = value["result_failure"]
     digest = evidence["stopped_receipt_digest"]
     if (
         all(diagnostic_uuid(evidence[key]) for key in ("boot_id", "attempt_id", "task_id"))
@@ -1517,7 +1533,7 @@ def project_hold_journal(value):
     raise ValueError("Invalid held-slot journal evidence.")
 
 
-def report_hold_evidence(output, scope):
+def report_hold_evidence(output, scope, accepted_sections=()):
     value = json.loads(output)
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         return held_slot_report("unsupported")
@@ -1547,11 +1563,26 @@ def report_hold_evidence(output, scope):
             }):
             return held_slot_report("unavailable", reason="recovery_failures_invalid")
         diagnosis["recovery_failures"] = {key: failures[key] for key in ("count", "last_cause")}
+    if "post_stop_v1" in accepted_sections and "completion_waits" in value:
+        waits = value["completion_waits"]
+        stages = {"notify", "copy_back", "outcome_claim", "source_retention", "stop_report", "reconcile_native", "native_upload"}
+        if (not isinstance(waits, list) or len(waits) > len(stages)
+            or any(not isinstance(entry, dict)
+                   or entry.get("attempt_id") != scope["expected_attempt_id"]
+                   or entry.get("wait") not in stages
+                   or entry.get("state") not in {"started", "completed", "bound_exceeded", "failed"}
+                   or not diagnostic_uint(entry.get("observed_at_ms"), minimum=0)
+                   for entry in waits)):
+            return held_slot_report("unavailable", reason="diagnosis_evidence_invalid")
+        diagnosis["completion_waits"] = [
+            {key: entry[key] for key in ("attempt_id", "wait", "state", "observed_at_ms")}
+            for entry in waits
+        ]
     if "available_slot" in value:
         return report_available_evidence(value["available_slot"], diagnosis, scope)
     journal = diagnosis["journal_attempt"]
     if journal is not None:
-        journal = project_hold_journal(journal)
+        journal = project_hold_journal(journal, accepted_sections)
     attempt = scope["expected_attempt_id"]
     if (
         hold_attempt not in (None, attempt)
@@ -1628,7 +1659,7 @@ def run_hold_command(config, args, worker_fd):
     )
 
 
-def diagnose_held_slot(config, scope, node, worker_fd=None):
+def diagnose_held_slot(config, scope, node, worker_fd=None, accepted_sections=()):
     """Run the service-owner probe against the installed profile."""
     try:
         profile = checked_profile(read_toml(config / "service.toml")["profile"])
@@ -1658,7 +1689,7 @@ def diagnose_held_slot(config, scope, node, worker_fd=None):
     if len(result.stdout) > 4096:
         return held_slot_report("unavailable", reason="diagnosis_output_too_large")
     try:
-        return report_hold_evidence(result.stdout, scope)
+        return report_hold_evidence(result.stdout, scope, accepted_sections)
     except (ValueError, TypeError, KeyError, RecursionError):
         # Configuration, CLI errors and malformed output can contain local paths.
         return held_slot_report("unavailable", reason="diagnosis_output_invalid")
@@ -1712,6 +1743,11 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
     duplicate = prior.get("operation_id") == operation
     held_slot = job.get("kind") == HELD_SLOT_DIAGNOSIS
     scope = held_slot_scope(job) if held_slot else None
+    # Only this delivery's explicit server acceptance can extend the v1 body.
+    # Reprobe on acceptance changes, including when replaying pre-gating receipts.
+    sections = (["post_stop_v1"] if scope is not None
+                and "post_stop_v1" in job.get("accepted_sections", []) else [])
+    replay = duplicate and prior.get("accepted_sections", []) == sections
     # Recheck the enrollment before replaying a receipt in case this local node
     # number has since been enrolled under another identity.
     node_id = diagnostic_node_id(config, slot) if scope is not None else None
@@ -1719,7 +1755,7 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
         report = held_slot_report("invalid_scope")
     elif scope is not None and node_id != scope["node_id"]:
         report = held_slot_report("stale_node" if node_id else "unavailable", reason="node_enrollment_unavailable")
-    elif duplicate:
+    elif replay:
         report = prior["report"]
         if held_slot and report.get("details", {}).get("status") == "unavailable":
             details = report["details"]
@@ -1729,7 +1765,7 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
                 )
     else:
         if held_slot:
-            report = diagnose_held_slot(config, scope, slot, worker_fd)
+            report = diagnose_held_slot(config, scope, slot, worker_fd, sections)
         else:
             report = run_diagnostic(config, job, slot)
             if report is None:
@@ -1738,7 +1774,17 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
         record = {"operation_id": operation, "report": report}
         if held_slot:
             record["held_slot_scope"] = scope
+            record["accepted_sections"] = sections
         atomic_text(receipt, json.dumps(record))
+    if held_slot and not sections:
+        # Earlier receiver versions cached these fields without negotiation.
+        # Strip them on replay too; the current server rejects unknown fields.
+        diagnosis = report.get("details", {}).get("diagnosis", {})
+        diagnosis.pop("completion_waits", None)
+        journal = diagnosis.get("journal_attempt")
+        if isinstance(journal, dict):
+            journal.pop("report_intent_recorded", None)
+            journal.pop("result_failure", None)
     request({"operation_id": operation, "report": report})
 
 
@@ -2127,26 +2173,31 @@ def supported_service_worker(config, profile):
 def sync_hold_receiver(config):
     profile, slots = local_hold_profile(config)
     worker_fd = supported_service_worker(config, profile)
-    failed = False
+    def receive(slot):
+        try:
+            enrollment = read_toml(config / f"slots/{slot}/worker.toml")
+            origin = enrollment["server_url"]
+            if isinstance(origin, str):
+                origin = origin.removesuffix("/")
+
+            def request(body):
+                return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT,
+                                        announce_receiver=True,
+                                        local_diagnostics=True)
+
+            sync_diagnostic(config, slot, request, worker_fd)
+            return True
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):
+            return False
+
     try:
-        for slot in slots:
-            try:
-                enrollment = read_toml(config / f"slots/{slot}/worker.toml")
-                origin = enrollment["server_url"]
-                if isinstance(origin, str):
-                    origin = origin.removesuffix("/")
-
-                def request(body):
-                    return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT,
-                                            announce_receiver=True,
-                                            local_diagnostics=True)
-
-                sync_diagnostic(config, slot, request, worker_fd)
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):
-                failed = True
+        # Each enrolled node owns its own receipt files. A slow sibling must
+        # not consume a claimed diagnosis's 60s delivery window.
+        with ThreadPoolExecutor(max_workers=max(1, len(slots))) as receivers:
+            outcomes = list(receivers.map(receive, slots))
     finally:
         os.close(worker_fd)
-    if failed:
+    if not all(outcomes):
         raise ValueError("Held-slot diagnostic delivery failed for an enrolled node.")
 
 

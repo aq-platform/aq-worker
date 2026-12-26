@@ -89,6 +89,19 @@ impl NativeSlotBackend {
         } else {
             run_until_attempt(&worker, cfg, &mut executor, shutdown, pause, ctx.hold).await
         };
+        if let Some(failure) = result.as_ref().err().and_then(|error| {
+            error.downcast_ref::<aq_worker::sandbox_driver::CompletionWaitExceeded>()
+        }) && let Some(attempt) = failure.source_recovery_attempt()
+        {
+            // Report a server-actionable source hold immediately. The completion
+            // owner may still be draining effects; its locks fence recovery and
+            // archiving until that original owner has finished.
+            let reason = format!(
+                "{}: {failure}",
+                held_attempt("result_source_retention_failed", attempt)
+            );
+            write_private(&ctx.state_dir.with_file_name("held"), reason.as_bytes())?;
+        }
         let pending = result
             .as_ref()
             .err()
