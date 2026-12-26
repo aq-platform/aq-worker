@@ -196,12 +196,25 @@ At initial inspection, AQ's read-only `server.deployment` command reported both
 `62546762fa1bf38b69e0fe8e4faf87507ce489b9`, with no open deployment. The supplied
 server checkout is pinned to that exact revision. The acceptance evidence is a
 test against the deployed revision's own schema and validator, **not** a live
-POST or a database retention test. At final inspection the API still reported
-that same deployed/source revision, with a newer deployment of
-`1c321aacb499cc32473f2d3c81caf6cc737934a1` in progress (activate phase).
-That incoming revision was not provided or verified here; the schema evidence
-applies to the reported deployed revision `62546762`. Worker rollout is a
-separate owner decision (3ee789af) and is outside this task.
+POST or a database retention test. Worker rollout is a separate owner decision
+(3ee789af) and is outside this task.
+
+On rechecking the retained task on 2026-12-26, `aq server deployment` instead
+reported deployed/source revision `f80e1f10bf5650eda4e277d17418c3b781548881`,
+with no open deployment. The mounted server checkout remains pinned to
+`62546762`. To verify the newer deployed revision, the following exact source
+inputs were retrieved without credentials:
+
+- `https://raw.githubusercontent.com/aq-platform/aq-server/f80e1f10bf5650eda4e277d17418c3b781548881/crates/aq-environments/src/worker.rs`
+- `https://raw.githubusercontent.com/aq-platform/aq-server/f80e1f10bf5650eda4e277d17418c3b781548881/Cargo.lock`
+
+They were staged under `/tmp/aq-server-f80e1f10` with their repository-relative
+paths. `python3 scripts/check-ready-server-contract.py /tmp/aq-server-f80e1f10`
+exited 0: all five schema/fixture tests passed against those deployed sources.
+The complete `worker.rs` also compares byte-for-byte equal to the mounted
+`62546762` file (`cmp` exited 0), so the contract citations and schema hash above
+apply unchanged. This is the deployed-revision schema evidence for criterion 3;
+no live route POST or worker rollout was performed.
 
 ### Verification of the typed ready change
 
@@ -233,7 +246,7 @@ export RUSTDOC=/opt/aq-rust/sdk/opt/rust/bin/rustdoc
 - `python3 scripts/build-budget.py --base-dir /aq/main`: exit 0; full comparison
   against supplied main `18ebfe1b1d5b186d1dc1b9d394c402c304bb7f19`, baseline
   `/aq/main`, 105 integration binaries, limit/ceiling 105.
-- `python3 scripts/check-timing-assertions.py`: exit 0, 1015 tracked Rust files,
+- `python3 scripts/check-timing-assertions.py`: exit 0, 1016 tracked Rust files,
   using a temporary Git index under `/tmp` loaded from AQ's read-only `head` and
   `GIT_WORK_TREE=/aq/work`; the managed worktree itself has no `.git`.
 
@@ -252,10 +265,16 @@ not run against an old published head in place of these retained source changes.
 
 AQ's checkout notes identify the supplied Git snapshot as frozen. `git -c
 safe.directory=/aq/git-source --git-dir=/aq/git-source merge-base --is-ancestor
-main head` exits 0; `base`, `head`, and `main` all name the supplied main revision
-above. No supplied merge or conflict paths remain to resolve. No commit or push
+main head` exits 0; `base` and `main` name the supplied main revision above,
+while retained task `head` is `61d741dc760e85b2fd88c50d9f7c70dea05504bf`.
+The supplied main is already an ancestor of that task commit. No supplied merge
+or conflict paths remain to resolve. No commit or push
 was performed. AQ owns publication, any integration of a subsequently fetched
 main, and hosted CI on the published revision. Worker rollout is outside scope.
+The read-only query `curl --fail --silent --show-error
+https://api.github.com/repos/aq-platform/aq-worker/commits/main` also returned
+`18ebfe1b1d5b186d1dc1b9d394c402c304bb7f19` during this recheck, matching the
+supplied main already in the task's ancestry; no additional merge was needed.
 
 Supplied-main environment comparison was executed in `/aq/main`, using the same
 Rust environment above except `CARGO_TARGET_DIR=/tmp/aq-main-target` (a private
