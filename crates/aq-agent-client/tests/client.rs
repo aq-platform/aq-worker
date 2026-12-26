@@ -566,6 +566,41 @@ fn system_sender_contract_is_exact_for_poll_and_inbox() {
     }
 }
 
+#[test]
+fn merged_server_system_mail_fixture_decodes_for_poll_and_inbox() {
+    use aq_agent_client::mail;
+    // Taken from aq-server 7fdf769abbb069393016c169b75590a0c6b28169 (task 40cab3fa
+    // merged); the file's `source` names each file:line it copies.
+    let server: Value =
+        serde_json::from_str(include_str!("fixtures/aq-server-system-mail.json")).unwrap();
+    let deliveries = server["deliveries"].as_array().unwrap();
+    let messages = server["messages"].as_array().unwrap();
+    let components: Vec<_> = deliveries
+        .iter()
+        .map(|d| d["sender"]["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(components, ["execution_deadline", "stall_ladder"]);
+    for (delivery, message) in deliveries.iter().zip(messages) {
+        assert!(mail::system_sender(&delivery["sender"]));
+        assert!(mail::check_body(delivery["body"].as_str().unwrap()).is_ok());
+        assert_eq!(delivery["sender"], message["sender"]);
+        assert_eq!(delivery["body"], message["body"]);
+    }
+    let batch = json!({"api_version":1,
+        "attempt":messaging("node-batch")["attempt"],"deliveries":deliveries});
+    assert!(mail::valid("MessageNodeBatch", &batch));
+    let mut page = messaging("mailbox-page");
+    page["recipient"] = deliveries[0]["recipient"].clone();
+    page["next_cursor"] = json!("2");
+    page["messages"] = json!(messages);
+    assert!(mail::valid("MessageInboxResponse", &page));
+    // The third server system component (messaging.rs:468, question_answer) is
+    // not admitted by this worker and stays refused.
+    let mut question = batch.clone();
+    question["deliveries"][1]["sender"] = json!({"kind":"system","component":"question_answer"});
+    assert!(!mail::valid("MessageNodeBatch", &question));
+}
+
 #[tokio::test]
 async fn system_notices_are_readable_through_the_agent_inbox() {
     for (mode, component) in [(24, "execution_deadline"), (25, "stall_ladder")] {
