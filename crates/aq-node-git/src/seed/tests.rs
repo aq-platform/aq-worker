@@ -116,6 +116,25 @@ fn a_node_that_becomes_eligible_seeds_the_repository_before_it_admits_a_task() {
 
     // Blob-less: every branch and commit, no blob of the history.
     let repo = node.git.repository(REPOSITORY);
+    assert_eq!(
+        git(
+            &repo,
+            &["config", "--local", "--get", "remote.central.promisor"]
+        ),
+        "true"
+    );
+    assert_eq!(
+        git(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "--get",
+                "remote.central.partialclonefilter"
+            ]
+        ),
+        "blob:none"
+    );
     assert!(present(&repo, "refs/remotes/central/aq/side"));
     assert!(present(&repo, &format!("{old}^{{tree}}")));
     assert!(!present(&repo, &format!("{old}:old.txt")));
@@ -136,6 +155,73 @@ fn a_node_that_becomes_eligible_seeds_the_repository_before_it_admits_a_task() {
         .unwrap();
     assert_eq!(round, Round::default());
     assert_eq!(central.requests("POST git-upload-pack"), fetches);
+}
+
+/// Current Git records partial clones with per-remote settings, without the
+/// legacy extension. Both reporting and subsequent attempt fetches must use it.
+#[test]
+fn a_partial_clone_without_the_legacy_extension_stays_partial() {
+    let central = Central::start();
+    let (old, new) = history(&central);
+    let state = tempfile::tempdir().unwrap();
+    let git = node(&state.path().join("repositories"));
+    let repo = git.repository(REPOSITORY);
+    git.seed(&remote(&central), REPOSITORY, &|| false).unwrap();
+    crate::test_support::git(&repo, &["config", "remote.central.promisor", "true"]);
+    crate::test_support::git(
+        &repo,
+        &["config", "remote.central.partialclonefilter", "blob:none"],
+    );
+    crate::test_support::git(&repo, &["config", "--unset", "extensions.partialclone"]);
+    assert!(git.partial(&repo).unwrap());
+    assert!(git.report().unwrap().repositories[0].partial);
+    let unused = central.commit("refs/heads/unused", &new, "unused.txt", "not checked out\n");
+    let task = central.commit("refs/heads/aq/modern", &new, "task.txt", "task\n");
+    let grant = central.grant("modern", Some(task));
+    let path = at(state.path(), 62);
+    let worktree = git
+        .start(&remote(&central), &grant, Uuid::from_u128(62), &path)
+        .unwrap();
+    assert!(!present(&repo, &format!("{old}:old.txt")));
+    assert!(!present(&repo, &format!("{unused}:unused.txt")));
+    assert!(git.report().unwrap().repositories[0].partial);
+    git.end(&worktree).unwrap();
+}
+
+/// Adoption never removes objects, local refs or worktrees to reclaim space.
+#[test]
+fn an_existing_full_repository_is_preserved_and_reported_as_full() {
+    let server = Server::default();
+    let central = server.start();
+    let (old, _) = history(&central);
+    let state = tempfile::tempdir().unwrap();
+    let node = async_node(state.path(), &central);
+    let repo = node.git.repository(REPOSITORY);
+    let path = at(state.path(), 61);
+    let grant = central.grant("full", None);
+    let worktree = node
+        .git
+        .start(&node.remote, &grant, Uuid::from_u128(61), &path)
+        .unwrap();
+    git(&repo, &["update-ref", "refs/heads/local-only", &old]);
+    std::fs::write(path.join("uncommitted.txt"), "keep me\n").unwrap();
+    assert!(present(&repo, &format!("{old}:old.txt")));
+
+    server.names(&[REPOSITORY], None);
+    node.git.seed(&node.remote, REPOSITORY, &|| false).unwrap();
+    runtime()
+        .block_on(node.seed_round(Arc::new(|| true)))
+        .unwrap();
+    assert!(!node.git.partial(&repo).unwrap());
+    assert!(!server.last().repositories[0].partial);
+    assert!(!node.git.seed_record(REPOSITORY).unwrap().partial);
+    assert!(present(&repo, &format!("{old}:old.txt")));
+    assert_eq!(git(&repo, &["rev-parse", "refs/heads/local-only"]), old);
+    assert_eq!(
+        std::fs::read_to_string(path.join("uncommitted.txt")).unwrap(),
+        "keep me\n"
+    );
+    node.git.end(&worktree).unwrap();
 }
 
 #[test]
