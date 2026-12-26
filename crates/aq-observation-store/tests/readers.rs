@@ -336,10 +336,11 @@ fn codex_fixture(
 }
 
 fn codex_setup() -> String {
-    concat!(
-        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"native-fixture\",\"cli_version\":\"0.177.3\"}}\n",
-        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"model-a\"}}\n"
-    ).to_string()
+    format!(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"native-fixture\",\"cli_version\":\"{}\"}}}}\n{}\n",
+        aq_harness_catalog::CODEX_CLI_VERSION,
+        r#"{"type":"turn_context","payload":{"model":"model-a"}}"#
+    )
 }
 
 fn codex_row(bytes: usize, command: bool) -> String {

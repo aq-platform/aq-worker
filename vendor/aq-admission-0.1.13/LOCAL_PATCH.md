@@ -123,3 +123,26 @@ optional members outside its schema, like `agent_turns`: `provider_limit`
 `started_head` (the head the agent started from after the worker's own merge
 of main). `result_record::validate_report` requires `started_head` to be a
 commit id. A report without them is byte-identical to before.
+
+## Claude Code 2.1.357 and catalog 0.1.4
+
+Advance the active legacy vendor's exact catalog dependency to 0.1.4 and
+refresh Claude's image recipe digest to match the worker's compiled Definition.
+The catalog supplies the CLI version. Server admission and Definitions must
+use the same release. Wire schemas and transport contract digests are unchanged.
+
+## Codex 0.180.0 and catalog 0.1.5
+
+Advance the active legacy vendor's exact catalog dependency to 0.1.5 and
+refresh Codex's image recipe digest to match the worker's compiled Definition.
+Catalog 0.1.5 keeps catalog 0.1.4's Claude Code 2.1.357 pins. Server admission
+and Definitions must use the same release. Wire schemas and transport contract
+digests are unchanged.
+
+## OpenCode 1.19.6 and catalog 0.1.6
+
+Advance the active legacy vendor's exact catalog dependency to 0.1.6 and
+its OpenCode docker-local image recipe digest to the compiled 1.19.6 recipe.
+Catalog 0.1.6 keeps catalog 0.1.5's Codex 0.180.0 and Claude Code 2.1.357 pins.
+Keep the version-free profile, adapter and recipe IDs. The standalone sandbox
+admission publication is 0.3.11; prior published archives remain unchanged.

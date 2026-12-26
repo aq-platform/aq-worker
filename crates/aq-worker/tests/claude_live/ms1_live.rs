@@ -29,7 +29,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const DEFAULT_CLI_VERSION: &str = "2.1.318";
+const DEFAULT_CLI_VERSION: &str = aq_harness_catalog::CLAUDE_CLI_VERSION;
 const HARNESS: &str = "claude-code";
 const MATERIAL: &str = "/aq/private/material";
 const OUT: &str = "/aq/work/out";
