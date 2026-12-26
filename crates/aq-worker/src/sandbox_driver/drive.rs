@@ -1,3 +1,4 @@
+use super::completion::{COPY_BACK_BOUND, NOTIFY_GRACE, TurnWatch, Wait, WaitJournal};
 use super::*;
 pub(super) struct Drive<'a, T: DockerTransport> {
     pub(super) backend: &'a mut DockerLocalBackend<T>,
@@ -66,8 +67,11 @@ impl<T: DockerTransport> Drive<'_, T> {
             }
             None => pane::Relay::start(stream, pane, login.redact.clone()),
         };
-        let ended = relay.guard(self.wait_for_end(signals)).await?;
+        let ended = relay.guard(self.wait_for_end(signals)).await;
+        // Errors (including a missing notify) must close the attach too. Dropping
+        // JoinHandles would detach the relay and leave its pane writer alive.
         let pane_leak = relay.finish().await;
+        let ended = ended?;
         self.ended_stream = Some(ended.stream.clone());
         let mut latest = Vec::new();
         if self.config.harness == DriverHarness::Antigravity && agy_login::is_login(&login.token) {
@@ -109,7 +113,9 @@ impl<T: DockerTransport> Drive<'_, T> {
             error.downcast_ref::<BackendError>(),
             Some(BackendError::Unavailable(_) | BackendError::Uncertain(_))
         );
-        if backend_unavailable && !self.runner_may_have_started {
+        if error.is::<completion::WaitExceeded>()
+            || (backend_unavailable && !self.runner_may_have_started)
+        {
             aq_handoff_note::write_platform_failure(config_path);
         } else {
             write_exit(config_path, false);
@@ -124,7 +130,12 @@ impl<T: DockerTransport> Drive<'_, T> {
         if let Some(final_msg) = retained_final {
             claim = format!("{claim}\n\nFinal message:\n{final_msg}");
         }
-        Ok(submit_claim(self.config, claim).exit_code(3))
+        let claimed = if error.is::<completion::WaitExceeded>() {
+            submit_claim_now(self.config.result_dir.as_deref(), claim)
+        } else {
+            submit_claim(self.config, claim)
+        };
+        Ok(claimed.exit_code(3))
     }
     fn retain_ended_stream(&mut self, config_path: &Path) -> Option<String> {
         let stream = self.ended_stream.take()?;
@@ -231,6 +242,9 @@ impl<T: DockerTransport> Drive<'_, T> {
         let config = self.config;
         let sandbox = self.sandbox;
         let backend = &mut self.backend;
+        let journal = WaitJournal::new(config);
+        journal.record(Wait::Notify, "started")?;
+        let mut turns = TurnWatch::default();
         let mut resized =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
         // A resize also makes a TUI that started before the attach paint again.
@@ -289,10 +303,19 @@ impl<T: DockerTransport> Drive<'_, T> {
                 let _ = backend.stop_or_kill(sandbox).await;
                 break (exit, Vec::new());
             }
+            if config.harness == DriverHarness::Codex
+                && let Some((directory, _)) = &config.docker_local.transcript
+            {
+                turns.poll(directory)?;
+                if turns.overdue(tokio::time::Instant::now(), NOTIFY_GRACE) {
+                    return Err(journal.exceeded(Wait::Notify)?.into());
+                }
+            }
             if now_ms() >= config.hard_deadline_ms {
-                bail!("sandbox deadline reached");
+                return Err(journal.exceeded(Wait::Notify)?.into());
             }
         };
+        journal.record(Wait::Notify, "completed")?;
         Ok(Ended {
             exit,
             stream,
@@ -307,59 +330,70 @@ impl<T: DockerTransport> Drive<'_, T> {
         redact: &[Zeroizing<Vec<u8>>],
         original: projects::LaunchTrees,
     ) -> Result<Drove> {
-        let container_id = self
-            .backend
-            .container_id(self.sandbox)
-            .await?
-            .context("sandbox container absent")?;
-        staging::require_started(&self.config.workspace, self.sandbox, &container_id)
-            .context("verify staged sandbox start")?;
-        let Ended {
-            exit,
-            stream,
-            handoff: handoff_reason,
-        } = ended;
-        let config = self.config;
-        // Below the TUI's last screen, so the driver's own lines do not overwrite it.
-        print!("\r\n\x1b[J");
-        let rc = match exit {
-            RunnerExit::Exited(code) => Some(code),
-            RunnerExit::Signalled => None,
+        let journal = WaitJournal::new(self.config);
+        journal.record(Wait::CopyBack, "started")?;
+        let deadline = tokio::time::Instant::now() + COPY_BACK_BOUND;
+        let transfer = async {
+            let container_id = self
+                .backend
+                .container_id(self.sandbox)
+                .await?
+                .context("sandbox container absent")?;
+            staging::require_started(&self.config.workspace, self.sandbox, &container_id)
+                .context("verify staged sandbox start")?;
+            let Ended {
+                exit,
+                stream,
+                handoff: handoff_reason,
+            } = ended;
+            let config = self.config;
+            // Below the TUI's last screen, so the driver's own lines do not overwrite it.
+            print!("\r\n\x1b[J");
+            let rc = match exit {
+                RunnerExit::Exited(code) => Some(code),
+                RunnerExit::Signalled => None,
+            };
+            let stderr = self
+                .backend
+                .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
+                .await
+                .unwrap_or_default();
+            // Read-only mounts consume staging space but never come back.
+            let max = u64::MAX;
+            let entries = self
+                .backend
+                .stopped_work_tree(self.sandbox, max)
+                .await
+                .context("workspace copy-back")?;
+            // A read-only child mounted below /aq/work comes back with the work
+            // volume; it never enters the parent checkout.
+            let entries = projects::without_children(&config.workspace, None, entries)?;
+            let (backend, sandbox) = (&*self.backend, self.sandbox);
+            let siblings = projects::returned_trees(
+                &config.workspace,
+                projects::after_tree(max, &entries)?,
+                |project, limit| async move {
+                    Ok(backend
+                        .stopped_project_tree(sandbox, project, limit)
+                        .await?)
+                },
+            )
+            .await?;
+            ensure!(
+                self.backend.container_id(self.sandbox).await?.as_deref()
+                    == Some(container_id.as_str()),
+                "sandbox container changed during copy-back"
+            );
+            Ok::<_, anyhow::Error>((rc, stream, stderr, entries, siblings, handoff_reason))
         };
-        let stderr = self
-            .backend
-            .read_file(self.sandbox, aq_sandbox_archive::cli_error::STDERR_FILE)
-            .await
-            .unwrap_or_default();
-        // Read-only mounts consume staging space but never come back.
-        let max = u64::MAX;
-        let entries = self
-            .backend
-            .stopped_work_tree(self.sandbox, max)
-            .await
-            .context("workspace copy-back")?;
-        // A read-only child mounted below /aq/work comes back with the work
-        // volume; it never enters the parent checkout.
-        let entries = projects::without_children(&config.workspace, None, entries)?;
-        let (backend, sandbox) = (&*self.backend, self.sandbox);
-        let siblings = projects::returned_trees(
-            &config.workspace,
-            projects::after_tree(max, &entries)?,
-            |project, limit| async move {
-                Ok(backend
-                    .stopped_project_tree(sandbox, project, limit)
-                    .await?)
-            },
-        )
-        .await?;
-        ensure!(
-            self.backend.container_id(self.sandbox).await?.as_deref()
-                == Some(container_id.as_str()),
-            "sandbox container changed during copy-back"
-        );
-        let workspace = config.workspace.clone();
+        let (rc, stream, stderr, entries, siblings, handoff_reason) =
+            match tokio::time::timeout_at(deadline, transfer).await {
+                Ok(result) => result?,
+                Err(_) => return Err(journal.exceeded(Wait::CopyBack)?.into()),
+            };
+        let workspace = self.config.workspace.clone();
         let redactions: Vec<Zeroizing<Vec<u8>>> = redact.to_vec();
-        tokio::task::spawn_blocking(move || {
+        let mut copying = tokio::task::spawn_blocking(move || {
             let token_refs: Vec<&[u8]> = tokens.iter().map(Vec::as_slice).collect();
             let secrets =
                 aq_sandbox_archive::workspace::secrets_of_trees(token_refs, original.home.iter())?;
@@ -390,8 +424,20 @@ impl<T: DockerTransport> Drive<'_, T> {
                 leak,
                 handoff: handoff_reason.filter(|_| leak.is_none()),
             })
-        })
-        .await
-        .context("wait for workspace copy-back")?
+        });
+        // A blocking filesystem sync cannot be cancelled safely: record the typed
+        // wait at its bound, then join it before claiming or preserving anything.
+        let result = match tokio::time::timeout_at(deadline, &mut copying).await {
+            Ok(result) => result,
+            Err(_) => {
+                let recorded = journal.exceeded(Wait::CopyBack);
+                let result = copying.await;
+                recorded?;
+                result
+            }
+        }
+        .context("wait for workspace copy-back")?;
+        journal.record(Wait::CopyBack, "completed")?;
+        result
     }
 }

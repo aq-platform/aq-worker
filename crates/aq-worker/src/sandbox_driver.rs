@@ -142,6 +142,7 @@ impl DriverConfig {
     }
 }
 
+mod completion;
 mod drive;
 mod outcome;
 #[cfg(feature = "project_environments")]
@@ -365,6 +366,24 @@ pub(crate) fn submit_claim_with(
     text: String,
     pause: impl FnMut(),
 ) -> ClaimOutcome {
+    submit_claim_using(dir, text, |client, input| {
+        client.submit_when_owned(input, pause)
+    })
+}
+/// A completion bound has already expired. Do not wait for a dead worker's
+/// intake until the original execution deadline; the private platform-failure
+/// and preservation records let recovery act even when this claim is refused.
+pub(crate) fn submit_claim_now(dir: Option<&Path>, text: String) -> ClaimOutcome {
+    submit_claim_using(dir, text, |client, input| client.submit(input))
+}
+fn submit_claim_using(
+    dir: Option<&Path>,
+    text: String,
+    submit: impl FnOnce(
+        &aq_agent_client::completion::ResultClient,
+        aq_agent_result_local::SubmissionInput,
+    ) -> Result<aq_agent_client::client::Outcome>,
+) -> ClaimOutcome {
     let Some(dir) = dir else {
         say!("aq-sandbox-harness: result claim NOT submitted: no local result channel");
         return ClaimOutcome::NoResultChannel;
@@ -376,7 +395,7 @@ pub(crate) fn submit_claim_with(
             conclusion: aq_agent_result_local::Conclusion::new(text)?,
         };
         let client = aq_agent_client::completion::ResultClient::open(dir)?;
-        let outcome = client.submit_when_owned(input, pause)?;
+        let outcome = submit(&client, input)?;
         Ok((outcome.exit_code, outcome.value))
     })();
     match claim_disposition(result) {
