@@ -50,11 +50,12 @@ pub fn supervisor_sender(value: &Value) -> bool {
     })
 }
 /// Only the components pinned for this worker rollout may supply notices.
-/// The deployed stall sender literal is from aq-server f80e1f10,
-/// crates/aq-server/src/agent_access/messaging.rs:434 (derived line number;
-/// verify system_send_in_tx). The execution_deadline component follows the
-/// pinned server task 40cab3fa. Extra keys, missing components, and future
-/// component names fail closed.
+/// Checked against aq-server 7fdf769a (task 40cab3fa merged):
+/// crates/aq-server/src/agent_access/messaging.rs:434 (`system_send_in_tx`,
+/// stall_ladder) and :451 (`deadline_send_in_tx`, execution_deadline); see
+/// tests/fixtures/aq-server-system-mail.json. The server's `question_answer`
+/// component (:468) is not admitted. Extra keys, missing components, and
+/// future component names fail closed.
 pub fn system_sender(value: &Value) -> bool {
     exact(value, "system", &["component"]).is_some_and(|o| {
         matches!(

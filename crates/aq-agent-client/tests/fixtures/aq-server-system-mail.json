@@ -1,0 +1,109 @@
+{
+  "source": {
+    "repository": "aq-server",
+    "commit": "7fdf769abbb069393016c169b75590a0c6b28169",
+    "execution_deadline_sender": "crates/aq-server/src/agent_access/messaging.rs:451 (deadline_send_in_tx) with NOTICE_COMPONENT at crates/aq-server/src/profiled_execution/deadline_report.rs:46",
+    "execution_deadline_body": "crates/aq-server/src/profiled_execution/deadline_report.rs:92-101 (notice_body) rendered for deadline_ms 1798304400000 at now 1798303500000",
+    "execution_deadline_ids": "crates/aq-server/src/profiled_execution/deadline_report.rs:71-85 and :227 (notice_operation, notice_message, thread_id) for attempt_id 00000000-0000-0000-0000-000000000066",
+    "stall_ladder_sender": "crates/aq-server/src/agent_access/messaging.rs:434 (system_send_in_tx)",
+    "stall_ladder_body": "crates/aq-server/src/stall/ports.rs:30 (NUDGE_BODY)",
+    "stall_ladder_ids": "crates/aq-server/src/stall/ports.rs:91-95 for operation_id 00000000-0000-0000-0000-0000000005a1",
+    "poll_delivery_keys": "crates/aq-server/src/agent_access/messaging.rs:874 (node_poll)",
+    "inbox_message_keys": "crates/aq-server/src/agent_access/messaging.rs:605 (inbox)",
+    "fixture_chosen": "recipient, delivery_id, cursor, payload_digest and created_at_ms are fixture values; the server computes them at send time"
+  },
+  "deliveries": [
+    {
+      "delivery_id": "00000000-0000-0000-0000-000000000d01",
+      "message_id": "f39eddca-20f5-5dea-8bcb-e4476d4477ee",
+      "recipient": {
+        "kind": "session",
+        "workspace_id": "00000000-0000-0000-0000-000000000069",
+        "project_id": "00000000-0000-0000-0000-000000000068",
+        "task_id": "00000000-0000-0000-0000-000000000001",
+        "session_id": "00000000-0000-0000-0000-000000000067",
+        "attempt_id": "00000000-0000-0000-0000-000000000066",
+        "generation": 1
+      },
+      "thread_id": "f3973dbc-f570-5a8f-98db-7ebed3e12a23",
+      "cursor": "1",
+      "body": "AQ execution deadline notice: this session's execution deadline is 2026-12-26T17:00:00Z (in about 15 min). At the deadline AQ stops the session, whatever it is doing. Now: commit and push your work to the task branch, then report your result. If the task is not finished, report a partial result that says what is done, what is left and how to continue. Work that is not pushed is lost, and without a report the next attempt sees only the pushed branch.",
+      "payload_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "sender": {
+        "kind": "system",
+        "component": "execution_deadline"
+      },
+      "disposition": "pending"
+    },
+    {
+      "delivery_id": "00000000-0000-0000-0000-000000000d02",
+      "message_id": "c406d31e-4584-5221-b9a8-7e387f9fa521",
+      "recipient": {
+        "kind": "session",
+        "workspace_id": "00000000-0000-0000-0000-000000000069",
+        "project_id": "00000000-0000-0000-0000-000000000068",
+        "task_id": "00000000-0000-0000-0000-000000000001",
+        "session_id": "00000000-0000-0000-0000-000000000067",
+        "attempt_id": "00000000-0000-0000-0000-000000000066",
+        "generation": 1
+      },
+      "thread_id": "62e32365-c2c5-5b00-abac-0fbab7832e3c",
+      "cursor": "2",
+      "body": "AQ stall check: no progress has been observed for this session. At your next safe boundary, continue the task or report what is blocking you.",
+      "payload_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sender": {
+        "kind": "system",
+        "component": "stall_ladder"
+      },
+      "disposition": "pending"
+    }
+  ],
+  "messages": [
+    {
+      "message_id": "f39eddca-20f5-5dea-8bcb-e4476d4477ee",
+      "thread_id": "f3973dbc-f570-5a8f-98db-7ebed3e12a23",
+      "cursor": "1",
+      "sender": {
+        "kind": "system",
+        "component": "execution_deadline"
+      },
+      "recipient": {
+        "kind": "session",
+        "workspace_id": "00000000-0000-0000-0000-000000000069",
+        "project_id": "00000000-0000-0000-0000-000000000068",
+        "task_id": "00000000-0000-0000-0000-000000000001",
+        "session_id": "00000000-0000-0000-0000-000000000067",
+        "attempt_id": "00000000-0000-0000-0000-000000000066",
+        "generation": 1
+      },
+      "body": "AQ execution deadline notice: this session's execution deadline is 2026-12-26T17:00:00Z (in about 15 min). At the deadline AQ stops the session, whatever it is doing. Now: commit and push your work to the task branch, then report your result. If the task is not finished, report a partial result that says what is done, what is left and how to continue. Work that is not pushed is lost, and without a report the next attempt sees only the pushed branch.",
+      "payload_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "created_at_ms": 1798303500000,
+      "disposition": "queued",
+      "delivery": null
+    },
+    {
+      "message_id": "c406d31e-4584-5221-b9a8-7e387f9fa521",
+      "thread_id": "62e32365-c2c5-5b00-abac-0fbab7832e3c",
+      "cursor": "2",
+      "sender": {
+        "kind": "system",
+        "component": "stall_ladder"
+      },
+      "recipient": {
+        "kind": "session",
+        "workspace_id": "00000000-0000-0000-0000-000000000069",
+        "project_id": "00000000-0000-0000-0000-000000000068",
+        "task_id": "00000000-0000-0000-0000-000000000001",
+        "session_id": "00000000-0000-0000-0000-000000000067",
+        "attempt_id": "00000000-0000-0000-0000-000000000066",
+        "generation": 1
+      },
+      "body": "AQ stall check: no progress has been observed for this session. At your next safe boundary, continue the task or report what is blocking you.",
+      "payload_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "created_at_ms": 1798303500000,
+      "disposition": "queued",
+      "delivery": null
+    }
+  ]
+}

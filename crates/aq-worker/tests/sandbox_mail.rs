@@ -660,6 +660,56 @@ async fn system_notices_share_the_mail_boundary_and_restart_fence() {
     rig.server.abort();
 }
 
+/// node_poll deliveries copied from aq-server 7fdf769a (task 40cab3fa merged);
+/// see the fixture's `source` for each file:line.
+fn server_system_deliveries() -> Vec<Value> {
+    let server: Value = serde_json::from_str(include_str!(
+        "../../aq-agent-client/tests/fixtures/aq-server-system-mail.json"
+    ))
+    .unwrap();
+    server["deliveries"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn merged_server_system_notices_are_injected_verbatim_and_unknown_refused_per_item() {
+    let rig = Rig::new().await;
+    let server = server_system_deliveries();
+    let mut question = delivery(3, 'c');
+    question["sender"] = json!({"kind":"system","component":"question_answer"});
+    let mut owner = delivery(4, 'd');
+    owner["sender"] = json!({"kind":"owner","user_id":Uuid::from_u128(1)});
+    let mut batch = server.clone();
+    batch.extend([question, owner.clone()]);
+    rig.serve(batch);
+    let mut sink = Sink::new();
+    sink.journal = Some(rig.f.dir.path().join("mail"));
+    let mut mail = rig.open();
+    let acked = sink.poll(&mut mail).await.unwrap();
+    assert_eq!(acked.len(), 4);
+    for d in &server {
+        let id: Uuid = d["delivery_id"].as_str().unwrap().parse().unwrap();
+        assert!(acked.contains(&(id, "handed_to_harness")), "{acked:?}");
+    }
+    assert!(acked.contains(&(id(3), "stale")));
+    assert!(acked.contains(&(id(4), "handed_to_harness")));
+    let mut expected = server;
+    expected.push(owner);
+    // The boundary gets the server envelopes byte for byte.
+    assert_eq!(sink.seen, expected);
+    let outcome: Value = serde_json::from_slice(
+        &std::fs::read(
+            rig.f
+                .dir
+                .path()
+                .join(format!("mail/{}.outcome.json", id(3))),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(outcome["refusal"], "unknown_system_component");
+    rig.server.abort();
+}
+
 #[tokio::test]
 async fn invalid_senders_are_journaled_and_refused_individually() {
     let rig = Rig::new().await;
