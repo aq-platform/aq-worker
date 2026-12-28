@@ -36,8 +36,6 @@ pub struct SlotContext {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AttemptOutcome {
     AttemptStopped,
-    AttemptParked,
-    Held(String),
     Paused,
     ShutdownBeforeAdmission,
 }
@@ -183,15 +181,9 @@ pub enum RecoverOutcome {
     Clean,
     Reported,
     Salvaged,
-<<<<<<< HEAD
-    Parked,
-    /// Its host was lost: the server failed it and retries the task (D2 ruling C). Its unsaved
-    /// work was not salvaged; its sandbox is kept for `release-sandbox`. The slot is free.
-=======
     /// Its host was lost: the server failed it and retries the task (D2 ruling C). Its work
     /// was pushed to its task branch first, when it could be; its sandbox is kept for
     /// `release-sandbox`. The slot is free.
->>>>>>> refs/remotes/central/main
     Lost,
     /// Server-confirmed custody, ready to move the whole stopped generation.
     TerminalRetained {
@@ -997,18 +989,10 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             }
             other => other,
         };
-<<<<<<< HEAD
-        match recovered {
-            RecoverOutcome::Parked => return Ok(true),
-            RecoverOutcome::Held(why) => {
-                self.mark_held(slot, &why);
-                return Ok(false);
-=======
         match &recovered {
             RecoverOutcome::Exhausted(why) => {
                 self.archive_reconciliation(ctx, why)?;
                 return Ok(Settlement::Archived);
->>>>>>> refs/remotes/central/main
             }
             RecoverOutcome::Held(why) => {
                 self.mark_held(slot, why);
@@ -1192,17 +1176,6 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         .await;
         merger.abort();
         self.active.lock().unwrap().remove(&slot);
-        match &result {
-            Ok(AttemptOutcome::Held(why)) => {
-                self.mark_held(slot, why);
-                return result;
-            }
-            Ok(AttemptOutcome::AttemptParked) => {
-                self.archive_finished(&ctx, false);
-                return result;
-            }
-            _ => {}
-        }
         // A claimed attempt's sandbox the node did not destroy (a killed driver, a failed
         // transfer): on failure `current` stays, and `settle` releases it before archiving.
         let released = self.sup.backend.release_claimed(ctx.clone()).await;

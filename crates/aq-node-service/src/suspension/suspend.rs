@@ -54,11 +54,6 @@ pub const SUSPENSION_BOUNDARIES: &[&str] = &[
 
 const SOURCE_FILE: &str = "source.archive";
 
-<<<<<<< HEAD:crates/aq-worker/src/hibernation/suspend.rs
-pub use aq_node_service::agent_checkpoint::{
-    AGENT_CHECKPOINT_MAX_BYTES, CheckpointRequest, InputFence, InputGate,
-};
-=======
 pub use crate::agent_checkpoint::{
     AGENT_CHECKPOINT_MAX_BYTES, CheckpointRequest, InputFence, InputGate,
 };
@@ -67,7 +62,6 @@ pub use crate::agent_checkpoint::{
 pub fn checkpoint_directory(workspace: &Path, attempt: Uuid) -> PathBuf {
     workspace.with_extension(format!("owner-wait-{attempt}"))
 }
->>>>>>> refs/remotes/central/main:crates/aq-node-service/src/suspension/suspend.rs
 
 /// The guardian's answer to a writer stop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,13 +90,6 @@ pub trait SuspensionPorts {
     fn close_input(&mut self) -> Result<InputFence>;
     /// Stop every owned writer through the guardian.
     fn stop_writers(&mut self) -> Result<WriterStop>;
-    /// Capture the stopped writer's source. Local hosts use their work root.
-    fn capture_source(
-        &mut self,
-        layout: &CredentialLayout,
-    ) -> Result<std::result::Result<SourceArchive, Unsupported>> {
-        SourceArchive::capture(&layout.workspace())
-    }
     /// Hand pending domain effects and the input fence to central
     /// reconciliation (`POST /v1/worker/lifecycle/effects`).
     fn reconcile_effects(
@@ -233,34 +220,6 @@ impl Suspender {
         progress::Suspension::open(self, intent)?.run(ports, aq, retention)
     }
 
-<<<<<<< HEAD:crates/aq-worker/src/hibernation/suspend.rs
-    /// Read the durable parking acknowledgment for this directive and binding.
-    pub(crate) fn recorded(&self, packet: &Packet) -> Result<Option<Suspended>> {
-        packet.validate()?;
-        let Message::Suspend(intent) = &packet.body.message else {
-            bail!("not a suspension directive");
-        };
-        let Some(state): Option<State> = self.journal()?.load()? else {
-            return Ok(None);
-        };
-        require(
-            intent.binding == self.local && state.intent_digest == canonical_digest(intent)?,
-            "parking journal does not match the admitted directive",
-        )?;
-        state
-            .parking
-            .map(|(report, receipt)| {
-                require(
-                    report.binding == self.local && report.continuation == intent.continuation,
-                    "parking report does not match the admitted directive",
-                )?;
-                let packet =
-                    Packet::seal(state.parking_message_id, Message::Parking(report.clone()))?;
-                receipt.validate_against(&packet)?;
-                Ok(Suspended { report, receipt })
-            })
-            .transpose()
-=======
     /// Continue the original authenticated directive from durable state.
     pub fn resume(
         &mut self,
@@ -301,7 +260,6 @@ impl Suspender {
         let packet = Packet::seal(state.parking_message_id, Message::Parking(report))?;
         receipt.validate_against(&packet)?;
         Ok(retained)
->>>>>>> refs/remotes/central/main:crates/aq-node-service/src/suspension/suspend.rs
     }
 
     /// Release protected disk. Only an explicit directive after a retained

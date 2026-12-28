@@ -201,26 +201,6 @@ impl Launch<'_> {
         let mut docker_local = admission.docker_local;
         let m = &self.offer.offered.offer.manifest;
         let (private, transcript) = self.transcript_directory(&mut docker_local, &launch)?;
-<<<<<<< HEAD
-        let suspension_dir = admission.agent_channel.then(|| {
-            self.profile.suspension_root.as_ref().map_or_else(
-                || private.join("suspension"),
-                |root| root.join(self.entry.id.to_string()),
-            )
-        });
-        if let Some(directory) = &suspension_dir {
-            let logins = if launch.harness.is_claude() {
-                vec![launch.token.clone()]
-            } else {
-                aq_handoff_note::harness::codex_login_tokens(&launch.token)?
-            };
-            let checkpoint = Arc::new(crate::hibernation::HarnessCheckpoint::open(
-                directory,
-                self.offer.offered.lifecycle_binding.clone(),
-                logins,
-            )?);
-            let mut physical = lock(&self.entry.physical)?;
-=======
         let workspace = self.scope.inputs.workspace().workspace().path.clone();
         if admission.agent_channel {
             let logins = launch.harness.login_secrets(&launch.token)?;
@@ -232,7 +212,6 @@ impl Launch<'_> {
             std::fs::File::open(directory.parent().context("checkpoint parent")?)?.sync_all()?;
             let mut physical = lock(&self.entry.physical)?;
             let checkpoint = Arc::new(checkpoint);
->>>>>>> refs/remotes/central/main
             physical
                 .channel
                 .as_ref()
@@ -284,13 +263,8 @@ impl Launch<'_> {
             result_dir,
             max_workspace_bytes: self.profile.config.max_workspace_bytes,
             agent_channel: admission.agent_channel,
-<<<<<<< HEAD
-            suspension_dir,
-            postgres,
-=======
             postgres: provisioning.postgres_gate,
             read_only_git: provisioning.read_only_git,
->>>>>>> refs/remotes/central/main
             conversation_outbox: self.profile.conversation_outbox.clone(),
             transcript_bound: self.profile.transcript_bound,
             harness: launch.harness,

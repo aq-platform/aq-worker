@@ -275,11 +275,7 @@ impl<'a> Suspension<'a> {
                 self.state.effects,
                 Some(EffectsObservation::Reconciled { .. })
             ),
-<<<<<<< HEAD:crates/aq-worker/src/hibernation/suspend/progress.rs
-            "suspension held: pending operations require authoritative reconciliation",
-=======
             "suspension held: reconcile the checkpoint's pending operations before releasing compute",
->>>>>>> refs/remotes/central/main:crates/aq-node-service/src/suspension/suspend/progress.rs
         )
     }
     fn release_compute(
@@ -328,18 +324,6 @@ impl<'a> Suspension<'a> {
             "retained bytes differ from the journaled artifact",
         )?;
         let upload = &self.state.uploads[index];
-<<<<<<< HEAD:crates/aq-worker/src/hibernation/suspend/progress.rs
-        if upload.receipt.is_some() {
-            return Ok(());
-        }
-        retention.begin_upload(
-            upload.operation_id,
-            &upload.artifact,
-            &role,
-            &self.owner.local,
-            upload.total,
-        )?;
-=======
         if upload.receipt.is_none() {
             retention
                 .begin_upload(
@@ -351,7 +335,6 @@ impl<'a> Suspension<'a> {
                 )
                 .with_context(|| format!("begin retention for {name}"))?;
         }
->>>>>>> refs/remotes/central/main:crates/aq-node-service/src/suspension/suspend/progress.rs
         while self.state.uploads[index].offset < self.state.uploads[index].total {
             let upload = &self.state.uploads[index];
             let start = upload.offset as usize;
@@ -447,11 +430,7 @@ impl<'a> Suspension<'a> {
             self.state.parking_message_id,
             Message::Parking(report.clone()),
         )?;
-<<<<<<< HEAD:crates/aq-worker/src/hibernation/suspend/progress.rs
-        let receipt = send_exact(aq, &packet).context("confirm authoritative parking receipt")?;
-=======
         let receipt = send_exact(aq, &packet)?;
->>>>>>> refs/remotes/central/main:crates/aq-node-service/src/suspension/suspend/progress.rs
         self.state.pending_parking = None;
         self.state.parking = Some((report.clone(), receipt.clone()));
         self.save("parking_reported")?;

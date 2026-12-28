@@ -165,12 +165,7 @@ impl SlotBackend for FakeBackend {
             .and_then(VecDeque::pop_front);
         match step {
             None => Ok(AttemptOutcome::ShutdownBeforeAdmission),
-            Some(Step::Outcome(o)) => {
-                if matches!(o, AttemptOutcome::AttemptParked | AttemptOutcome::Held(_)) {
-                    std::fs::write(ctx.state_dir.join("journal"), b"parking").unwrap();
-                }
-                Ok(o)
-            }
+            Some(Step::Outcome(o)) => Ok(o),
             Some(Step::Error) | Some(Step::Down) => anyhow::bail!("boom"),
             Some(Step::Fail(text)) => anyhow::bail!(text),
             Some(Step::AdmissionRace(attempt)) => {

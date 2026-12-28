@@ -334,17 +334,12 @@ name = "aq-node-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
-<<<<<<< HEAD
- "aq-agent-channel",
- "aq-handoff-note",
-=======
  "aq-admission 0.3.11",
  "aq-agent-channel",
  "aq-antigravity-mapper",
  "aq-codex-mapper",
  "aq-handoff-note",
  "aq-harness-catalog",
->>>>>>> refs/remotes/central/main
  "aq-lifecycle-protocol",
  "aq-machine-load",
  "aq-opencode-mapper",
@@ -355,10 +350,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
-<<<<<<< HEAD
-=======
  "flate2",
->>>>>>> refs/remotes/central/main
  "fs2",
  "libc",
  "rand 0.8.8",

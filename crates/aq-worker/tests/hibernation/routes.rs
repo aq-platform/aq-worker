@@ -16,9 +16,8 @@ pub struct Attempt {
     pub peer: ConformancePeer,
     pub directives: Directives,
     pub posts: usize,
+    /// Authenticated directive reads for this attempt.
     pub polls: usize,
-    pub parking: Vec<Packet>,
-    pub stale_parking_receipt: bool,
 }
 pub type Shared = Arc<Mutex<BTreeMap<String, Attempt>>>;
 
@@ -62,17 +61,8 @@ async fn packets(
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let packet = decode(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     attempt.posts += 1;
-    let parking = matches!(&packet.body.message, Message::Parking(_));
-    if parking {
-        attempt.parking.push(packet.clone());
-    }
     match attempt.peer.receive(&packet) {
-        Ok(mut receipt) => {
-            if parking && attempt.stale_parking_receipt {
-                receipt.message_id = Uuid::from_u128(0xdead);
-            }
-            Ok(Json(receipt))
-        }
+        Ok(receipt) => Ok(Json(receipt)),
         Err(ContractError::Conflict) => Err(StatusCode::CONFLICT),
         Err(ContractError::Stale) => Err(StatusCode::FORBIDDEN),
         Err(_) => Err(StatusCode::BAD_REQUEST),

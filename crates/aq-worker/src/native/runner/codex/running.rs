@@ -1,5 +1,4 @@
 use super::*;
-use crate::native::runner::parking::{LiveParking, ParkingHeld};
 use crate::native::{
     launch::{LocalPhaseHost, PhaseControlRelay},
     result::{ResultStopCause, StoppedCustody, UnclaimedRetention, UnclaimedStop},
@@ -76,21 +75,11 @@ pub(crate) struct DriveOptions {
     pub(crate) clock: Option<QualifiedClock>,
     pub(crate) local_renewal: bool,
     pub(crate) pre_stop: Option<PreStop>,
-<<<<<<< HEAD
-    pub(crate) lifecycle: Option<LiveParking>,
-=======
     pub(crate) parking: Option<crate::native::runner::parking::Parking>,
     /// After the physical stop of an attempt without a result claim and before its worktree
     /// is retained (docker-local: copy the stopped sandbox's work back).
     pub(crate) before_unclaimed_retention: Option<PreStop>,
->>>>>>> refs/remotes/central/main
 }
-#[derive(Debug)]
-pub(crate) enum DriveDisposition {
-    Completed,
-    Parked,
-}
-
 pub(crate) struct RunningHost {
     pipeline: Arc<InputPipeline>,
     host: LocalPhaseHost,
@@ -124,11 +113,7 @@ impl RunningHost {
         relay: RelayHttp,
         mut shutdown: watch::Receiver<bool>,
         options: DriveOptions,
-<<<<<<< HEAD
-    ) -> Result<DriveDisposition> {
-=======
     ) -> Result<DriveOutcome> {
->>>>>>> refs/remotes/central/main
         let mut state = Observation {
             control: None,
             clock: options.clock,
@@ -136,11 +121,6 @@ impl RunningHost {
             local_renewal: options.local_renewal,
             gate_pending: false,
         };
-<<<<<<< HEAD
-        let operation = self
-            .observe(relay, &mut shutdown, &mut state, options.lifecycle)
-            .await;
-=======
         // The guardian's first local permit already runs during setup. Renew
         // independently of Started HTTP, gate observation and result polling.
         let driver_dir = self.host.claude_driver_dir();
@@ -185,11 +165,8 @@ impl RunningHost {
             self.host.detach_channel()?;
             return Err(Detached(self.host.attempt_id()).into());
         }
->>>>>>> refs/remotes/central/main
         let (mut cause, operation) = match operation {
-            Ok(Some(cause)) => (cause, Ok(())),
-            Ok(None) => return Ok(DriveDisposition::Parked),
-            Err(error) if error.is::<ParkingHeld>() => return Err(error),
+            Ok(cause) => (cause, Ok(())),
             Err(error) => (ResultStopCause::Failure, Err(error)),
         };
         if options.local_renewal
@@ -215,9 +192,6 @@ impl RunningHost {
         if let Some(mail) = &mut mail {
             mail.reject_pending().await;
         }
-<<<<<<< HEAD
-        operation.map(|()| DriveDisposition::Completed)
-=======
         let attempt = self.host.attempt_id();
         completion::bounded_owned(driver_dir, attempt, Wait::SourceRetention, async move {
             // Flush even after an operation error. Preserve the earliest error if the flush also fails.
@@ -259,7 +233,6 @@ impl RunningHost {
             })
         })
         .await
->>>>>>> refs/remotes/central/main
     }
 
     async fn observe(
@@ -267,13 +240,8 @@ impl RunningHost {
         relay_client: RelayHttp,
         shutdown: &mut watch::Receiver<bool>,
         state: &mut Observation,
-<<<<<<< HEAD
-        lifecycle: Option<LiveParking>,
-    ) -> Result<Option<ResultStopCause>> {
-=======
         parking: Option<crate::native::runner::parking::Parking>,
     ) -> Result<Observed> {
->>>>>>> refs/remotes/central/main
         let Self {
             pipeline,
             host,
@@ -311,57 +279,6 @@ impl RunningHost {
         };
         state.control = control.clone();
         let controller = control.map(ControlPublisher::start);
-<<<<<<< HEAD
-        let _publisher = OutputPublisher::start(relay);
-        let mut renewals = state.local_renewal.then(Renewals::new);
-        let Some(parking) = lifecycle else {
-            return self
-                .monitor(controller, shutdown, state, &mut renewals)
-                .await
-                .map(Some);
-        };
-        let dispatch = parking.dispatch();
-        let packet = tokio::select! {
-            biased;
-            directive = dispatch.observe() => directive,
-            outcome = self.monitor(controller, shutdown, state, &mut renewals) => return outcome.map(Some),
-        };
-        // Once admitted, parking owns stop and publication. The normal result path
-        // must not end the predecessor while the parking receipt is outstanding.
-        let prepare = async {
-            let packet = packet?;
-            let snapshot = pipeline.snapshot().await?;
-            let endpoint = host.suspension_checkpoint()?;
-            Ok::<_, anyhow::Error>((packet, snapshot, endpoint))
-        }
-        .await
-        .map_err(|error| ParkingHeld::new(id, error))?;
-        let (packet, snapshot, endpoint) = prepare;
-        let attempt = snapshot
-            .attempts
-            .get(&id)
-            .context("native parking attempt absent")
-            .map_err(|error| ParkingHeld::new(id, error))?;
-        let renew_while_waiting = async {
-            if let Some(renewals) = &mut renewals {
-                loop {
-                    tokio::time::sleep_until(renewals.next_renewal.into()).await;
-                    if !host
-                        .observe()
-                        .is_ok_and(|observation| observation.phase == HostPhase::Running)
-                    {
-                        break;
-                    }
-                    renewals.renew(host, deadline_ns);
-                }
-            }
-            std::future::pending::<std::convert::Infallible>().await
-        };
-        tokio::select! {
-            result = parking.park(packet, attempt, endpoint) => result.map(|()| None),
-            never = renew_while_waiting => match never {},
-        }
-=======
         let publisher = OutputPublisher::start(relay);
         let (result_enabled, local_renewal) = (state.result_enabled, state.local_renewal);
         let monitor = async {
@@ -431,20 +348,14 @@ impl RunningHost {
             }
         }
         monitor.await
->>>>>>> refs/remotes/central/main
     }
     async fn monitor(
         &self,
         publisher: &OutputPublisher,
         controller: Option<&ControlPublisher>,
         shutdown: &mut watch::Receiver<bool>,
-<<<<<<< HEAD
-        state: &Observation,
-        timers: &mut Option<Renewals>,
-=======
         result_enabled: bool,
         local_renewal: bool,
->>>>>>> refs/remotes/central/main
     ) -> Result<ResultStopCause> {
         let (pipeline, host, id, deadline_ns) = (
             &self.pipeline,
@@ -452,18 +363,6 @@ impl RunningHost {
             self.host.attempt_id(),
             self.deadline_ns,
         );
-<<<<<<< HEAD
-        loop {
-            // Node-owned (sandboxed) hosts also observe owner cancellation
-            // through the node poll; the session host stops the harness.
-            if let Some(timers) = timers
-                && timers.cancelled(pipeline, id).await
-            {
-                return Ok(ResultStopCause::Cancelled);
-            }
-            if let Some(timers) = timers {
-                timers.renew(host, deadline_ns);
-=======
         let mut next_poll = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             publisher.check()?;
@@ -480,7 +379,6 @@ impl RunningHost {
                     Ok(Ok(None)) => {}
                     _ => tracing::debug!(attempt_id = %id, "cancellation poll unavailable"),
                 }
->>>>>>> refs/remotes/central/main
             }
             if controller
                 .as_ref()

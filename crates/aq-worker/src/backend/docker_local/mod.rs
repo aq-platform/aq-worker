@@ -305,35 +305,6 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             .ok_or(BackendError::Uncertain(UnconfirmedReason::UnknownState))
     }
 
-    /// Stop the container named in the sealed staging receipt. Docker receives
-    /// its immutable container ID, so a replacement at the same name cannot be stopped.
-    pub async fn stop_staged(
-        &mut self,
-        sandbox: &SandboxIdentity,
-        container: &str,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.container_id(sandbox).await?.as_deref() == Some(container),
-            "suspension container changed before stop"
-        );
-        let grace = self.config.stop_grace_secs;
-        let timeout = self.api_timeout() + Duration::from_secs(grace.into());
-        let path = format!("/containers/{container}/stop?t={grace}");
-        let response = self
-            .api
-            .send_with(DockerMethod::Post, &path, None, timeout)
-            .await
-            .map_err(BackendError::from)?;
-        let stopped = self.observe(sandbox).await?;
-        anyhow::ensure!(
-            matches!(response.status, 204 | 304)
-                && stopped.container_id.as_deref() == Some(container)
-                && stopped.entry.state == SandboxState::Stopped,
-            "suspension container stop unconfirmed"
-        );
-        Ok(())
-    }
-
     /// Uses the existing work volume when its labels are identical; creates it
     /// otherwise. Any other occupant of the name is a conflict.
     async fn ensure_volume(

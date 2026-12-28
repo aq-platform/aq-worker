@@ -118,7 +118,6 @@ async fn driver_runs_claude_in_docker_local_and_copies_the_edit_back() {
         result_dir: None,
         max_workspace_bytes: 64 * 1024 * 1024,
         agent_channel: false,
-        suspension_dir: None,
         postgres: false,
         read_only_git: false,
         conversation_outbox: None,

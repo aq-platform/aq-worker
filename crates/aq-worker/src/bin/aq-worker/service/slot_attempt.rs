@@ -121,18 +121,12 @@ impl NativeSlotBackend {
                 return Ok(AttemptOutcome::AttemptStopped);
             }
         }
-        match result {
-            Err(error) if error.is::<aq_worker::native::runner::ParkingHeld>() => {
-                Ok(AttemptOutcome::Held(error.to_string()))
-            }
-            other => other.map(slot_outcome),
-        }
+        result.map(slot_outcome)
     }
 }
 fn slot_outcome(disposition: RunDisposition) -> AttemptOutcome {
     match disposition {
         RunDisposition::AttemptStopped => AttemptOutcome::AttemptStopped,
-        RunDisposition::AttemptParked => AttemptOutcome::AttemptParked,
         RunDisposition::PollingPaused => AttemptOutcome::Paused,
         RunDisposition::ShutdownBeforeAdmission | RunDisposition::NoOffer => {
             AttemptOutcome::ShutdownBeforeAdmission

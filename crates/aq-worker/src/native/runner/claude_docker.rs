@@ -1,7 +1,6 @@
 //! MS1 executor: Claude Code in a docker-local sandbox, driven from the
 //! node through the existing native pipeline (grant, Started/Stopped, result
 //! channel, source capture and report are unchanged).
-use super::parking::{LiveParking, ParkingClient, directory as parking_directory};
 use super::*;
 mod sandbox;
 use crate::native::{
@@ -150,12 +149,7 @@ pub struct ClaudeDockerExecutor {
     conversation_outbox: Option<PathBuf>,
     /// The node's enrollment (origin, credential, Access), for the agent channel.
     issuance: aq_agent_channel::NodeLink,
-<<<<<<< HEAD
-    lifecycle: Option<ParkingClient>,
-    state_dir: Option<PathBuf>,
-=======
     lifecycle: Option<super::parking::Transport>,
->>>>>>> refs/remotes/central/main
     /// The node's observation store, set by the service before the preflight.
     pub observations: Option<aq_observation_store::node::Observations>,
     pub transcript_bound: Option<aq_handoff_note::TranscriptBound>,
@@ -184,10 +178,6 @@ impl ClaudeDockerExecutor {
                 worker.cf_client_secret.as_deref(),
             )?,
             lifecycle: None,
-<<<<<<< HEAD
-            state_dir: None,
-=======
->>>>>>> refs/remotes/central/main
         })
     }
 }
@@ -212,11 +202,6 @@ pub(crate) fn node_relay(worker: &WorkerConfig) -> Result<RelayHttp> {
 }
 impl ClaudeDockerExecutor {
     pub fn with_lifecycle(mut self, worker: &WorkerConfig) -> Result<Self> {
-<<<<<<< HEAD
-        self.lifecycle = Some(ParkingClient::from_config(worker)?);
-        Ok(self)
-    }
-=======
         self.lifecycle = Some(super::parking::Transport::new(worker)?);
         Ok(self)
     }
@@ -241,7 +226,6 @@ impl ClaudeDockerExecutor {
         Ok((selected, pins))
     }
 
->>>>>>> refs/remotes/central/main
     pub fn with_conversation_outbox(mut self, directory: Option<PathBuf>) -> Self {
         self.conversation_outbox = directory;
         self
@@ -289,12 +273,6 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 runtime_bundle: codex.runtime_bundle.clone(),
             })?;
         }
-<<<<<<< HEAD
-        if self.lifecycle.is_some() {
-            profile.suspension_root = Some(config.state_dir.join("parking"));
-            self.state_dir = Some(config.state_dir.clone());
-        }
-=======
         let opencode_pins = if let Some(opencode) = &settings.opencode {
             let pins = installed_pins(
                 config,
@@ -325,7 +303,6 @@ impl NativeExecutor for ClaudeDockerExecutor {
         } else {
             None
         };
->>>>>>> refs/remotes/central/main
         profile.observations = self.observations.clone();
         profile.transcript_bound = self.transcript_bound;
         self.profile = Some(Arc::new(profile));
@@ -397,18 +374,6 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 driver_dir.clone(),
                 self.issuance.clone(),
             );
-<<<<<<< HEAD
-            let lifecycle =
-                self.lifecycle
-                    .clone()
-                    .zip(self.state_dir.as_ref())
-                    .map(|(client, state)| LiveParking {
-                        client,
-                        binding,
-                        directory: parking_directory(state, id),
-                        docker: docker.clone(),
-                    });
-=======
             // A stop without a result claim: the driver may not have copied the sandbox's
             // work back. Copy it from the stopped sandbox before the worktree is retained.
             let workspace = {
@@ -432,7 +397,6 @@ impl NativeExecutor for ClaudeDockerExecutor {
                     Ok(())
                 })
             });
->>>>>>> refs/remotes/central/main
             let driven = super::codex::RunningHost::new(pipeline, host, grant.deadline_ns())
                 .drive(
                     self.relay.clone(),
@@ -441,9 +405,6 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         transfer: Some(self.transfer.clone()),
                         local_renewal: true,
                         pre_stop: Some(pre_stop),
-<<<<<<< HEAD
-                        lifecycle,
-=======
                         parking: self
                             .lifecycle
                             .clone()
@@ -457,18 +418,10 @@ impl NativeExecutor for ClaudeDockerExecutor {
                                 docker: docker.clone(),
                             }),
                         before_unclaimed_retention: Some(before_unclaimed_retention),
->>>>>>> refs/remotes/central/main
                         ..Default::default()
                     },
                 )
                 .await;
-<<<<<<< HEAD
-            let driven = match driven {
-                Ok(super::codex::DriveDisposition::Parked) => return Ok(()),
-                Err(error) if error.is::<super::ParkingHeld>() => return Err(error),
-                other => other.map(drop),
-            };
-=======
             if driven
                 .as_ref()
                 .is_err_and(|e| e.is::<super::codex::Detached>())
@@ -482,7 +435,6 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 report.record();
             }
             let driven = driven.map(drop);
->>>>>>> refs/remotes/central/main
             if let Some(dir) = &driver_dir {
                 crate::native::launch::wipe_claude_driver_secrets(dir);
             }

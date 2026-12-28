@@ -51,8 +51,6 @@ impl LocalPhaseHost {
     ) -> Result<Option<Arc<crate::hibernation::HarnessCheckpoint>>> {
         Ok(lock(&self.entry.physical)?.suspension.clone())
     }
-<<<<<<< HEAD
-=======
     /// P18: the service is stopping and this agent keeps running. Its agent channel stops
     /// serving but keeps its directory (the sandbox's mount) for the next start to reopen.
     pub(crate) fn detach_channel(&self) -> Result<()> {
@@ -83,7 +81,6 @@ impl LocalPhaseHost {
                 .join("codex-home/sessions"),
         )
     }
->>>>>>> refs/remotes/central/main
     pub fn observe(&self) -> Result<HostObservation> {
         lock(&self.entry.physical)?
             .handle
@@ -247,39 +244,6 @@ impl LocalStoppedHistory {
         self.entry.id
     }
 }
-<<<<<<< HEAD
-
-/// Stop the exact native writer tree from the retained launch history.
-pub(crate) fn stop_parking_host(history: &NativeHostHistory) -> Result<HostObservation> {
-    let launch = &history.intent;
-    let root = RootGuard::open(
-        &launch.host_root,
-        Some((launch.root_device, launch.root_inode)),
-    )?;
-    root.verify()?;
-    let expected = history
-        .host_intent
-        .as_ref()
-        .context("native host intent absent")?;
-    let guardian = history
-        .guardian
-        .as_ref()
-        .context("native guardian identity absent")?;
-    let mut host = SessionHost::recover(&launch.host_root, expected)?;
-    ensure!(
-        &host.observe()?.guardian == guardian,
-        "native guardian identity changed"
-    );
-    host.stop()?;
-    host.wait_stopped(std::time::Duration::from_secs(10))?;
-    let proof = host.stopped_proof()?;
-    ensure!(
-        proof.guardian() == guardian,
-        "native guardian stop identity changed"
-    );
-    host.cleanup_private_inputs(&proof)?;
-    Ok(proof.observation().clone())
-=======
 #[cfg(test)]
 mod permit_renewal_tests {
     use super::*;
@@ -319,5 +283,4 @@ mod permit_renewal_tests {
         );
         assert_eq!(host_stop_text(dir.path(), None), None);
     }
->>>>>>> refs/remotes/central/main
 }

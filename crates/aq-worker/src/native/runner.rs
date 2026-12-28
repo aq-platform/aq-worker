@@ -19,11 +19,7 @@ pub(crate) use codex::{DriveOptions, PreStop, RunningHost};
 pub(in crate::native) mod final_message;
 mod heartbeat;
 mod parking;
-<<<<<<< HEAD
-pub use parking::{ParkingHeld, recover_parking};
-=======
 pub use parking::resume_owner_wait;
->>>>>>> refs/remotes/central/main
 mod prepare;
 mod upload_recovery;
 #[cfg(test)]
@@ -103,7 +99,6 @@ pub enum RunDisposition {
     ShutdownBeforeAdmission,
     NoOffer,
     AttemptStopped,
-    AttemptParked,
     PollingPaused,
 }
 pub use aq_node_service::polling::{IDLE_POLL_INTERVAL, PollLoop, poll_until_offer};

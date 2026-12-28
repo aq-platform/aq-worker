@@ -489,10 +489,10 @@ impl SlotRun {
     ) -> bool {
         let slot = self.slot;
         match result {
-            Ok(AttemptOutcome::AttemptStopped | AttemptOutcome::AttemptParked) => {
+            Ok(AttemptOutcome::AttemptStopped) => {
                 (self.failures, self.holds) = (Failures::new(&shared.sup.config.retry), true);
             }
-            Ok(AttemptOutcome::Paused | AttemptOutcome::Held(_)) => self.holds = true,
+            Ok(AttemptOutcome::Paused) => self.holds = true,
             Ok(AttemptOutcome::ShutdownBeforeAdmission) => return false,
             Err(e) if !self.remaining().is_zero() => {
                 self.holds = false;

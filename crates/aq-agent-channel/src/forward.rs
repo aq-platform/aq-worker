@@ -158,14 +158,6 @@ pub(crate) struct Suspension<'a> {
     pub checkpointing: &'a tokio::sync::Mutex<()>,
 }
 
-pub(crate) struct Suspension<'a> {
-    pub endpoint: Arc<dyn crate::SuspensionEndpoint>,
-    pub exchanges: &'a tokio::sync::RwLock<()>,
-    pub closed: &'a tokio::sync::watch::Sender<bool>,
-    #[cfg(feature = "environment-try")]
-    pub checkpointing: &'a tokio::sync::Mutex<()>,
-}
-
 /// Fixed headers (the B6b loopback's Access service token).
 pub(crate) struct Fixed(pub Inject, pub Vec<Zeroizing<Vec<u8>>>);
 impl Credentials for Fixed {
@@ -375,26 +367,6 @@ impl Forwarder<'_> {
         } else {
             None
         };
-<<<<<<< HEAD
-        self.dispatch(request).await
-    }
-
-    async fn dispatch(&self, request: Request) -> Result<Forwarded, Failure> {
-        // Both local snapshot effects run after ordinary input admission.
-        #[cfg(feature = "environment-try")]
-        let request = if self.rules.agent_paths
-            && request.method == reqwest::Method::POST
-            && request.url.path() == crate::TRY_PATH
-        {
-            Request {
-                body: crate::checkpoint::attest(&request.body, self.credentials).await?,
-                ..request
-            }
-        } else {
-            request
-        };
-        // The channel answers a recorded commit itself: aq-server never sees it.
-=======
         if request.streamed > 0 {
             return self.stream(request, socket).await;
         }
@@ -446,7 +418,6 @@ impl Forwarder<'_> {
 
     async fn dispatch(&self, request: Request) -> Result<Forwarded, Failure> {
         // Both local snapshot effects run after ordinary input admission.
->>>>>>> refs/remotes/central/main
         #[cfg(feature = "environment-try")]
         let request = if self.rules.agent_paths
             && request.method == reqwest::Method::POST

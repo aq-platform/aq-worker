@@ -146,13 +146,6 @@ fn assert_missing_agent_summary() {
     let error = Suspender::new(&a.journal, predecessor(), a.layout.clone())
         .suspend(&suspend_directive(), &mut ports, &mut aq, &mut retention)
         .unwrap_err();
-<<<<<<< HEAD
-    assert!(error.to_string().contains("cannot park without the harness checkpoint"));
-    assert!(ports.pending.is_empty(), "no invented pending ids");
-    assert!(retention.all_bytes().is_empty());
-    assert_eq!(aq.sent.len(), 1);
-    assert_eq!((ports.closes, ports.stops, ports.computes), (0, 0, 0));
-=======
     assert!(
         error
             .to_string()
@@ -163,7 +156,6 @@ fn assert_missing_agent_summary() {
     assert_eq!((ports.closes, ports.stops, ports.computes), (0, 0, 0));
     assert!(retention.all_bytes().is_empty());
     assert_eq!(aq.sent.len(), 1);
->>>>>>> refs/remotes/central/main
 }
 
 #[test]

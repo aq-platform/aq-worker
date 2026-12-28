@@ -834,43 +834,6 @@ fn an_exhausted_hold_names_its_attempt_and_bounds_its_cause() {
 }
 
 #[tokio::test(start_paused = true)]
-<<<<<<< HEAD
-async fn suspension_holds_the_slot_until_parking_recovery_acknowledges() {
-    let rig = rig(1);
-    let backend = Arc::new(FakeBackend::default());
-    let reason = "suspension_held: authoritative parking receipt absent";
-    script(
-        &backend,
-        1,
-        vec![
-            Step::Outcome(AttemptOutcome::Held(reason.into())),
-            Step::Hang,
-        ],
-    );
-    backend
-        .recovery
-        .lock()
-        .unwrap()
-        .insert(1, [Ok(RecoverOutcome::Held(reason.into()))].into());
-    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
-    sleep(Duration::from_secs(1)).await;
-    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(reason));
-    assert_eq!(*backend.calls.lock().unwrap(), ["run:1", "recover:1"]);
-    assert_eq!(count(rig.layout.archive_dir(1)), 0);
-    assert!(backend.releases.lock().unwrap().is_empty());
-
-    backend
-        .recovery
-        .lock()
-        .unwrap()
-        .insert(1, [Ok(RecoverOutcome::Parked)].into());
-    write_private(
-        &rig.layout.recovery_recorded(1),
-        b"parking receipt recorded",
-    )
-    .unwrap();
-    sleep(CONTROL_INTERVAL + Duration::from_secs(1)).await;
-=======
 async fn server_release_frees_a_held_or_failing_slot() {
     for outcome in [true, false] {
         let rig = rig(1);
@@ -1140,16 +1103,10 @@ async fn normal_attempt_end_without_confirmed_retention_keeps_slot_reported_held
         unavailable().is_empty(),
         "slot is available after confirmed retention"
     );
->>>>>>> refs/remotes/central/main
     assert_eq!(
         *backend.calls.lock().unwrap(),
         ["run:1", "recover:1", "recover:1", "run:1"]
     );
-<<<<<<< HEAD
-    assert_eq!(count(rig.layout.archive_dir(1)), 1);
-    assert!(backend.releases.lock().unwrap().is_empty());
-    assert!(rig.layout.held_reason(1).is_none());
-=======
     stop(handle, tx).await;
 }
 
@@ -1263,28 +1220,10 @@ async fn sandbox_absent_hold_stays_reported_and_preserves_current_until_released
     assert_eq!(rig.layout.held_reason(1), None);
     assert!(!rig.layout.current(1).join("journal").exists());
     assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
->>>>>>> refs/remotes/central/main
     stop(handle, tx).await;
 }
 
 #[tokio::test(start_paused = true)]
-<<<<<<< HEAD
-async fn suspension_archives_a_parked_attempt_without_claimed_sandbox_cleanup() {
-    let rig = rig(1);
-    let backend = Arc::new(FakeBackend::default());
-    script(
-        &backend,
-        1,
-        vec![Step::Outcome(AttemptOutcome::AttemptParked), Step::Hang],
-    );
-    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
-    sleep(Duration::from_secs(1)).await;
-    assert_eq!(*backend.calls.lock().unwrap(), ["run:1", "run:1"]);
-    assert_eq!(count(rig.layout.archive_dir(1)), 1);
-    assert!(backend.releases.lock().unwrap().is_empty());
-    stop(handle, tx).await;
-}
-=======
 async fn an_ended_attempt_keeps_its_claimed_worktree_until_its_source_receipt() {
     let attempt = Uuid::from_u128(203);
     for outcome in [
@@ -1498,4 +1437,3 @@ async fn passes_with_the_server_unreachable_never_archive_a_running_agent() {
 async fn the_hold_limit_never_archives_a_running_agent() {
     archived_only_after_the_agent_ends(|| Ok(RecoverOutcome::Held("sandbox_absent".into()))).await;
 }
->>>>>>> refs/remotes/central/main

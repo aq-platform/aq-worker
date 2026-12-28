@@ -19,13 +19,9 @@ use aq_session_host::{
 };
 use aq_session_protocol::{ArtifactRef, Digest, HarnessSettings};
 use aq_terminal_bridge::http::{NodeCredential, RelayHttp};
-<<<<<<< HEAD
-pub(crate) use running::{DriveDisposition, DriveOptions, RunningHost};
-=======
 pub use running::Detached;
 pub(super) use running::UnclaimedStopReport;
 pub(crate) use running::{DriveOptions, DriveOutcome, RunningHost};
->>>>>>> refs/remotes/central/main
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -355,15 +351,11 @@ impl NativeExecutor for CodexExecutor {
                     },
                 )
                 .await
-<<<<<<< HEAD
-                .map(drop)
-=======
                 .map(|report| {
                     if let DriveOutcome::Unclaimed(report) = report {
                         report.record();
                     }
                 })
->>>>>>> refs/remotes/central/main
         })
     }
 }

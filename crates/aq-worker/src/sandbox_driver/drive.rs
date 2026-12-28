@@ -46,12 +46,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         let (stream, pane) = terminal(self.config.docker_local.socket.clone(), attach)
             .await
             .context("sandbox terminal attach")?;
-<<<<<<< HEAD
-        let gate = self.config.suspension_gate()?;
-        let relay = match gate {
-=======
         let mut relay = match self.config.parking_gate()? {
->>>>>>> refs/remotes/central/main
             Some(gate) => {
                 pane::Relay::start_with_admission(stream, pane, login.redact.clone(), move || {
                     gate.admit_input(uuid::Uuid::new_v4())
@@ -59,15 +54,6 @@ impl<T: DockerTransport> Drive<'_, T> {
             }
             None => pane::Relay::start(stream, pane, login.redact.clone()),
         };
-<<<<<<< HEAD
-        let ended = self.wait_for_end(signals).await?;
-        let pane_leak = relay.finish().await;
-        ensure!(
-            !self.config.parking_input_closed()?,
-            "source copy-back owned by suspension"
-        );
-        self.copy_back(ended, &secrets, pane_leak).await
-=======
         let ended = relay.guard(self.wait_for_end(signals)).await;
         // Errors (including a missing notify) must close the attach too. Dropping
         // JoinHandles would detach the relay and leave its pane writer alive.
@@ -87,7 +73,6 @@ impl<T: DockerTransport> Drive<'_, T> {
         let tokens: Vec<Vec<u8>> = redactions.iter().map(|t| t.to_vec()).collect();
         self.copy_back(ended, tokens, pane_leak, &redactions, original)
             .await
->>>>>>> refs/remotes/central/main
     }
     pub(super) async fn preserve(
         &mut self,

@@ -237,16 +237,6 @@ impl Admission {
         pipeline.check_phase_execution(&grant).await?;
         // Never select/cancel this future on shutdown: the executor owns physical stop
         // and durable evidence. Its guardian enforces the original execution caps.
-<<<<<<< HEAD
-        executor.execute(pipeline.clone(), grant, shutdown).await?;
-        if super::parking::parking_recorded(&config.state_dir, &original.offered.lifecycle_binding)
-            .map_err(|error| super::ParkingHeld::new(id, error))?
-        {
-            return Ok(RunDisposition::AttemptParked);
-        }
-        check_completed(&config, &pipeline, id).await?;
-        if let Some(h) = &heartbeat {
-=======
         executor
             .execute(pipeline.clone(), grant, shutdown.clone())
             .await?;
@@ -260,7 +250,6 @@ impl Admission {
             settings.host.docker_local.harness_bundles.release(id);
         }
         if let Some(h) = heartbeat {
->>>>>>> refs/remotes/central/main
             h.check()?;
         }
         Ok(RunDisposition::AttemptStopped)

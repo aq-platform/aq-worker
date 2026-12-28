@@ -84,9 +84,3 @@ impl CheckpointRoutes for ArtifactClient {
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid effects response"))
     }
 }
-<<<<<<< HEAD
-
-mod retention;
-pub(crate) use retention::HttpRetention;
-=======
->>>>>>> refs/remotes/central/main

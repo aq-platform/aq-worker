@@ -63,8 +63,6 @@ impl HttpLifecycle {
                 },
                 posts: 0,
                 polls: 0,
-                parking: Vec::new(),
-                stale_parking_receipt: false,
             },
         );
         let base = routes::serve(shared.clone());
@@ -192,8 +190,6 @@ impl HttpLifecycle {
                 },
                 posts: 0,
                 polls: 0,
-                parking: Vec::new(),
-                stale_parking_receipt: false,
             },
         );
         let mut aq_b = HttpLifecycleApi::new(&self.base, "successor-permit").unwrap();

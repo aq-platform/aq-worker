@@ -414,8 +414,6 @@ mod tests {
         assert!(!shown.contains("QQQ"));
     }
 
-<<<<<<< HEAD
-=======
     /// Shut down the reader explicitly: close alone can leave a pipe readable by a
     /// concurrently spawned child until exec, allowing the output write to succeed.
     /// Keep the reader alive to model that inherited descriptor deterministically.
@@ -512,7 +510,6 @@ mod tests {
         assert_eq!(&shown, b"bye\r\n");
     }
 
->>>>>>> refs/remotes/central/main
     #[tokio::test]
     async fn relay_rejects_terminal_bytes_after_input_closes() {
         let (ours, mut sandbox) = tokio::io::duplex(1024);

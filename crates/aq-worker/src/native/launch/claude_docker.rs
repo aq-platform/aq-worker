@@ -90,7 +90,6 @@ pub struct ClaudeDockerHostProfile {
     /// The node's enrollment, for agent-credential issuance. Memory only.
     issuance: Option<aq_agent_channel::NodeLink>,
     conversation_outbox: Option<PathBuf>,
-    pub(crate) suspension_root: Option<PathBuf>,
     /// Codex beside Claude; None runs Claude only.
     codex: Option<CodexDockerHost>,
     opencode: Option<OpenCodeDockerHost>,
@@ -170,7 +169,6 @@ impl ClaudeDockerHostProfile {
             pool,
             issuance: None,
             conversation_outbox: None,
-            suspension_root: None,
             codex: None,
             opencode: None,
             antigravity: None,

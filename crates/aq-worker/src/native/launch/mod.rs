@@ -204,15 +204,10 @@ pub enum NativeStopOutcome {
 }
 mod host;
 pub use aq_handoff_note::driver_exit_success;
-<<<<<<< HEAD
-pub(crate) use host::stop_parking_host;
-pub use host::{claude_driver_dir, wipe_claude_driver_secrets};
-=======
 pub use host::{
     agent_turns, claude_driver_dir, driver_transcript_dir, host_stop_text, local_permit,
     record_permit_renewal, renewal_interval, wipe_claude_driver_secrets,
 };
->>>>>>> refs/remotes/central/main
 mod entry;
 impl InputPipeline {
     pub fn phase_host_history(&self, id: Uuid) -> Result<Option<NativeHostHistory>> {

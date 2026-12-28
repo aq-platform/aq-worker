@@ -1,13 +1,9 @@
 //! Non-secret launch inputs sent to the fixed source-only sandbox runner.
 use crate::{build_cache::SlotCache, projects, tar::TreeEntry, task_postgres as postgres};
 use anyhow::{Result, ensure};
-<<<<<<< HEAD
-use aq_handoff_note::harness::{CHANNEL_NOTE, DriverHarness, RUNNER_NOTE, SUSPENSION_NOTE};
-=======
 use aq_handoff_note::harness::{
     CAPTURE_NOTE, CHANNEL_NOTE, DriverHarness, RUNNER_NOTE, SUSPENSION_NOTE,
 };
->>>>>>> refs/remotes/central/main
 use std::{collections::BTreeMap, path::Path};
 
 pub struct LaunchInputs<'a> {
