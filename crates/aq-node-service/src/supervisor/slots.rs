@@ -289,6 +289,11 @@ impl SlotRun {
                 shared.observe_slot(slot, None);
                 SlotAction::Attempt
             }
+            Ok(Settlement::OwnerWaitHeld) => {
+                self.recovery_failures = 0;
+                self.hold_deadline = None;
+                self.await_held(shared, None).await
+            }
             Ok(Settlement::Held) => {
                 self.recovery_failures = 0;
                 if alive {

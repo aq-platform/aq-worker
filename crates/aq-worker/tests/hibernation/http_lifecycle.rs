@@ -62,6 +62,7 @@ impl HttpLifecycle {
                     continuation: None,
                 },
                 posts: 0,
+                polls: 0,
             },
         );
         let base = routes::serve(shared.clone());
@@ -188,6 +189,7 @@ impl HttpLifecycle {
                     continuation: Some(wake.clone()),
                 },
                 posts: 0,
+                polls: 0,
             },
         );
         let mut aq_b = HttpLifecycleApi::new(&self.base, "successor-permit").unwrap();

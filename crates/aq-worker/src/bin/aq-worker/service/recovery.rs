@@ -114,7 +114,12 @@ impl Default for SlotRecovery {
 impl SlotRecovery {
     pub(super) fn add(&mut self, recovered: Result<RecoverOutcome>) {
         match recovered {
-            Ok(exhausted @ RecoverOutcome::Exhausted(_)) => self.held = Some(exhausted),
+            Ok(held @ RecoverOutcome::OwnerWaitHeld(_)) => self.held = Some(held),
+            Ok(exhausted @ RecoverOutcome::Exhausted(_)) => {
+                if !matches!(self.held, Some(RecoverOutcome::OwnerWaitHeld(_))) {
+                    self.held = Some(exhausted);
+                }
+            }
             Ok(held @ (RecoverOutcome::Held(_) | RecoverOutcome::RetryHeld(_))) => {
                 self.held.get_or_insert(held);
             }
@@ -400,7 +405,8 @@ impl Recovery<'_> {
             Ok(false) => {}
             Err(error) => {
                 let reason = held_attempt("owner_wait_parking", attempt);
-                return Ok(RecoverOutcome::Held(format!("{reason}: {error:#}")));
+                let cause = bounded_cause(&format!("{error:#}"));
+                return Ok(RecoverOutcome::OwnerWaitHeld(format!("{reason}: {cause}")));
             }
         }
         // Resume retained parking before re-adoption or salvage can touch the predecessor.

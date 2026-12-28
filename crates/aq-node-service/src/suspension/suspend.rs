@@ -245,11 +245,15 @@ impl Suspender {
     }
 
     pub fn verified_receipt(dir: &std::path::Path, binding: &Binding) -> Result<bool> {
+        Ok(Self::retained_parking(dir, binding)?.is_some())
+    }
+
+    pub fn retained_parking(dir: &Path, binding: &Binding) -> Result<Option<Suspended>> {
         let Some(state) = Journal::new(dir, "suspension")?.load::<State>()? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some((report, receipt)) = state.parking else {
-            return Ok(false);
+            return Ok(None);
         };
         require(
             &report.binding == binding,
@@ -257,9 +261,9 @@ impl Suspender {
         )?;
         report.validate()?;
         let retained = report.disposition == SuspensionDisposition::RetainedSuspended;
-        let packet = Packet::seal(state.parking_message_id, Message::Parking(report))?;
+        let packet = Packet::seal(state.parking_message_id, Message::Parking(report.clone()))?;
         receipt.validate_against(&packet)?;
-        Ok(retained)
+        Ok(retained.then_some(Suspended { report, receipt }))
     }
 
     /// Release protected disk. Only an explicit directive after a retained

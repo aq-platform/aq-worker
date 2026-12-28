@@ -6,7 +6,7 @@ use aq_lifecycle_protocol::{Binding, Message, Packet, Receipt};
 pub use aq_node_service::lifecycle::{
     DIRECTIVES_PATH, Directives, LifecycleClient, LifecycleStatus, PACKETS_PATH,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 use super::LifecycleApi;
@@ -14,20 +14,22 @@ use super::LifecycleApi;
 /// Owns a current-thread runtime. Use from a plain thread or `spawn_blocking`.
 pub struct HttpLifecycleApi {
     client: LifecycleClient,
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 impl HttpLifecycleApi {
     pub fn new(base: &str, credential: &str) -> Result<Self> {
-        Self::from_client(LifecycleClient::new(base, credential, None)?)
+        let client = LifecycleClient::new(base, credential, None)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self::with_runtime(client, Arc::new(runtime)))
     }
 
-    pub(crate) fn from_client(client: LifecycleClient) -> Result<Self> {
-        Ok(Self {
-            client,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
-        })
+    pub(crate) fn with_runtime(
+        client: LifecycleClient,
+        runtime: Arc<tokio::runtime::Runtime>,
+    ) -> Self {
+        Self { client, runtime }
     }
 
     pub fn directives(&self, attempt_id: Uuid) -> Result<Directives> {
@@ -40,13 +42,27 @@ impl LifecycleApi for HttpLifecycleApi {
     }
 }
 
+/// Poll the authenticated directive route every five seconds until AQ sends a
+/// suspension directive for exactly `binding` that differs from `last`.
 pub(crate) async fn observe_suspension(
     client: &LifecycleClient,
     binding: &Binding,
     last: Option<&Packet>,
 ) -> Packet {
+    observe_suspension_every(client, binding, last, Duration::from_secs(5)).await
+}
+
+/// [`observe_suspension`] with an explicit poll period. A missing directive, a
+/// failed poll, a directive bound to another attempt and a repeat of `last` all
+/// keep polling; the running attempt is never touched until a match arrives.
+pub async fn observe_suspension_every(
+    client: &LifecycleClient,
+    binding: &Binding,
+    last: Option<&Packet>,
+    period: Duration,
+) -> Packet {
     let attempt_id = binding.attempt_id;
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut tick = tokio::time::interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;

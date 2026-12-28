@@ -1220,6 +1220,183 @@ struct WorktreeSlot {
     id: Uuid,
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_wait_retention_settles_only_after_the_exact_parking_receipt() {
+    use crate::hibernation::{InputGate, http::PACKETS_PATH, suspend::checkpoint_directory};
+    use crate::native::runner::{owed_source_candidates, reclamation_receipts, resume_owner_wait};
+    use aq_lifecycle_protocol::{
+        Message, Packet, Receipt, ReceiptDisposition, SCHEMA_VERSION, StopObservation,
+        canonical_digest,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let packets = Arc::new(Mutex::new(Vec::<Packet>::new()));
+    let refuse = Arc::new(AtomicBool::new(true));
+    let routes = Router::new().route(
+        PACKETS_PATH,
+        post({
+            let packets = packets.clone();
+            let refuse = refuse.clone();
+            move |headers: HeaderMap, Json(packet): Json<Packet>| async move {
+                assert_eq!(headers["authorization"], "Bearer node-secret");
+                assert_eq!(headers["x-aq-request"], "1");
+                packets.lock().unwrap().push(packet.clone());
+                if refuse.load(Ordering::SeqCst) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let receipt = Receipt {
+                    schema_version: SCHEMA_VERSION,
+                    message_id: packet.body.message_id,
+                    body_digest: packet.body_digest,
+                    disposition: ReceiptDisposition::ParkingRecorded,
+                    through_sequence: None,
+                };
+                Json(receipt).into_response()
+            }
+        }),
+    );
+    let mut slot = WorktreeSlot::with_routes(routes).await;
+    // Replay of the frozen report needs the original configuration. A successful
+    // replay never contacts the Docker socket or republishes the result.
+    slot.config.executor = Some(recovery_final_message::docker_executor(
+        &slot.config,
+        &slot._dir.path().join("unused.sock"),
+        &slot._dir.path().join("host"),
+    ));
+    let mut attempt = slot.build_attempt(false);
+    attempt.result.as_mut().unwrap().claim = None;
+    let binding = attempt.reservation.offer.offered.lifecycle_binding.clone();
+    let stopped = attempt
+        .native_host
+        .as_ref()
+        .unwrap()
+        .stopped
+        .as_ref()
+        .unwrap();
+    let fixture = parking_fixture();
+    let packet: Packet = serde_json::from_value(fixture["valid_packets"][2].clone()).unwrap();
+    let Message::Suspend(mut intent) = packet.body.message else {
+        unreachable!()
+    };
+    let packet: Packet = serde_json::from_value(fixture["valid_packets"][3].clone()).unwrap();
+    let Message::Parking(mut report) = packet.body.message else {
+        unreachable!()
+    };
+    intent.binding = binding.clone();
+    report.binding = binding.clone();
+    for retained in &mut report.central_receipts {
+        retained.binding_digest = canonical_digest(&binding).unwrap();
+    }
+    let StopObservation::ReportedStopped {
+        guardian_instance_id,
+        ..
+    } = &mut report.stop
+    else {
+        panic!("parking fixture must carry stopped-writer proof");
+    };
+    *guardian_instance_id = stopped.observation.guardian.intent.launch_id;
+    slot.write_journal(attempt);
+    let result_before = serde_json::to_value(slot.history()).unwrap();
+    let dir = super::super::super::parking::directory(&slot.config.state_dir, slot.id);
+    let path = checkpoint_directory(&slot.worktree, slot.id);
+    let fence = InputGate::new(&path).unwrap().close().unwrap();
+    let journal = aq_node_service::lifecycle_journal::Journal::new(&dir, "suspension").unwrap();
+    let held = || {
+        assert_eq!(
+            unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+            Some(slot.id)
+        );
+        assert!(
+            reclamation_receipts(&slot.config, slot.worker.node_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            owed_source_candidates(&slot.config, slot.worker.node_id).unwrap()[0].attempt,
+            slot.id
+        );
+    };
+    let resume = || resume_owner_wait(&slot.worker, &slot.config, slot.id);
+    held();
+    assert!(
+        resume()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("parking journal missing")
+    );
+    journal
+        .store(&serde_json::json!({
+            "intent_digest":canonical_digest(&intent).unwrap(), "intent":intent,
+            "checkpoint_message_id":Uuid::new_v4(), "parking_message_id":packet.body.message_id,
+            "disk_message_id":Uuid::new_v4(), "stop_observation_id":Uuid::new_v4(),
+            "checkpoint_recorded":true, "input_fence":fence, "stop":report.stop,
+            "credential_fingerprints":[], "scrubbed":true, "uploads":[],
+            "effects":report.effects, "compute_released":true, "pending_parking":report
+        }))
+        .unwrap();
+    held();
+    assert!(format!("{:#}", resume().await.unwrap_err()).contains("403"));
+    held();
+    refuse.store(false, Ordering::SeqCst);
+    assert!(resume().await.unwrap());
+    assert!(resume().await.unwrap());
+    let sent = packets.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        vec![Packet::seal(packet.body.message_id, Message::Parking(report)).unwrap(); 2]
+    );
+    assert_eq!(
+        unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
+        None
+    );
+    assert!(
+        owed_source_candidates(&slot.config, slot.worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    let receipts = reclamation_receipts(&slot.config, slot.worker.node_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipts[0].attempt, slot.id);
+    assert_eq!(
+        receipts[0].receipt["receipt"]["message_id"],
+        sent[0].body.message_id.to_string()
+    );
+    assert_eq!(serde_json::to_value(slot.history()).unwrap(), result_before);
+    assert!(slot.calls().is_empty());
+
+    let saved: Value = journal.load().unwrap().unwrap();
+    let mut invalid = saved.clone();
+    invalid["parking"][1]["message_id"] = Uuid::new_v4().to_string().into();
+    journal.store(&invalid).unwrap();
+    assert!(resume().await.is_err());
+    assert!(unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).is_err());
+    assert!(reclamation_receipts(&slot.config, slot.worker.node_id).is_err());
+
+    let mut stale = saved;
+    stale["parking"][0]["binding"]["session"]["boot_id"] = Uuid::new_v4().to_string().into();
+    journal.store(&stale).unwrap();
+    assert!(
+        resume()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("parking receipt binding changed")
+    );
+    assert!(unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).is_err());
+    assert!(owed_source_candidates(&slot.config, slot.worker.node_id).is_err());
+    assert!(reclamation_receipts(&slot.config, slot.worker.node_id).is_err());
+    slot.shutdown().await;
+}
+
+fn parking_fixture() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../aq-lifecycle-protocol/artifacts/fixtures.json"
+    ))
+    .unwrap()
+}
+
 impl WorktreeSlot {
     async fn new() -> Self {
         Self::with_routes(Router::new()).await

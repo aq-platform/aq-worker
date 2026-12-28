@@ -16,6 +16,8 @@ pub struct Attempt {
     pub peer: ConformancePeer,
     pub directives: Directives,
     pub posts: usize,
+    /// Authenticated directive reads for this attempt.
+    pub polls: usize,
 }
 pub type Shared = Arc<Mutex<BTreeMap<String, Attempt>>>;
 
@@ -37,13 +39,14 @@ async fn directives(
     headers: HeaderMap,
     Query(q): Query<AttemptQuery>,
 ) -> Result<Json<Directives>, StatusCode> {
-    let all = shared.lock().unwrap();
+    let mut all = shared.lock().unwrap();
     let attempt = bearer(&headers)
-        .and_then(|t| all.get(&t))
+        .and_then(|t| all.get_mut(&t))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     if attempt.binding.attempt_id != q.attempt_id {
         return Err(StatusCode::FORBIDDEN);
     }
+    attempt.polls += 1;
     Ok(Json(attempt.directives.clone()))
 }
 
