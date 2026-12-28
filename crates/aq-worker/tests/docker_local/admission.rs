@@ -179,6 +179,29 @@ fn requirements(paths: &[(&str, &str)]) -> Vec<Requirement> {
 }
 
 #[tokio::test]
+async fn the_install_bundle_declaration_requires_the_rust_toolchain_and_a_container_runtime() {
+    // The declaration prepare-worker-install.py --environment-requirements writes into native.json.
+    let shipped: BTreeMap<String, Vec<Requirement>> = serde_json::from_str(include_str!(
+        "../../../../packaging/service/environment-requirements.json"
+    ))
+    .unwrap();
+    let mut h = harness_with(ScriptedDocker::new(), |c| {
+        c.environment_requirements = shipped;
+    })
+    .await;
+    let code = |result: Result<(), RequirementError>| result.unwrap_err().code();
+    let claude = "aq-ms1-docker-local-claude";
+    let result = bounded(h.backend.check_environment_requirements(claude, &digest())).await;
+    assert_eq!(code(result), "environment_toolchain_missing_opt_aq_rust");
+    h.docker.add_image_path("/opt/aq-rust");
+    let result = bounded(h.backend.check_environment_requirements(claude, &digest())).await;
+    assert_eq!(code(result), "environment_container_runtime_missing_usr_bin_podman");
+    h.docker.add_image_path("/usr/bin/podman");
+    let result = bounded(h.backend.check_environment_requirements(claude, &digest())).await;
+    assert_eq!(result, Ok(()));
+}
+
+#[tokio::test]
 async fn an_environment_copy_without_its_toolchain_is_refused_and_a_complete_copy_accepted() {
     const ENVIRONMENT: &str = "aq-ms1-docker-local-claude";
     let declared = requirements(&[

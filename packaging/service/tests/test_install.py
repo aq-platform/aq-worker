@@ -1727,6 +1727,94 @@ def gateway_base_bundle(tmp_path, image, digest):
     return archive
 
 
+def test_bundles_declare_the_environment_requirements_of_aq_ms1_docker_local_claude(host, monkeypatch):
+    """--environment-requirements sets docker_local.environment_requirements (the field the worker
+    reads on main) for the environments it names, in a full build and in a restage; the template's
+    other environments keep theirs, and a restage without it keeps native.json byte for byte."""
+    declaration = SCRIPT.with_name("environment-requirements.json")
+    claude = [{"requirement": "toolchain", "path": "/opt/aq-rust"},
+              {"requirement": "container_runtime", "path": "/usr/bin/podman"}]
+    assert json.loads(declaration.read_text()) == {"aq-ms1-docker-local-claude": claude}
+    other = {"other-env": [{"requirement": "toolchain", "path": "/opt/other"}]}
+    _, original, _ = downloadable_bundle(host, monkeypatch)
+    spec = importlib.util.spec_from_file_location("prepare_requirements", SCRIPT.with_name("prepare-worker-install.py"))
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+    monkeypatch.setattr(prepare, "registry_paths", lambda *_: ("127.0.0.1:5000", ["/v2/"]))
+    assert prepare.environment_requirements(declaration) == {"aq-ms1-docker-local-claude": claude}
+
+    # A full build: the host native template declares another environment; the bundle adds claude's.
+    bundle, service = host["bundle"], host["tmp"] / "service.toml"
+    source = json.loads((bundle / "native.json").read_text())
+    source["executor"]["settings"]["host"]["docker_local"]["environment_requirements"] = other
+    (bundle / "native.json").write_text(json.dumps(source))
+    output = host["tmp"] / "download-with-requirements"
+    prepare.build(argparse.Namespace(
+        runtime=bundle, worker=bundle / "aq-worker", service=service, podman=host["tmp"] / "podman",
+        output=output, codex_helpers=bundle / "helpers", listen="127.0.0.1:28443", worker_port=28081,
+        tls_cert=None, tls_key=None, environment_requirements=declaration))
+    built, = (output / "install").glob("*.tar.gz")
+    with tarfile.open(built) as archive:
+        native = json.loads(archive.extractfile("native.json").read())
+    docker = native["executor"]["settings"]["host"]["docker_local"]
+    assert docker["environment_requirements"] == {**other, "aq-ms1-docker-local-claude": claude}
+    without = json.loads((original / "native.json").read_text())
+    del docker["environment_requirements"]
+    assert native == without, "nothing else of the template changes"
+
+    # A restage of a base that already declares another environment and an older claude entry.
+    worker = host["tmp"] / "restage-aq-worker"
+    worker.write_text("#!/bin/sh\necho 'aq-worker 0.5.1+" + "d" * 40 + "'\n")
+    worker.chmod(0o755)
+    base = gateway_base_bundle(host["tmp"], "127.0.0.1:5000/aq/sandbox@sha256:" + "b" * 64, "sha256:" + "b" * 64)
+    unpacked = host["tmp"] / "requirements-base"
+    with tarfile.open(base) as archive:
+        archive.extractall(unpacked, filter="data")
+    base_native = json.loads((unpacked / "native.json").read_text())
+    base_native["executor"]["settings"]["host"]["docker_local"]["environment_requirements"] = {
+        **other, "aq-ms1-docker-local-claude": [{"requirement": "toolchain", "path": "/opt/old-rust"}]}
+    (unpacked / "native.json").write_text(json.dumps(base_native, separators=(",", ":")))
+    with tarfile.open(base, "w:gz") as archive:
+        for item in sorted(unpacked.iterdir()):
+            archive.add(item, arcname=item.name)
+    restaged_output = host["tmp"] / "restage-with-requirements"
+
+    def restage(**options):
+        published = prepare.restage(argparse.Namespace(
+            base_bundle=base, worker=worker, output=restaged_output, manifest=None, **options))
+        with tarfile.open(restaged_output / "install" / (published["bundle_sha256"] + ".tar.gz")) as archive:
+            return archive.extractfile("native.json").read()
+
+    assert restage() == (unpacked / "native.json").read_bytes()
+    native = json.loads(restage(environment_requirements=declaration))
+    assert native["executor"]["settings"]["host"]["docker_local"]["environment_requirements"] == {
+        **other, "aq-ms1-docker-local-claude": claude}
+    native["executor"]["settings"]["host"]["docker_local"]["environment_requirements"] = \
+        base_native["executor"]["settings"]["host"]["docker_local"]["environment_requirements"]
+    assert native == base_native
+
+    # A declaration the worker would refuse when it loads the template publishes nothing.
+    published = sorted((restaged_output / "install").iterdir())
+    invalid = host["tmp"] / "invalid-requirements.json"
+    for declared in (
+        {},
+        {"aq-ms1-docker-local-claude": []},
+        {"aq-ms1-docker-local-claude": [{"requirement": "cargo_cache", "path": "/opt/aq-rust"}]},
+        {"aq-ms1-docker-local-claude": [{"requirement": "toolchain", "path": "opt/aq-rust"}]},
+        {"aq-ms1-docker-local-claude": [{"requirement": "toolchain", "path": "/opt/../aq-rust"}]},
+        {"aq-ms1-docker-local-claude": [{"requirement": "toolchain", "path": "/opt/aq-rust/"}]},
+        {"aq-ms1-docker-local-claude": [{"requirement": "toolchain", "path": "/" + "a" * 255}]},
+        {"aq-ms1-docker-local-claude": [{"requirement": "toolchain", "path": "/opt/aq-rust", "mode": "ro"}]},
+        {"aq-ms1-docker-local-claude": [{"requirement": "toolchain", "path": "/opt"}] * 17},
+        {"": claude},
+        {f"env-{n}": claude for n in range(16)},  # 18 with the base's two environments
+    ):
+        invalid.write_text(json.dumps(declared))
+        with pytest.raises(ValueError):
+            restage(environment_requirements=invalid)
+    assert sorted((restaged_output / "install").iterdir()) == published
+
+
 def test_publishing_a_bundle_makes_the_gateway_serve_its_template_image_first(tmp_path, monkeypatch):
     """2026-11-28: the gateway allowlisted only an older template's manifest and blobs, so every
     machine told to update answered 404 pulling the bundle's template image."""

@@ -31,6 +31,58 @@ The worker checks the requirements of every environment id its executor serves
 An environment without an entry is not probed, so templates that declare
 nothing behave as before.
 
+## Rolling out a declaration to the fleet
+
+Nodes get their `native.json` from the install bundle. A full build of the bundle
+copies the host `native_template` (the file the service TOML names). A restage with
+`--base-bundle` keeps the base bundle's `native.json` byte for byte. A declaration
+reaches the fleet only after it is in the host template or in a restaged bundle.
+The declaration for `aq-ms1-docker-local-claude` is in
+[`packaging/service/environment-requirements.json`](../../packaging/service/environment-requirements.json):
+toolchain `/opt/aq-rust` and container runtime `/usr/bin/podman`. The schema has no
+separate cargo cache kind. The offline crate registry lives under `/opt/aq-rust`.
+
+1. **Check the declaration on a node that builds.** Choose a node whose
+   `aq-ms1-docker-local-claude` attempts build Rust. As its service user, run the
+   template image the bundle names through the profile's sandbox socket, as the
+   worker's probe does:
+   `podman --remote --url unix://SOCKET run --rm --network none --read-only
+   --entrypoint /bin/sh IMAGE -c 'test -e /opt/aq-rust && test -x /usr/bin/podman'`.
+   Take `SOCKET` and `IMAGE` from `.executor.settings.host.docker_local.socket` and
+   `.templates[0].image` of the profile's `native.json`. If the command fails on
+   a node that builds, the declared path is wrong. Fix the file before rollout,
+   because a wrong path drains every node.
+2. **Add the declaration to the host `native_template`.** On the server host, edit
+   the file that the active service TOML's `native_template` names. Merge the
+   file's object into `.executor.settings.host.docker_local.environment_requirements`,
+   keeping any other environments already there:
+   ```sh
+   jq --slurpfile declared packaging/service/environment-requirements.json \
+     '.executor.settings.host.docker_local.environment_requirements += $declared[0]' \
+     NATIVE_TEMPLATE > NATIVE_TEMPLATE.next && mv NATIVE_TEMPLATE.next NATIVE_TEMPLATE
+   ```
+   Every later full build (`--runtime --service --podman`) carries it. Equivalently,
+   pass `--environment-requirements packaging/service/environment-requirements.json`
+   to that build.
+3. **Publish a bundle that carries it now.** Restage the bundle that is being served
+   with `--base-bundle "$GATEWAY/install/$BASE_BUNDLE_SHA256.tar.gz"
+   --environment-requirements packaging/service/environment-requirements.json`.
+   The other restage options are unchanged. Like `--max-workspace-bytes` and
+   `--session-host`, this option is an exception to the byte-for-byte rule. The
+   restaged `native.json` gets the declared environments' entries. The base's other
+   environments keep theirs, and nothing else in the template changes.
+   Without the option a restage keeps `native.json` byte for byte. Later
+   worker-only restages of this bundle carry the declaration forward. The builder
+   refuses, and publishes nothing, a declaration that the worker would refuse
+   (unknown `requirement`, a path that is not plain absolute, more than 16
+   environments or requirements).
+4. **Update the nodes.** Roll the new bundle out as usual
+   ([install-service.md](install-service.md)). Each node's receiver writes the
+   bundle's `native.json`, including `environment_requirements`, to its profiles.
+5. **Confirm eligibility** as described under
+   [Confirming eligibility on the live fleet](#confirming-eligibility-on-the-live-fleet), then undrain machines
+   that were held back (desktop) once they report no `environment_` deferral.
+
 ## What the worker does
 
 The check starts one throwaway container of the launch template image. It has
@@ -79,3 +131,19 @@ This applies only to a node whose installed `native.json` declares the
 requirements. Check that with
 `jq '.executor.settings.host.docker_local.environment_requirements' native.json`
 in the profile's configuration directory.
+
+After a rollout, a supervisor finds the eligible nodes for
+`aq-ms1-docker-local-claude` like this:
+
+- In the swarm or node view (capacity read), each node that advertises the
+  environment and runs the new bundle's worker revision is in one of two groups.
+  **Eligible**: no `sandbox_admission`, or a code that does not start with
+  `environment_`, and idle slots counted. **Not eligible**: `sandbox_admission_deferred`
+  with `sandbox_admission.code` `environment_toolchain_missing_opt_aq_rust`,
+  `environment_container_runtime_missing_usr_bin_podman`,
+  `environment_requirements_template_missing` or `environment_requirements_unverified`.
+- A node still on an older bundle has no declaration and is not checked. Its
+  `worker_revision` (or bundle) differs from the published `install-manifest.json`.
+  Update it before you count it as eligible.
+- On a node in doubt, run `aq-worker service status` and the `jq` check above.
+  The `jq` check must print the declaration.

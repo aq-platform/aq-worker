@@ -724,6 +724,13 @@ allowlisted template, supply `--template NAME@VERSION`,
 `--template-allowlist ALLOWLIST`, `--template-image IMAGE@DIGEST` and
 `--gateway-url URL` together. See [template-rollout.md](template-rollout.md).
 
+A restage also keeps the base bundle's `environment_requirements`. To declare what
+an environment's copy must contain (for `aq-ms1-docker-local-claude`, the Rust
+toolchain and a container runtime), supply
+`--environment-requirements packaging/service/environment-requirements.json`, and
+add the same declaration to the host `native_template` for later full builds. See
+[environment-requirements.md](environment-requirements.md#rolling-out-a-declaration-to-the-fleet).
+
 - **Tailscale**. Run `tailscale serve --bg --https=8443 http://127.0.0.1:28443`
   on the server host. On Windows, use its PowerShell and the Windows Tailscale
   client. Complete the tailnet HTTPS approval if prompted. Copy the private
