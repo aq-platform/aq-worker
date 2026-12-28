@@ -292,6 +292,51 @@ def serve_template_image(args, native, config=None):
         raise
 
 
+# What docker_local `environment_requirements` accepts (crates/aq-sandbox-archive/src/docker_engine/
+# environment_requirements.rs and crates/aq-worker/src/backend/docker_local/config.rs).
+REQUIREMENT_KINDS = ("toolchain", "container_runtime")
+MAX_REQUIREMENT_ENVIRONMENTS, MAX_REQUIREMENTS, MAX_REQUIREMENT_PATH_BYTES = 16, 16, 255
+
+
+def control_free(text):
+    return not any(ord(c) < 0x20 or ord(c) == 0x7f for c in text)
+
+
+def environment_requirements(path):
+    """The `{environment id: [{"requirement", "path"}, ...]}` declaration in `path`, checked by the
+    rules the worker applies when it loads a native template, so no bundle carries one it refuses."""
+    declared = json.loads(Path(path).read_text())
+    if not isinstance(declared, dict) or not 1 <= len(declared) <= MAX_REQUIREMENT_ENVIRONMENTS:
+        raise ValueError("Environment requirements name 1 to 16 environments by id.")
+    for environment, requirements in declared.items():
+        if not (environment and len(environment.encode()) <= 128 and control_free(environment)):
+            raise ValueError(f"Invalid environment id {environment!r} in the environment requirements.")
+        if not isinstance(requirements, list) or not 1 <= len(requirements) <= MAX_REQUIREMENTS:
+            raise ValueError(f"The environment {environment} declares 1 to 16 requirements.")
+        for requirement in requirements:
+            if not isinstance(requirement, dict) or set(requirement) != {"requirement", "path"} \
+                    or requirement["requirement"] not in REQUIREMENT_KINDS:
+                raise ValueError(f"A requirement of {environment} is not {{\"requirement\": "
+                                 f"{' or '.join(REQUIREMENT_KINDS)}, \"path\": ...}}.")
+            target = requirement["path"]
+            plain = (isinstance(target, str) and target.startswith("/") and control_free(target)
+                     and len(target.encode()) <= MAX_REQUIREMENT_PATH_BYTES
+                     and all(part not in ("", ".", "..") for part in target[1:].split("/")))
+            if not plain:
+                raise ValueError(f"The requirement path {target!r} of {environment} is not a plain absolute path "
+                                 "of at most 255 bytes.")
+    return declared
+
+
+def declare_environment_requirements(native, declared):
+    """Sets the requirements of each environment `declared` names; other environments keep theirs."""
+    docker = native["executor"]["settings"]["host"]["docker_local"]
+    merged = {**docker.get("environment_requirements", {}), **declared}
+    if len(merged) > MAX_REQUIREMENT_ENVIRONMENTS:
+        raise ValueError("The native template would declare requirements for more than 16 environments.")
+    docker["environment_requirements"] = merged
+
+
 def installation_metadata(service):
     """A worker takes each repository from the server's offer: the service file lists none."""
     if "repositories" in service or "source_slugs" in service.get("manual", {}):
@@ -404,6 +449,8 @@ def publish_bundle(stage, download):
 def build(args):
     service = tomllib.loads(args.service.read_text())
     native = json.loads(Path(service["native_template"]).read_text())
+    if getattr(args, "environment_requirements", None) is not None:
+        declare_environment_requirements(native, environment_requirements(args.environment_requirements))
     settings = native["executor"]["settings"]
     # A hosted source machine may have opted in. Its installed selections are local to it.
     if "template_harness_qualifications" in native:
@@ -490,7 +537,9 @@ def replacement_template(args, native):
     }
 
 
-def update_restaged_native(args, stage, native, timeout):
+def update_restaged_native(args, stage, native, timeout, requirements=None):
+    if requirements is not None:
+        declare_environment_requirements(native, requirements)
     if getattr(args, "template", None) is not None:
         entry, allowlist = replacement_template(args, native)
         path = stage / "template-allowlist.json"
@@ -519,6 +568,8 @@ def restage(args):
     docker_local template with an allowlisted build. `--gateway-url` is required for replacements
     and checks that the gateway serves the new template's manifest and blobs before publication.
     `--max-workspace-bytes` and `--git-command-timeout-ms` set the native template limits.
+    `--environment-requirements FILE` sets the docker_local requirements of the environments the
+    file names; the base's other environments keep theirs.
     """
     given = [getattr(args, key, None) is not None for key in ("template", "template_allowlist", "template_image")]
     if any(given) and not all(given):
@@ -528,8 +579,10 @@ def restage(args):
         raise ValueError("A replacement template requires --gateway-url.")
     timeout = getattr(args, "git_command_timeout_ms", None)
     session_host = getattr(args, "session_host", None)
+    requirements_file = getattr(args, "environment_requirements", None)
+    requirements = environment_requirements(requirements_file) if requirements_file is not None else None
     update_native = (all(given) or getattr(args, "max_workspace_bytes", None) is not None or timeout is not None
-                     or session_host is not None)
+                     or session_host is not None or requirements is not None)
     download = args.output / "install"
     download.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as temp:
@@ -552,7 +605,7 @@ def restage(args):
                 pin = native["executor"]["settings"]["host"]["helper"]["artifact"]
                 pin["digest"] = ("sha256:" if pin["digest"].startswith("sha256:") else "") + sha(stage / "aq-session-host")
             if update_native:
-                update_restaged_native(args, stage, native, timeout)
+                update_restaged_native(args, stage, native, timeout, requirements)
                 template_path.write_text(safe_json(native))
             if gateway_url:
                 serve_template_image(args, native)
@@ -580,6 +633,8 @@ if __name__ == "__main__":
     parser.add_argument("--max-workspace-bytes", type=int)
     parser.add_argument("--git-runtime", type=Path, help="verified Git runtime directory, including git-runtime.json from the image")
     parser.add_argument("--git-command-timeout-ms", type=int, help="node_git.command_timeout_ms for every machine")
+    parser.add_argument("--environment-requirements", type=Path, help="JSON {environment id: [{requirement, path}]} "
+                        "to set in docker_local.environment_requirements, as packaging/service/environment-requirements.json")
     parser.add_argument("--gateway-url", help="the running install gateway (as http://127.0.0.1:28443): publish only "
                         "once it serves the manifest and blobs of the bundle's template image")
     parser.add_argument("--nginx", default="nginx", help="the nginx that runs the gateway from --output")

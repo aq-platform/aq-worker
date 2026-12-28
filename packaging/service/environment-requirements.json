@@ -1,0 +1,6 @@
+{
+  "aq-ms1-docker-local-claude": [
+    {"requirement": "toolchain", "path": "/opt/aq-rust"},
+    {"requirement": "toolchain", "path": "/opt/aq-rust/public-crates.tar"}
+  ]
+}

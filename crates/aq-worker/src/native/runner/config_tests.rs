@@ -71,6 +71,8 @@ fn requirements_daemon(
                       Json(body): Json<Value>| async move {
                     probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     assert_eq!(body["HostConfig"]["NetworkMode"], "none");
+                    // Attempts select no mount alias, so the admission probe mounts none.
+                    assert_eq!(body["HostConfig"]["Mounts"], json!([]));
                     assert_eq!(body["Cmd"][1], "aq-environment-requirements");
                     let present = present.lock().unwrap().clone();
                     let specs = body["Cmd"].as_array().unwrap()[2..].to_vec();

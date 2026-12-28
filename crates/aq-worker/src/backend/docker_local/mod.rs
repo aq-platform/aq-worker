@@ -174,23 +174,46 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
     /// Whether this node's copy of `environment`, the `template` image it launches,
     /// has every path the configuration requires of it. Nothing is probed for an
     /// environment without requirements. An absent image is pulled, then probed.
+    /// The probe sees the mount aliases an attempt selects (`policy::attempt_mount_aliases`).
     pub async fn check_environment_requirements(
         &mut self,
         environment: &str,
         template: &TemplateDigest,
+    ) -> Result<(), RequirementError> {
+        let aliases = policy::attempt_mount_aliases();
+        (self.check_environment_requirements_with(environment, template, &aliases)).await
+    }
+
+    /// `check_environment_requirements` for a launch that selects `aliases`: the probe
+    /// mounts them read-only (`policy::requirement_probe_mounts`), as that launch would.
+    pub async fn check_environment_requirements_with(
+        &mut self,
+        environment: &str,
+        template: &TemplateDigest,
+        aliases: &[String],
     ) -> Result<(), RequirementError> {
         use aq_sandbox_archive::docker_engine::environment_requirements::probe;
         let Some(requirements) = self.config.environment_requirements.get(environment) else {
             return Ok(());
         };
         let requirements = requirements.clone();
+        let unverified = || RequirementError::Probe {
+            environment: environment.to_owned(),
+        };
+        if !aliases
+            .iter()
+            .all(|alias| self.config.mount_aliases.contains_key(alias))
+        {
+            return Err(unverified());
+        }
+        let mounts = policy::requirement_probe_mounts(&self.config, aliases);
         let image_missing = || RequirementError::ImageMissing {
             environment: environment.to_owned(),
         };
         let image = (self.config.template_image(template))
             .ok_or_else(image_missing)?
             .to_owned();
-        match probe(&self.api, &image, environment, &requirements).await {
+        match probe(&self.api, &image, environment, &requirements, &mounts).await {
             Err(RequirementError::ImageMissing { .. }) => {
                 self.pull_template(template)
                     .await
@@ -198,7 +221,7 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             }
             result => return result,
         }
-        probe(&self.api, &image, environment, &requirements).await
+        probe(&self.api, &image, environment, &requirements, &mounts).await
     }
 
     /// Replaces the host statvfs used to measure the daemon's GraphRoot.

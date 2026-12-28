@@ -93,6 +93,8 @@ struct State {
     any_start_files: Vec<(String, Vec<u8>)>,
     /// Paths an environment requirements probe finds in the image.
     image_paths: std::collections::BTreeSet<String>,
+    /// The mounts of each environment requirements probe that ran.
+    probe_mounts: Vec<Vec<Value>>,
 }
 
 #[derive(Clone)]
@@ -131,6 +133,7 @@ impl ScriptedDocker {
                 start_files: Vec::new(),
                 any_start_files: Vec::new(),
                 image_paths: Default::default(),
+                probe_mounts: Vec::new(),
             })),
             paused: Arc::new(watch::channel(false).0),
         }
@@ -199,6 +202,10 @@ impl ScriptedDocker {
     }
     pub fn script(&self, rule: Rule) {
         self.state.lock().unwrap().rules.push(rule);
+    }
+    /// The mounts of each environment requirements probe that ran, in order.
+    pub fn probe_mounts(&self) -> Vec<Vec<Value>> {
+        self.state.lock().unwrap().probe_mounts.clone()
     }
     pub fn requests(&self) -> Vec<(DockerMethod, String)> {
         self.state.lock().unwrap().requests.clone()
