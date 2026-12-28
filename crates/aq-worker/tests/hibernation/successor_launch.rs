@@ -345,6 +345,14 @@ fn worktree_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// Names in `git ls-tree` of the checkout's HEAD.
+fn committed_paths(checkout: &Path) -> BTreeSet<String> {
+    git(checkout, &["ls-tree", "-r", "--name-only", "HEAD"])
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn successor_launch_installs_hydrated_source_as_the_prepared_workspace() {
     let fixture = SuccessorFixture::new(true);
@@ -359,15 +367,42 @@ fn successor_launch_installs_hydrated_source_as_the_prepared_workspace() {
         "committed\n"
     );
     assert!(!checkout.join("untracked.txt").exists());
+    // A retained source from an earlier in-workspace install holds stale
+    // instructions of its own: they are never installed.
+    let stale = layout.workspace().join(BOOTSTRAP_FILE);
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, b"stale instructions").unwrap();
     let directory = std::fs::metadata(&checkout).unwrap();
+    let attempt = fixture.attachment.successor.attempt_id;
+    let instructions = std::fs::read(layout.work_root.join(BOOTSTRAP_FILE)).unwrap();
 
-    successor::install(&fixture.dir(), &checkout, Path::new("git")).unwrap();
+    successor::install(&fixture.dir(), &checkout, attempt, Path::new("git")).unwrap();
     let files = worktree_files(&checkout);
     assert_eq!(files["tracked.txt"], b"committed\ndirty edit\n");
     assert_eq!(files["untracked.txt"], b"new work\n");
+    // The bootstrap instructions are beside the checkout, never in it.
+    assert!(!checkout.join("aq-continuation").exists(), "{:?}", files.keys());
+    assert!(!files.keys().any(|path| path.contains("aq-continuation")));
+    let input = successor::bootstrap_input(&checkout, attempt);
+    assert!(!input.starts_with(&checkout), "{}", input.display());
+    assert_eq!(std::fs::read(&input).unwrap(), instructions);
+    // The pane driver uploads exactly them to the documented sandbox path.
     assert_eq!(
-        files[BOOTSTRAP_FILE],
-        std::fs::read(layout.work_root.join(BOOTSTRAP_FILE)).unwrap()
+        successor::SANDBOX_BOOTSTRAP_FILE,
+        "/aq/in/continuation/bootstrap.json"
+    );
+    let entries = successor::bootstrap_input_entries(&checkout, attempt).unwrap();
+    let uploaded: Vec<_> = entries.iter().map(|entry| entry.path().to_owned()).collect();
+    assert_eq!(uploaded, ["continuation", "continuation/bootstrap.json"]);
+    assert!(matches!(
+        &entries[1],
+        aq_sandbox_archive::tar::TreeEntry::File { data, .. } if *data == instructions
+    ));
+    // Another attempt beside the same checkout gets none.
+    assert!(
+        successor::bootstrap_input_entries(&checkout, Uuid::new_v4())
+            .unwrap()
+            .is_empty()
     );
     // Same checkout, same HEAD; the retained work stays uncommitted on it.
     use std::os::unix::fs::MetadataExt;
@@ -376,16 +411,20 @@ fn successor_launch_installs_hydrated_source_as_the_prepared_workspace() {
     let status = git(&checkout, &["status", "--porcelain", "--untracked-files=all"]);
     assert_eq!(
         status.lines().collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            " M tracked.txt",
-            "?? aq-continuation/bootstrap.json",
-            "?? untracked.txt"
-        ]),
+        BTreeSet::from([" M tracked.txt", "?? untracked.txt"]),
         "{status}"
     );
     // A replayed launch boundary installs the same tree again.
-    successor::install(&fixture.dir(), &checkout, Path::new("git")).unwrap();
+    successor::install(&fixture.dir(), &checkout, attempt, Path::new("git")).unwrap();
     assert_eq!(worktree_files(&checkout), files);
+    // A whole-tree add and commit of the session's workspace never carries them.
+    std::fs::write(checkout.join("session.txt"), "session edit\n").unwrap();
+    git(&checkout, &["add", "-A"]);
+    git(&checkout, &["commit", "-q", "-m", "whole tree"]);
+    assert_eq!(
+        committed_paths(&checkout),
+        BTreeSet::from(["session.txt", "tracked.txt", "untracked.txt"].map(String::from))
+    );
 }
 
 #[test]
@@ -394,6 +433,7 @@ fn successor_launch_refuses_a_retained_commit_off_the_granted_head() {
     let offer = fixture.attachment.fresh_offer_digest.clone();
     fixture.before_launch(&offer).unwrap().unwrap();
     let layout = successor::layout(&fixture.dir());
+    let attempt = fixture.attachment.successor.attempt_id;
     // The grant's branch moved on: its head is not the retained commit.
     let checkout = fixture.state.path().join("worktree");
     fresh_checkout(&layout.workspace(), &checkout);
@@ -402,7 +442,8 @@ fn successor_launch_refuses_a_retained_commit_off_the_granted_head() {
     git(&checkout, &["commit", "-q", "-m", "other"]);
     let before = worktree_files(&checkout);
 
-    let err = successor::install(&fixture.dir(), &checkout, Path::new("git")).unwrap_err();
+    let err = successor::install(&fixture.dir(), &checkout, attempt, Path::new("git"))
+        .unwrap_err();
     let text = format!("{err:#}");
     assert!(
         text.contains("is not the granted checkout head") && text.contains("launch refused"),
@@ -411,11 +452,41 @@ fn successor_launch_refuses_a_retained_commit_off_the_granted_head() {
     // Nothing was written: no retained work, no bootstrap instructions.
     assert_eq!(worktree_files(&checkout), before);
     assert!(!checkout.join(BOOTSTRAP_FILE).exists());
+    assert!(!successor::bootstrap_input(&checkout, attempt).exists());
+    assert!(
+        successor::bootstrap_input_entries(&checkout, attempt)
+            .unwrap()
+            .is_empty()
+    );
 
     // A prepared workspace that is not a Git checkout is refused the same way.
     let plain = fixture.state.path().join("plain");
     std::fs::create_dir(&plain).unwrap();
-    let err = successor::install(&fixture.dir(), &plain, Path::new("git")).unwrap_err();
+    let err = successor::install(&fixture.dir(), &plain, attempt, Path::new("git")).unwrap_err();
     assert!(format!("{err:#}").contains("not a Git checkout"), "{err:#}");
     assert!(std::fs::read_dir(&plain).unwrap().next().is_none());
+    assert!(!successor::bootstrap_input(&plain, attempt).exists());
+}
+
+#[test]
+fn successor_launch_refuses_an_installed_tree_that_differs_from_the_hydrated_one() {
+    let fixture = SuccessorFixture::new(true);
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    fixture.before_launch(&offer).unwrap().unwrap();
+    let layout = successor::layout(&fixture.dir());
+    let attempt = fixture.attachment.successor.attempt_id;
+    let checkout = fixture.state.path().join("worktree");
+    fresh_checkout(&layout.workspace(), &checkout);
+    // The checkout ignores `escape`, so the tree application leaves the
+    // retained source's link out of the workspace instead of following it.
+    std::fs::write(checkout.join(".git/info/exclude"), "escape\n").unwrap();
+    std::os::unix::fs::symlink("/etc", layout.workspace().join("escape")).unwrap();
+
+    let err = successor::install(&fixture.dir(), &checkout, attempt, Path::new("git"))
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("differs from the hydrated retained source"),
+        "{err:#}"
+    );
+    assert!(!successor::bootstrap_input(&checkout, attempt).exists());
 }

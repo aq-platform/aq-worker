@@ -181,7 +181,7 @@ pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEnt
     if config.harness == DriverHarness::Antigravity {
         antigravity::validate_environment(config.environment.keys().map(String::as_str))?;
     }
-    entries(
+    let mut inputs = entries(
         &LaunchInputs {
             arguments: &config.arguments,
             environment: &config.environment,
@@ -200,7 +200,13 @@ pub fn input_entries(config: &DriverConfig, prompt: &[u8]) -> Result<Vec<TreeEnt
             read_only_git: config.read_only_git,
         },
         prompt,
-    )
+    )?;
+    // An installed successor's bootstrap instructions, outside `/aq/work`.
+    inputs.extend(crate::hibernation::successor::bootstrap_input_entries(
+        &config.workspace,
+        config.owner.attempt_id,
+    )?);
+    Ok(inputs)
 }
 
 /// Entrypoint for `aq-worker sandbox-harness`. Exit code 0 only when the harness

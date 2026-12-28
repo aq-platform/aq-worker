@@ -356,9 +356,10 @@ impl NativeExecutor for ClaudeDockerExecutor {
             // `protocol/worker-lifecycle/v1`, "Discover an admitted successor
             // before attachment"): a successor AQ handed a parked predecessor's
             // claim attaches and hydrates its continuation here, before the
-            // launch boundary, and its hydrated retained source and bootstrap
-            // instructions replace the fresh checkout in the prepared worktree
-            // the sandbox is built from. A null lookup launches unchanged; any
+            // launch boundary, and its hydrated retained source replaces the
+            // fresh checkout in the prepared worktree the sandbox is built
+            // from; its bootstrap instructions stay outside that worktree and
+            // reach the session under `/aq/in`. A null lookup launches unchanged; any
             // refusal refuses the launch (`hibernation::successor`).
             if let Some(transport) = &self.lifecycle {
                 let state = root.parent().context("slot state root")?;
@@ -371,7 +372,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
                     let git = (self.node_git.as_ref())
                         .map_or_else(|| PathBuf::from("git"), |c| c.git.clone());
                     tokio::task::spawn_blocking(move || {
-                        crate::hibernation::successor::install(&dir, &worktree, &git)
+                        crate::hibernation::successor::install(&dir, &worktree, id, &git)
                     })
                     .await??;
                     tracing::info!(
