@@ -91,6 +91,8 @@ struct State {
     /// Files the fixture runner writes whenever it starts (a runner without
     /// material, such as a qualification's).
     any_start_files: Vec<(String, Vec<u8>)>,
+    /// Paths an environment requirements probe finds in the image.
+    image_paths: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -128,6 +130,7 @@ impl ScriptedDocker {
                 volume_opts: BTreeMap::new(),
                 start_files: Vec::new(),
                 any_start_files: Vec::new(),
+                image_paths: Default::default(),
             })),
             paused: Arc::new(watch::channel(false).0),
         }
@@ -182,6 +185,11 @@ impl ScriptedDocker {
             .unwrap()
             .start_files
             .push((path.into(), data));
+    }
+    /// An environment requirements probe finds `path` in the image from now on.
+    #[allow(dead_code)]
+    pub fn add_image_path(&self, path: &str) {
+        self.state.lock().unwrap().image_paths.insert(path.into());
     }
     pub fn pause(&self) {
         self.paused.send_replace(true);
@@ -409,6 +417,7 @@ fn route(state: &mut State, request: &DockerRequest) -> DockerResponse {
         (Put, ["containers", name, "archive"]) => state.put_archive(name, &query, &request.body),
         (Get, ["containers", name, "archive"]) => state.get_archive(name, &query),
         (Post, ["containers", name, "start"]) => state.start_container(name),
+        (Post, ["containers", name, "wait"]) => state.wait_container(name),
         (Post, ["containers", name, "exec"]) => {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             if state

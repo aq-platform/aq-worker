@@ -171,6 +171,36 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         Ok(worker.probe(&self.api, &image).await?)
     }
 
+    /// Whether this node's copy of `environment`, the `template` image it launches,
+    /// has every path the configuration requires of it. Nothing is probed for an
+    /// environment without requirements. An absent image is pulled, then probed.
+    pub async fn check_environment_requirements(
+        &mut self,
+        environment: &str,
+        template: &TemplateDigest,
+    ) -> Result<(), RequirementError> {
+        use aq_sandbox_archive::docker_engine::environment_requirements::probe;
+        let Some(requirements) = self.config.environment_requirements.get(environment) else {
+            return Ok(());
+        };
+        let requirements = requirements.clone();
+        let image_missing = || RequirementError::ImageMissing {
+            environment: environment.to_owned(),
+        };
+        let image = (self.config.template_image(template))
+            .ok_or_else(image_missing)?
+            .to_owned();
+        match probe(&self.api, &image, environment, &requirements).await {
+            Err(RequirementError::ImageMissing { .. }) => {
+                self.pull_template(template)
+                    .await
+                    .map_err(|_| image_missing())?;
+            }
+            result => return result,
+        }
+        probe(&self.api, &image, environment, &requirements).await
+    }
+
     /// Replaces the host statvfs used to measure the daemon's GraphRoot.
     pub fn with_statvfs(mut self, statvfs: impl Statvfs + 'static) -> Self {
         self.statvfs = Arc::new(statvfs);
