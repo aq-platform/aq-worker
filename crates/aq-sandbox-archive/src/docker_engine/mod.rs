@@ -7,6 +7,7 @@ mod workspace_transfer;
 pub use workspace_transfer::{WorkspaceRequest, WorkspaceResponse};
 mod checkpoint_worker;
 pub use checkpoint_worker::{CheckpointWorker, CheckpointWorkerError};
+pub mod environment_requirements;
 mod info;
 pub mod sandbox_labels;
 mod socket;

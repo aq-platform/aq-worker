@@ -95,6 +95,9 @@ impl Admission {
         client = client.with_sandbox_template(template.as_ref());
         // And what its sandbox can actually take: copy bound and task PostgreSQL.
         client = client.with_sandbox_capacity(&config.sandbox_capacity().await);
+        // The node's copy of its environments is probed afresh when a slot starts; the
+        // first poll's admission check reports a refusal (and rechecks it later).
+        let _ = (config.check_environment_requirements(std::time::Duration::ZERO)).await;
         let (held, journal) = open_scope(&config, worker.node_id, &node)?;
         let (heartbeat, shutdown) = if serviced {
             (None, shutdown)

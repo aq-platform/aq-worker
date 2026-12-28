@@ -102,6 +102,7 @@ impl State {
     pub(super) fn start_container(&mut self, name: &str) -> DockerResponse {
         let runner = self.runner;
         let material_path = self.material_path.clone();
+        let image_paths = self.image_paths.clone();
         let Some(container) = self.containers.get_mut(name) else {
             return error(404, "no such container");
         };
@@ -120,6 +121,19 @@ impl State {
             Runner::ExitsWith(code) => code,
             _ => 0,
         };
+        // An environment requirements probe exits 100 + the first missing requirement.
+        if container.body["Cmd"][1] == "aq-environment-requirements" {
+            let specs = container.body["Cmd"].as_array().unwrap()[2..].to_vec();
+            container.status = "exited";
+            container.exit_code = specs
+                .iter()
+                .position(|spec| {
+                    let (_, path) = spec.as_str().unwrap().split_once(':').unwrap();
+                    !image_paths.contains(path)
+                })
+                .map_or(0, |index| 101 + index as i32);
+            return empty(204);
+        }
         for (path, data) in self.any_start_files.clone() {
             let file = File {
                 data,
@@ -148,6 +162,14 @@ impl State {
             }
         }
         empty(204)
+    }
+
+    pub(super) fn wait_container(&mut self, name: &str) -> DockerResponse {
+        match self.containers.get(name) {
+            None => error(404, "no such container"),
+            Some(c) if c.status == "running" => error(409, "the double does not wait"),
+            Some(c) => ok_json(200, json!({ "StatusCode": c.exit_code })),
+        }
     }
 
     pub(super) fn stop_container(&mut self, name: &str) -> DockerResponse {
