@@ -185,6 +185,13 @@ pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     );
     Ok(bytes)
 }
+/// In a slot's `current`: the operation id of a `worker.capabilities.refresh` the receiver
+/// (`capabilities_refresh_v1`) passed on. The slot's next poll reprobes and reports afresh.
+pub const CAPABILITIES_REFRESH: &str = "capabilities-refresh";
+/// Beside [`CAPABILITIES_REFRESH`], once the slot acted on that order: `<order>\n<code>`, the
+/// admission deferral code after the reprobe (empty when the node admits).
+pub const CAPABILITIES_REFRESHED: &str = "capabilities-refreshed";
+
 impl NativeConfig {
     /// The Codex helper directory a launch of `manifest` copies into its sandbox.
     pub(super) fn codex_helpers(
@@ -266,6 +273,15 @@ impl NativeConfig {
     /// Why the node cannot admit a sandbox now, if it cannot. A disk shortfall first
     /// reclaims idle build outputs on the affected filesystem and checks again.
     pub(super) async fn check_backend_admission(&self) -> Result<(), AdmissionDeferral> {
+        self.check_backend_admission_refreshing(false).await
+    }
+
+    /// As [`Self::check_backend_admission`]; `refresh` (a `worker.capabilities.refresh` order)
+    /// probes the environment requirements afresh instead of reusing a recent result.
+    pub(super) async fn check_backend_admission_refreshing(
+        &self,
+        refresh: bool,
+    ) -> Result<(), AdmissionDeferral> {
         // A node that cannot complete requests to the server cannot launch what it is offered.
         aq_node_service::transport_health::deferral().map_or(Ok(()), Err)?;
         use aq_sandbox_archive::docker_engine::admit_reclaiming;
@@ -278,8 +294,46 @@ impl NativeConfig {
         let (docker, cache) = (&settings.host.docker_local, &settings.host.build_cache);
         let reclaim = || docker.daemon.reclaim_build_cache(cache.clone());
         admit_reclaiming(|| docker.check_admission(), reclaim).await?;
-        self.check_environment_requirements(self.requirements_recheck())
-            .await
+        (self.check_environment_requirements(self.requirements_max_age(refresh))).await
+    }
+
+    /// How old a requirement probe's result may be: none on a `worker.capabilities.refresh`
+    /// order, else [`Self::requirements_recheck`].
+    pub(super) fn requirements_max_age(&self, refresh: bool) -> std::time::Duration {
+        match refresh {
+            true => std::time::Duration::ZERO,
+            false => self.requirements_recheck(),
+        }
+    }
+
+    /// The `worker.capabilities.refresh` order (its operation id) the receiver left in this
+    /// slot's `current` ([`CAPABILITIES_REFRESH`]) that the slot has not yet acted on.
+    pub(super) fn capabilities_refresh_order(&self) -> Option<String> {
+        let order = std::fs::read_to_string(self.state_dir.join(CAPABILITIES_REFRESH)).ok()?;
+        let order = order.trim();
+        Uuid::parse_str(order).ok()?;
+        let done = std::fs::read_to_string(self.state_dir.join(CAPABILITIES_REFRESHED))
+            .unwrap_or_default();
+        (done.split('\n').next() != Some(order)).then(|| order.to_owned())
+    }
+
+    /// Records that this slot acted on `order`: `<order>\n<deferral code, or empty>`, which
+    /// the receiver reports as the refresh's outcome.
+    pub(super) fn acknowledge_capabilities_refresh(
+        &self,
+        order: &str,
+        deferral: Option<&AdmissionDeferral>,
+    ) {
+        let text = format!("{order}\n{}", deferral.map_or("", |d| d.code.as_str()));
+        let (path, staged) = (
+            self.state_dir.join(CAPABILITIES_REFRESHED),
+            self.state_dir.join(".capabilities-refreshed.tmp"),
+        );
+        if let Err(error) =
+            std::fs::write(&staged, text).and_then(|()| std::fs::rename(&staged, &path))
+        {
+            tracing::warn!(%error, "could not record the capabilities refresh");
+        }
     }
 
     /// How long a requirement probe's result stands: half the inventory TTL, the idle

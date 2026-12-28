@@ -88,10 +88,17 @@ impl Admission {
         if let Some(h) = &self.heartbeat {
             h.check()?;
         }
-        let offers = offers && self.backend_ready().await;
+        // A `worker.capabilities.refresh` order: reprobe now and send a new inventory, the
+        // commit the server waits for, instead of reusing the recent ones.
+        let refresh = self.config.capabilities_refresh_order();
+        let deferral = self.backend_deferral(refresh.is_some()).await;
+        let offers = offers && deferral.is_none();
         let inventory = &self.pipeline.inventory;
         let inventory_guard = inventory.gate.lock().await;
-        let need = inventory.poll_need(self.config.inventory_ttl_ms);
+        let need = match refresh {
+            Some(_) => u64::MAX,
+            None => inventory.poll_need(self.config.inventory_ttl_ms),
+        };
         let sequence = node_inventory(
             &self.pipeline,
             &self.producer,
@@ -99,6 +106,9 @@ impl Admission {
             need,
         )
         .await?;
+        if let Some(order) = &refresh {
+            (self.config).acknowledge_capabilities_refresh(order, deferral.as_ref());
+        }
         if !offers || *self.shutdown.borrow() {
             return Ok(None);
         }
@@ -163,8 +173,12 @@ impl Admission {
         false
     }
     pub(super) async fn backend_ready(&self) -> bool {
-        let deferral = self.config.check_backend_admission().await.err();
+        self.backend_deferral(false).await.is_none()
+    }
+    async fn backend_deferral(&self, refresh: bool) -> Option<aq_machine_load::AdmissionDeferral> {
+        let checked = self.config.check_backend_admission_refreshing(refresh);
+        let deferral = checked.await.err();
         aq_node_service::layout::report_admission_wait(&self.config.state_dir, deferral.clone());
-        deferral.is_none()
+        deferral
     }
 }

@@ -97,6 +97,15 @@ shell text. If the image is absent, the worker pulls it once and probes again.
   When the host is fixed, the node becomes eligible at that check without a
   restart. A probe that could not run (a daemon error) is not recorded, so the
   next check tries again.
+- **On `worker.capabilities.refresh`**, the node does not wait for that
+  interval. The server sends the node's receiver a `capabilities_refresh_v1`
+  job, which this receiver lists in `X-AQ-Receiver-Features`. The receiver
+  leaves the operation id in each polling slot's `current/capabilities-refresh`.
+  That slot's next idle poll reprobes the requirements, sends a fresh inventory
+  and writes `current/capabilities-refreshed` (`<operation id>` and the
+  deferral code, empty when the node admits). The receiver reports that code as
+  `details.admission_deferral`. A requirement that is still missing keeps its
+  typed code. A fixed host admits at once.
 - **A missing requirement** defers sandbox admission. The slot does not poll for
   offers and reserves nothing. The deferral code names the requirement and its
   path, for example `environment_toolchain_missing_opt_aq_rust` or
