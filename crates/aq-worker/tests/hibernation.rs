@@ -227,3 +227,4 @@ include!("hibernation/suspension.rs");
 include!("hibernation/checkpoint.rs");
 include!("hibernation/continuation.rs");
 include!("hibernation/http_lifecycle.rs");
+include!("hibernation/successor_launch.rs");

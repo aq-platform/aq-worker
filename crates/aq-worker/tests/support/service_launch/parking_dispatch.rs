@@ -30,6 +30,8 @@ struct Ledger {
     uploads: BTreeMap<Uuid, Upload>,
     reports: Vec<lifecycle::Packet>,
     polls: usize,
+    /// Successor continuation lookups (worker-lifecycle/v1) before launch.
+    lookups: Vec<Value>,
     observation_owner: Option<observations::Owner>,
     observation_receipts: BTreeMap<Uuid, observations::Receipt>,
     question: Option<Value>,
@@ -160,6 +162,14 @@ fn lifecycle_routes(
                     disk_release: None,
                     continuation: None,
                 })
+            },
+        ))
+        .route("/v1/worker/lifecycle/continuation/lookup", post(
+            |AxumState(ledger): LedgerState, headers: HeaderMap, Json(q): Json<Value>| async move {
+                node_auth(&headers);
+                ledger.lock().unwrap().lookups.push(q["successor"].clone());
+                // An ordinary admitted launch: no parked predecessor handed off.
+                Json(json!({"continuation_id": null}))
             },
         ))
         .route("/v1/worker/lifecycle/packets", post(
@@ -728,6 +738,7 @@ async fn dispatch_parking(codex: bool) {
         docker.container(&name).filter(|c| c.status == "running")
     })
     .await;
+    assert_eq!(ledger.lock().unwrap().lookups, [json!(binding)]);
     assert!(
         sandbox.layer.values().any(|entry| {
             let bytes = &entry.data;

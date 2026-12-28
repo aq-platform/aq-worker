@@ -196,11 +196,15 @@ impl super::CentralRetention for HttpRetention {
             .context("artifact commit omitted the retention receipt")
     }
 
+    /// A continuation reads the retained source archive (bounded like its
+    /// capture) and the small checkpoint documents.
     fn fetch(&self, receipt: &RetentionReceipt) -> Result<Vec<u8>> {
-        self.api.runtime.block_on(self.api.client.fetch_retained(
-            &self.reader,
-            receipt,
-            super::suspend::AGENT_CHECKPOINT_MAX_BYTES,
-        ))
+        let bound = match receipt.role {
+            ArtifactRole::Source => super::archive::MAX_SOURCE_BYTES,
+            _ => super::suspend::AGENT_CHECKPOINT_MAX_BYTES,
+        };
+        self.api
+            .runtime
+            .block_on(self.api.client.fetch_retained(&self.reader, receipt, bound))
     }
 }

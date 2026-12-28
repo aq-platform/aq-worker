@@ -328,13 +328,14 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 .context("Claude executor not preflighted")?;
             let id = grant.history().attempt_id();
             // The offer selects the harness; the launch profile maps the same manifest.
-            let (harness, binding) = {
+            let (harness, binding, offer_digest) = {
                 let state = pipeline.snapshot().await?;
                 let attempt = state.attempts.get(&id).context("native attempt absent")?;
                 let offered = &attempt.reservation.offer.offered;
                 (
                     offered.offer.manifest.harness.clone(),
                     offered.lifecycle_binding.clone(),
+                    aq_lifecycle_protocol::canonical_digest(&offered.offer)?,
                 )
             };
             let (_, mut pins) = self.select_launch_pins(&harness)?;
@@ -349,10 +350,28 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 }
                 lease
             };
-            // Server task 3a7e1c58 owns discovery of the continuation ID for a
-            // fresh native grant. The notice must be available before this
-            // launch boundary so attachment and hydration can precede execution.
             let root = self.result_root.clone().context("result root absent")?;
+            // worker-lifecycle/v1 successor discovery (aq-server
+            // `protocol/worker-lifecycle/v1`, "Discover an admitted successor
+            // before attachment"): a successor AQ handed a parked predecessor's
+            // claim attaches and hydrates its continuation here, before the
+            // launch boundary. A null lookup launches unchanged; any refusal
+            // refuses the launch (`hibernation::successor`).
+            if let Some(transport) = &self.lifecycle {
+                let state = root.parent().context("slot state root")?;
+                let dir = super::parking::continuation_directory(state, id);
+                if let Some(woken) = transport
+                    .continue_successor(&binding, &offer_digest, dir)
+                    .await?
+                {
+                    tracing::info!(
+                        attempt_id = %id,
+                        attachment_digest = %woken.attachment_digest.as_str(),
+                        gate = ?woken.gate,
+                        "native successor continuation attached and hydrated before launch"
+                    );
+                }
+            }
             pins.permission_digest = pipeline.phase_permission_digest(&grant).await?;
             let channel = pipeline
                 .create_result_channel_in_namespace(&grant, root.clone(), pins)
