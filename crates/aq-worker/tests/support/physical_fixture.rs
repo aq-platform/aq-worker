@@ -100,7 +100,14 @@ fn synthetic() -> Export {
         bundle,
     }
 }
+struct RegisteredLaunch {
+    identity: WorkerIdentity,
+    journal: PathBuf,
+}
+#[allow(dead_code)]
 struct Inputs {
+    origin: String,
+    lifecycle_binding: aq_lifecycle_protocol::Binding,
     pipeline: Option<Arc<InputPipeline>>,
     result_pins: Option<crate::native::result::ResultInstallationPins>,
     preparation: Option<Arc<Preparation>>,
@@ -161,7 +168,7 @@ fn phase_execution_delivery(
     r.issued_at_ms = 2000;
     r.grant.binding = q.original.binding.clone();
     r.grant.expires_at_ms = 2000 + window;
-    r.execution_deadline_ms = 22000;
+    r.execution_deadline_ms = 2000 + p.original.offered.offer.manifest.resources.wall_time_ms;
     r.versions.record_revision = accepted.versions.record_revision + 1;
     r.versions.authority_revision = accepted.versions.authority_revision + 1;
     r.versions.grant_revision = 1;
@@ -293,7 +300,7 @@ fn phase_execution_delivery(
         .unwrap();
     d
 }
-fn configure_result_fixture(offered:&mut NativeOffer)->(crate::native::result::ResultInstallationPins,BTreeMap<String,Vec<u8>>){
+fn configure_result_fixture(offered:&mut NativeOffer, parking: bool)->(crate::native::result::ResultInstallationPins,BTreeMap<String,Vec<u8>>){
     use crate::native::adapter::result_profile::{ResultAdapterDefinition,ResultAdapterKind};
     use crate::native::result::ResultInstallationPins;
     use aq_session_protocol::{ContextDelivery,Text};
@@ -311,9 +318,15 @@ fn configure_result_fixture(offered:&mut NativeOffer)->(crate::native::result::R
     offered.startup.payload.digest=Digest::of(&payload);offered.startup.payload_bytes=payload.len()as u64;offered.startup.payload_tokens_upper_bound=payload.len()as u64;
     offered.startup.startup_inputs.push(aq_admission::startup::InputSpan{artifact:instruction.clone(),offset:28,bytes:text.len()as u64});
     let reference=|id:&str|ArtifactRef{id:Text::new(id).unwrap(),version:Text::new("1").unwrap(),digest:Digest::of(id.as_bytes())};
-    let definition=ResultAdapterDefinition{schema_version:1,profile:ResultAdapterKind::Codex0166TrustedNodeNamedReadonlyLocalV1,runtime:qualification().runtime,
+    let profile = match (parking, m.harness.harness.as_str()) {
+        (true, "claude") => ResultAdapterKind::Claude2318DockerLocalV1,
+        (true, "codex") => ResultAdapterKind::Codex0166DockerLocalV1,
+        _ => ResultAdapterKind::Codex0166TrustedNodeNamedReadonlyLocalV1,
+    };
+    let mut definition=ResultAdapterDefinition{schema_version:1,profile,runtime:qualification().runtime,
         environment:m.harness.environment.clone(),client_manifest:reference("aq.agent-result-client-installation"),client_executable:reference("synthetic-client"),
         contract:aq_agent_result_local::artifact(),recipe:aq_codex_mapper::result_local_recipe_artifact(),permission_digest:canonical_digest(&m.permissions).unwrap(),additional_permission_digests:Vec::new(),reserved_client_bytes:64*1024*1024};
+    definition.recipe = definition.recipe_artifact();
     let adapter=definition.artifact().unwrap();m.harness.adapter=adapter.clone();
     let new_descriptor=offered.startup.artifact().unwrap();
     for module in &mut offered.offered.offer.manifest.modules {if *module==old_descriptor{*module=new_descriptor.clone();}}
@@ -331,6 +344,49 @@ fn configure_result_fixture(offered:&mut NativeOffer)->(crate::native::result::R
     offered.offered.offer.binding.launch_manifest_digest=canonical_digest(&offered.offered.offer.manifest).unwrap();
     let pins=ResultInstallationPins{adapter,contract:definition.contract,client_manifest:definition.client_manifest,client_executable:definition.client_executable,environment:definition.environment,recipe:definition.recipe,permission_digest:definition.permission_digest,reserved_client_bytes:definition.reserved_client_bytes};
     (pins,bodies)
+}
+fn fixture_offer(codex: bool, output_only: bool, parking: bool) -> NativeOffer {
+    let mut offered = offer();
+    if codex {
+        let m = &mut offered.offered.offer.manifest;
+        m.harness.harness = aq_session_protocol::Text::new("codex").unwrap();
+        m.harness.cli_version = aq_session_protocol::Text::new(aq_codex_mapper::CODEX_CLI_VERSION).unwrap();
+        m.model.provider = aq_session_protocol::Text::new("openai").unwrap();
+        m.model.model = aq_session_protocol::Text::new("gpt-5.1-codex-mini").unwrap();
+        m.model.reasoning = aq_session_protocol::Text::new("medium").unwrap();
+        m.model.spending_budget = None;
+    }
+    if parking {
+        let launch = &mut offered.offered.offer;
+        let m = &mut launch.manifest;
+        m.resources.wall_time_ms = 60_000;
+        m.resources.memory_bytes = 256 * 1024 * 1024;
+        m.resources.process_limit = 64;
+        for cap in launch.required_capabilities.iter_mut().chain(&mut m.harness.required_capabilities) {
+            if cap.id.as_str() == aq_session_protocol::NATIVE_CONFINEMENT_CAPABILITY {
+                cap.id = aq_session_protocol::Text::new(aq_session_protocol::CONTAINER_CONFINEMENT_CAPABILITY).unwrap();
+            }
+        }
+        if !codex {
+            m.harness.harness = aq_session_protocol::Text::new("claude").unwrap();
+            m.harness.cli_version =
+                aq_session_protocol::Text::new(aq_harness_catalog::CLAUDE_CLI_VERSION).unwrap();
+            m.model.provider = aq_session_protocol::Text::new("anthropic").unwrap();
+            m.model.model = aq_session_protocol::Text::new("claude-sonnet-4-6").unwrap();
+            m.model.spending_budget = None;
+            m.model.reasoning = aq_session_protocol::Text::new("default").unwrap();
+        }
+    }
+    if output_only {
+        offered.offered.offer.manifest.terminal.input_enabled = false;
+        offered.offered.offer.binding.launch_manifest_digest =
+            aq_session_protocol::canonical_digest(&offered.offered.offer.manifest).unwrap();
+    }
+    offered.offered.reservation_ttl_ms = 30_000;
+    if parking {
+        offered.offered.clock = DeliveryClock::new(1500, 30_000).unwrap();
+    }
+    offered
 }
 impl Inputs {
     fn pipeline(&self) -> &Arc<InputPipeline> {
@@ -380,7 +436,7 @@ impl Inputs {
         Box::pin(Self::new_count_policy_impl(export, true, 0, codex, codex, false, (false, true))).await
     }
     async fn new_count_policy_impl(
-        mut export: Export,
+        export: Export,
         phase_mode: bool,
         count: usize,
         output_only: bool,
@@ -388,29 +444,47 @@ impl Inputs {
         defer_phase_accept: bool,
         result_and_workspace_required: (bool, bool),
     ) -> Self {
+        Box::pin(Self::start_peer(export, phase_mode, count, output_only, codex,
+            defer_phase_accept, result_and_workspace_required, None)).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn start_peer(
+        mut export: Export,
+        phase_mode: bool,
+        count: usize,
+        output_only: bool,
+        codex: bool,
+        defer_phase_accept: bool,
+        result_and_workspace_required: (bool, bool),
+        registered: Option<RegisteredLaunch>,
+    ) -> Self {
         let (result, workspace_required) = result_and_workspace_required;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("journal");
         let materials = dir.path().join("materials");
         fs::create_dir(&materials).unwrap();
         fs::set_permissions(&materials, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut offered = offer();
-        if codex {
-            let m = &mut offered.offered.offer.manifest;
-            m.harness.harness = aq_session_protocol::Text::new("codex").unwrap();
-            m.harness.cli_version = aq_session_protocol::Text::new(aq_codex_mapper::CODEX_CLI_VERSION).unwrap();
-            m.model.provider = aq_session_protocol::Text::new("openai").unwrap();
-            m.model.model = aq_session_protocol::Text::new("gpt-5.1-codex-mini").unwrap();
-            m.model.reasoning = aq_session_protocol::Text::new("medium").unwrap();
-            m.model.spending_budget = None;
+        let parking = registered.is_some();
+        let identity = registered.as_ref().map(|r| r.identity.clone()).unwrap_or_else(identity);
+        let mut offered = fixture_offer(codex, output_only, parking);
+        if parking {
+            let launch = &mut offered.offered.offer;
+            let aq_session_protocol::SessionIdentity::Remote {node_id, boot_id, ..} =
+                &mut launch.binding.session else { unreachable!() };
+            (*node_id, *boot_id) = (identity.node_id, identity.boot_id);
+            launch.manifest.bindings.session = launch.binding.session.clone();
         }
-        if output_only {
-            offered.offered.offer.manifest.terminal.input_enabled = false;
-            offered.offered.offer.binding.launch_manifest_digest =
-                aq_session_protocol::canonical_digest(&offered.offered.offer.manifest).unwrap();
+        let (result_pins,result_bodies)=if result {
+            let (pins,bodies)=configure_result_fixture(&mut offered, parking);
+            (Some(pins),bodies)
+        } else {
+            (None,BTreeMap::new())
+        };
+        if parking {
+            offered.offered.offer.validate().unwrap();
+            offered.offered.lifecycle_binding =
+                aq_admission::transport::lifecycle_binding(&offered.offered.offer).unwrap();
         }
-        offered.offered.reservation_ttl_ms = 30000;
-        let (result_pins,result_bodies)=if result {let (p,b)=configure_result_fixture(&mut offered);(Some(p),b)}else{(None,BTreeMap::new())};
         let mut spec: ProfiledExecutionSpec = serde_json::from_value(
             serde_json::from_slice::<Value>(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),
                 "/../../vendor/aq-admission-0.1.7/artifacts/execution-spec.fixture.json"
@@ -419,9 +493,13 @@ impl Inputs {
                 .clone(),
         )
         .unwrap();
+        spec.lifecycle = offered.offered.lifecycle_binding.clone();
         spec.outcome_artifact=offered.offered.offer.manifest.bindings.outcome.clone();
         spec.source.repository_id = export.manifest.source.repository_id;
         spec.source.resolved_object.hex = export.manifest.source.base.hex.clone();
+        if parking {
+            spec.source.expires_at_ms = offered.offered.clock.expires_at_ms;
+        }
         let bytes = spec.canonical_bytes().unwrap();
         let reference = spec.artifact().unwrap();
         offered.offered.offer.binding.execution_spec_digest = reference.digest.clone();
@@ -481,7 +559,7 @@ impl Inputs {
         let mut capacity = limits();
         capacity.disk_bytes = 64 * 1024 * 1024 * 1024;
         let poll_offer = offered.clone();
-        let mut journal = Journal::create_identity(&root, identity(), capacity).unwrap();
+        let mut journal = Journal::create_identity(&root, identity.clone(), capacity).unwrap();
         let id = journal
             .reserve_with_workspaces(
                 offered.clone(),
@@ -501,6 +579,9 @@ impl Inputs {
         } else {
             Some(journal.begin_accept(id, capabilities()).unwrap())
         };
+        let journal_root = registered
+            .map(|r| r.journal)
+            .unwrap_or_else(|| root.clone());
         let cap = journal.state().attempts[&id].reservation.deadline_ns;
         export.manifest.resolved_spec_digest = reference.digest.as_str().into();
         let mut delivery: PreparationDelivery =
@@ -510,16 +591,38 @@ impl Inputs {
         delivery.original.binding = offered.offered.offer.binding.clone();
         delivery.original.materials[0].binding = offered.offered.offer.binding.clone();
         delivery.original.materials[0].expires_at_ms = 30000;
+        let material = if codex && parking {
+            let token = |kind| format!("generated-{kind}-{}", "x".repeat(24));
+            serde_json::to_vec(&json!({
+                "auth_mode": "chatgpt",
+                "tokens": {"id_token": token("id"), "access_token": token("access"),
+                    "refresh_token": token("refresh"), "account_id": "fixture"},
+            })).unwrap()
+        } else if codex {
+            b"synthetic-upstream-key".to_vec()
+        } else if parking {
+            b"generated-claude-login".to_vec()
+        } else {
+            b"synthetic-key".to_vec()
+        };
+        if parking && !codex {
+            delivery.original.materials[0].provider = aq_admission::Label::new("anthropic").unwrap();
+            delivery.original.materials[0].material_bytes = material.len() as u64;
+            delivery.original.materials[0].material_digest = Digest::of(&material);
+        }
         if codex {
             delivery.original.materials[0].provider = aq_admission::Label::new("openai").unwrap();
-            delivery.original.materials[0].material_bytes = b"synthetic-upstream-key".len() as u64;
-            delivery.original.materials[0].material_digest = Digest::of(b"synthetic-upstream-key");
+            delivery.original.materials[0].material_bytes = material.len() as u64;
+            delivery.original.materials[0].material_digest = Digest::of(&material);
         }
         let material_lease = delivery.original.materials[0].clone();
         let phase_fixture: Value = published_phase_fixture();
         let mut phase_proposal: phase::Proposal =
             serde_json::from_value(phase_fixture["proposal"].clone()).unwrap();
         phase_proposal.original = offered.clone();
+        if parking {
+            phase_proposal.policy.maximum_execution_lease_ms = 60_000;
+        }
         phase_proposal.spec = spec.clone();
         phase_proposal.choice.selection_digest = spec.selection_digest.clone();
         phase_proposal.choice.model = offered.offered.offer.manifest.model.clone();
@@ -604,9 +707,9 @@ impl Inputs {
         };
 
         let mode = Arc::new(AtomicU8::new(0));
-        let r1 = root.clone();
-        let r2 = root.clone();
-        let presence_root = root.clone();
+        let r1 = journal_root.clone();
+        let r2 = journal_root.clone();
+        let presence_root = journal_root.clone();
         let m = export.manifest.clone();
         let status = m.clone();
         let range_mode = mode.clone();
@@ -725,6 +828,7 @@ impl Inputs {
                 r
             }
         };
+        let range_root = journal_root.clone();
         let range_route =
             move |HttpPath((id, member)): HttpPath<(Uuid, String)>,
                   Query(query): Query<std::collections::HashMap<String, u64>>| {
@@ -734,7 +838,7 @@ impl Inputs {
                 } else {
                     export.bundle.clone()
                 };
-                let root = root.clone();
+                let root = range_root.clone();
                 let mode = range_mode.clone();
                 async move {
                     let offset = query["offset"];
@@ -785,18 +889,14 @@ impl Inputs {
             };
         let material_route = move |Json(request): Json<MaterialFetch>| {
             let lease = material_lease.clone();
+            let bytes = material.clone();
             async move {
                 assert_eq!(request.lease_id, lease.lease_id);
                 let delivery = MaterialDelivery {
                     lease,
                     clock: DeliveryClock::new(1700, 30000).unwrap(),
                 };
-                let bytes = if codex {
-                    b"synthetic-upstream-key".as_slice()
-                } else {
-                    b"synthetic-key".as_slice()
-                };
-                let mut response = bytes.to_vec().into_response();
+                let mut response = bytes.into_response();
                 response
                     .headers_mut()
                     .insert("content-type", "application/octet-stream".parse().unwrap());
@@ -962,7 +1062,7 @@ impl Inputs {
                 Json(receipt).into_response()
             }
         };
-        let phase_execution_root = dir.path().join("journal");
+        let phase_execution_root = journal_root;
         let phase_execution_window = grant_window_ms.clone();
         let phase_execution_mode = grant_mode.clone();
         let admission_refusals = Arc::new(Mutex::new(std::collections::VecDeque::<(u16, String)>::new()));
@@ -1120,14 +1220,20 @@ impl Inputs {
                 }
             };
         let poll_calls = scoped_calls.clone();
+        let offered_once = Arc::new(AtomicBool::new(false));
         let poll_route = move |Json(q): Json<aq_admission::transport::Poll>| {
             let offer = poll_offer.clone();
             let calls = poll_calls.clone();
+            let offered_once = offered_once.clone();
             async move {
                 calls.lock().unwrap().push(("poll".into(), serde_json::to_value(&q).unwrap()));
                 Json(ControlReply::Poll(aq_admission::control::NativePollPage {
                     schema_version: 1, operation_id: q.operation_id, identity: q.identity,
-                    server_time_ms: offer.offered.clock.server_time_ms, offers: vec![offer], cancellations: vec![], next_after: None,
+                    server_time_ms: offer.offered.clock.server_time_ms,
+                    offers: if !parking || (q.available.slots > 0 && !offered_once.swap(true, Ordering::SeqCst)) {
+                        vec![offer]
+                    } else { Vec::new() },
+                    cancellations: vec![], next_after: None,
                 }))
             }
         };
@@ -1167,9 +1273,10 @@ impl Inputs {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin = format!("http://{address}");
         let client = NativeClient::from_config(&crate::config::WorkerConfig {
-            server_url: format!("http://{address}"),
-            node_id: identity().node_id,
+            server_url: origin.clone(),
+            node_id: identity.node_id,
             credential: "synthetic-node-secret".into(),
             cf_client_id: None,
             cf_client_secret: None,
@@ -1184,7 +1291,7 @@ impl Inputs {
             (None,None)
         } else {
             let p = client
-                .$propose(&identity(), &offered, &phase_proposal.negotiation, cap)
+                .$propose(&identity, &offered, &phase_proposal.negotiation, cap)
                 .await
                 .unwrap();
             let source_profile: ArtifactRef = serde_json::from_value(
@@ -1200,9 +1307,11 @@ impl Inputs {
             proposed = Some(p);
             (None, Some(a))
         };
-        let store = MaterialStore::open(&materials, identity(), 32).unwrap();
+        let store = MaterialStore::open(&materials, identity, 32).unwrap();
         let pipeline = Arc::new(InputPipeline::new(journal, store, client.clone()));
         Self {
+            origin,
+            lifecycle_binding: offered.offered.lifecycle_binding,
             pipeline: Some(pipeline),
             result_pins,
             preparation,
@@ -1297,6 +1406,9 @@ impl GitPeer {
         Self::profile(journal, m, true)
     }
     fn profile(journal: PathBuf, m: TransferManifest, native_inspection: bool) -> Self {
+        Self::at(journal, m, native_inspection, None)
+    }
+    fn at(journal: PathBuf, m: TransferManifest, native_inspection: bool, git_root: Option<PathBuf>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.path().join("git.sock");
@@ -1310,8 +1422,10 @@ impl GitPeer {
         )
         .unwrap();
         let wid = Uuid::new_v4();
-        let work = dir.path().join("workspaces").join(wid.to_string());
-        fs::create_dir_all(&work).unwrap();
+        let work = git_root.as_deref().unwrap_or(dir.path()).join("workspaces").join(wid.to_string());
+        if git_root.is_none() {
+            fs::create_dir_all(&work).unwrap();
+        }
         let mode = Arc::new(AtomicU8::new(0));
         let calls = Arc::new(Mutex::new(vec![]));
         let stop = Arc::new(AtomicBool::new(false));
@@ -1335,6 +1449,9 @@ impl GitPeer {
                 BufReader::new(conn.try_clone().unwrap())
                     .read_line(&mut line)
                     .unwrap();
+                if line.is_empty() {
+                    continue;
+                }
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let operation = req["operation"].as_str().unwrap();
                 if operation != "capabilities" {
@@ -1393,6 +1510,9 @@ impl GitPeer {
                     }
                     "workspace.create" => {
                         fs::create_dir_all(&work).unwrap();
+                        if git_root.is_some() {
+                            fs::write(work.join("retained.txt"), "owner wait fixture").unwrap();
+                        }
                         if created.is_null() {
                             created = json!({"workspace_id":wid,"repository_id":m.source.repository_id,"binding_generation":1,"generation":1,"base":m.source.base.hex,"path":work,"lifecycle":"active","allocating_operation":req["operation_id"],"last_checkpoint":null,"retiring_operation":null,"config_digest":"a".repeat(64)});
                         }

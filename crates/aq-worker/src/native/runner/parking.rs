@@ -137,12 +137,20 @@ impl Parking {
         live: bool,
         stop_host: impl FnMut() -> Result<HostObservation>,
     ) -> Result<Suspended> {
-        let agent = HarnessLifecycle::new(harness.clone(), self.transport.artifacts.clone())?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        // Checkpoint, retention and reporting reuse HTTP pools. Drive their
+        // connections on one reactor so the next port can reuse an idle connection.
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
+        let agent = HarnessLifecycle::with_runtime(
+            harness.clone(),
+            self.transport.artifacts.clone(),
+            runtime.clone(),
+        );
         let mut ports = Ports {
-            runtime,
+            runtime: runtime.clone(),
             agent,
             harness,
             stop_host,
@@ -154,9 +162,10 @@ impl Parking {
         let layout = CredentialLayout::new(dir.join("runner"), dir.join("work"));
         let mut suspender =
             Suspender::new(dir, self.binding.clone(), layout).with_chunk_bytes(CHUNK_BYTES);
-        let mut api = HttpLifecycleApi::from_client(self.transport.client.clone())?;
+        let mut api =
+            HttpLifecycleApi::with_runtime(self.transport.client.clone(), runtime.clone());
         let mut retention = HttpRetention::new(
-            HttpLifecycleApi::from_client(self.transport.client.clone())?,
+            HttpLifecycleApi::with_runtime(self.transport.client.clone(), runtime),
             self.transport.artifacts.clone(),
             self.binding.clone(),
         );
@@ -255,7 +264,7 @@ impl Source {
 }
 
 struct Ports<F> {
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
     agent: HarnessLifecycle,
     harness: Arc<HarnessCheckpoint>,
     stop_host: F,
