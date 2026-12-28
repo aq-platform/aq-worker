@@ -1,11 +1,13 @@
 //! Operator-installed configuration, never received from a task.
 use super::*;
+use crate::backend::TemplateDigest;
 use crate::native::adapter::{AdapterManifest, ExpectedAdapter, InstalledAdapter};
 use aq_admission::{scoped_presence, transport::Feature};
 use aq_machine_load::AdmissionDeferral;
+use aq_node_service::template_allowlist::{Loader, TemplateAllowlistConfig};
 use aq_session_protocol::{ArtifactRef, Capability, Digest, Validate};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     fs::{Metadata, OpenOptions},
     io::Read,
@@ -101,7 +103,7 @@ impl ConfiguredPreparation {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeConfig {
     pub schema_version: u32,
@@ -124,12 +126,22 @@ pub struct NativeConfig {
     pub inventory_adapter: ArtifactRef,
     pub inventory_evidence: ArtifactRef,
     pub harness_qualifications: Vec<ArtifactRef>,
+    #[serde(default)]
+    pub template_allowlist: Option<TemplateAllowlistConfig>,
+    #[serde(default)]
+    pub template_harness_qualifications: BTreeMap<String, ArtifactRef>,
     pub inventory_ttl_ms: u64,
+    /// Maximum consecutive stale-input refusals before declining (default 3).
+    #[serde(default = "default_admission_race_limit")]
+    pub admission_race_limit: u32,
     #[serde(default)]
     pub executor: Option<super::codex::ExecutorConfig>,
     /// Spec 0016 §5.3: the node's per-project repositories and its git.
     #[serde(default)]
     pub node_git: Option<aq_node_git::Config>,
+}
+fn default_admission_race_limit() -> u32 {
+    3
 }
 fn file_version(file: &Metadata) -> (u64, i64, i64, i64, i64) {
     (
@@ -152,10 +164,7 @@ fn validate_private_metadata(path: &Path, before: &Metadata, maximum: usize) -> 
     Ok(())
 }
 pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    ensure!(
-        path.is_absolute() && path.canonicalize()? == path,
-        "native configuration must be canonical"
-    );
+    crate::native::require_canonical_path(path, "native configuration", None)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -177,22 +186,97 @@ pub(super) fn private_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl NativeConfig {
+    /// The Codex helper directory a launch of `manifest` copies into its sandbox.
+    pub(super) fn codex_helpers(
+        &self,
+        manifest: &aq_session_protocol::LaunchManifest,
+    ) -> Option<&std::path::Path> {
+        let codex = self.docker_settings()?.codex.as_ref()?;
+        (manifest.harness.harness.as_str() == "codex")
+            .then_some(codex.runtime_bundle.as_deref())
+            .flatten()
+    }
+    fn docker_settings(&self) -> Option<&ClaudeDockerSettings> {
+        match &self.executor {
+            Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) => Some(settings),
+            _ => None,
+        }
+    }
+    /// Read-only sibling snapshots are bound from the slot's Git root into the sandbox.
+    fn read_only_mounts(&self) -> std::result::Result<(), String> {
+        let settings = self
+            .docker_settings()
+            .ok_or("the native executor is not docker-local")?;
+        let paths = settings.host.docker_local.project_bind_paths().ok_or(
+            "no worker-to-daemon path mapping (workspace_bind_paths or AQ_WORKER_DAEMON_STATE_ROOT)",
+        )?;
+        paths
+            .on_daemon(&self.git_root)
+            .map(drop)
+            .map_err(|e| format!("{e:#}"))
+    }
+    /// Probe `lfs_v1`, `submodule_v1` and `leased_branch_v1` from the actual trusted runtime, now.
+    pub fn git_feature_report(&self) -> aq_node_git::features::FeatureReport {
+        let node = self.node_git.as_ref().map(|c| {
+            aq_node_git::NodeGit::new(
+                c.git.clone(),
+                c.repositories.clone(),
+                (c.author_name.clone(), c.author_email.clone()),
+                c.limits(),
+            )
+        });
+        aq_node_git::features::FeatureProbe {
+            node: node.as_ref(),
+            read_only_mounts: self.read_only_mounts(),
+        }
+        .run()
+    }
+    /// The capabilities one registration advertises: the configured ones without
+    /// any source-feature claim, plus exactly the features proven by a fresh probe.
+    pub fn registered_capabilities(&self) -> Result<Vec<Capability>> {
+        let report = self.git_feature_report();
+        crate::native::git_features::record(&report);
+        crate::native::git_features::advertised(&self.capabilities, &report)
+    }
+    pub(super) async fn check_checkpoint_worker(
+        &self,
+        manifest: &aq_session_protocol::LaunchManifest,
+    ) -> Result<()> {
+        use crate::backend::docker_local::DockerLocalBackend as Docker;
+        use crate::native::launch::claude_docker::own_driver;
+        let Some(settings) = self.docker_settings() else {
+            return Ok(());
+        };
+        let host = &settings.host;
+        if !host.agent_channel.is_required()
+            || !(aq_handoff_note::harness::runs_claude_recipe(manifest.harness.harness.as_str())
+                || manifest.harness.harness.as_str() == "codex")
+        {
+            return Ok(());
+        }
+        let mut docker = host.docker_local.clone();
+        let template = docker.offered_template(&manifest.harness.environment, &host.template)?;
+        let worker = own_driver()?.0.checkpoint_worker();
+        Docker::connect_unix(docker)
+            .await?
+            .check_checkpoint_worker(&worker, &template)
+            .await
+    }
+
     /// Why the node cannot admit a sandbox now, if it cannot. A disk shortfall first
-    /// reclaims stale build-cache keys and checks again.
+    /// reclaims idle build outputs on the affected filesystem and checks again.
     pub(super) async fn check_backend_admission(&self) -> Result<(), AdmissionDeferral> {
         // A node that cannot complete requests to the server cannot launch what it is offered.
         aq_node_service::transport_health::deferral().map_or(Ok(()), Err)?;
-        use aq_sandbox_archive::{build_cache::BuildCacheConfig, docker_engine::admit_reclaiming};
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
+        use aq_sandbox_archive::docker_engine::admit_reclaiming;
+        let Some(settings) = self.docker_settings() else {
             return Ok(());
         };
         let journal = fs2::available_space(self.state_dir.join("journal"));
         let minimum = crate::config::MINIMUM_FREE_JOURNAL_BYTES;
         AdmissionDeferral::check_free(journal, minimum, "native_journal")?;
-        let reclaim = || BuildCacheConfig::reclaim_off_runtime(settings.host.build_cache.clone());
-        let docker = &settings.host.docker_local;
+        let (docker, cache) = (&settings.host.docker_local, &settings.host.build_cache);
+        let reclaim = || docker.daemon.reclaim_build_cache(cache.clone());
         Ok(admit_reclaiming(|| docker.check_admission(), reclaim).await?)
     }
 
@@ -200,11 +284,7 @@ impl NativeConfig {
     /// `None` without a docker-local template, or while that image is not present there.
     pub(super) async fn resolved_launch_template(&self) -> Option<crate::backend::TemplateDigest> {
         use crate::backend::docker_local::DockerLocalBackend as Docker;
-        let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
-            &self.executor
-        else {
-            return None;
-        };
+        let settings = self.docker_settings()?;
         let (docker, template) = (&settings.host.docker_local, &settings.host.template);
         let backend = Docker::connect_unix(docker.clone());
         let resolved = async { backend.await?.resolve_template(template).await }.await;
@@ -219,29 +299,118 @@ impl NativeConfig {
         resolved.ok().flatten()
     }
 
+    /// Workspace transfers stream without an aggregate byte ceiling. Report
+    /// whether a task PostgreSQL can run. That needs a
+    /// `project_environments` build and a qualified sandbox daemon whose user namespace maps the
+    /// runner and database accounts; a single-UID daemon cannot, whatever images it holds.
+    pub(super) async fn sandbox_capacity(&self) -> crate::native::http::SandboxCapacity {
+        use crate::backend::docker_local::{DockerLocalBackend as Docker, UnixSocketTransport};
+        let Some(settings) = self.docker_settings() else {
+            return Default::default();
+        };
+        let docker = &settings.host.docker_local;
+        let postgres = cfg!(feature = "project_environments")
+            && Docker::connect_unix(docker.clone()).await.is_ok()
+            && aq_sandbox_archive::docker_engine::maps_task_postgres_accounts(
+                &UnixSocketTransport::new(docker.socket.clone()),
+                std::time::Duration::from_millis(docker.api_timeout_ms),
+            )
+            .await;
+        if !postgres {
+            tracing::info!("task PostgreSQL not reported: the sandbox daemon cannot run it");
+        }
+        crate::native::http::SandboxCapacity {
+            // Keep the existing capacity wire contract: None means no executor.
+            // Streaming has no aggregate copy ceiling; report the representable maximum.
+            copy_bound_bytes: Some(u64::MAX),
+            postgres,
+        }
+    }
+
     /// The slot's aq-git and, when `node_git` is configured, the node's git with its remote.
     pub fn git_client(&self, worker: &crate::config::WorkerConfig) -> Result<GitClient> {
         let mut git = GitClient::new(&self.git_socket, &self.git_root)?;
-        if let Some(node) = &self.node_git {
-            let cf = worker
-                .cf_client_id
-                .as_deref()
-                .zip(worker.cf_client_secret.as_deref());
-            let remote = aq_node_git::Remote::new(&worker.server_url, &worker.credential, cf);
-            git.node = Some(node.node(remote).into());
-        }
+        git.node = self.git_node(worker);
         Ok(git)
     }
+    /// Node Git remains available after the slot's aq-git service has stopped.
+    pub fn git_node(&self, worker: &crate::config::WorkerConfig) -> Option<Arc<aq_node_git::Node>> {
+        let node = self.node_git.as_ref()?;
+        let cf = worker
+            .cf_client_id
+            .as_deref()
+            .zip(worker.cf_client_secret.as_deref());
+        let remote = aq_node_git::Remote::new(&worker.server_url, &worker.credential, cf);
+        Some(node.node(remote).into())
+    }
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = private_file(path, 65536)?;
+        Self::load_for_node(Loader::new(path))
+    }
+    pub fn load_for_node(loader: Loader<'_>) -> Result<Self> {
+        let bytes = private_file(loader.config_path, 65536)?;
         let config: Self =
             serde_json::from_slice(&bytes).context("invalid native configuration")?;
         config.validate()?;
+        config.validate_template_harnesses(loader)?;
         Ok(config)
+    }
+    fn validate_template_harnesses(&self, loader: Loader<'_>) -> Result<()> {
+        let Some(allowlist) = &self.template_allowlist else {
+            ensure!(
+                self.template_harness_qualifications.is_empty(),
+                "template harness qualifications require an allowlist"
+            );
+            return Ok(());
+        };
+        let settings = self
+            .docker_settings()
+            .context("a native template allowlist requires the docker-local executor")?;
+        let host = &settings.host;
+        let ad = loader.launch_template(
+            allowlist,
+            host.template.as_str(),
+            host.docker_local
+                .templates
+                .iter()
+                .map(|t| t.digest.as_str()),
+        )?;
+        allowlist.validate_qualifications(
+            &ad,
+            &[
+                ("opencode", settings.opencode.is_some()),
+                ("antigravity", settings.antigravity.is_some()),
+            ],
+            settings.opencode.as_ref().and_then(|o| o.endpoints()),
+            &self.harness_qualifications,
+            &self.template_harness_qualifications,
+        )
+    }
+
+    /// Keep model transport and CLI identity separate. Existing provider-record
+    /// nodes hold the bundle qualification in the base list.
+    pub fn inventory_profile(
+        &self,
+        resolved: Option<&TemplateDigest>,
+    ) -> (
+        Vec<ArtifactRef>,
+        Option<aq_opencode_mapper::ollama::Endpoints>,
+    ) {
+        let settings = self.docker_settings();
+        let endpoint = settings
+            .and_then(|s| s.opencode.as_ref())
+            .filter(|_| self.template_allowlist.as_ref().is_none_or(|a| a.opencode))
+            .and_then(|o| o.endpoints());
+        aq_node_service::ollama_inventory::profile(
+            &self.harness_qualifications,
+            &self.template_harness_qualifications,
+            settings.is_some_and(|s| resolved == Some(&s.host.template)),
+            endpoint,
+        )
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.schema_version == 1
+                && self.admission_race_limit > 0
                 && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&self.capacity.slots)
                 && self.capacity.memory_bytes > 0
                 && self.capacity.cpu_millis > 0
@@ -253,10 +422,9 @@ impl NativeConfig {
         self.validate_references()
     }
     fn validate_storage(&self) -> Result<()> {
+        crate::native::require_canonical_path(&self.state_dir, "native state directory", None)?;
         ensure!(
-            self.state_dir.is_absolute()
-                && self.state_dir.canonicalize()? == self.state_dir
-                && self.git_root.starts_with(&self.state_dir)
+            self.git_root.starts_with(&self.state_dir)
                 && self.git_root != self.state_dir
                 && self.git_socket.is_absolute(),
             "native storage scope"

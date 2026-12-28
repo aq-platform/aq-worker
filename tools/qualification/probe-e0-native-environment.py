@@ -12,11 +12,13 @@ import argparse
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import uuid
 
+CLI_VERSION = json.loads((Path(__file__).resolve().parents[2] / "scripts/e0-qual/pins.json").read_text())["worker_i0"]["programs"]["codex"]["version"]
 IMAGE = 'sha256:0b7defe69f3e4cfde180f1de332cdae169aa16ac71805875770c4537ce9ddc7d'
 AUTHORITY = 'measured (local Docker probe of the pinned image)'
 DECISION = 'sharp-harbor-18 owner decision 2026-11-02, task comment 1793676397.3807435 (owner-approved)'
@@ -106,7 +108,7 @@ def verify(facts):
         'image_device_read_only': facts['image_mount_rows'] > 0 and facts['image_mount_rows_read_only'],
         'image_write_refused': facts['opt_write'] == 'EROFS',
         'program_pins': {k: (v['sha256'], v['bytes']) for k, v in facts['programs'].items()} == PINS,
-        'codex_0_166_0': facts['codex_version'] == 'codex-cli 0.166.0',
+        'codex_0_166_0': facts['codex_version'] == 'codex-cli ' + CLI_VERSION,
         'tmux_3_4': facts['tmux_version'] == 'tmux 3.4',
         # Recorded measured pin for the environment body; the OS image provides it.
         'os_bwrap_present': bool(re.fullmatch(r'[0-9a-f]{64}', facts['os_bwrap']['sha256']))

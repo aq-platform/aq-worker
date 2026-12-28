@@ -61,3 +61,91 @@ fn source_and_raw_chunk_bounds_are_validated() {
     request.length += 1;
     assert!(request.validate().is_err());
 }
+
+#[cfg(feature = "native-git-author")]
+#[test]
+fn central_claim_binds_both_distinct_transport_and_artifact_and_canonical_manifest() {
+    use aq_worker_protocol::retained_git::{GitManifest, validate_retention_claim};
+    use uuid::Uuid;
+    let binding = SourceBinding {
+        repository_id: Uuid::new_v4(),
+        binding_generation: 1,
+        logical_identity: "synthetic-parking-source".into(),
+        base: ObjectId {
+            algorithm: ObjectAlgorithm::Sha1,
+            hex: "a".repeat(40),
+        },
+    };
+    let native = GitManifest {
+        format_version: 1,
+        repository_id: binding.repository_id,
+        repository_identity: binding.logical_identity.clone(),
+        binding_generation: 1,
+        transfer_id: Uuid::new_v4(),
+        object_format: "sha1".into(),
+        base: binding.base.clone(),
+        source: ObjectId {
+            algorithm: ObjectAlgorithm::Sha1,
+            hex: "b".repeat(40),
+        },
+        prerequisites: vec![],
+        bundle_size: 0,
+        bundle_sha256: None,
+        producer_installation_id: Uuid::new_v4(),
+        reference_only: true,
+        caller_correlation: serde_json::Value::Null,
+    };
+    let manifest = TransferManifest {
+        transfer_id: Uuid::new_v4(),
+        role: SourceRole::Checkpoint,
+        checkpoint: native.source.clone(),
+        attempt: AttemptRef {
+            attempt_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            generation: 1,
+        },
+        resolved_spec_digest: "c".repeat(64),
+        source: binding,
+        artifact_id: native.transfer_id,
+        manifest_digest: "d".repeat(64),
+        bundle_digest: None,
+        manifest_bytes: 3,
+        bundle_bytes: 0,
+    };
+    let receipt = CentralRetentionReceipt {
+        receipt_id: Uuid::new_v4(),
+        transfer_id: manifest.transfer_id,
+        repository_id: manifest.source.repository_id,
+        binding_generation: 1,
+        source: native.source.clone(),
+        retention_handle: native.transfer_id,
+        manifest_digest: native.canonical_digest().unwrap(),
+    };
+    assert_ne!(receipt.transfer_id, receipt.retention_handle);
+    validate_retention_claim(
+        &receipt,
+        &manifest,
+        &native,
+        (&manifest.source, &native.source),
+    )
+    .unwrap();
+    for mismatch in ["transfer", "artifact", "digest", "source"] {
+        let mut changed = receipt.clone();
+        match mismatch {
+            "transfer" => changed.transfer_id = native.transfer_id,
+            "artifact" => changed.retention_handle = manifest.transfer_id,
+            "digest" => changed.manifest_digest = manifest.manifest_digest.clone(),
+            _ => changed.source = manifest.source.base.clone(),
+        }
+        assert!(
+            validate_retention_claim(
+                &changed,
+                &manifest,
+                &native,
+                (&manifest.source, &native.source),
+            )
+            .is_err(),
+            "accepted changed {mismatch}"
+        );
+    }
+}

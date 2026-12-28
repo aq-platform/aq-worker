@@ -141,9 +141,7 @@ impl ResultHistory {
                 .context("result receipt before transport")?;
             let u = h.upload.as_ref().unwrap();
             ensure!(
-                u.begun
-                    && u.pending.is_none()
-                    && (u.manifest_offset, u.bundle_offset) == (t.manifest_bytes, t.bundle_bytes),
+                u.is_complete(t),
                 "result source receipt before complete upload"
             );
             let e = h.export.as_ref().unwrap();
@@ -153,6 +151,24 @@ impl ResultHistory {
                 &e.manifest,
                 (&s.source, &e.manifest.source),
             )?;
+        }
+        if let Some(r) = &h.terminal_retention_receipt {
+            ensure!(
+                !r.id.as_str().is_empty() && r.version.as_str() == "1",
+                "invalid result terminal retention receipt reference"
+            );
+            ensure!(
+                h.pushed.is_some(),
+                "result terminal retention receipt without pushed source"
+            );
+        }
+        if h.commit_tree_changed.is_some() {
+            ensure!(
+                matches!((&h.pushed, &h.head),
+                    (Some(aq_node_git::Pushed::Pushed { commit, .. }), Some(head))
+                        if commit == &head.hex),
+                "result tree observation without its pushed head"
+            );
         }
         Ok(())
     }

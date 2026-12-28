@@ -1,0 +1,178 @@
+{
+ "recorded_from": {
+  "binary_sha256": "85ec85ae111318613eff1994d95717df1b7b5a1fa5ba30b4cb767a2a2f3cc14c",
+  "build": "cargo release build of aq-git-cli from this commit in a Debian bookworm Rust builder (linux x86_64, needs at most GLIBC_2.34)",
+  "command": "aq-git --state-dir <new empty dir> --json --git-executable <git 2.56.0> capabilities",
+  "repository": "https://github.com/aq-platform/aq-git",
+  "source_archive_sha256": "13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857",
+  "source_revision": "1b13a48ca41847a02314bad6d500d61cda753e0d"
+ },
+ "reply": {
+  "protocol_version": 1,
+  "request_id": "recorded",
+  "ok": true,
+  "result": {
+   "artifact_format_version": 1,
+   "capability_tokens": [
+    "publication_rejection_classification_v1"
+   ],
+   "direct_only_operations": [
+    "recovery.clear-fence"
+   ],
+   "git": {
+    "checkout_profile": "no_attributes_v1",
+    "checkpoint_author": true,
+    "credential_profile_config": "available",
+    "credential_profile_labels": [],
+    "credential_profiles": true,
+    "direct_submodules": "committed_declarations_v1",
+    "feature_profiles": [
+     "no_attributes_v1",
+     "lfs_v1"
+    ],
+    "gitlink_protection": "authorized_pin_update_v1",
+    "historical_child_retention": "authorized_commit_v1",
+    "lfs": {
+     "fetch": true,
+     "pointer_discovery": true,
+     "push": true,
+     "read": "verified_raw_v1",
+     "smudge": false,
+     "source_exchange": "verified_range_v1",
+     "source_inventory": "retained_revision_v1"
+    },
+    "metadata_attributes": [
+     "whitespace_diagnostics_v1",
+     "lfs_pointers_v1"
+    ],
+    "object_formats": [
+     "sha1"
+    ],
+    "persistent_object_readers": true,
+    "process_limits": {
+     "max_address_space_bytes": 1073741824,
+     "max_children": 16,
+     "max_output_bytes": 16777216,
+     "timeout": {
+      "nanos": 0,
+      "secs": 300
+     }
+    },
+    "unsupported_features": [
+     "shallow",
+     "partial",
+     "submodules",
+     "attributes",
+     "signing",
+     "pruning"
+    ],
+    "verification": {
+     "probe_on": "repo.register",
+     "status": "unverified"
+    }
+   },
+   "limits": {
+    "admission": {
+     "max_admitted_requests": 64,
+     "max_child_waiters": 64,
+     "max_connections": 64,
+     "max_heavy_operations": 4,
+     "max_mutation_requests": 4,
+     "max_read_requests": 32,
+     "max_sync_requests": 32
+    },
+    "artifact": {
+     "disk_reserve_bytes": 268435456,
+     "max_bundle_bytes": 1073741824,
+     "max_expanded_bytes": 10737418240
+    },
+    "attribute_file_bytes": 65536,
+    "attribute_files_per_tree": 32,
+    "batch_items": 100,
+    "batch_response_bytes": 1048576,
+    "blob_bytes": 1048576,
+    "cache_bytes": 16777216,
+    "cache_entries": 4096,
+    "candidate_sources": 64,
+    "concurrent_mutations": 4,
+    "concurrent_reads": 32,
+    "connections": 64,
+    "diff_patch_bytes": 4194304,
+    "diff_patch_max_paths": 2048,
+    "diff_patch_path_bytes": 65536,
+    "git_child_waiters": 64,
+    "lfs_inventory_bytes": 4194304,
+    "lfs_pointer_bytes": 1024,
+    "query_response_bytes": 65536,
+    "request_admission": 64,
+    "request_bytes": 1048576,
+    "response_bytes": 8388608,
+    "socket_io_workers": 4
+   },
+   "operations": [
+    "capabilities",
+    "lfs.probe",
+    "lfs.fetch",
+    "lfs.read",
+    "operation.show",
+    "service.metrics",
+    "service.health",
+    "service.limits",
+    "repo.register",
+    "repo.binding-update",
+    "repo.show",
+    "repo.sync",
+    "repo.observation",
+    "inspect",
+    "tree",
+    "diff",
+    "diff.patch",
+    "diff.patch.paths",
+    "blob",
+    "lfs.inventory",
+    "submodules",
+    "contains",
+    "query.batch",
+    "repo.retain_ref",
+    "repo.retain_commit",
+    "workspace.create",
+    "workspace.inspect",
+    "workspace.checkpoint",
+    "workspace.retire",
+    "workspace.snapshot",
+    "candidate.create",
+    "candidate.show",
+    "artifact.export",
+    "artifact.import",
+    "retention.inspect",
+    "retention.release",
+    "repo.cache-evict",
+    "doctor",
+    "maintenance",
+    "publish",
+    "operation.reconcile",
+    "operation.resolve",
+    "ref.delete",
+    "ref.show"
+   ],
+   "performance_acceptance": "not_certified",
+   "protocol_version": 1,
+   "publication": {
+    "ref_delete": true,
+    "rejection_classes": [
+     "unknown",
+     "non_fast_forward",
+     "stale_lease",
+     "hook_declined"
+    ],
+    "target_prefixes": true,
+    "update_modes": [
+     "fast_forward",
+     "replace"
+    ]
+   },
+   "state_format_version": 1,
+   "version": "0.2.0"
+  }
+ }
+}

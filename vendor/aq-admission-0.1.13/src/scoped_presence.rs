@@ -2,7 +2,7 @@
 //! Validation is structural. Only an authenticated, qualified daemon owner can
 //! record facts; no value in this module grants execution or global availability.
 use crate::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use transport::{MaterialDelivery, WorkerIdentity};
 
 pub const MAX_REQUEST_BYTES: usize = 65_536;
@@ -119,6 +119,10 @@ pub struct InventoryV2 {
     pub sequence: u64,
     pub ttl_ms: u64,
     pub qualifications: Vec<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub template_harness_qualifications: BTreeMap<String, ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ollama_models: Vec<String>,
     /// Explicitly NOT an installed or provider-availability assertion.
     pub provisionable_only: Vec<CredentialReference>,
 }
@@ -138,6 +142,27 @@ impl InventoryV2 {
                 && self.provisionable_only.len() <= 32,
             "inventory v2 bounds",
         )?;
+        require(
+            self.template_harness_qualifications.len() <= 16 && self.ollama_models.len() <= 128,
+            "template inventory bounds",
+        )?;
+        for (key, reference) in &self.template_harness_qualifications {
+            require(
+                !key.is_empty() && key.len() <= 128,
+                "template qualification key",
+            )?;
+            artifact(reference)?;
+        }
+        let mut models = BTreeSet::new();
+        for model in &self.ollama_models {
+            require(
+                !model.is_empty()
+                    && model.len() <= 256
+                    && !model.chars().any(char::is_control)
+                    && models.insert(model),
+                "ollama model name",
+            )?;
+        }
         let mut seen = BTreeSet::new();
         for r in &self.qualifications {
             artifact(r)?;
@@ -657,6 +682,18 @@ fn bounded_schema(mut value: serde_json::Value) -> serde_json::Value {
                                 "qualifications" => {
                                     p.insert("minItems".into(), 1.into());
                                     p.insert("maxItems".into(), 16.into());
+                                }
+                                "template_harness_qualifications" => {
+                                    p.insert("maxProperties".into(), 16.into());
+                                    p.insert(
+                                        "propertyNames".into(),
+                                        serde_json::json!({"minLength":1,"maxLength":128,"x-utf8-byte-limit":128}),
+                                    );
+                                }
+                                "ollama_models" => {
+                                    p.insert("maxItems".into(), 128.into());
+                                    p.insert("uniqueItems".into(), true.into());
+                                    p.insert("items".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":256,"x-utf8-byte-limit":256}));
                                 }
                                 "provisionable_only" => {
                                     p.insert("maxItems".into(), 32.into());

@@ -8,6 +8,38 @@
 //! last assistant message) in the stop marker the driver waits for. Pure: no
 //! filesystem, credential, process or authority operations.
 use super::*;
+use aq_session_protocol::ArtifactRef;
+use serde::{Deserialize, Serialize};
+/// The node's Codex harness beside Claude: the same docker-local host, sandbox
+/// template and driver, with Codex's own result adapter selection.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexDockerSettings {
+    /// The selected Codex docker-local result adapter
+    /// (`aq.codex-docker-result-local-adapter`) that Codex offers name.
+    pub adapter: ArtifactRef,
+    /// The template environment that Codex offers name (`harness.environment`).
+    pub environment: ArtifactRef,
+    /// Its exact canonical result adapter Definition bytes (0600 file).
+    pub composite_definition: PathBuf,
+    /// Codex CLI inside the template image (`/opt/aq/bin/codex`).
+    pub executable: PathBuf,
+    /// The pinned Codex helper bundle (`packaging/native-runtime`, the directory
+    /// `[manual.codex] runtime_bundle` names). Codex's shell tool needs it.
+    #[serde(default)]
+    pub runtime_bundle: Option<PathBuf>,
+}
+
+/// Codex in the same docker-local sandbox template, beside Claude.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexDockerHost {
+    /// Codex CLI inside the template image (`/opt/aq/bin/codex`).
+    pub executable: PathBuf,
+    /// The pinned Codex helper bundle on the node, uploaded to each Codex sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_bundle: Option<PathBuf>,
+}
 
 /// The fixed tool `PATH` of the closed recipe (`map_mode`).
 const RECIPE_PATH: &str = "shell_environment_policy.set.PATH=\"/usr/local/bin:/usr/bin:/bin\"";
@@ -57,8 +89,13 @@ exit "$rc"
 "#;
 
 /// Result adapter profile id of this recipe.
-pub const PROFILE: &str = "codex-0.166-docker-local-result-local-v1";
+pub const PROFILE: &str = "codex-docker-local-result-local-v1";
 
+/// The recipe version: [`aq_harness_catalog::BUNDLE_RECIPE_VERSION`] with `provider_records`.
+#[cfg(not(feature = "provider_records"))]
+pub const RECIPE_VERSION: &str = "1";
+#[cfg(feature = "provider_records")]
+pub const RECIPE_VERSION: &str = aq_harness_catalog::BUNDLE_RECIPE_VERSION;
 /// The public, content-addressed description of how the node driver runs Codex in
 /// a sandbox. Its bytes are a server Definition (`aq-worker ms1-definitions`).
 pub fn recipe_body() -> String {
@@ -74,6 +111,8 @@ pub fn recipe_body() -> String {
         "terminal": "interactive_tty_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    #[cfg(feature = "provider_records")]
+    aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }
@@ -81,11 +120,11 @@ pub fn recipe_artifact() -> aq_session_protocol::ArtifactRef {
     aq_session_protocol::ArtifactRef {
         id: aq_session_protocol::Text::new("aq.codex-docker-local-result-local-recipe")
             .expect("static id"),
-        version: aq_session_protocol::Text::new("1").expect("static version"),
+        version: aq_session_protocol::Text::new(RECIPE_VERSION).expect("static version"),
         digest: aq_session_protocol::Digest::of(recipe_body().as_bytes()),
     }
 }
-/// Manifest settings this recipe accepts: Codex 0.166 on an OpenAI model, container
+/// Manifest settings this recipe accepts: catalog-pinned Codex on an OpenAI model, container
 /// confinement, no terminal input, a reasoning effort the mapper knows.
 pub fn validate_manifest(m: &aq_session_protocol::LaunchManifest) -> Result<()> {
     let settings = Settings {

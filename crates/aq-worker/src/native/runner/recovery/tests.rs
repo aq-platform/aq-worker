@@ -119,7 +119,9 @@ fn save_receipt(path: &std::path::Path, receipt: Receipt) -> Result<()> {
                 .unwrap()
                 .receipt = Some(r)
         }
-        Receipt::Result(..) => panic!("no invented result report"),
+        Receipt::Result(..) | Receipt::ReportUploadPending(..) => {
+            panic!("no invented result report")
+        }
     }
     std::fs::write(path, serde_json::to_vec(&a)?)?;
     Ok(())
@@ -511,19 +513,11 @@ fn refresh_profile_unstarted_launch_closes_with_the_refresh_envelope() {
 
 // W4 salvage. A coherent result journal needs a live launch, so these pin each
 // seam: the copy-back and claim, the journal salvage record and the dispositions.
+use super::test_archive::salvage_workspace;
 use crate::native::{journal::salvage_history, result::history::ResultHistory};
 use {ReconcileDisposition as R, SalvageDisposition as S};
 fn salvage_fixture() -> (tempfile::TempDir, ResultHistory, Attempt) {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let work = dir.path().join("work");
-    std::fs::create_dir(&work).unwrap();
-    let kept = work.join("kept.txt");
-    std::fs::write(&kept, b"base").unwrap();
-    // Match the fake archive's mode so the host umask cannot add a change.
-    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let mut h = crate::native::result::tests::history();
-    h.scope.workspace.path = work;
+    let (dir, h) = salvage_workspace();
     let mut a = stopped_attempt(false);
     let t = a.native_host.as_mut().unwrap().terminal.as_mut().unwrap();
     let receipt = fixture(false)["stopped_receipt"].clone();
@@ -714,6 +708,50 @@ async fn salvage_is_idempotent_after_report() {
     assert!(error.to_string().contains("report intent"), "{error:#}");
 }
 
+/// A report intent carries the stop evidence of the acknowledged Stopped request; the
+/// journal must accept it (#330 compared it with the whole request and refused every report).
+#[test]
+fn report_intent_matches_the_acknowledged_stop() {
+    let (_dir, mut h, a) = salvage_fixture();
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../../vendor/aq-admission-0.1.10/artifacts/result-record.fixture.json"
+    ))
+    .unwrap();
+    let mut request: aq_admission::transport::ResultReport =
+        serde_json::from_value(fixture["report"].clone()).unwrap();
+    request.stop = crate::native::journal::result_terminal_stop(&a)
+        .unwrap()
+        .0
+        .evidence
+        .clone();
+    h.report = Some(crate::native::result::history::ReportIntent {
+        request,
+        bytes: vec![],
+        digest: aq_session_protocol::Digest::of(b"report"),
+        recorded_revision: 4,
+    });
+    crate::native::journal::validate_terminal_records(&h, &a, 5).unwrap();
+}
+
+/// A driver claim kept by a salvage (recorded before the marker) needs no sandbox evidence,
+/// so recovery can re-run after a failed report once the sandbox is gone; a claim the
+/// salvage imported still does.
+#[tokio::test]
+async fn kept_driver_claim_needs_no_staging_evidence_after_salvage() {
+    let (_dir, h, a) = salvage_fixture();
+    let note = claim(&h, &[]).await.unwrap();
+    let mut imported = h.clone();
+    salvage_history(&a, &mut imported, Some(note.clone()), 5).unwrap();
+    assert!(super::needs_staging_evidence(&imported));
+    let mut driver = imported.clone();
+    (driver.salvaged, driver.stop) = (None, None);
+    driver.claim.as_mut().unwrap().recorded_revision = 4;
+    assert!(!super::needs_staging_evidence(&driver));
+    salvage_history(&a, &mut driver, None, 6).unwrap();
+    assert_eq!(driver.salvaged, Some(6));
+    assert!(!super::needs_staging_evidence(&driver));
+}
+
 /// Review M8, the widened gate: a claim the driver already recorded is kept (no second
 /// claim), a Failed stop anchor is added only when none exists, and two claims are refused.
 #[tokio::test]
@@ -809,3 +847,7 @@ fn salvage_of_unstarted_launch_is_not_started() {
     send(salvage_interrupted(&worker, &c, Uuid::new_v4())); // the service runs it on its tasks
 }
 include!("../../../../tests/support/recovery_dependency_link.rs");
+#[path = "../../../../tests/support/recovery_services.rs"]
+mod services;
+#[path = "../../../../tests/support/recovery_source.rs"]
+mod source_retention;

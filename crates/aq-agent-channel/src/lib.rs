@@ -24,8 +24,8 @@ mod tests;
 pub use channel::{AgentChannel, ChannelConfig, NodeLink, sweep};
 #[cfg(feature = "environment-try")]
 pub use checkpoint::{
-    COMMIT_PATH, Checkpoint, CheckpointError, CheckpointFuture, CheckpointGuard,
-    MAX_COMMIT_MESSAGE, TRY_PATH,
+    Checkpoint, CheckpointError, CheckpointFuture, CheckpointGuard, CommitRecord, FETCH_PATH,
+    Fetch, MAX_COMMIT_MESSAGE, TRY_PATH,
 };
 pub use forward::{AGENT_PREFIXES, NODE_PREFIXES, agent_path, node_origin};
 pub use issuer::{AttemptIdentity, CredentialIssuer, IssueError, IssueFuture, Issued, NodeIssuer};
@@ -50,6 +50,22 @@ pub const SOCKET_NAME: &str = "aq.sock";
 pub const AQ_CHANNEL: &str = "unix:/aq/channel/aq.sock";
 /// Launch refusal code when a channel cannot be established (0006 §5.4).
 pub const UNAVAILABLE: &str = "agent_channel_unavailable";
+/// Worker-local commit recording. This path must never reach aq-server, even
+/// in a build that lacks checkpoint support.
+pub const COMMIT_PATH: &str = "/v1/agent/workspace/commits";
+/// Whether this channel build includes the local recording handler.
+pub const COMMIT_RECORDING_ENABLED: bool = cfg!(feature = "environment-try");
+pub(crate) const COMMIT_UPGRADE_MESSAGE: &str = "POST /v1/agent/workspace/commits is worker-local; upgrade the worker to a build with checkpoint support (project_environments)";
+
+/// Startup check for hosts that promise workspace recording to their agents.
+/// A feature-less channel must not silently forward that local operation.
+pub fn require_commit_support() -> Result<()> {
+    ensure!(
+        COMMIT_RECORDING_ENABLED,
+        "{COMMIT_UPGRADE_MESSAGE}; channel environment-try={COMMIT_RECORDING_ENABLED}"
+    );
+    Ok(())
+}
 /// Prefix of every agent credential aq-server issues.
 pub const CREDENTIAL_PREFIX: &str = "aqa_";
 /// Shortest run of token characters after the prefix that counts as a
@@ -96,11 +112,14 @@ fn token_shapes<'a>(
         .windows(prefix.len())
         .enumerate()
         .filter_map(move |(at, w)| {
+            if w != prefix {
+                return None;
+            }
             let tail = bytes[at + prefix.len()..]
                 .iter()
                 .take_while(|b| token(b))
                 .count();
-            (w == prefix && tail >= min_tail).then(|| &bytes[at..at + prefix.len() + tail])
+            (tail >= min_tail).then(|| &bytes[at..at + prefix.len() + tail])
         })
 }
 

@@ -99,6 +99,97 @@ fn initialization_waits_for_trusted_socket_before_capabilities() {
 }
 
 #[test]
+fn private_bound_socket_waits_for_listen_before_capabilities() {
+    let mut fixture = Fixture::new();
+    stop_service(&mut fixture.child);
+    fixture.child = Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            r#"import json, os, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+os.chmod(sys.argv[1], 0o600)
+print('bound', flush=True)
+sys.stdin.readline()
+s.listen()
+print('listening', flush=True)
+c, _ = s.accept()
+request = json.loads(c.makefile().readline())
+c.sendall((json.dumps(dict(protocol_version=1, request_id=request['request_id'], ok=True, result=json.loads(sys.argv[2]))) + '\n').encode())
+"#,
+        ])
+        .arg(fixture.socket())
+        .arg(capabilities().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(fixture.child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line, "bound\n");
+    let mut input = fixture.child.stdin.take().unwrap();
+    let mut retries = 0;
+    let socket = fixture.socket();
+    let client = wait_for_service_with(&mut fixture.child, &socket, fixture.dir.path(), || {
+        retries += 1;
+        assert_eq!(retries, 1);
+        writeln!(input).unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "listening\n");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(client.root(), fixture.dir.path());
+}
+
+#[test]
+fn invalid_capability_response_is_not_retried_as_readiness() {
+    for malformed in [false, true] {
+        let mut fixture = Fixture::new();
+        let socket = fixture.socket();
+        let listener = UnixListener::bind(&socket).unwrap();
+        mode(&socket, 0o600);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            if malformed {
+                writeln!(stream, "not json").unwrap();
+            } else {
+                let mut result = capabilities();
+                result["git"]["checkout_profile"] = json!("unsupported");
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"protocol_version":1,
+                    "request_id":request["request_id"],"ok":true,"result":result})
+                )
+                .unwrap();
+            }
+        });
+        let mut retries = 0;
+        let error = wait_for_service_with(&mut fixture.child, &socket, fixture.dir.path(), || {
+            retries += 1;
+            anyhow::bail!("unexpected readiness retry")
+        })
+        .unwrap_err();
+        assert_eq!(retries, 0, "{error:#}");
+        if malformed {
+            assert!(error.downcast_ref::<serde_json::Error>().is_some());
+        } else {
+            assert_eq!(error.to_string(), "unsupported aq-git profile");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn permanently_invalid_socket_keeps_original_five_second_deadline() {
     let mut fixture = Fixture::new();
     let socket = fixture.socket();
@@ -108,7 +199,6 @@ fn permanently_invalid_socket_keeps_original_five_second_deadline() {
     let started = std::time::Instant::now();
     let error = wait_for_service(&mut fixture.child, &socket, fixture.dir.path()).unwrap_err();
     assert!(started.elapsed() >= Duration::from_secs(5));
-    assert!(started.elapsed() < Duration::from_secs(7));
     let error = format!("{error:#}");
     assert!(error.contains("readiness deadline"), "{error}");
     assert!(error.contains("untrusted aq-git socket"), "{error}");

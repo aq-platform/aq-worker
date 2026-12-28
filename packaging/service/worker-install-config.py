@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Resolve the bundled template and finish the newly enrolled worker's configuration."""
+"""Configure worker installations and run their service-owner control receivers."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import shutil
 import tarfile
@@ -21,16 +22,41 @@ from urllib.parse import urlsplit
 HOST_BUNDLE_SHA256 = "@AQ_HOST_BUNDLE_SHA256@"
 
 NETWORK_TOOLS_SHA256 = "bc4e3950d651996e0aa9579577b96b3d76e1b51431a4fe109a3ebba21d60720b"
+DIAGNOSTICS_ENDPOINT = "/v1/worker/diagnostics"
+RECEIVER_VERSION = "2"
+HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
+SLOT_RELEASE = "slot_release_v1"
+SLOT_RECOVER = "slot_recover_archive_v1"
+LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE, SLOT_RECOVER)
+HOSTED_RECEIVER_KINDS = (*LOCAL_RECEIVER_KINDS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
+MAX_NODE_SLOTS = 1024
+MAX_U64 = (1 << 64) - 1
+TEMPLATE_ALLOWLIST = "template-allowlist.json"
+TEMPLATE_HARNESSES = {
+    "opencode": ("aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+    "antigravity": ("aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
+}
 
 
-def atomic_text(path, contents):
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
-        staging = Path(stream.name)
-        stream.write(contents)
+def atomic_text(path, contents, *, durable=False):
+    staging = None
     try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+            staging = Path(stream.name)
+            stream.write(contents)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
         staging.replace(path)
+        if durable:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
-        staging.unlink(missing_ok=True)
+        if staging is not None:
+            staging.unlink(missing_ok=True)
 
 
 def node_count(config):
@@ -77,6 +103,101 @@ def workspace_bind_paths(config):
     return {"worker_root": str(state), "daemon_root": str(state)}
 
 
+def artifact_ref(value):
+    return (isinstance(value, dict) and set(value) == {"id", "version", "digest"}
+            and all(isinstance(value[key], str) and value[key] for key in value)
+            and re.fullmatch(r"[a-f0-9]{64}", value["digest"]))
+
+
+def bundle_recipe(recipe):
+    return recipe and recipe["version"] == "2" and "harness_bundle" in json.loads(recipe["body"])
+
+
+def template_executor_pins(config, native, definitions, harness, selection):
+    adapter_id, executable = TEMPLATE_HARNESSES[harness]
+    adapter = selection.get("adapter")
+    if not artifact_ref(adapter) or adapter["id"] != adapter_id:
+        raise ValueError(f"Supply the pinned result adapter reference for {harness}.")
+    path = config / f"{harness}-{adapter['digest']}.json"
+    if not owned_file(path) or path.stat().st_mode & 0o7777 != 0o600 or path.stat().st_size > 16384:
+        raise ValueError(f"The {harness} Definition must be an owner-only 0600 file of at most 16 KiB at {path}.")
+    raw = path.read_bytes()
+    definition = json.loads(raw)
+    recipe = definitions.get(harness + "_recipe")
+    candidates = [recipe]
+    if harness == "antigravity" and "antigravity_native_recipe" in definitions:
+        native_recipe = definitions["antigravity_native_recipe"]
+        if json.loads(native_recipe["body"])["cli_version"] == json.loads(recipe["body"])["cli_version"]:
+            candidates.append(native_recipe)
+    recipes = [{key: item[key] for key in ("id", "version", "digest")} for item in candidates if item]
+    if bundle_recipe(recipe):
+        # Catalog recipe v2 adds one field to the canonical v1 image recipe.
+        body = json.loads(recipe["body"])
+        del body["harness_bundle"]
+        image_recipe = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        recipes.append({"id": recipe["id"], "version": "1", "digest": hashlib.sha256(image_recipe).hexdigest()})
+    environment = definition.get("environment")
+    profile = f"{harness}-docker-local-result-local-v1"
+    canonical = json.dumps(definition, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    if (definition.get("recipe") not in recipes
+            or definition.get("profile") != profile or definition.get("runtime") != native["runtime"]["runtime"]
+            or definition.get("contract") != definitions["contract"]
+            or not artifact_ref(environment)
+            or raw != canonical or hashlib.sha256(raw).hexdigest() != adapter["digest"]):
+        raise ValueError(f"The {harness} Definition does not match the shipping worker and selected adapter pins.")
+    return {"adapter": adapter, "environment": environment, "composite_definition": str(path.resolve()),
+            "executable": executable}
+
+
+def configure_template_harnesses(package, config, native, entry):
+    """Apply the same machine-local opt-in during install and receiver update."""
+    # Bundle-only allowlists do not participate in the legacy template opt-in.
+    allowlist_path = package / TEMPLATE_ALLOWLIST
+    if allowlist_path.is_file():
+        entries = json.loads(allowlist_path.read_text())["entries"]
+        if len(entries) == 1 and "harness_versions" not in entries[0]:
+            return
+    policy = config / "template-harnesses.json"
+    if not policy.exists():
+        return
+    opt_in = json.loads(policy.read_text())
+    selected = opt_in["harnesses"]
+    if not isinstance(selected, dict) or selected.keys() - TEMPLATE_HARNESSES.keys():
+        raise ValueError("Select only opencode and antigravity in template-harnesses.json.")
+    if not selected:
+        return
+    path = package / TEMPLATE_ALLOWLIST
+    if not path.is_file():
+        raise ValueError("This bundle has no qualified template allowlist.")
+    allowlist = json.loads(path.read_text())
+    qualified, = allowlist["entries"]
+    digest = qualified["image_digest"]
+    settings = native["executor"]["settings"]
+    if (allowlist.get("schema_version") != 1 or digest != opt_in.get("image_digest")
+            or digest != entry["digest"] or digest != settings["host"]["template"]
+            or not entry["image"].endswith("@" + digest)):
+        raise ValueError("The selected harnesses must match the bundle's allowlisted launch image digest.")
+    definitions = json.loads(subprocess.run([str(package / "aq-worker"), "ms1-definitions"],
+                                          check=True, timeout=20, capture_output=True).stdout)
+    for harness, selection in selected.items():
+        version = json.loads(definitions[harness + "_recipe"]["body"])["cli_version"]
+        if qualified["harness_versions"].get(harness) != version:
+            raise ValueError(f"The allowlisted {harness} version must be {version}.")
+        if not isinstance(selection, dict) or not artifact_ref(selection.get("qualification")):
+            raise ValueError(f"Supply the scheduler's harness qualification reference for {harness}.")
+    qualifications = {}
+    for harness, selection in selected.items():
+        settings[harness] = template_executor_pins(config, native, definitions, harness, selection)
+        qualifications[harness] = selection["qualification"]
+    native["template_allowlist"] = {
+        "path": str(path.resolve()),
+        "advertise": [{"environment": qualified["name"] + "@" + qualified["version"],
+                       "estimated_cold_start_ms": 0, "estimated_cold_start_cost": {"currency": "USD", "micros": 0}}],
+        **{harness: True for harness in selected},
+    }
+    native["template_harness_qualifications"] = qualifications
+
+
 def prepared_template(package, config, origin, socket):
     template = json.loads((package / "native.json").read_text())
     host = template["executor"]["settings"]["host"]
@@ -102,6 +223,9 @@ def prepared_template(package, config, origin, socket):
     # One repository per project for the whole profile, shared by every slot.
     if "node_git" in template:
         template["node_git"]["repositories"] = str(config / "state/node-git")
+        if (package / "git-runtime/bin/git").is_file():
+            template["node_git"]["git"] = str(package / "git-runtime/bin/git")
+    configure_template_harnesses(package, config, template, entry)
     return template, entry["image"]
 
 
@@ -116,6 +240,14 @@ def prepare_definitions(template, package):
         (package / name).chmod(0o600)  # the worker reads its definitions only as private files
 
 
+def without_template_opt_in(template):
+    if "template_allowlist" in template:
+        for harness in template.pop("template_harness_qualifications", {}):
+            template["executor"]["settings"].pop(harness, None)
+        del template["template_allowlist"]
+    return template
+
+
 def check_enrollment(config, origin, native, update):
     enrolled = config / "service.toml"
     if not enrolled.exists():
@@ -125,14 +257,22 @@ def check_enrollment(config, origin, native, update):
     # An install made before the state directory fix differs only in its git root.
     migrated = stored.replace(json.dumps(str(config / "git")), json.dumps(str(config / "state/git")))
     repaired = stored != native and migrated == native
-    different_template = stored != native and not (update or repaired)
+    opt_in_changed = False
+    if stored != native and not (update or repaired):
+        old, new = json.loads(migrated), json.loads(native)
+        opt_in_changed = (("template_allowlist" in old or "template_allowlist" in new)
+                          and without_template_opt_in(old) == without_template_opt_in(new))
+    different_template = stored != native and not (update or repaired or opt_in_changed)
     if slot["server_url"] != origin or different_template:
         raise ValueError(
             "This profile is already configured for a different installation. Use a different --profile."
         )
-    if update or repaired:
+    staged = config / "native.json.update"
+    if update or repaired or opt_in_changed:
         # Taken up by `configure`, after the new binaries are in place.
-        atomic_text(config / "native.json.update", native)
+        atomic_text(staged, native)
+    else:
+        staged.unlink(missing_ok=True)
 
 
 def check_shared_runtime(package, update):
@@ -175,6 +315,14 @@ def manual_settings(package, podman, slots, claude_token):
     return "\n" + "\n".join(lines) + "\n"
 
 
+def configure_native_directories(config):
+    # Both the template check and running worker require private native roots.
+    for name in ("state", "host"):
+        directory = config / name
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+
+
 def configure(package, config, origin, podman, slots, digest, claude_token=None):
     """`claude_token` is a Claude subscription token file found on this machine at install time
     (none when it arrives later through Push Claude token)."""
@@ -184,15 +332,14 @@ def configure(package, config, origin, podman, slots, digest, claude_token=None)
     if node_count(current) != slots:
         raise ValueError("The profile already has a different node count. Keep the existing count or choose another profile.")
     metadata = json.loads((package / "bootstrap.json").read_text())
+    if (package / "git-runtime/bin/git").is_file() and "aq_git" in current:
+        contents = set_toml_value(contents, "aq_git", "git_executable", str(package / "git-runtime/bin/git"))
+        atomic_text(service, contents)
     manual = "manual" in current
     if metadata["manual_sessions"] and not manual and claude_token is not None:
         atomic_text(service, contents.rstrip() + manual_settings(package, podman, slots, claude_token))
         manual = True
-    # Without this directory the worker fails every attempt with "No such file or directory"
-    # and never reports its capabilities.
-    state = config / "state"
-    state.mkdir(mode=0o700, exist_ok=True)
-    state.chmod(0o700)
+    configure_native_directories(config)
     staged = config / "native.json.update"
     if staged.exists():
         staged.replace(config / "native.json")
@@ -293,18 +440,37 @@ def enrollment_headers(enrollment):
     return headers
 
 
-def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=12):
+def worker_request(config, body, slot=1, endpoint="/v1/worker/logins", timeout=12, *, announce_receiver=False):
     marker = json.loads((config / "hosted-install.json").read_text())
     origin = marker["origin"]
-    if not re.fullmatch(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?", origin):
-        raise ValueError("Use the trusted HTTPS worker endpoint.")
     enrollment = read_toml(config / f"slots/{slot}/worker.toml")
     if enrollment["server_url"] != origin:
         raise ValueError("The worker endpoint changed. Reinstall from Add or update machine.")
+    return enrolled_request(enrollment, origin, body, endpoint, timeout,
+                            announce_receiver=announce_receiver)
+
+
+def enrolled_request(enrollment, origin, body, endpoint, timeout=12, *, announce_receiver=False,
+                     local_diagnostics=False):
+    # A locally installed worker may already be enrolled on the loopback listener.
+    # Never let environment proxy settings forward its credentials off-host.
+    local = (local_diagnostics and endpoint == DIAGNOSTICS_ENDPOINT and
+             isinstance(origin, str) and
+             re.fullmatch(r"http://(?:127\.0\.0\.1|\[::1\]):[0-9]{1,5}", origin) and
+             0 < urlsplit(origin).port <= 65535)
+    if not local and (not isinstance(origin, str) or not re.fullmatch(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]{1,5})?", origin)):
+        raise ValueError("Use the trusted HTTPS worker endpoint.")
     headers = enrollment_headers(enrollment)
+    if announce_receiver:
+        # Keep the v1 poll body compatible with servers that don't know this feature.
+        headers["X-AQ-Receiver-Version"] = RECEIVER_VERSION
+        headers["X-AQ-Receiver-ID"] = "local_diagnosis" if local_diagnostics else "hosted"
+        kinds = LOCAL_RECEIVER_KINDS if local_diagnostics else HOSTED_RECEIVER_KINDS
+        headers["X-AQ-Receiver-Features"] = ",".join(kinds)
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(origin + endpoint, data=data, headers=headers)
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+    handlers = [NoRedirect(), urllib.request.ProxyHandler({})] if local else [NoRedirect()]
+    with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as response:
         payload = response.read(262145)
         if len(payload) > 262144:
             raise ValueError("Login delivery exceeded its size limit.")
@@ -355,8 +521,8 @@ def login_request(config, body, slot=1):
     return worker_request(config, body, slot)
 
 
-def diagnostic_request(config, body, slot=1):
-    return worker_request(config, body, slot, "/v1/worker/diagnostics")
+def diagnostic_request(config, body, slot=1, *, advertise=True):
+    return worker_request(config, body, slot, DIAGNOSTICS_ENDPOINT, announce_receiver=advertise)
 
 
 def fetch_installer(origin, digest):
@@ -442,11 +608,18 @@ def release_refused_slots(config):
     return released
 
 
+def bundle_directory(digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Invalid installed worker bundle digest.")
+    root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "agent-q/installer"
+    return root / digest
+
+
 def unpacked_bundle(archive, digest):
     """The bundle's package directory, as the bootstrap unpacks it: the native template names its
     definitions and programs by their paths there."""
-    root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "agent-q/installer"
-    package = root / digest
+    package = bundle_directory(digest)
+    root = package.parent
     if package.is_dir():
         return package
     root.mkdir(parents=True, exist_ok=True)
@@ -552,12 +725,38 @@ def tighten_slot_worktrees(config):
     return tightened
 
 
+def repin_sibling_session_hosts(config, origin, native):
+    """Gives this machine's other hosted profiles the session host of the worker just installed.
+    They run the same worker file, so each takes the new worker at its next restart, and a worker
+    started with another build's session host fails every launch (2026-12-22). The rest of a
+    sibling's template waits for its own update. Returns the profiles changed and those that
+    could not be read or written: a broken sibling never stops this profile's update."""
+    helper = json.loads(native)["executor"]["settings"]["host"]["helper"]
+    changed, failed = [], []
+    for marker in sorted(config.parent.glob("*/hosted-install.json")):
+        sibling = marker.parent
+        try:
+            if sibling == config or json.loads(marker.read_text()).get("origin") != origin:
+                continue
+            path = Path(read_toml(sibling / "service.toml")["native_template"])
+            template = json.loads(path.read_text())
+            host = template["executor"]["settings"]["host"]
+            if host["helper"] != helper:
+                host["helper"] = helper
+                atomic_text(path, json.dumps(template, indent=2) + "\n")
+                changed.append(sibling.name)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            failed.append(sibling.name)
+    return changed, failed
+
+
 def worker_binary_update(config, installer, origin):
     """Updates the worker to the bundle the pinned installer names, and restarts the worker
     service, so a machine takes a worker fix without anyone running the installer on it. The
     bundle is checked against the checksum the installer pins. The worker binary and the native
     template are replaced, as a full install's update replaces them, and the template's image is
     pulled by its digest first: a worker never runs the new bundle with an older sandbox image.
+    The template pins the bundle's session host; the machine's other hosted profiles get that pin too.
     The bundle's other runtime programs change with a full install.
     """
     pinned = re.search(r"^digest='([a-f0-9]{64})'$", installer, re.M)
@@ -580,13 +779,42 @@ def worker_binary_update(config, installer, origin):
         path, native, image, socket = bundle_template(config, package, origin)
         # Nothing is replaced until the image the new template names is on this machine.
         pulled = pull_template_image(config, socket, image)
-        os.replace(fresh, worker)
+        definitions = json.loads(subprocess.run([str(fresh), "ms1-definitions"],
+                                                check=True, timeout=20, capture_output=True).stdout)
+        checkpoint_worker = None
+        if bundle_recipe(definitions.get("recipe")):
+            staged_native = Path(work) / "native.json"
+            atomic_text(staged_native, native)
+            configure_native_directories(config)
+            for command, description, seconds in [
+                (["--config", str(config / "slots/1/worker.toml"), "check-native",
+                  "--native-config", str(staged_native)], "candidate native config", 20),
+                (["service", "check-sandbox-worker", "--socket", str(socket), "--image", image],
+                 "sandbox checkpoint worker self-check", 60),
+            ]:
+                check = subprocess.run([str(fresh), *command], capture_output=True, text=True, timeout=seconds)
+                if check.returncode:
+                    raise ValueError(description + " failed: " + (check.stderr.strip()[-512:] or "no worker diagnostic"))
+            checkpoint_worker = "passed"
+        # Profiles share this path. Unlinking a sibling's running executable
+        # breaks current_exe() when its pollers reopen the driver.
+        installed = worker.stat()
+        same = owned_file(worker) and installed.st_nlink == 1 and installed.st_mode == fresh.stat().st_mode
+        if same:
+            with worker.open("rb") as current, fresh.open("rb") as candidate:
+                same = hashlib.file_digest(current, "sha256").digest() == hashlib.file_digest(candidate, "sha256").digest()
+        if not same:
+            os.replace(fresh, worker)
         atomic_text(path, native)
+        repinned, not_repinned = repin_sibling_session_hosts(config, origin, native)
     atomic_text(config / "hosted-install.json", json.dumps({"origin": origin, "bundle_sha256": digest}) + "\n")
     released = release_refused_slots(config)
     tightened = tighten_slot_worktrees(config)
     subprocess.run(["systemctl", "--user", "restart", "--no-block", "aq-node@" + config.name + ".service"], check=True, timeout=20, capture_output=True)
     return {"version": version, "bundle_sha256": digest, "image": image, "image_pulled": pulled, "restarted": True, "released_slots": released,
+            **({"sandbox_checkpoint_worker": checkpoint_worker} if checkpoint_worker else {}),
+            **({"repinned_session_hosts": repinned} if repinned else {}),
+            **({"session_host_repin_failed": not_repinned} if not_repinned else {}),
             "umask_dropin_installed": umask_dropin, "tightened_worktree_dirs": tightened}
 
 
@@ -1011,6 +1239,7 @@ def worker_service_report(config):
         "active": run("systemctl", "--user", "is-active", unit).strip()[:32],
         "version": run(str(Path.home() / ".local/share/agent-q/runtime/aq-worker"), "--version").strip()[:96],
         "umask": service_umask(unit, run),
+        "terminal_relay": terminal_relay_report(config),
     }
     try:
         add_worker_template_report(config, report)
@@ -1093,6 +1322,80 @@ def service_restart(config, force, slot=1):
     return {"ok": True, "phase": "service_restart", "details": details}
 
 
+def slot_release(config, node, slot, operation, left=False):
+    """The server ordered one held slot of this node released. The worker owns the slot's state,
+    so this leaves the order in the slot's `current` and answers nothing (None) until the worker
+    has acted on it (`left`: the order was left before): ok once that state is archived, which
+    frees the slot (`SERVER_RELEASED` in aq-node-service), not ok when the worker still holds the
+    slot after it, or does not run."""
+    if not diagnostic_uint(slot, 1, MAX_NODE_SLOTS):
+        raise ValueError("A slot release names a slot from 1 to " + str(MAX_NODE_SLOTS) + ".")
+    state = profile_state_root(config)
+    if state is None:
+        raise ValueError("The profile's state root is not usable.")
+    # Layout::slot_state: a node's first slot is slots/<node>, its others nodes/<node>/slots/<slot>.
+    directory = state / "slots" / str(node) if slot == 1 else state / "nodes" / str(node) / "slots" / str(slot)
+    order, current = str(operation), directory / "current"
+
+    def refused(error, **details):
+        return {"ok": False, "phase": "slot_release", "error": error[:1024], "details": {"slot": slot, **details}}
+
+    held = directory / "held"
+    marker = current / "server-released"
+    try:
+        ordered = marker.read_text() == order
+    except (FileNotFoundError, NotADirectoryError):
+        ordered = False  # The worker may archive `current` at any moment.
+    if ordered:
+        try:
+            answered, _, reason = (current / "server-release-held").read_text(errors="replace").partition("\n")
+        except OSError:
+            answered, reason = None, ""
+        if answered == order:
+            return refused("The worker still holds the slot after the release: " + reason,
+                           hold_code=reason.split(":", 1)[0][:64])
+        if worker_stopped(config):
+            return refused("The worker service is not running; it applies the release when it starts.")
+        return None
+    if left:
+        # The state that carried the order left `current`: it is archived.
+        return {"ok": True, "phase": "slot_release", "details": {"slot": slot}}
+    if not held.is_file():
+        return refused("The worker does not hold this slot.")
+    if current.is_dir():
+        atomic_text(marker, order)
+        return None
+    held.unlink()
+    return {"ok": True, "phase": "slot_release", "details": {"slot": slot}}
+
+
+def worker_stopped(config):
+    try:
+        state = subprocess.run(
+            ["systemctl", "--user", "is-active", "aq-node@" + config.name + ".service"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return state in ("inactive", "failed")
+
+
+def recover_archive(config, node, slot, archive):
+    if not diagnostic_uint(slot, 1, MAX_NODE_SLOTS) or not diagnostic_uuid(archive):
+        raise ValueError("Archive recovery requires a slot and archive ID.")
+    state = profile_state_root(config)
+    if state is None:
+        raise ValueError("The profile's state root is not usable.")
+    directory = state / "slots" / str(node) if slot == 1 else state / "nodes" / str(node) / "slots" / str(slot)
+    retained = directory / "reconciliation" / archive
+    record = json.loads((retained / "reconciliation.json").read_text())
+    if record.get("id") != archive:
+        raise ValueError("Reconciliation archive identity changed.")
+    # The slot supervisor owns the move back to current.
+    atomic_text(retained / "reconciliation-retry", "", durable=True)
+    return {"ok": True, "phase": "archive_recovery_queued", "details": {"slot": slot, "archive_id": archive}}
+
+
 def run_diagnostic(config, job, slot=1):
     try:
         if job.get("kind") == "sandbox_startup_v1":
@@ -1106,6 +1409,10 @@ def run_diagnostic(config, job, slot=1):
             report = receiver_update(config, job.get("installer_sha256"))
         elif job.get("kind") == "service_restart_v1":
             report = service_restart(config, job.get("force", False), slot)
+        elif job.get("kind") == SLOT_RELEASE:
+            report = slot_release(config, slot, job.get("slot"), job.get("operation_id"), job.get("left", False))
+        elif job.get("kind") == SLOT_RECOVER:
+            report = recover_archive(config, slot, job.get("slot"), job.get("archive_id"))
         else:
             raise ValueError("This receiver does not support the requested check.")
     except (ValueError, OSError, KeyError, TypeError) as error:
@@ -1113,20 +1420,372 @@ def run_diagnostic(config, job, slot=1):
     return report
 
 
+HOLD_CODES = {
+    "sandbox_absent", "copy_back_refused", "credential_in_workspace", "journal_inconsistent",
+    "journal_unreadable", "prepare_disposition_unknown", "recovery_retry", "local_recovery",
+    "launch_closure_pending", "no_sandbox_executor", "prepare_history_conflict",
+    "prepare_reconciliation_scope_refused", "recovery_exhausted", "result_scope_absent",
+    "sandbox_ambiguous", "sandbox_staging_unproven", "terminal_detach_failed",
+    "terminal_retention_journaled", "terminal_retention_pending",
+    "result_source_retention_failed", "result_source_workspace_missing", "result_source_workspace_changed",
+}
+HOLD_EVIDENCE_GAPS = {
+    "hold_absent", "slot_state_unavailable", "hold_unreadable", "current_state_missing",
+    "current_state_unavailable", "slot_state_changed", "journal_attempt_missing",
+    "stopped_receipt_invalid", "allowlisted_hold_code_missing", "hold_attempt_invalid",
+    "hold_attempt_missing", "hold_journal_attempt_mismatch", "expected_attempt_mismatch",
+    "expected_generation_mismatch", "physical_stop_missing", "stopped_receipt_missing",
+    "result_scope_missing", "consistent_recovery_history_missing", "sandbox_executor_missing",
+    "exact_output_retention_receipt_missing",
+    "unique_sandbox_identity_missing", "sandbox_staging_proof_missing", "journal_format",
+    "journal_checksum", "journal_node_mismatch", "journal_inconsistent", "journal_missing",
+    "journal_unreadable", "expected_boot_mismatch", "history_scan_limit",
+    "ambiguous_attempt_history", "invalid_diagnostic_scope", "profile_unavailable",
+    "service_configuration_unavailable", "native_template_unavailable", "node_not_enrolled",
+    "node_enrollment_unavailable", "node_identity_mismatch", "recovery_in_progress",
+    "recovery_failures_unreadable", "recovery_failures_invalid",
+}
+HOLD_SCOPE_FIELDS = ("node_id", "boot_id", "slot", "expected_attempt_id", "expected_generation")
+HOLD_DIAGNOSIS_FIELDS = (
+    "schema_version", "node_id", "slot", "observed_at_ms", "expected_attempt_id",
+    "expected_generation", "hold_code", "hold_attempt_id", "journal_attempt",
+    "missing_evidence", "recovery_owner",
+)
+HOLD_JOURNAL_FIELDS = (
+    "boot_id", "journal_revision", "attempt_id", "generation", "task_id",
+    "physical_stop_recorded", "stopped_receipt_digest", "result_scope_recorded",
+    "result_receipt_recorded",
+)
+
+
+def diagnostic_uuid(value):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value) is not None
+        and value != "00000000-0000-0000-0000-000000000000"
+    )
+
+
+def diagnostic_uint(value, minimum=1, maximum=MAX_U64):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def held_slot_scope(job):
+    if set(job) - {"accepted_sections"} != {"kind", "operation_id", *HOLD_SCOPE_FIELDS}:
+        return None
+    sections = job.get("accepted_sections", [])
+    if not isinstance(sections, list) or any(not isinstance(item, str) for item in sections):
+        return None
+    if (
+        all(diagnostic_uuid(job[key]) for key in ("operation_id", "node_id", "boot_id", "expected_attempt_id"))
+        and diagnostic_uint(job["slot"], maximum=MAX_NODE_SLOTS)
+        and diagnostic_uint(job["expected_generation"])
+    ):
+        return {key: job[key] for key in HOLD_SCOPE_FIELDS}
+    return None
+
+
+def diagnostic_node_id(config, node):
+    try:
+        enrollment = read_toml(config / f"slots/{node}/worker.toml")
+        value = enrollment["node_id"]
+        return str(uuid.UUID(value)) if isinstance(value, str) else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def held_slot_report(status, diagnosis=None, reason=None):
+    details = {"status": status}
+    if status == "unavailable":
+        details["missing_evidence"] = reason or (
+            diagnosis.get("missing_evidence") if diagnosis else None
+        ) or "diagnosis_evidence_invalid"
+    if diagnosis is not None:
+        details["diagnosis"] = diagnosis
+    return {"ok": status == "observed", "phase": "held_slot_diagnosis", "details": details}
+
+
+def project_hold_journal(value, accepted_sections=()):
+    evidence = {key: value[key] for key in HOLD_JOURNAL_FIELDS}
+    if "post_stop_v1" in accepted_sections and "report_intent_recorded" in value:
+        if type(value["report_intent_recorded"]) is not bool:
+            raise ValueError("Invalid report intent evidence.")
+        evidence["report_intent_recorded"] = value["report_intent_recorded"]
+    if "post_stop_v1" in accepted_sections and "result_failure" in value:
+        if value["result_failure"] not in {
+            None, "owner_unavailable", "execution_unavailable", "storage_uncertain",
+            "stop_unknown", "source_retention_unknown", "report_unknown",
+            "report_upload_pending", "scope_changed",
+        }:
+            raise ValueError("Invalid result failure evidence.")
+        evidence["result_failure"] = value["result_failure"]
+    digest = evidence["stopped_receipt_digest"]
+    if (
+        all(diagnostic_uuid(evidence[key]) for key in ("boot_id", "attempt_id", "task_id"))
+        and diagnostic_uint(evidence["journal_revision"], minimum=0)
+        and diagnostic_uint(evidence["generation"])
+        and all(type(evidence[key]) is bool for key in (
+            "physical_stop_recorded", "result_scope_recorded", "result_receipt_recorded",
+        ))
+        and (digest is None or isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
+    ):
+        return evidence
+    raise ValueError("Invalid held-slot journal evidence.")
+
+
+def report_hold_evidence(output, scope, accepted_sections=()):
+    value = json.loads(output)
+    if type(value["schema_version"]) is not int or value["schema_version"] != 1:
+        return held_slot_report("unsupported")
+    diagnosis = {key: value[key] for key in HOLD_DIAGNOSIS_FIELDS}
+    hold_attempt = diagnosis["hold_attempt_id"]
+    code, gap = diagnosis["hold_code"], diagnosis["missing_evidence"]
+    if (
+        not diagnostic_uint(diagnosis["observed_at_ms"])
+        or not diagnostic_uint(diagnosis["slot"], maximum=MAX_NODE_SLOTS)
+        or not diagnostic_uint(diagnosis["expected_generation"])
+        or any(diagnosis[key] != scope[key] for key in HOLD_SCOPE_FIELDS if key != "boot_id")
+        or (code is not None and code not in HOLD_CODES)
+        or (gap is not None and gap not in HOLD_EVIDENCE_GAPS)
+        or (hold_attempt is not None and not diagnostic_uuid(hold_attempt))
+        or diagnosis["recovery_owner"] not in ("aq_owner", "enrolled_worker_owner")
+    ):
+        return held_slot_report("unavailable")
+
+    if "recovery_failures" in value:
+        failures = value["recovery_failures"]
+        if (not isinstance(failures, dict)
+            or not diagnostic_uint(failures.get("count"), minimum=0, maximum=2**32 - 1)
+            or failures.get("last_cause") not in {
+                "last_pass_interrupted", "result_source_workspace_missing",
+                "result_source_workspace_changed", "source_transport_unconfirmed",
+                "source_access_refused", "source_recovery_failed", *HOLD_CODES - {"local_recovery"},
+            }):
+            return held_slot_report("unavailable", reason="recovery_failures_invalid")
+        diagnosis["recovery_failures"] = {key: failures[key] for key in ("count", "last_cause")}
+    if "post_stop_v1" in accepted_sections and "completion_waits" in value:
+        waits = value["completion_waits"]
+        stages = {"notify", "copy_back", "outcome_claim", "source_retention", "stop_report", "reconcile_native", "native_upload"}
+        if (not isinstance(waits, list) or len(waits) > len(stages)
+            or any(not isinstance(entry, dict)
+                   or entry.get("attempt_id") != scope["expected_attempt_id"]
+                   or entry.get("wait") not in stages
+                   or entry.get("state") not in {"started", "completed", "bound_exceeded", "failed"}
+                   or not diagnostic_uint(entry.get("observed_at_ms"), minimum=0)
+                   for entry in waits)):
+            return held_slot_report("unavailable", reason="diagnosis_evidence_invalid")
+        diagnosis["completion_waits"] = [
+            {key: entry[key] for key in ("attempt_id", "wait", "state", "observed_at_ms")}
+            for entry in waits
+        ]
+    if "available_slot" in value:
+        return report_available_evidence(value["available_slot"], diagnosis, scope)
+    journal = diagnosis["journal_attempt"]
+    if journal is not None:
+        journal = project_hold_journal(journal, accepted_sections)
+    attempt = scope["expected_attempt_id"]
+    if (
+        hold_attempt not in (None, attempt)
+        or journal is not None and (
+            journal["boot_id"] != scope["boot_id"]
+            or journal["attempt_id"] != attempt
+            or journal["generation"] != scope["expected_generation"]
+        )
+    ):
+        report = held_slot_report("assignment_mismatch")
+        # Fixed, typed values only: never return private marker text or paths.
+        report["details"]["expected_identity"] = ({
+            "status": "known", "attempt_id": journal["attempt_id"],
+            "assignment_generation": journal["generation"], "boot_id": journal["boot_id"],
+        } if journal is not None else {
+            "status": "unknown", "missing_evidence": gap or "journal_attempt_missing",
+        })
+        return report
+    if journal is None:
+        # With no journal, only a marker naming this attempt can be returned.
+        return held_slot_report(
+            "unavailable", diagnosis if hold_attempt == attempt else None,
+            reason=gap or "journal_attempt_missing",
+        )
+    diagnosis["journal_attempt"] = journal
+    return held_slot_report("observed", diagnosis)
+
+
+def report_available_evidence(value, diagnosis, scope):
+    fields = ("state", "reason", "launched", "boot_id", "generation", "journal_revision",
+              "stop_proof_digest", "reused_by_attempt_id", "inventory_stale")
+    evidence = {key: value[key] for key in fields}
+    state, reason = evidence["state"], evidence["reason"]
+    digest = evidence["stop_proof_digest"]
+    if (
+        state not in ("stopped", "running", "unknown")
+        or (reason is not None and reason not in HOLD_EVIDENCE_GAPS)
+        or any(evidence[key] is not None and type(evidence[key]) is not bool
+               for key in ("launched", "inventory_stale"))
+        or any(evidence[key] is not None and not diagnostic_uuid(evidence[key])
+               for key in ("boot_id", "reused_by_attempt_id"))
+        or (evidence["generation"] is not None and not diagnostic_uint(evidence["generation"]))
+        or (evidence["journal_revision"] is not None and not diagnostic_uint(evidence["journal_revision"], minimum=0))
+        or (digest is not None and not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)))
+        or diagnosis["hold_code"] is not None or diagnosis["hold_attempt_id"] is not None
+        or diagnosis["journal_attempt"] is not None
+        or diagnosis["missing_evidence"] != reason
+        or evidence["reused_by_attempt_id"] == scope["expected_attempt_id"]
+    ):
+        return held_slot_report("unavailable")
+    if state != "unknown" and (
+        evidence["boot_id"] != scope["boot_id"]
+        or evidence["generation"] != scope["expected_generation"]
+        or evidence["journal_revision"] is None or evidence["launched"] is not True
+        or reason is not None
+        or (state == "stopped" and digest is None)
+        or (state == "running" and (digest is not None or evidence["inventory_stale"] is not True))
+    ):
+        return held_slot_report("unavailable")
+    if state == "unknown" and (digest is not None or reason is None):
+        return held_slot_report("unavailable")
+    diagnosis["available_slot"] = evidence
+    return held_slot_report("observed", diagnosis)
+
+
+def run_hold_command(config, args, worker_fd):
+    if worker_fd is not None:
+        return pinned_service_command(config, worker_fd, ["diagnose-hold", *args], 10)
+    worker = Path.home() / ".local/share/agent-q/runtime/aq-worker"
+    return subprocess.run(
+        [str(worker), "service", "diagnose-hold", *args],
+        env={**os.environ, "XDG_CONFIG_HOME": str(config.parents[2])},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+    )
+
+
+def diagnose_held_slot(config, scope, node, worker_fd=None, accepted_sections=()):
+    """Run the service-owner probe against the installed profile."""
+    try:
+        profile = checked_profile(read_toml(config / "service.toml")["profile"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return held_slot_report("unavailable", reason="service_configuration_unavailable")
+    if config.parts[-3:] != ("agent-q", "service", profile) or not config.is_absolute():
+        return held_slot_report("unavailable", reason="profile_scope_invalid")
+    try:
+        result = run_hold_command(
+            config, ["--profile", profile, "--node", str(node), "--node-id", scope["node_id"],
+                     "--slot", str(scope["slot"]), "--expected-attempt-id", scope["expected_attempt_id"],
+                     "--expected-generation", str(scope["expected_generation"]),
+                     "--expected-boot-id", scope["boot_id"]], worker_fd,
+        )
+    except subprocess.TimeoutExpired:
+        return held_slot_report("unavailable", reason="diagnosis_command_timed_out")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return held_slot_report("unavailable", reason="diagnosis_command_unavailable")
+    if result.returncode != 0:
+        first_line = result.stderr.partition(b"\n")[0]
+        if result.returncode == 2 and first_line in (
+            b"error: unrecognized subcommand 'diagnose-hold'",
+            b"error: unrecognized subcommand 'service'",
+        ):
+            return held_slot_report("unsupported")
+        return held_slot_report("unavailable", reason="diagnosis_command_failed")
+    if len(result.stdout) > 4096:
+        return held_slot_report("unavailable", reason="diagnosis_output_too_large")
+    try:
+        return report_hold_evidence(result.stdout, scope, accepted_sections)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        # Configuration, CLI errors and malformed output can contain local paths.
+        return held_slot_report("unavailable", reason="diagnosis_output_invalid")
+
+
+def pinned_service_command(config, worker_fd, args, timeout):
+    return subprocess.run(
+        [f"/proc/self/fd/{worker_fd}", "service", *args],
+        env={**os.environ, "XDG_CONFIG_HOME": str(config.parents[2])},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, pass_fds=(worker_fd,),
+    )
+
+
 def sync_diagnostics_slot(package, config, slot):
-    job = diagnostic_request(config, {}, slot)
+    sync_diagnostic(config, slot, lambda body: diagnostic_request(config, body, slot))
+
+
+def sync_diagnostic(config, slot, request, worker_fd=None):
+    receipt_prefix = "hold-diagnostic" if worker_fd is not None else "diagnostic"
+    receipt = config / f"{receipt_prefix}-receipt-{slot}.json"
+    # A release the worker had not acted on yet. The server need not hand it out again (the slot's
+    # hold may have changed since), so its answer is looked for here first.
+    waiting = config / f"{receipt_prefix}-release-{slot}.json"
+    release = json.loads(waiting.read_text()) if waiting.exists() else None
+    if release is not None:
+        report = run_diagnostic(config, release, slot)
+        if report is not None:
+            atomic_text(receipt, json.dumps({"operation_id": release["operation_id"], "report": report}))
+            waiting.unlink()
+            request({"operation_id": release["operation_id"], "report": report})
+            return
+    job = request({})
+    if not isinstance(job, dict):
+        raise ValueError("Invalid diagnostic job.")
     operation = job.get("operation_id")
     if not operation:
         return
+    if release is not None and release["operation_id"] == operation:
+        return
+    local = worker_fd is not None
+    kinds = LOCAL_RECEIVER_KINDS if local else HOSTED_RECEIVER_KINDS
+    if job.get("kind") not in kinds:
+        # Legacy servers claim during the poll, before exposing the kind. Never
+        # acknowledge or cache an unsupported delivery, including an old receipt.
+        # The server must filter by this receiver's advertised kinds before claiming.
+        raise ValueError("Unsupported diagnostic delivery; receiver capability filtering is required on the server.")
+    if not isinstance(operation, str):
+        raise ValueError("Invalid diagnostic operation ID.")
     operation = str(uuid.UUID(operation))
-    receipt = config / f"diagnostic-receipt-{slot}.json"
     prior = json.loads(receipt.read_text()) if receipt.exists() else {}
-    if prior.get("operation_id") == operation:
+    duplicate = prior.get("operation_id") == operation
+    held_slot = job.get("kind") == HELD_SLOT_DIAGNOSIS
+    scope = held_slot_scope(job) if held_slot else None
+    # Only this delivery's explicit server acceptance can extend the v1 body.
+    # Reprobe on acceptance changes, including when replaying pre-gating receipts.
+    sections = (["post_stop_v1"] if scope is not None
+                and "post_stop_v1" in job.get("accepted_sections", []) else [])
+    replay = duplicate and prior.get("accepted_sections", []) == sections
+    # Recheck the enrollment before replaying a receipt in case this local node
+    # number has since been enrolled under another identity.
+    node_id = diagnostic_node_id(config, slot) if scope is not None else None
+    if (held_slot and scope is None) or (duplicate and prior.get("held_slot_scope") != scope):
+        report = held_slot_report("invalid_scope")
+    elif scope is not None and node_id != scope["node_id"]:
+        report = held_slot_report("stale_node" if node_id else "unavailable", reason="node_enrollment_unavailable")
+    elif replay:
         report = prior["report"]
+        if held_slot and report.get("details", {}).get("status") == "unavailable":
+            details = report["details"]
+            if not details.get("missing_evidence"):
+                report = held_slot_report(
+                    "unavailable", details.get("diagnosis"), reason="legacy_diagnosis_unavailable",
+                )
     else:
-        report = run_diagnostic(config, job, slot)
-        atomic_text(receipt, json.dumps({"operation_id": operation, "report": report}))
-    diagnostic_request(config, {"operation_id": operation, "report": report}, slot)
+        if held_slot:
+            report = diagnose_held_slot(config, scope, slot, worker_fd, sections)
+        else:
+            report = run_diagnostic(config, job, slot)
+            if report is None:
+                atomic_text(waiting, json.dumps({"kind": SLOT_RELEASE, "operation_id": operation, "slot": job.get("slot"), "left": True}))
+                return
+        record = {"operation_id": operation, "report": report}
+        if held_slot:
+            record["held_slot_scope"] = scope
+            record["accepted_sections"] = sections
+        atomic_text(receipt, json.dumps(record))
+    if held_slot and not sections:
+        # Earlier receiver versions cached these fields without negotiation.
+        # Strip them on replay too; the current server rejects unknown fields.
+        diagnosis = report.get("details", {}).get("diagnosis", {})
+        diagnosis.pop("completion_waits", None)
+        journal = diagnosis.get("journal_attempt")
+        if isinstance(journal, dict):
+            journal.pop("report_intent_recorded", None)
+            journal.pop("result_failure", None)
+    request({"operation_id": operation, "report": report})
 
 
 def supported_login_material(material):
@@ -1214,12 +1873,13 @@ def sync_logins(package, config):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     failed = poll_slots(package, config, slots)
-    # The worker process owns agent lifetime; its separate relay owns disposable
-    # terminal attachments. Hosted installs must start both, including workers
-    # whose manual settings arrived later through Push Claude token.
+    # A broken attempt relay must not block repair of the independent host shell.
     if state is not None:
         try:
             ensure_terminal_relay(package, config)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            failed = True
+        try:
             ensure_host_terminal(config)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             failed = True
@@ -1251,7 +1911,7 @@ def host_bundle_files(archive, destination):
         raise ValueError("Host terminal companion is missing from the pinned bundle.")
 
 
-def enable_relay(target, unit, name):
+def enable_relay(target, unit, name, worker=None):
     changed = not target.exists() or target.read_text() != unit
     if changed:
         atomic_text(target, unit)
@@ -1262,6 +1922,9 @@ def enable_relay(target, unit, name):
         ).returncode
         == 0
     )
+    if not changed and active and worker is not None and relay_process(name, worker) == "stale":
+        # Recover a missed restart, even when the unit file is already up to date.
+        changed = True
     if changed or not active:
         subprocess.run(["systemctl", "--user", "enable", name], check=True, capture_output=True, timeout=15)
         subprocess.run(
@@ -1348,22 +2011,56 @@ def ensure_host_terminal(config):
     enable_relay(target, unit, name)
 
 
+def terminal_bundle(config):
+    # The login timer can still name its first package. The receiver commits
+    # this digest after replacing the runtime and template on a successful update.
+    marker = json.loads((config / "hosted-install.json").read_text())
+    return bundle_directory(marker.get("bundle_sha256") if isinstance(marker, dict) else None)
+
+
+def relay_process(name, worker):
+    """Only compare the process executable. Never read terminal bytes or arguments."""
+    result = subprocess.run(["systemctl", "--user", "show", name, "--property=MainPID", "--value"],
+                            capture_output=True, text=True, timeout=10)
+    pid = result.stdout.strip()
+    if result.returncode or not pid.isdecimal():
+        return "unknown"
+    if int(pid) <= 1:
+        return "inactive"
+    try:
+        return "current" if worker.samefile(Path("/proc") / pid / "exe") else "stale"
+    except OSError:
+        return "unknown"
+
+
+def terminal_relay_report(config):
+    try:
+        profile = checked_profile(config.name)
+        return relay_process("aq-terminal-relay-" + profile + ".service", terminal_bundle(config) / "aq-worker")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+
+
 def ensure_terminal_relay(package, config):
     state = read_toml(config / "service.toml")
-    if not state.get("manual"):
+    # Queued attempts use the same companion without requiring a manual login.
+    if not state.get("manual") and not state.get("native_template"):
         return
     profile = checked_profile(state["profile"])
+    if (config / "hosted-install.json").exists():
+        package = terminal_bundle(config)
     worker = package / "aq-worker"
-    if not worker.is_file() or not os.access(worker, os.X_OK):
+    if package.is_symlink() or worker.is_symlink() or not worker.is_file() or not os.access(worker, os.X_OK):
         raise ValueError("The installed worker terminal runtime is missing.")
-    (Path(state["state_root"]) / "manual-agents").mkdir(parents=True, mode=0o700, exist_ok=True)
+    if state.get("manual"):
+        (Path(state["state_root"]) / "manual-agents").mkdir(parents=True, mode=0o700, exist_ok=True)
     root = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "systemd/user"
     root.mkdir(parents=True, exist_ok=True)
     name = "aq-terminal-relay-" + profile + ".service"
     target = root / name
     command = " ".join(systemd_argument(value) for value in (worker, "terminal-relay", "--service-config", config / "service.toml"))
     unit = "[Unit]\nDescription=AQ interactive terminal transport (" + profile + ")\nAfter=aq-node@" + profile + ".service\n[Service]\nType=simple\nUMask=0077\nExecStart=" + command + "\nRestart=always\nRestartSec=2\nTimeoutStopSec=10\nKillMode=mixed\n[Install]\nWantedBy=default.target\n"
-    enable_relay(target, unit, name)
+    enable_relay(target, unit, name, worker)
 
 
 def sync_slot(package, config, slot):
@@ -1394,9 +2091,9 @@ def sync_slot(package, config, slot):
 
 def report_upgrade_failure(config, message):
     try:
-        job = diagnostic_request(config, {})
-        if job.get("operation_id"):
-            diagnostic_request(config, {"operation_id": job["operation_id"], "report": {"ok": False, "phase": "controls_upgrade", "error": message}})
+        job = diagnostic_request(config, {}, advertise=False)
+        if job.get("operation_id") and job.get("kind") != HELD_SLOT_DIAGNOSIS:
+            diagnostic_request(config, {"operation_id": job["operation_id"], "report": {"ok": False, "phase": "controls_upgrade", "error": message}}, advertise=False)
     except (ValueError, OSError, KeyError):
         pass
 
@@ -1422,6 +2119,108 @@ def upgrade_controls(config, origin):
         report_upgrade_failure(config, message)
         raise ValueError(message) from None
     print("Worker controls updated. AQ will collect the queued diagnostic directly.")
+
+
+def local_hold_profile(config):
+    state = read_toml(config / "service.toml")
+    profile = checked_profile(state["profile"])
+    count = node_count(state)
+    if not config.is_absolute() or config.parts[-3:] != ("agent-q", "service", profile):
+        raise ValueError("Use the enrolled profile's absolute configuration directory.")
+    if type(count) is not int or not 1 <= count <= 8:
+        raise ValueError("Invalid enrolled node count.")
+    if (config / "hosted-install.json").exists():
+        raise ValueError("Use the hosted control receiver for this profile.")
+    return profile, range(1, count + 1)
+
+
+def open_service_worker(config, profile):
+    shown = service_started(f"aq-node@{profile}.service")
+    pid = shown["main_pid"]
+    if shown["active"] != "active" or not re.fullmatch(r"[1-9][0-9]*", pid):
+        raise ValueError("The enrolled worker service must be running.")
+    process = os.open(f"/proc/{pid}", os.O_PATH | os.O_DIRECTORY)
+    try:
+        with os.fdopen(os.open("cmdline", os.O_RDONLY, dir_fd=process), "rb") as cmdline:
+            command = cmdline.read(65537)
+        argv = command.removesuffix(b"\0").split(b"\0") if command.endswith(b"\0") else []
+        if len(argv) == 4 and argv[1:3] == [b"run", b"--service-config"]:
+            service_config = argv[3]
+        elif len(argv) == 3 and argv[1] == b"run" and argv[2].startswith(b"--service-config="):
+            service_config = argv[2].split(b"=", 1)[1]
+        else:
+            raise ValueError("The running worker does not identify this service profile.")
+        path = Path(os.fsdecode(service_config))
+        if not path.is_absolute() or path.name != "service.toml" or path.parent.resolve() != config.resolve():
+            raise ValueError("The running worker uses a different service configuration.")
+        # Pin the running executable even if an on-disk update has replaced its pathname.
+        return os.open("exe", os.O_PATH, dir_fd=process)
+    finally:
+        os.close(process)
+
+
+def supported_service_worker(config, profile):
+    worker_fd = open_service_worker(config, profile)
+    try:
+        if run_hold_command(config, ["--help"], worker_fd).returncode:
+            raise ValueError("The running worker does not support held-slot diagnosis.")
+        return worker_fd
+    except (OSError, ValueError, subprocess.SubprocessError):
+        os.close(worker_fd)
+        raise
+
+
+def sync_hold_receiver(config):
+    profile, slots = local_hold_profile(config)
+    worker_fd = supported_service_worker(config, profile)
+    def receive(slot):
+        try:
+            enrollment = read_toml(config / f"slots/{slot}/worker.toml")
+            origin = enrollment["server_url"]
+            if isinstance(origin, str):
+                origin = origin.removesuffix("/")
+
+            def request(body):
+                return enrolled_request(enrollment, origin, body, DIAGNOSTICS_ENDPOINT,
+                                        announce_receiver=True,
+                                        local_diagnostics=True)
+
+            sync_diagnostic(config, slot, request, worker_fd)
+            return True
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError, http.client.HTTPException):
+            return False
+
+    try:
+        # Each enrolled node owns its own receipt files. A slow sibling must
+        # not consume a claimed diagnosis's 60s delivery window.
+        with ThreadPoolExecutor(max_workers=max(1, len(slots))) as receivers:
+            outcomes = list(receivers.map(receive, slots))
+    finally:
+        os.close(worker_fd)
+    if not all(outcomes):
+        raise ValueError("Held-slot diagnostic delivery failed for an enrolled node.")
+
+
+def install_hold_receiver(config):
+    profile, _ = local_hold_profile(config)
+    os.close(supported_service_worker(config, profile))
+    helper = config / "hold-diagnostic.py"
+    atomic_text(helper, Path(__file__).read_text())
+    unit_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user"
+    unit_root.mkdir(parents=True, exist_ok=True)
+    name = f"aq-hold-diagnostic-{profile}"
+    command = " ".join(systemd_argument(value) for value in (sys.executable, helper, "sync-hold-receiver", config))
+    atomic_text(unit_root / (name + ".service"),
+                "[Unit]\nDescription=AQ held-slot diagnostic receiver\n"
+                "[Service]\nType=oneshot\nUMask=0077\nExecStart=:" + command + "\nTimeoutStartSec=300\n")
+    atomic_text(unit_root / (name + ".timer"),
+                "[Unit]\nDescription=Poll AQ for held-slot diagnoses\n"
+                "[Timer]\nOnActiveSec=5s\nOnUnitInactiveSec=10s\nAccuracySec=1s\n"
+                "[Install]\nWantedBy=timers.target\n")
+    for args in (["daemon-reload"], ["enable", "--now", name + ".timer"],
+                 ["start", "--no-block", name + ".service"]):
+        subprocess.run(["systemctl", "--user", *args], check=True, timeout=15, capture_output=True)
+
 
 def install_sync(package, config):
     state = read_toml(config / "service.toml")
@@ -1463,6 +2262,10 @@ def main():
         install_sync(package, Path(args[0]))
     elif mode == "sync":
         sync_logins(package, Path(args[0]))
+    elif mode == "install-hold-receiver":
+        install_hold_receiver(package)
+    elif mode == "sync-hold-receiver":
+        sync_hold_receiver(package)
     else:
         raise ValueError("Unknown worker install configuration step.")
 

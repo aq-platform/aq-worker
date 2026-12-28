@@ -107,6 +107,161 @@ async fn call(socket: &std::path::Path, method: &str, path: &str, extra: &str) -
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[tokio::test]
+async fn legacy_commit_route_refusals_are_non_retriable_with_no_effect() {
+    let request_id = Uuid::from_u128(54);
+    for (status, code, normalize) in [
+        (StatusCode::GONE, Some("route_retired"), true),
+        (StatusCode::UPGRADE_REQUIRED, Some("upgrade_required"), true),
+        (StatusCode::NOT_FOUND, None, true),
+        (StatusCode::NOT_FOUND, Some("workspace_missing"), false),
+        (StatusCode::BAD_GATEWAY, Some("route_retired"), false),
+    ] {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = calls.clone();
+        let app = Router::new().fallback(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if let Some(code) = code {
+                    (
+                        status,
+                        Json(serde_json::json!({
+                            "code": code, "effect": "none", "request_id": request_id,
+                            "message": "upgrade required", "replacement_route": "worker-local"
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    status.into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let proxy = LoopbackProxy::development_loopback(
+            &origin,
+            AccessHeaders::new("access-id".into(), "access-secret".into()).unwrap(),
+        )
+        .await
+        .unwrap();
+        let response = reqwest::Client::new()
+            .post(format!("{}{COMMIT_PATH}", proxy.origin()))
+            .json(&serde_json::json!({"message": "record work"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if normalize {
+                StatusCode::UPGRADE_REQUIRED
+            } else {
+                status
+            }
+        );
+        let answer: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(answer["code"], code.unwrap_or("upgrade_required"));
+        assert_eq!(answer["effect"], "none");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no upstream retry");
+        if !normalize {
+            assert!(answer["retryable"].is_null());
+            proxy.stop().await.unwrap();
+            server.abort();
+            continue;
+        }
+        assert_eq!(answer["retryable"], false);
+        assert_eq!(answer["route"], COMMIT_PATH);
+        assert!(answer["message"].as_str().unwrap().contains(COMMIT_PATH));
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("upgrade the worker")
+        );
+        if code.is_some() {
+            assert_eq!(answer["request_id"], request_id.to_string());
+            assert_eq!(answer["replacement_route"], "worker-local");
+        }
+        proxy.stop().await.unwrap();
+        server.abort();
+    }
+}
+
+#[test]
+fn commit_support_is_checked_before_starting_a_host() {
+    let result = require_commit_support();
+    if cfg!(feature = "environment-try") {
+        result.unwrap();
+    } else {
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(COMMIT_PATH));
+        assert!(message.contains("upgrade the worker"));
+        assert!(message.contains("project_environments"));
+    }
+}
+
+/// Images without checkpoint support must never send this local operation to
+/// aq-server, whether that server has a retired-route refusal or an unmatched 404.
+#[cfg(not(feature = "environment-try"))]
+#[tokio::test]
+async fn commit_without_checkpoint_support_requires_upgrade_without_forwarding_or_retry() {
+    for (status, body) in [
+        (StatusCode::NOT_FOUND, serde_json::Value::Null),
+        (
+            StatusCode::GONE,
+            serde_json::json!({
+                "code": "route_retired", "effect": "none",
+                "message": "upgrade the worker", "replacement_route": "worker-local"
+            }),
+        ),
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            serde_json::json!({
+                "code": "upgrade_required", "effect": "none",
+                "message": "upgrade the worker", "replacement_route": "worker-local"
+            }),
+        ),
+    ] {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = calls.clone();
+        let app = Router::new().fallback(move || {
+            let (counted, body) = (counted.clone(), body.clone());
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                (status, Json(body))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let channel = AgentChannel::open(
+            config(root.path(), &origin, now() + 600_000),
+            scripted(600_000, u64::MAX),
+        )
+        .await
+        .unwrap();
+        let (got, answer) = call(
+            &channel.socket_path(),
+            "POST",
+            "/v1/agent/workspace/commits",
+            "",
+        )
+        .await;
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(got, 426);
+        assert_eq!(answer["code"], "upgrade_required");
+        assert_eq!(answer["effect"], "none");
+        assert_eq!(answer["retryable"], false);
+        assert_eq!(answer["route"], "/v1/agent/workspace/commits");
+        assert!(answer["message"].as_str().unwrap().contains("upgrade"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no upstream call or retry");
+        channel.close();
+        server.abort();
+    }
+}
+
 #[test]
 fn credential_guard_matches_issued_shapes_not_source_text() {
     assert!(holds_agent_credential(token(1).as_bytes()));
@@ -651,3 +806,73 @@ async fn a_concurrent_sweep_never_breaks_an_opening_channel() {
 
 #[cfg(feature = "environment-try")]
 mod checkpoint;
+
+/// A file hand-in (`result.present`) larger than the channel buffers reaches
+/// aq-server whole and with its length; aq-server's own body limit, not the
+/// channel, refuses a larger one, and the caller reads that refusal. A caller
+/// that stops short never completes a request upstream.
+#[tokio::test]
+async fn a_command_upload_over_the_buffer_streams_and_the_server_limit_decides() {
+    let limit = crate::forward::MAX_BODY + (2 << 20);
+    let handled = Arc::new(AtomicU64::new(0));
+    let count = handled.clone();
+    let app = Router::new()
+        .fallback(move |headers: HeaderMap, body: Bytes| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let length = headers["content-length"].to_str().unwrap().to_owned();
+                let intact = body.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8);
+                format!("{length} {} {intact}", body.len())
+            }
+        })
+        .layer(axum::extract::DefaultBodyLimit::max(limit));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let channel = AgentChannel::open(
+        config(root.path(), &origin, now() + 600_000),
+        scripted(600_000, u64::MAX),
+    )
+    .await
+    .unwrap();
+    let socket = channel.socket_path();
+    let upload = |path: &'static str, length: usize, sent: usize| {
+        let socket = socket.clone();
+        async move {
+            let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: aq\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n"
+            );
+            let body: Vec<u8> = (0..sent).map(|i| (i % 251) as u8).collect();
+            stream.write_all(head.as_bytes()).await.unwrap();
+            // A local refusal can close the socket before the body is written.
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out).await;
+            let text = String::from_utf8(out).unwrap();
+            let status: u16 = text[9..12].parse().unwrap();
+            (status, text.split_once("\r\n\r\n").unwrap().1.to_owned())
+        }
+    };
+    let fits = crate::forward::MAX_BODY + (1 << 20);
+    let answer = upload("/api/v1/commands/result.present", fits, fits).await;
+    assert_eq!(answer, (200, format!("{fits} {fits} true")));
+
+    let over = limit + (1 << 20);
+    let (status, body) = upload("/api/v1/commands/result.present", over, over).await;
+    assert_eq!(status, 413, "aq-server's refusal is relayed: {body}");
+    assert!(body.contains("length limit exceeded"), "{body}");
+
+    // Stopping short aborts the upstream request: nothing is handled.
+    let (status, body) = upload("/api/v1/commands/result.present", fits, fits - 1).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("framing"), "{body}");
+    // Only registry commands stream; a body over the buffer elsewhere is refused locally.
+    let (status, _) = upload("/v1/agent/context", fits, fits).await;
+    assert_eq!(status, 400);
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+    channel.stop().await.unwrap();
+}

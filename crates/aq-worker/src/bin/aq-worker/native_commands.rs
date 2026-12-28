@@ -31,28 +31,52 @@ pub(super) fn sandbox(
 }
 
 pub(super) fn definitions() -> ExitCode {
+    use aq_worker::native::adapter::opencode;
     let recipe = aq_worker::native::adapter::claude::docker_local_recipe_artifact();
     let codex = aq_codex_mapper::docker_local::recipe_artifact();
-    println!(
-        "{}",
-        serde_json::json!({
-            "recipe": {
-                "id": recipe.id.as_str(),
-                "version": recipe.version.as_str(),
-                "digest": recipe.digest.as_str(),
-                "body": aq_worker::native::adapter::claude::docker_local_recipe_body(),
-            },
-            // Codex in the same docker-local sandbox (harness `codex`).
-            "codex_recipe": {
-                "id": codex.id.as_str(),
-                "version": codex.version.as_str(),
-                "digest": codex.digest.as_str(),
-                "body": aq_codex_mapper::docker_local::recipe_body(),
-            },
-            "contract": aq_agent_result_local::artifact(),
-            "startup": aq_agent_result_local::startup_artifact(),
-        })
-    );
+    let antigravity = aq_antigravity_mapper::docker_local::recipe_artifact();
+    let opencode = opencode::docker_local_recipe_artifact();
+    let definitions = serde_json::json!({
+        "recipe": {
+            "id": recipe.id.as_str(),
+            "version": recipe.version.as_str(),
+            "digest": recipe.digest.as_str(),
+            "body": aq_worker::native::adapter::claude::docker_local_recipe_body(),
+        },
+        // Codex in the same docker-local sandbox (harness `codex`).
+        "codex_recipe": {
+            "id": codex.id.as_str(),
+            "version": codex.version.as_str(),
+            "digest": codex.digest.as_str(),
+            "body": aq_codex_mapper::docker_local::recipe_body(),
+        },
+        "antigravity_recipe": {
+            "id": antigravity.id.as_str(),
+            "version": antigravity.version.as_str(),
+            "digest": antigravity.digest.as_str(),
+            "body": aq_antigravity_mapper::docker_local::recipe_body(),
+        },
+        "opencode_recipe": {
+            "id": opencode.id.as_str(),
+            "version": opencode.version.as_str(),
+            "digest": opencode.digest.as_str(),
+            "body": opencode::docker_local_recipe_body(),
+        },
+        "contract": aq_agent_result_local::artifact(),
+        "startup": aq_agent_result_local::startup_artifact(),
+    });
+    #[cfg(feature = "provider_records")]
+    let definitions = {
+        use aq_antigravity_mapper::docker_local;
+        let mut value = definitions;
+        let native = docker_local::native_recipe_artifact();
+        value["antigravity_native_recipe"] = serde_json::json!({
+            "id":native.id, "version":native.version, "digest":native.digest,
+            "body":docker_local::native_recipe_body()
+        });
+        value
+    };
+    println!("{definitions}");
     ExitCode::SUCCESS
 }
 
@@ -67,6 +91,27 @@ pub(super) async fn harness(driver_config: PathBuf) -> ExitCode {
     }
 }
 
+/// Read-only: no registration, admission or state change.
+pub(super) fn git_features(native_config: PathBuf) -> ExitCode {
+    let result = (|| -> anyhow::Result<serde_json::Value> {
+        let config = aq_worker::native::runner::NativeConfig::load(&native_config)?;
+        let report = config.git_feature_report();
+        let advertised =
+            aq_worker::native::git_features::advertised(&config.capabilities, &report)?;
+        Ok(serde_json::json!({"report": report, "advertised_capabilities": advertised}))
+    })();
+    match result {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("git feature probe refused: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 pub(super) fn check(path: PathBuf, native_config: PathBuf) -> ExitCode {
     let disposition = "native configuration check refused";
     let worker = match WorkerConfig::load(&path) {
@@ -76,6 +121,18 @@ pub(super) fn check(path: PathBuf, native_config: PathBuf) -> ExitCode {
     let result = (|| -> anyhow::Result<()> {
         let config = aq_worker::native::runner::NativeConfig::load(&native_config)?;
         config.validate()?;
+        #[cfg(feature = "provider_records")]
+        if let Some(aq_worker::native::runner::ExecutorConfig::ClaudeDockerLocalResultLocal {
+            settings,
+            ..
+        }) = &config.executor
+            && let Some(path) = settings
+                .codex
+                .as_ref()
+                .and_then(|codex| codex.runtime_bundle.as_deref())
+        {
+            aq_sandbox_archive::codex_runtime::bundle(path)?;
+        }
         if claude_docker(&config) {
             let mut executor =
                 aq_worker::native::runner::ClaudeDockerExecutor::configured(&worker)?;

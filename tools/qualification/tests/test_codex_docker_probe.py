@@ -37,7 +37,7 @@ class CodexDockerProbe(unittest.TestCase):
         result, = report['results']
         self.assertEqual(result['profile_sha256'], hashlib.sha256(probe.PROFILE.read_bytes()).hexdigest())
         command = result['command']
-        self.assertEqual(command[-6:], ['python3', self.image, '-c', probe.SETUP, 'canary', probe.CANARY])
+        self.assertEqual(command[-7:], ['python3', self.image, '-c', probe.SETUP, 'canary', probe.CANARY, probe.CLI_VERSION])
         for flag, value in (('--user', '10001:10001'), ('--cap-drop', 'ALL'), ('--network', 'none'),
                             ('--pids-limit', '128'), ('--memory', '512m'), ('--cpus', '1')):
             self.assertEqual(command[command.index(flag) + 1], value)

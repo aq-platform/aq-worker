@@ -1,0 +1,37 @@
+# This build context contains public artifacts and a committed worker archive only.
+FROM @@BUILDER@@ AS runner-build
+WORKDIR /inputs
+COPY worker-source.tar source.json worker-source.sha256 ./
+RUN sha256sum --check worker-source.sha256 && mkdir /worker \
+    && tar -xf worker-source.tar -C /worker
+WORKDIR /worker
+ENV CARGO_BUILD_JOBS=2
+# The target cache is shared by every build on the host, so the touch makes
+# cargo rebuild this source instead of trusting another tree's mtimes (AGENTS.md).
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/worker/target,sharing=locked \
+    find crates vendor protocol packaging -type f -exec touch {} + \
+    && cargo build --locked --release --features provider_records -p aq-worker --bin aq-worker -p aq-session-host --bin aq-session-host \
+    && mkdir /out && cp target/release/aq-worker target/release/aq-session-host /out/
+
+FROM @@BUILDER@@ AS bundle
+COPY snapshot.sources /etc/apt/sources.list.d/debian.sources
+RUN apt-get update && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /inputs
+COPY aq-git aqv2 SHA256SUMS ./
+RUN sha256sum --check SHA256SUMS && mkdir -p /opt/aq/bin \
+    && install -m 0755 aq-git /opt/aq/bin/aq-git \
+    && install -m 0755 aqv2 /opt/aq/bin/aq \
+    && printf '#!/bin/sh\nexec /opt/aq/bin/aq "$@"\n' > /opt/aq/bin/aq-agent \
+    && chmod 755 /opt/aq/bin/aq-agent
+COPY --from=runner-build /out/ /opt/aq/bin/
+COPY pins.json source.json /opt/aq/
+COPY bundle_manifest.py /inputs/bundle_manifest.py
+RUN /opt/aq/bin/aq-worker --version && /opt/aq/bin/aq --version \
+    && /opt/aq/bin/aq-git --version \
+    && python3 /inputs/bundle_manifest.py /opt/aq \
+    && find /opt/aq -exec touch -h -d '@0' {} +
+
+FROM scratch AS aq-sandbox-runtime-slim
+COPY --from=bundle /opt/aq /opt/aq

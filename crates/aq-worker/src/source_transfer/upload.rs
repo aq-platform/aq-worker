@@ -11,6 +11,13 @@ pub struct UploadState {
     pub pending: Option<TransferChunkRequest>,
 }
 impl UploadState {
+    pub(crate) fn is_complete(&self, manifest: &TransferManifest) -> bool {
+        self.begun
+            && self.pending.is_none()
+            && (self.manifest_offset, self.bundle_offset)
+                == (manifest.manifest_bytes, manifest.bundle_bytes)
+    }
+
     pub fn validate(&self, manifest: &TransferManifest, node: Uuid) -> Result<()> {
         self.identity.validate()?;
         manifest.validate()?;

@@ -76,7 +76,7 @@ pub fn codex_config(spec: &Value) -> Result<String> {
     let effort = spec["reasoning"].as_str().context("effort missing")?;
     let context = "You are an interactive coding agent in an isolated project workspace. Wait for the owner's instructions. Read AGENTS.md and .aq/PRIME.md before project work. Do not change host services, credentials, pools or other projects. This session stays open until the owner stops it.";
     let mut config = format!(
-        "model = {}\nmodel_reasoning_effort = {}\nforced_login_method = \"chatgpt\"\ncli_auth_credentials_store = \"file\"\ndeveloper_instructions = {}\n[projects.\"/aq/work\"]\ntrust_level = \"trusted\"\n",
+        "model = {}\nmodel_reasoning_effort = {}\nforced_login_method = \"chatgpt\"\ncli_auth_credentials_store = \"file\"\ncheck_for_update_on_startup = false\ndeveloper_instructions = {}\n[projects.\"/aq/work\"]\ntrust_level = \"trusted\"\n",
         quote(model),
         quote(effort),
         quote(context)

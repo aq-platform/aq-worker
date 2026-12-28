@@ -44,7 +44,7 @@ fn directory(root: &Path) -> std::path::PathBuf {
             .to_string(),
     )
 }
-fn start(root: &Path, checkpoint: &str, descendants: bool) -> Child {
+fn paused_launch(root: &Path, checkpoint: &str, descendants: bool) -> Command {
     let mut c = command(root);
     c.args(["--fault-checkpoint", checkpoint, "--fault-action", "pause"])
         .env("AQ_FIXTURE_HOLD", "1");
@@ -53,7 +53,11 @@ fn start(root: &Path, checkpoint: &str, descendants: bool) -> Child {
             .env("AQ_FIXTURE_IGNORE_TERM", "1");
     }
     c.stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    c
+}
+fn start(root: &Path, checkpoint: &str, descendants: bool) -> Child {
+    paused_launch(root, checkpoint, descendants)
         .spawn()
         .unwrap()
 }
@@ -113,7 +117,13 @@ fn spawn_boundary_crashes_never_duplicate_and_recover_owned_writers() {
         "start-receipt-durable",
     ] {
         let temp = TempDir::new().unwrap();
-        let mut child = start(temp.path(), checkpoint, true);
+        // Scheduling between the host's write and shutdown can exhaust the
+        // guardian's 20 ms read budget before it sees EOF and applies Start.
+        // This test needs live writers at the two post-send crash boundaries.
+        let mut child = paused_launch(temp.path(), checkpoint, true)
+            .env("AQ_GUARDIAN_TEST_READ_MS", "500")
+            .spawn()
+            .unwrap();
         marker(temp.path(), checkpoint);
         let has_started = matches!(
             checkpoint,
@@ -609,27 +619,21 @@ fn slow_drip_control_has_total_deadline_and_cannot_starve_expiry() {
     let mut sender = stream.try_clone().unwrap();
     let dripping = Arc::new(AtomicBool::new(true));
     let running = dripping.clone();
+    // The drip lasts until the test ends, so a read without a total deadline
+    // would never let the guardian reach Stopped.
     let thread = std::thread::spawn(move || {
-        let end = Instant::now() + Duration::from_secs(4);
-        while running.load(Ordering::SeqCst) && Instant::now() < end {
+        while running.load(Ordering::SeqCst) {
             let _ = sender.write(b" ");
             std::thread::sleep(Duration::from_millis(2));
         }
     });
     wait(|| read_marker.exists().then_some(()));
-    let start = Instant::now();
     aq_worker::guardian::durable_replace(&offset, b"100000").unwrap();
     let proof: GuardianState = wait(|| {
         serde_json::from_slice::<GuardianState>(&fs::read(dir.join("guardian-state.json")).ok()?)
             .ok()
             .filter(|s| s.phase == GuardianPhase::Stopped)
     });
-    // A read without a total deadline would last as long as the 4 s drip.
-    // The bound sits well inside that, with margin for loaded runners.
-    assert!(
-        start.elapsed() < Duration::from_millis(2500),
-        "slow drip starved the independent expiry watchdog"
-    );
     assert!(dripping.load(Ordering::SeqCst));
     assert!(proof.kernel_wait_echild);
     assert_eq!(proof.stop_reason, Some(ProcessOutcome::Expired));

@@ -12,7 +12,7 @@ use aq_admission::{
 };
 use aq_node_git::test_support::{Central, config, git, remote};
 use aq_node_service::{ControlSource, EnrollmentFile, GitChild, GitFactory, ServiceConfig};
-use aq_protocol::{ControlResponse, DesiredState, HandoffNotice};
+use aq_protocol::{ControlResponse, DesiredState};
 use aq_worker::{
     config::WorkerConfig,
     native::{
@@ -22,6 +22,8 @@ use aq_worker::{
 };
 use std::{collections::HashMap, sync::atomic::Ordering};
 use tokio::sync::{Notify, watch};
+
+mod managed;
 
 #[derive(Default)]
 struct Ledger(Mutex<HashMap<Uuid, Vec<Vec<u8>>>>);
@@ -45,6 +47,10 @@ async fn retain(
     receipt["attempt_id"] = json!(request.binding.attempt_id);
     receipt["request_digest"] = json!(Digest::of(&bytes));
     receipt["stopped_receipt"] = json!(request.stopped_receipt);
+    receipt["retention_identity"] = json!(request.retention);
+    if let Retention::SourceExport { artifact_id, .. } = request.retention {
+        receipt["retention"]["id"] = json!(format!("aq.source-export/{artifact_id}"));
+    }
     Json(json!({"outcome":"confirmed", "receipt":receipt}))
 }
 
@@ -96,11 +102,15 @@ struct Backend {
     progress: Arc<Notify>,
     cut: Cut,
     reserved: Mutex<Option<LaunchBinding>>,
+    managed: Option<managed::Fixture>,
 }
 
 #[async_trait::async_trait]
 impl SlotBackend for Backend {
     async fn recover(&self, ctx: SlotContext) -> Result<RecoverOutcome> {
+        if let Some(managed) = &self.managed {
+            return managed.recover(&ctx, &self.launch).await;
+        }
         let attempt = self.launch.attempt_id;
         let primary = ctx
             .state_dir
@@ -132,12 +142,13 @@ impl SlotBackend for Backend {
             &link(&worker.server_url),
             &self.git,
             primary,
-            Uuid::from_u128(7),
+            (Uuid::from_u128(7), self.task_id),
         )
         .await?;
         Ok(RecoverOutcome::TerminalRetained {
             attempt,
             generation,
+            managed: None,
         })
     }
 
@@ -190,7 +201,8 @@ impl SlotBackend for Backend {
         let mut journal =
             Journal::create_identity(&ctx.state_dir.join("journal"), identity, limits())?;
         journal.reserve(offered, runtime, polled.offer_deadlines_ns[0], 1)?;
-        assert!(journal.state().attempts.contains_key(&binding.attempt_id));
+        let reserved = &journal.state().attempts[&binding.attempt_id];
+        assert!(Identity::from_attempt(reserved, ctx.node_id, &"a".repeat(40)).is_err());
         *self.reserved.lock().unwrap() = Some(binding);
         self.progress.notify_one();
         Ok(AttemptOutcome::ShutdownBeforeAdmission)
@@ -236,26 +248,36 @@ impl ControlSource for Control {
             qualification: None,
             slots: None,
             limits: None,
+            harnesses: None,
         })
     }
 
-    async fn handoff(&self, _: u32, _: &HandoffNotice) -> Result<()> {
+    async fn decline(&self, _: u32, _: &aq_protocol::WorkerDecline) -> Result<()> {
         Ok(())
     }
 }
 
-struct Helper(Cut, Arc<Notify>);
+struct Helper(Cut, Arc<Notify>, Option<aq_node_service::AqGitConfig>);
+struct StartedHelper(Cut, Arc<Notify>, Option<aq_node_service::AqGit>);
 
 #[async_trait::async_trait]
 impl GitFactory for Helper {
-    async fn start(&self, _: &Path, _: &Path) -> Result<Box<dyn GitChild>> {
-        Ok(Box::new(Self(self.0, self.1.clone())))
+    async fn start(&self, state: &Path, socket: &Path) -> Result<Box<dyn GitChild>> {
+        let helper = if let Some(config) = &self.2 {
+            Some(aq_node_service::AqGit::start(config, state, socket).await?)
+        } else {
+            None
+        };
+        Ok(Box::new(StartedHelper(self.0, self.1.clone(), helper)))
     }
 }
 
 #[async_trait::async_trait]
-impl GitChild for Helper {
+impl GitChild for StartedHelper {
     async fn stop(self: Box<Self>) -> Result<()> {
+        if let Some(helper) = self.2 {
+            helper.stop().await?;
+        }
         if self.0 == Cut::HelperStop {
             self.1.notify_one();
             anyhow::bail!("simulated helper stop failure after confirmation");
@@ -270,6 +292,7 @@ async fn run(
     launch: LaunchBinding,
     task_id: Uuid,
     cut: Cut,
+    managed: Option<managed::Fixture>,
 ) -> Option<LaunchBinding> {
     let cfg = ServiceConfig {
         schema_version: 1,
@@ -286,6 +309,7 @@ async fn run(
         manual: None,
         shutdown_grace_ms: 1000,
         retry: Default::default(),
+        kept: Default::default(),
         observations: Default::default(),
         #[cfg(feature = "project_environments")]
         environments: Default::default(),
@@ -298,34 +322,38 @@ async fn run(
         progress: progress.clone(),
         cut,
         reserved: Mutex::new(None),
+        managed,
     });
     let sup = Supervisor::new(
         cfg,
         layout.clone(),
         backend.clone(),
         Arc::new(Control),
-        Arc::new(Helper(cut, progress.clone())),
+        Arc::new(Helper(
+            cut,
+            progress.clone(),
+            backend
+                .managed
+                .as_ref()
+                .map(|fixture| fixture.config.clone()),
+        )),
     );
     let (stop, signal) = watch::channel(false);
+    // All progress producers use notify_one, which stores a permit even if
+    // this future has not been polled yet. Create it before starting the service.
+    let progressed = progress.notified();
     let service = tokio::spawn(sup.run(signal));
-    tokio::time::timeout(std::time::Duration::from_secs(10), progress.notified())
+    // Real Git and polling can be slow under CI load; this is only a hang guard.
+    tokio::time::timeout(std::time::Duration::from_secs(60), progressed)
         .await
-        .unwrap();
+        .expect("terminal-retention service did not report progress within 60 seconds");
     stop.send_replace(true);
     service.await.unwrap().unwrap();
     backend.reserved.lock().unwrap().take()
 }
 
-#[test]
-fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() {
-    let ledger = Arc::new(Ledger::default());
-    let state = Arc::new(Mutex::new(PeerState {
-        task: identity().task_id,
-        next: Uuid::new_v4(),
-        generation: 2,
-    }));
-    let next = state.clone();
-    let central = Central::start_with(
+fn polling_peer(ledger: Arc<Ledger>, next: Arc<Mutex<PeerState>>) -> Central {
+    Central::start_with(
         Router::new()
             .route(
                 "/v1/worker/profiled/terminal-retention",
@@ -352,7 +380,18 @@ fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() 
                     async move { Json(json!({"kind":"poll", "body":page})) }
                 }),
             ),
-    );
+    )
+}
+
+#[test]
+fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() {
+    let ledger = Arc::new(Ledger::default());
+    let state = Arc::new(Mutex::new(PeerState {
+        task: identity().task_id,
+        next: Uuid::new_v4(),
+        generation: 2,
+    }));
+    let central = polling_peer(ledger.clone(), state.clone());
     let dir = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -384,6 +423,18 @@ fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() 
         let mut launch = first.request.binding;
         let mut kept = Vec::new();
         for generation in 1..=2u64 {
+            // The second launch repairs a different task's leased PR branch.
+            // Its confirmed retention receipt must still name the assigned task.
+            let (task, grant) = if generation == 1 {
+                (task, grant.clone())
+            } else {
+                let original = Uuid::new_v4();
+                let mut repair = central.grant(&original.to_string(), None);
+                repair.lease =
+                    Some(central.commit(&repair.task_ref, &repair.base, "pr.txt", "original"));
+                repair.update_from_main = true;
+                (original, repair)
+            };
             let current = layout.fresh_current(1).unwrap();
             let attempt = launch.attempt_id;
             let relative = Path::new("git/worktrees").join(attempt.to_string());
@@ -407,9 +458,16 @@ fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() 
             let target = layout.terminal_custody(1, attempt, generation);
             if generation == 1 {
                 assert!(
-                    run(&layout, &central, launch.clone(), task, Cut::HelperStop)
-                        .await
-                        .is_none()
+                    run(
+                        &layout,
+                        &central,
+                        launch.clone(),
+                        task,
+                        Cut::HelperStop,
+                        None
+                    )
+                    .await
+                    .is_none()
                 );
                 assert!(current.exists() && !target.exists());
                 assert!(path(&current, attempt, "receipt").exists());
@@ -421,11 +479,19 @@ fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() 
                 );
             }
             assert!(
-                run(&layout, &central, launch.clone(), task, Cut::BeforePoll)
-                    .await
-                    .is_none()
+                run(
+                    &layout,
+                    &central,
+                    launch.clone(),
+                    task,
+                    Cut::BeforePoll,
+                    None
+                )
+                .await
+                .is_none()
             );
             assert!(target.is_dir() && !current.exists());
+            assert_eq!(central.head(&grant.task_ref), grant.lease);
             assert_eq!(detach::pending(&target).unwrap(), Some(launch.clone()));
             let received = ledger.0.lock().unwrap()[&attempt].clone();
             assert_eq!(received.len(), 1);
@@ -433,7 +499,7 @@ fn terminal_retention_service_loop_reuses_the_slot_and_keeps_both_generations() 
                 fs::read(path(&target, attempt, "request")).unwrap(),
                 received[0]
             );
-            let next = run(&layout, &central, launch, task, Cut::None)
+            let next = run(&layout, &central, launch, task, Cut::None, None)
                 .await
                 .unwrap();
             {

@@ -122,10 +122,10 @@ impl Owner {
         if self.try_tick(target, gate).is_err() {
             self.reader.take();
             self.pending.take();
-            // Only the disposable viewer can attach again. The original
-            // control reader retains its one-shot continuity/baseline rules.
-            self.claimed = !self.viewer;
-            self.failed = !self.viewer;
+            // A reader lost while Running may attach again with its claim; the
+            // worker records the gap. The pre-Running baseline needs one unbroken reader.
+            self.failed = !self.viewer && target.host.phase != HostPhase::Running;
+            self.claimed = self.failed;
         }
     }
     fn try_tick(&mut self, target: &TerminalHost<'_>, gate: Gate<'_>) -> Result<()> {
@@ -269,7 +269,7 @@ impl Owner {
             last_drain: now,
         });
         #[cfg(feature = "test-support")]
-        durable_new(
+        durable_replace(
             &target.dir.join("reader.process.json"),
             &serde_json::to_vec(&process)?,
         )?;
@@ -365,7 +365,7 @@ impl Reader {
             // A receipt is stamped before it is received, so it is judged by a
             // clock read after the receive. The sample above is older: a receipt
             // stamped since then would look like it came from the future, and
-            // this one-shot reader would be closed for the rest of the attempt.
+            // this reader would be closed.
             let now = ownership::raw_boot_ms();
             match serde_json::from_slice::<Request>(&packet.bytes)? {
                 Request::Acknowledge { claim } => {

@@ -48,7 +48,7 @@ class PushPolicyTests(unittest.TestCase):
         return {"workflow_runs": self.runs}
 
     def select(self, event="push", ref="refs/heads/topic", protected=False):
-        return POLICY.select(event, self.event, ref, SHA, protected, self.get)[0]
+        return POLICY.select(event, self.event, ref, SHA, protected, self.get, lambda _: None)[0]
 
     def test_event_to_heavy_jobs_matrix(self):
         for event, ref in [("pull_request", "refs/pull/162/merge"),
@@ -64,6 +64,35 @@ class PushPolicyTests(unittest.TestCase):
         self.assertFalse(self.select())
         self.pulls = []
         self.assertTrue(self.select())  # branch-only push
+
+    def test_pr_appears_between_push_lookups(self):
+        self.pulls = []
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            self.pulls = [self.pull]
+
+        result, reason = POLICY.select("push", self.event, "refs/heads/topic", SHA, False,
+                                       self.get, wait)
+        self.assertFalse(result)
+        self.assertIn("integration run 123", reason)
+        self.assertEqual(waits, [10])
+        self.assertEqual([path for path, _ in self.calls].count("pulls"), 2)
+
+    def test_recheck_revalidates_the_head_and_does_not_wait_again(self):
+        self.runs = []
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            self.pull["head"]["sha"] = "b" * 40
+            self.runs = [self.run]
+
+        result, _ = POLICY.select("push", self.event, "refs/heads/topic", SHA, False,
+                                  self.get, wait)
+        self.assertTrue(result)
+        self.assertEqual(waits, [10])
 
     def test_pr_open_synchronize_reopen_always_execute(self):
         for action in ("opened", "synchronize", "reopened"):
@@ -122,6 +151,17 @@ class PushPolicyTests(unittest.TestCase):
                 self.assertFalse(self.select())
                 self.assertTrue(self.select("pull_request", "refs/pull/162/merge"))
 
+    def test_installer_pr_selects_every_required_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            output = Path(directory) / "output"
+            event.write_text(json.dumps({"pull_request": {"number": 297, "changed_files": 2}}))
+            env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/297/merge",
+                   "GITHUB_SHA": "merge", "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch("sys.stdout", new_callable=io.StringIO):
+                POLICY.main()
+            self.assertEqual(output.read_text(), "run-heavy=true\n")
+
     def test_api_errors_and_malformed_payloads_run_heavy(self):
         with tempfile.TemporaryDirectory() as directory:
             event = Path(directory) / "event.json"
@@ -149,7 +189,10 @@ class PushPolicyTests(unittest.TestCase):
         for job, name in [("packaging", "worker installer"),
                           ("lint", "fmt, clippy and contracts"), ("test", "tests")]:
             with self.subTest(job=job):
-                self.assertIn(f"    name: {name}\n", jobs[job])
+                suffix = ("${{ github.event_name == 'push' && github.ref_type == 'branch' "
+                          "&& !github.ref_protected && github.ref_name != github.event.repository.default_branch "
+                          "&& ' (branch push)' || '' }}")
+                self.assertIn(f"    name: {name}{suffix}\n", jobs[job])
                 self.assertIn("    needs: ci-policy\n", jobs[job])
                 self.assertIn("if: ${{ always() && !cancelled() && (needs.ci-policy.result != 'success' || needs.ci-policy.outputs.run-heavy != 'false') }}", jobs[job])
                 # Checkout defaults must continue to select the PR merge ref.

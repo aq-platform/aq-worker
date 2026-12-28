@@ -17,14 +17,14 @@ pub(super) fn lock(root: &Path) -> Result<OwnerLock> {
         .truncate(false)
         .mode(0o600)
         .open(root.join("owner.lock"))?;
-    let owner = OwnerLock::acquire(owner)?;
     // Rust opens Files CLOEXEC; verify rather than relying on an implicit
     // inheritance assumption for the guardian's exec boundary.
     use std::os::fd::AsRawFd;
     ensure!(
-        unsafe { libc::fcntl(owner.file.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0,
+        unsafe { libc::fcntl(owner.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0,
         "journal lock must not survive exec"
     );
+    let owner = OwnerLock::acquire(owner)?;
     let parent = root
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

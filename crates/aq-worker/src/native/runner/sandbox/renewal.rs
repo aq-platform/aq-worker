@@ -129,8 +129,7 @@ impl Renewal<'_> {
             },
         )
         .map_err(|_| "invalid renewal")?;
-        let renewed =
-            renewed.min(received.saturating_add(aq_session_host::MAX_PERMIT_MS * 1_000_000));
+        let renewed = renewed.min(super::execution::absence_end(self.frozen, received));
         let permit = match &delivery.response.reply {
             RenewalReply::AwaitingNodeReadoption { .. } => return Ok(()),
             RenewalReply::Renewed { permit, .. } => permit,

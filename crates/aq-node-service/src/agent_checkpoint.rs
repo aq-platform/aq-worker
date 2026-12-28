@@ -122,6 +122,16 @@ impl InputGate {
             last_accepted_operation_id: state.last_accepted_operation_id,
         })
     }
+<<<<<<< HEAD
+=======
+    /// Automated input must defer as soon as checkpointing starts, including
+    /// the period before the harness submits its summary and closes input.
+    pub fn quiescing(&self) -> Result<bool> {
+        let _guard = self.journal.lock()?;
+        let state = self.state()?;
+        Ok(state.closed || state.checkpoint.is_some())
+    }
+>>>>>>> refs/remotes/central/main
     /// The recorded fence, if input has closed.
     pub fn fence(&self) -> Result<Option<InputFence>> {
         let _guard = self.journal.lock()?;
@@ -174,6 +184,20 @@ impl HarnessCheckpoint {
         })
     }
 
+<<<<<<< HEAD
+=======
+    pub fn fence(&self) -> Result<Option<InputFence>> {
+        self.gate.fence()
+    }
+
+    pub fn contains_credential(&self, bytes: &[u8]) -> bool {
+        let logins = self.logins.iter().map(|token| token.as_slice()).collect();
+        aq_handoff_note::Secrets::of_tokens(logins, []).holds(bytes)
+            || aq_agent_channel::holds_claude_token_shape(bytes)
+            || aq_agent_channel::holds_agent_credential(bytes)
+    }
+
+>>>>>>> refs/remotes/central/main
     fn exchange(&self, state: &GateState) -> Result<Option<Exchange>> {
         if let Some(exchange) = &state.checkpoint {
             require(
@@ -279,10 +303,15 @@ impl aq_agent_channel::SuspensionEndpoint for HarnessCheckpoint {
                 "checkpoint exceeded the directive budget",
             )?;
             let summary = serde_json::to_vec(&submitted.summary)?;
+<<<<<<< HEAD
             let logins = self.logins.iter().map(|token| token.as_slice()).collect();
             require(
                 !aq_handoff_note::Secrets::of_tokens(logins, []).holds(&summary)
                     && !aq_agent_channel::holds_claude_token_shape(&summary),
+=======
+            require(
+                !self.contains_credential(&summary),
+>>>>>>> refs/remotes/central/main
                 "checkpoint contains a credential",
             )?;
             exchange.submission = Some(submitted);
@@ -299,11 +328,16 @@ impl aq_agent_channel::SuspensionEndpoint for HarnessCheckpoint {
 pub struct HarnessLifecycle<R> {
     harness: Arc<HarnessCheckpoint>,
     routes: R,
+<<<<<<< HEAD
     runtime: Arc<tokio::runtime::Runtime>,
+=======
+    runtime: tokio::runtime::Runtime,
+>>>>>>> refs/remotes/central/main
 }
 
 impl<R: CheckpointRoutes> HarnessLifecycle<R> {
     pub fn new(harness: Arc<HarnessCheckpoint>, routes: R) -> Result<Self> {
+<<<<<<< HEAD
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -329,6 +363,15 @@ impl<R: CheckpointRoutes> HarnessLifecycle<R> {
             .logins
             .iter()
             .any(|token| aq_handoff_note::holds_token(bytes, token))
+=======
+        Ok(Self {
+            harness,
+            routes,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        })
+>>>>>>> refs/remotes/central/main
     }
 }
 

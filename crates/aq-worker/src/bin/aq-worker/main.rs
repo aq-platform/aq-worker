@@ -122,6 +122,12 @@ enum Cmd {
         #[arg(long)]
         native_config: PathBuf,
     },
+    /// Probe `lfs_v1` and `submodule_v1` from the installed runtime and print the
+    /// evidence and the capabilities a registration would advertise (JSON).
+    GitFeatures {
+        #[arg(long)]
+        native_config: PathBuf,
+    },
     /// Operator release: destroy the preserved (stopped) docker-local sandbox
     /// of one attempt, recording the reason as destroy evidence.
     ReleaseNativeSandbox {
@@ -132,7 +138,7 @@ enum Cmd {
         #[arg(long)]
         reason: String,
     },
-    /// Replay retained reports for one stopped native attempt; preserves all local state.
+    /// Reconcile retained source and reports for one stopped native attempt.
     ReconcileNative {
         #[arg(long)]
         native_config: PathBuf,
@@ -152,6 +158,8 @@ enum Cmd {
         #[arg(long)]
         ready_file: PathBuf,
     },
+    #[command(hide = true)]
+    AntigravitySandbox,
     /// Print the node id and server (never the credential).
     Status,
 }
@@ -498,6 +506,7 @@ async fn run(cli: Cli, sandbox_agent: Option<aq_session_host::users::AgentIdenti
         Cmd::SandboxHarness { driver_config } => native_commands::harness(driver_config).await,
         Cmd::HarnessCheckpoint { wait_id } => harness_checkpoint::run(wait_id).await,
         Cmd::CheckNative { native_config } => native_commands::check(path, native_config),
+        Cmd::GitFeatures { native_config } => native_commands::git_features(native_config),
         Cmd::ReleaseNativeSandbox {
             native_config,
             attempt_id,
@@ -520,6 +529,10 @@ async fn run(cli: Cli, sandbox_agent: Option<aq_session_host::users::AgentIdenti
         } => command_exit(gemini_proxy_cli(&key_file, &ready_file).await, |error| {
             format!("gemini proxy refused: {error:#}")
         }),
+        Cmd::AntigravitySandbox => match aq_antigravity_mapper::docker_local::run().await {
+            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            Err(error) => usage_err(error),
+        },
         Cmd::Status => worker_commands::status(path),
         Cmd::BoatVmTimeBackfill {
             controller_config,

@@ -5,9 +5,9 @@ use aq_session_host::observed::{
 };
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum NamedExecKind {
-    #[serde(rename = "codex-0.166-named-readonly-exec-stdin-v1")]
+    #[serde(rename = "codex-named-readonly-exec-stdin-v1")]
     Codex0166NamedReadonlyExecStdinV1,
-    #[serde(rename = "codex-0.166-named-readonly-interactive-pty-v1")]
+    #[serde(rename = "codex-named-readonly-interactive-pty-v1")]
     Codex0166NamedReadonlyInteractivePtyV1,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,7 +145,7 @@ mod tests {
     fn document() -> serde_json::Value {
         let r = reference();
         let pin = serde_json::json!({"path":"/opt/aq-qualification/elf","artifact":r});
-        serde_json::json!({"schema_version":1,"profile":"codex-0.166-named-readonly-exec-stdin-v1","executable_bytes":128,"environment":r,
+        serde_json::json!({"schema_version":1,"profile":"codex-named-readonly-exec-stdin-v1","executable_bytes":128,"environment":r,
             "installation":{"schema_version":1,"adapter":r,"runtime":r,"qualification":r,"renderer":r,"handoff":"opaque_private_file_v1","executable":pin,"helper":pin,"tmux":pin}})
     }
     #[test]
@@ -158,7 +158,7 @@ mod tests {
             )
             .is_err()
         );
-        doc["profile"] = serde_json::json!("codex-0.166-exec-stdin-v1");
+        doc["profile"] = serde_json::json!("codex-exec-stdin-v1");
         assert!(NamedExecManifest::decode(&serde_json::to_vec(&doc).unwrap()).is_err());
         let mut doc = document();
         doc.as_object_mut().unwrap().remove("environment");

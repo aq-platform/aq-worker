@@ -81,6 +81,19 @@ fn registration() -> Registration {
     }
 }
 #[test]
+fn sandbox_registration_accepts_empty_template_harnesses() {
+    let mut reg = registration();
+    reg.backend.templates[0].harnesses.clear();
+    reg.validate().unwrap();
+    let bytes = serde_json::to_vec(&SandboxDocument::Register(reg)).unwrap();
+    decode_document(&bytes).unwrap();
+    let schema = sandbox::schema();
+    let harnesses = &schema["$defs"]["TemplateAdvertisement"]["properties"]["harnesses"];
+    assert!(harnesses.get("minItems").is_none());
+    assert_eq!(harnesses["maxItems"], 32);
+}
+
+#[test]
 fn sandbox_registration_rejects_duplicates_bounds_and_false_capabilities() {
     let mut reg = registration();
     reg.validate().unwrap();
@@ -203,17 +216,35 @@ fn readopt_stopped_permit(permit: &DelegatedPermit, now_ms: u64) -> DelegatedPer
             sandbox_id: permit.binding.sandbox_id,
         }],
     };
-    ReadoptionResponse {
+    let response = ReadoptionResponse {
         schema_version: 1,
         operation_id: request.operation_id,
         previous: request.previous.clone(),
         current,
         results: vec![ReadoptionResult::Rebound {
             permit: rebound.clone(),
+            last_output_sequence: Some(41),
         }],
-    }
-    .validate_for(&request, std::slice::from_ref(permit), now_ms)
-    .unwrap();
+    };
+    response
+        .validate_for(&request, std::slice::from_ref(permit), now_ms)
+        .unwrap();
+    // The server's stored output sequence rides on the result; an older reply without it
+    // still decodes.
+    let mut result = serde_json::to_value(&response.results[0]).unwrap();
+    assert_eq!(result["kind"], "rebound");
+    assert_eq!(result["last_output_sequence"], 41);
+    result
+        .as_object_mut()
+        .unwrap()
+        .remove("last_output_sequence");
+    assert_eq!(
+        serde_json::from_value::<ReadoptionResult>(result).unwrap(),
+        ReadoptionResult::Rebound {
+            permit: rebound.clone(),
+            last_output_sequence: None,
+        }
+    );
     rebound
 }
 

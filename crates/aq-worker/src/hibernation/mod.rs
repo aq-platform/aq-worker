@@ -5,20 +5,11 @@
 //! session launch) goes through a trait so the H4 route adapter, the aq-git
 //! snapshot owner and the common tmux host can plug in without changing the
 //! journal, credential and ordering rules enforced here.
-pub mod archive;
 pub mod continuation;
-pub mod credentials;
 pub mod http;
 pub mod journal;
 pub mod launcher;
 pub mod ports;
-pub mod suspend;
-
-use anyhow::{Result, anyhow, bail};
-use aq_lifecycle_protocol::{
-    ArtifactRef, ArtifactRole, Binding, Digest, Packet, Receipt, RetentionReceipt, Text,
-};
-use uuid::Uuid;
 
 pub use aq_node_service::agent_checkpoint::HarnessCheckpoint;
 pub use continuation::{ContinuationBootstrap, OperationsGate, SessionLauncher, Woken};
@@ -35,6 +26,7 @@ pub use suspend::{
     agent_checkpoint_claim,
 };
 
+<<<<<<< HEAD
 /// The scoped AQ lifecycle API (`HttpLifecycleApi` over the worker lifecycle
 /// routes in production, `ConformancePeer` in tests).
 pub trait LifecycleApi {
@@ -127,3 +119,9 @@ pub(crate) fn require(ok: bool, why: &str) -> Result<()> {
     }
     Ok(())
 }
+=======
+pub use aq_node_service::suspension::{
+    Boundaries, CentralRetention, Crashed, LifecycleApi, archive, credentials, suspend,
+};
+use aq_node_service::suspension::{require, send_exact};
+>>>>>>> refs/remotes/central/main

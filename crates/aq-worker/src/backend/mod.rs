@@ -63,6 +63,14 @@ pub trait PlacementBackend: Send {
         &mut self,
         sandbox: &SandboxIdentity,
     ) -> impl Future<Output = Confirmation<StoppedWriterProof>> + Send;
+    /// Stops `sandbox` gracefully and, if still unconfirmed, forces termination so stray
+    /// processes inside the container cannot linger across result capture or teardown.
+    fn stop_or_kill(
+        &mut self,
+        sandbox: &SandboxIdentity,
+    ) -> impl Future<Output = Confirmation<StoppedWriterProof>> + Send {
+        self.stop(sandbox)
+    }
     fn archive(
         &mut self,
         _sandbox: &SandboxIdentity,

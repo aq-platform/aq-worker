@@ -12,6 +12,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod reconciliation;
+mod terminal;
+pub use terminal::ManagedCheckout;
+
 const ADMISSION_WAIT_FILE: &str = "admission-wait";
 
 /// Publishes a slot's temporary readiness failure for service status and the machine report
@@ -313,6 +317,14 @@ impl Layout {
         self.slot_state(slot)
             .join(format!("terminal-{attempt}-{generation}"))
     }
+    /// Declines of attempts that failed before launch, kept until the server answers.
+    pub fn slot_declines(&self, slot: u32) -> PathBuf {
+        self.slot_state(slot).join("declines")
+    }
+    /// Reports of commits kept on this node instead of pushed, kept until the server answers.
+    pub fn slot_kept(&self, slot: u32) -> PathBuf {
+        self.slot_state(slot).join("kept")
+    }
     /// Present only while the slot's recovery is held for the owner: the reason, which
     /// `service status` reports for the slot.
     pub fn slot_held(&self, slot: u32) -> PathBuf {
@@ -372,45 +384,6 @@ impl Layout {
         }
         Ok(current)
     }
-    /// Move a confirmed terminal generation outside the polling lifecycle.
-    /// One rename preserves the original inodes and never enters archive pruning.
-    pub(crate) fn detach_terminal(
-        &self,
-        slot: u32,
-        attempt: uuid::Uuid,
-        generation: u64,
-    ) -> Result<PathBuf> {
-        use std::{
-            fs::{File, OpenOptions},
-            os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-        };
-        let current = self.current(slot);
-        let held = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&current)?;
-        ensure!(
-            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "native state scope already owned"
-        );
-        crate::session::check_state_root(&current, &held)?;
-        let target = self.terminal_custody(slot, attempt, generation);
-        ensure!(
-            target
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-            "terminal custody destination already exists or is inaccessible"
-        );
-        wipe_materials(&current)?;
-        sync_terminal_tree(&current).context("sync terminal custody before detaching")?;
-        let parent = File::open(self.slot_state(slot))?;
-        std::fs::rename(&current, &target)
-            .with_context(|| format!("move custody to {}", target.display()))?;
-        parent
-            .sync_all()
-            .context("sync terminal custody directory name")?;
-        Ok(target)
-    }
     /// Wipes current/materials/*/material.bin, then renames current to
     /// archive/<UTC %Y%m%dT%H%M%SZ>-<4 hex>; writes EMPTY there when `empty`. The slot's
     /// runtime directory (sockets, and the host root with its leased files) is removed.
@@ -442,31 +415,70 @@ impl Layout {
         let mut removed = 0;
         for entry in entries.flatten() {
             if entry.path().join("EMPTY").exists() {
+                let bytes = crate::disk::bytes(&entry.path());
                 std::fs::remove_dir_all(entry.path())?;
+                tracing::info!(category="slot_archives", path=%entry.path().display(), bytes,
+                    retention_receipt="no_attempt:empty_archive", "reclaimed empty slot archive");
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+    /// Deletes retention-confirmed archives older than `max_age_days`, then the oldest
+    /// eligible archives toward `max_mb` MiB. Unknown custody is kept even past either limit.
+    pub fn prune_kept(&self, max_age_days: u32, max_mb: u64) -> Result<u32> {
+        let mut slots = dirs(&self.state_root.join("slots"));
+        for node in dirs(&self.state_root.join("nodes")) {
+            slots.extend(dirs(&node.join("slots")));
+        }
+        // An archive is named <UTC stamp>-<tag>, so names order them by age across slots.
+        let mut kept: Vec<(String, PathBuf)> = slots
+            .iter()
+            .flat_map(|slot| dirs(&slot.join("archive")))
+            .filter_map(|path| Some((path.file_name()?.to_str()?.to_owned(), path)))
+            .collect();
+        kept.sort();
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(max_age_days.into()))
+            .format("%Y%m%dT%H%M%SZ")
+            .to_string();
+        let sizes: Vec<u64> = kept.iter().map(|(_, path)| dir_bytes(path)).collect();
+        let mut total: u64 = sizes.iter().sum();
+        let mut removed = 0;
+        for ((name, path), bytes) in kept.iter().zip(sizes) {
+            if *name >= cutoff && total <= max_mb.saturating_mul(1 << 20) {
+                break;
+            }
+            if crate::disk::reclaim_archive(path)? {
+                total -= bytes;
                 removed += 1;
             }
         }
         Ok(removed)
     }
 }
-
-fn sync_terminal_tree(path: &Path) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let kind = path.symlink_metadata()?.file_type();
-    if kind.is_dir() {
-        for entry in path.read_dir()? {
-            sync_terminal_tree(&entry?.path())?;
-        }
-    }
-    if kind.is_dir() || kind.is_file() {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .and_then(|file| file.sync_all())
-            .with_context(|| format!("sync {}", path.display()))?;
-    }
-    Ok(())
+fn dirs(parent: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+/// Bytes of the files below `dir`; symlinks are not followed.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 /// Writes {"key","label","kind":"local","host_load_file"} (0600, create-new then rename);
@@ -685,7 +697,7 @@ mod tests {
         let attempt = uuid::Uuid::from_u128(1);
         if let Some(root) = std::env::var_os(CUT_ROOT) {
             layout(Path::new(&root))
-                .detach_terminal(1, attempt, 1)
+                .detach_terminal(1, attempt, 1, None)
                 .unwrap();
             // No new current was created before the process stopped.
             std::process::exit(EXIT_AFTER_DETACH);
@@ -698,7 +710,7 @@ mod tests {
         write_private(&current.join("journal/stopped"), b"original journal").unwrap();
         let target = layout.terminal_custody(1, attempt, 1);
         std::fs::create_dir(&target).unwrap();
-        assert!(layout.detach_terminal(1, attempt, 1).is_err());
+        assert!(layout.detach_terminal(1, attempt, 1, None).is_err());
         assert!(current.join(material).exists());
         std::fs::remove_dir(&target).unwrap();
         let test_name = format!(
@@ -735,6 +747,38 @@ mod tests {
         assert!(current.join("materials/m1/material.bin").is_dir());
         assert!(l.slot_runtime(1).is_dir());
         assert!(!l.archive_dir(1).exists());
+    }
+    #[test]
+    fn kept_archives_are_deleted_oldest_first_past_the_age_or_size_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(d.path());
+        let archive = |slot: &str, name: &str| {
+            let dir = d.path().join("state").join(slot).join("archive").join(name);
+            std::fs::create_dir_all(dir.join("git")).unwrap();
+            std::fs::write(dir.join("git/pack"), vec![0u8; 1 << 20]).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::disk::seal_archive(
+                &dir,
+                &[crate::disk::RetainedSource {
+                    attempt: uuid::Uuid::new_v4(),
+                    receipt: serde_json::json!({"receipt_id":uuid::Uuid::new_v4()}),
+                }],
+            )
+            .unwrap();
+            dir
+        };
+        let old = archive("slots/1", "20200101T000000Z-aaaa");
+        let a = archive("nodes/1/slots/3", "29990101T000000Z-bbbb");
+        let b = archive("slots/2", "29990102T000000Z-cccc");
+        let c = archive("slots/1", "29990103T000000Z-dddd");
+        // Within the size limit only the one past the age limit goes.
+        assert_eq!(l.prune_kept(14, 100).unwrap(), 1);
+        assert!(!old.exists() && a.exists() && b.exists() && c.exists());
+        // Three of 1 MiB plus receipt markers exceed 3 MiB: the oldest goes.
+        assert_eq!(l.prune_kept(14, 3).unwrap(), 1);
+        assert!(!a.exists() && b.exists() && c.exists());
+        assert_eq!(l.prune_kept(14, 3).unwrap(), 0);
     }
     #[test]
     fn prune_deletes_only_empty_archives() {

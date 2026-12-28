@@ -1,0 +1,70 @@
+{
+  "attempt": "00000000-0000-0000-0000-000000001001",
+  "source": {
+    "repository_id": "00000000-0000-0000-0000-000000002002",
+    "binding_generation": 4,
+    "checkout_head": "1111111111111111111111111111111111111111"
+  },
+  "range": {
+    "operation_id": "00000000-0000-0000-0000-000000003003",
+    "binding_generation": 4,
+    "base": "1111111111111111111111111111111111111111",
+    "head": "2222222222222222222222222222222222222222"
+  },
+  "prefix": "/v1/git/grants/00000000-0000-0000-0000-000000001001/workspaces/lfs/00000000-0000-0000-0000-000000002002",
+  "object": {
+    "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+    "size": 1048586
+  },
+  "missing_response": {
+    "missing": [
+      {
+        "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+        "size": 1048586
+      }
+    ]
+  },
+  "complete_response": {
+    "missing": []
+  },
+  "result": {
+    "checkpoint_operation_id": "00000000-0000-0000-0000-000000003003",
+    "workspaces": []
+  },
+  "headers": {
+    "aq-source-api-version": "1",
+    "accept-encoding": "identity"
+  },
+  "response_headers": {
+    "aq-source-api-version": "1",
+    "cache-control": "no-store"
+  },
+  "transfer_id": "388f4f3c-5d3e-527c-8849-cc9b6b680e88",
+  "manifest": {
+    "repository_id": "00000000-0000-0000-0000-000000002002",
+    "binding_generation": 4,
+    "checkout_head": "1111111111111111111111111111111111111111",
+    "entries": [
+      {
+        "path": "design/brand logo.bin",
+        "mode": "100644",
+        "blob_oid": "aff9eabae21517544217bd741feb3383482bebf1",
+        "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+        "size": 1048586
+      }
+    ]
+  },
+  "manifest_descriptor": {
+    "repository_id": "00000000-0000-0000-0000-000000002002",
+    "binding_generation": 4,
+    "checkout_head": "1111111111111111111111111111111111111111",
+    "manifest_sha256": "3e8f80c305fa523a273295a8968f557b569d92edf9e1d98f6af619296a4299ff",
+    "manifest_size": 344
+  },
+  "manifest_bytes": "{\"repository_id\":\"00000000-0000-0000-0000-000000002002\",\"binding_generation\":4,\"checkout_head\":\"1111111111111111111111111111111111111111\",\"entries\":[{\"path\":\"design/brand logo.bin\",\"mode\":\"100644\",\"blob_oid\":\"aff9eabae21517544217bd741feb3383482bebf1\",\"sha256\":\"1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926\",\"size\":1048586}]}",
+  "object_query": {
+    "binding_generation": 4,
+    "checkout_head": "1111111111111111111111111111111111111111",
+    "size": 1048586
+  }
+}

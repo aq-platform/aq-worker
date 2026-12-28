@@ -32,6 +32,9 @@ pub struct ServiceConfig {
     /// `[retry]`: how long a slot pauses after a failed attempt. Optional, as is each key.
     #[serde(default, skip_serializing_if = "RetryConfig::is_default")]
     pub retry: RetryConfig,
+    /// `[kept]`: how long and how much the slots' archived attempt state is kept.
+    #[serde(default, skip_serializing_if = "KeptConfig::is_default")]
+    pub kept: KeptConfig,
     /// `[observations]`: every limit of the node's observation store. Optional, as is each key.
     #[serde(default, skip_serializing_if = "ObservationConfig::is_default")]
     pub observations: ObservationConfig,
@@ -144,6 +147,10 @@ pub struct RetryConfig {
     pub fault_backoff_start_ms: u64,
     /// Ceiling of that back-off.
     pub fault_backoff_max_ms: u64,
+    /// Consecutive recovery errors before archiving the attempt for reconciliation.
+    pub recovery_pass_limit: u32,
+    /// Time a continuous recovery hold may reserve a slot.
+    pub recovery_hold_max_ms: u64,
 }
 impl Default for RetryConfig {
     fn default() -> Self {
@@ -152,10 +159,42 @@ impl Default for RetryConfig {
             offer_pause_max_ms: 30_000,
             fault_backoff_start_ms: crate::supervisor::BACKOFF_START.as_millis() as u64,
             fault_backoff_max_ms: crate::supervisor::BACKOFF_MAX.as_millis() as u64,
+            recovery_pass_limit: crate::supervisor::RECOVERY_RETRY_BOUND,
+            recovery_hold_max_ms: 1_800_000,
         }
     }
 }
 impl RetryConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+/// Limits of what finished attempts leave in the slots' `archive` directories, over the whole
+/// state root. Past either limit the oldest archives are deleted until both hold again.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct KeptConfig {
+    /// An archive older than this many days is deleted.
+    pub max_age_days: u32,
+    /// The most all archives together may take, in MiB.
+    pub max_mb: u64,
+    /// Begin pressure reclamation this many bytes above the launch floor.
+    pub reclaim_margin_bytes: u64,
+    /// Kept Git refs younger than this age must never be collected.
+    /// The current collector conservatively keeps older refs as well.
+    pub kept_ref_min_age_secs: u64,
+}
+impl Default for KeptConfig {
+    fn default() -> Self {
+        Self {
+            max_age_days: 14,
+            max_mb: 20_000,
+            reclaim_margin_bytes: 8 << 30,
+            kept_ref_min_age_secs: 14 * 24 * 60 * 60,
+        }
+    }
+}
+impl KeptConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -277,8 +316,19 @@ impl ServiceConfig {
         if let Some(migrated) = retire_measurement(path, &text)? {
             text = migrated;
         }
-        let config: Self =
-            Self::parse(&text).with_context(|| format!("parse {}", path.display()))?;
+        Self::parse_validated(path, &text)
+    }
+    /// Read the installed configuration with legacy settings normalized in memory.
+    pub fn inspect(path: &Path) -> Result<Self> {
+        let text = read_private(path)?;
+        let text = without_repositories(&text).unwrap_or(text);
+        let text = without_measurement(&text)
+            .map(|(migrated, _)| migrated)
+            .unwrap_or(text);
+        Self::parse_validated(path, &text)
+    }
+    fn parse_validated(path: &Path, text: &str) -> Result<Self> {
+        let config = Self::parse(text).with_context(|| format!("parse {}", path.display()))?;
         config
             .validate()
             .with_context(|| format!("invalid {}", path.display()))?;
@@ -342,6 +392,14 @@ impl ServiceConfig {
                 && (1_000..=3_600_000).contains(&r.fault_backoff_start_ms)
                 && (r.fault_backoff_start_ms..=86_400_000).contains(&r.fault_backoff_max_ms),
             "invalid [retry]: offer_pause_ms 100..=60000 <= offer_pause_max_ms <= 600000, fault_backoff_start_ms 1000..=3600000 <= fault_backoff_max_ms <= 86400000"
+        );
+        ensure!(
+            r.recovery_pass_limit >= 2,
+            "[retry].recovery_pass_limit must be at least 2"
+        );
+        ensure!(
+            (1_000..=604_800_000).contains(&r.recovery_hold_max_ms),
+            "[retry].recovery_hold_max_ms must be between one second and one week"
         );
         Ok(())
     }

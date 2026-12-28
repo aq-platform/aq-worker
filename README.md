@@ -18,10 +18,14 @@ Per-change evidence is in [docs/implementation](docs/implementation/README.md). 
 - [Worker execution recovery and agent access](docs/specs/0002-execution-and-agent-access.md)
 - [Profiled tmux sessions and outbound terminal access](docs/specs/0003-profiled-tmux-sessions.md) (partly implemented; its status line says which parts)
 - [Session observation, transcript accounting and suspension](docs/specs/0004-session-observation-and-suspension.md) (implementation design; includes cross-node continuation startup; read its status line)
+- [Opt-in offline Git source and PostgreSQL verifier](docs/operations/sandbox-git-source.md)
+- [Read-only Git remote in task workspaces](docs/specs/0005-agent-git-read-access.md) (draft proposal for owner review; not implemented)
 - [Worker protocol ownership](protocol/README.md)
 - [Qualified opt-in Docker settings for Codex workspace tools](docs/operations/codex-docker-security.md)
 - [Installing the worker as a service](docs/operations/install-service.md)
+- [Enabling OpenCode on a docker-local node](docs/operations/opencode-node.md)
 - [Terminal stream resize policy and emoji widths](docs/operations/terminal-stream.md)
+- [Streaming sandbox workspace transfers](docs/operations/workspace-transfers.md)
 - [Local source workspaces](docs/source-workspaces.md)
 - [Resumable source transfer candidate](docs/source-transfers.md)
 - [Scoped agent client and protected provisioning](crates/aq-agent-client/README.md)
@@ -54,8 +58,8 @@ not prevent that extra traversal when combined with `--all`.
 
 Check build budgets with `python3 scripts/build-budget.py --base origin/main`
 after `git fetch origin main` (the default command selects the same base). CI
-uses this full comparison: integration test binaries and ratcheted library lines
-may not grow relative to the base, even below the static ceilings. An explicitly
+uses this full comparison: the integration test binary count may not grow
+relative to the base, even below the static ceiling. An explicitly
 raised ceiling in `build-budget.toml` retains the reviewed-increase behavior
 described in [AGENTS.md](AGENTS.md).
 
@@ -135,3 +139,28 @@ guardian or its proof is lost, reservations remain held. See the
 [profile, recovery and qualification limits](docs/implementation/worker-recovery.md).
 For a container running worker processes as children, use Docker `--init` or
 Compose `init: true` so exited orphan guardians can be reaped.
+
+The service's machine report includes `disk_capacity`: free bytes at the sandbox
+storage roots (the smaller value when volumes live on a separate filesystem),
+`launch_floor_bytes` from the node's live Settings, `reclaim_margin_bytes`,
+`disk_below_floor`, and allocated bytes by storage category. Before the daemon is
+measurable it reports state-root free space; unavailable image/object measurements
+are `null`. Shared object pools and image layers may overlap other storage, so the
+categories are diagnostic figures rather than an exact filesystem total. Logs
+cover files under the state root; external system journal storage is excluded.
+
+At startup and below floor plus margin, the service reclaims archived slot data
+only after validating stopped attempts and their source-retention/result receipts.
+Each deletion logs its category, path, byte count and custody evidence. Held slots,
+unknown journals and terminal custody stay on disk. Legacy archives are eligible
+only when their original journals still validate. Age/size archive pruning uses
+the same receipt guard. Stale build caches are collected only without local live,
+held or terminal scopes or retention-unknown archives, under the existing cache leases. Image collection removes
+only dangling images without container references; tagged and digest-addressable
+images, including current and rollback templates, stay available. No forced image
+removal or Git garbage collection runs.
+
+Optional `[kept]` settings in `service.toml` include `reclaim_margin_bytes`
+(default 8 GiB) and `kept_ref_min_age_secs` (default 14 days). The collector currently
+keeps **all** `refs/aq-kept` refs, including those older than that minimum; it never
+ages a retained commit using its commit timestamp.

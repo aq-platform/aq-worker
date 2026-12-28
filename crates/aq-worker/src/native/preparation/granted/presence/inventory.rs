@@ -1,4 +1,5 @@
 use super::*;
+use aq_node_service::ollama_inventory::Inventory;
 impl AcknowledgedInventory {
     pub fn receipt(&self) -> &wire::InventoryReceipt {
         &self.receipt
@@ -48,6 +49,39 @@ impl InventoryOperation {
         Ok(lock(&self.inner.receipt)?.is_some())
     }
 }
+pub(crate) fn build_inventory_v2(
+    identity: WorkerIdentity,
+    profile: &QualifiedPresenceProfile,
+    harnesses: &[ArtifactRef],
+    discovered: aq_node_service::ollama_inventory::Inventory,
+    sequence: u64,
+    ttl_ms: u64,
+) -> Result<wire::InventoryV2> {
+    ensure!(
+        (1000..=profile.body.maximum_ttl_ms).contains(&ttl_ms),
+        "inventory TTL exceeds qualification"
+    );
+    let request = wire::InventoryV2 {
+        schema_version: 1,
+        operation_id: Uuid::new_v4(),
+        identity,
+        runtime: profile.body.runtime.clone(),
+        runtime_qualification: profile.body.runtime_qualification.clone(),
+        negotiation: wire::Negotiation {
+            protocol: wire::Protocol::ScopedMaterialPresenceV1,
+            qualification: profile.reference.clone(),
+        },
+        sequence,
+        ttl_ms,
+        qualifications: harnesses.to_vec(),
+        template_harness_qualifications: discovered.routes,
+        ollama_models: discovered.models,
+        provisionable_only: vec![],
+    };
+    request.validate()?;
+    Ok(request)
+}
+
 impl ScopedPresenceProducer {
     pub(super) fn inventory_request(
         &self,
@@ -55,27 +89,25 @@ impl ScopedPresenceProducer {
         sequence: u64,
         ttl: u64,
     ) -> Result<wire::InventoryV2> {
-        ensure!(
-            (1000..=self.profile.body.maximum_ttl_ms).contains(&ttl),
-            "inventory TTL exceeds qualification"
-        );
-        Ok(wire::InventoryV2 {
-            schema_version: 1,
-            operation_id: id,
-            identity: self.identity.clone(),
-            runtime: self.profile.body.runtime.clone(),
-            runtime_qualification: self.profile.body.runtime_qualification.clone(),
-            negotiation: wire::Negotiation {
-                protocol: wire::Protocol::ScopedMaterialPresenceV1,
-                qualification: self.profile.reference.clone(),
-            },
+        let mut request = build_inventory_v2(
+            self.identity.clone(),
+            &self.profile,
+            &self.harnesses,
+            Inventory::default(),
             sequence,
-            ttl_ms: ttl,
-            qualifications: self.harnesses.clone(),
-            provisionable_only: vec![],
-        })
+            ttl,
+        )?;
+        request.operation_id = id;
+        Ok(request)
     }
     pub fn begin_inventory(&self, ttl_ms: u64) -> Result<InventoryOperation> {
+        self.begin_with_models(ttl_ms, Inventory::default())
+    }
+    pub(crate) fn begin_with_models(
+        &self,
+        ttl_ms: u64,
+        inventory: Inventory,
+    ) -> Result<InventoryOperation> {
         let mut state = lock(&self.state)?;
         if let Some(old) = &state.inventory {
             ensure!(
@@ -84,7 +116,9 @@ impl ScopedPresenceProducer {
             );
         }
         let sequence = self.pipeline.inventory.next(state.inventory_sequence)?;
-        let request = self.inventory_request(Uuid::new_v4(), sequence, ttl_ms)?;
+        let mut request = self.inventory_request(Uuid::new_v4(), sequence, ttl_ms)?;
+        request.template_harness_qualifications = inventory.routes;
+        request.ollama_models = inventory.models;
         request.validate()?;
         let operation = InventoryOperation {
             inner: Arc::new(InventoryInner {

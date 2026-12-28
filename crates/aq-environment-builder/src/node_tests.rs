@@ -10,6 +10,8 @@ struct Double {
     reports: Vec<Value>,
     /// Send the list as a stream, without Content-Length.
     chunked: bool,
+    refuse_checks: bool,
+    refuse_ready: bool,
 }
 
 async fn serve(double: Arc<StdMutex<Double>>) -> Server {
@@ -26,8 +28,14 @@ async fn serve(double: Arc<StdMutex<Double>>) -> Server {
         axum::body::Body::from_stream(futures_util::stream::iter([chunk])).into_response()
     };
     let ready = move |Json(body): Json<Value>| async move {
-        double.lock().unwrap().reports.push(body.clone());
-        Json(body)
+        use axum::response::IntoResponse as _;
+        let mut d = double.lock().unwrap();
+        d.reports.push(body.clone());
+        if d.refuse_ready || (d.refuse_checks && body.get("checks").is_some()) {
+            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        }
+        assert!(body.get("ready").unwrap().is_array());
+        Json(body).into_response()
     };
     let app = Router::new()
         .route("/v1/worker/environments", get(list))
@@ -132,8 +140,16 @@ async fn admitted_environments_are_pulled_and_reported_ready() {
     // Only what was pulled is reported; a pulled digest is never pulled again,
     // and one that failed is tried again on the next poll.
     let reports = double.lock().unwrap().reports.clone();
-    assert_eq!(reports[0], json!({"ready": [digest('a')]}));
-    assert_eq!(reports[1], json!({"ready": [digest('a')]}));
+    assert_eq!(reports[0]["ready"], json!([digest('a')]));
+    assert_eq!(reports[1]["ready"], reports[0]["ready"]);
+    assert_eq!(reports[1]["checks"][0]["repeat_count"], 2);
+    let checks = serde_json::to_value(held.report()).unwrap();
+    assert_eq!(checks[0]["state"], "pulled");
+    assert_eq!(checks[1]["state"], "not_pulled");
+    assert_eq!(
+        checks[1]["failure"],
+        json!({"kind": "failed", "error": "pull refused"})
+    );
     let pulled = puller.pulled.lock().unwrap().clone();
     assert_eq!(pulled.iter().filter(|d| **d == digest('a')).count(), 1);
     assert!(pulled.iter().filter(|d| **d == digest('e')).count() >= 2);
@@ -165,7 +181,10 @@ async fn a_template_an_attempt_still_uses_is_not_dropped_when_it_leaves_the_list
     refresh(&client, &held, POLL, &mut daemon, &mut retired)
         .await
         .unwrap();
-    assert_eq!(double.lock().unwrap().reports[1], json!({"ready": []}));
+    assert_eq!(
+        double.lock().unwrap().reports[1],
+        json!({"ready": [], "checks": []})
+    );
     assert!(held.get(&definition(&web)).is_some(), "still in use");
     assert!(held.get(&definition(&api)).is_none(), "unused, so dropped");
     // The unused image is removed; the leased one is kept.
@@ -184,8 +203,8 @@ async fn a_template_an_attempt_still_uses_is_not_dropped_when_it_leaves_the_list
         .await
         .unwrap();
     assert_eq!(
-        double.lock().unwrap().reports[3],
-        json!({"ready": [digest('a')]})
+        double.lock().unwrap().reports[3]["ready"],
+        json!([digest('a')])
     );
     let pulled = daemon.pulled.lock().unwrap().clone();
     assert_eq!(pulled, [digest('a'), digest('e'), digest('a')]);
@@ -279,8 +298,14 @@ async fn replies_over_the_configured_caps_are_refused_with_the_bytes_seen() {
     };
     let client = Client::new(&tight).unwrap();
     // The claim, complete and ready replies are read up to `max_reply_bytes`.
-    let reply = json!({"ready": [digest('a')]}).to_string().len();
-    let refused = client.ready(&[digest('a')]).await.unwrap_err().to_string();
+    let reply = json!({"ready": [digest('a')], "checks": []})
+        .to_string()
+        .len();
+    let refused = client
+        .ready(&[digest('a')], &[])
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(
         refused.contains(&format!("is {reply} bytes, over the cap of 8 bytes")),
         "{refused}"
@@ -327,4 +352,269 @@ fn the_builder_reply_cap_is_a_bounded_setting() {
             "{refused:#}"
         );
     }
+}
+
+#[test]
+fn identical_failures_log_once_then_at_a_half_hour_backoff() {
+    let environment: AdmittedEnvironment = serde_json::from_value(admitted("web", 'a')).unwrap();
+    for failure in [
+        PullError::Absent("GET image: HTTP 404".into()),
+        PullError::Uncertain("GET image: HTTP 500".into()),
+        PullError::Failed("POST pull: HTTP 403".into()),
+    ] {
+        let now = Instant::now();
+        let check = TemplateCheck {
+            digest: environment.digest.clone(),
+            image: environment.image.clone(),
+            state: TemplateState::NotPulled { failure },
+        };
+        let mut record = CheckRecord {
+            check: check.clone(),
+            next_log: now,
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+            repeat_count: 0,
+        };
+        assert!(record.update(check.clone(), now), "first failure is logged");
+        // The desktop's eight-second poll over an hour emits only two reminders.
+        let reminders: Vec<_> = (1..=450)
+            .filter(|poll| record.update(check.clone(), now + Duration::from_secs(poll * 8)))
+            .collect();
+        assert_eq!(reminders, [225, 450]);
+        let recovered = TemplateCheck {
+            state: TemplateState::Pulled,
+            ..check.clone()
+        };
+        assert!(!record.update(recovered, now + Duration::from_secs(3601)));
+        assert!(
+            record.update(check.clone(), now + Duration::from_secs(3602)),
+            "failure after recovery"
+        );
+        let changed = TemplateCheck {
+            state: TemplateState::NotPulled {
+                failure: PullError::Failed("different error".into()),
+            },
+            ..check
+        };
+        assert!(record.update(changed.clone(), now + Duration::from_secs(3603)));
+        assert!(!record.update(changed, now + Duration::from_secs(3604)));
+    }
+}
+
+#[tokio::test]
+async fn uncertain_checks_are_reported_then_cleared_on_recovery_and_removal() {
+    struct Uncertain;
+    impl Templates for Uncertain {
+        async fn pull(&mut self, _: &AdmittedEnvironment) -> anyhow::Result<()> {
+            Err(PullError::Uncertain("GET image: HTTP 500".into()).into())
+        }
+        async fn remove(&mut self, _: &AdmittedEnvironment) -> anyhow::Result<Removal> {
+            unreachable!()
+        }
+    }
+    let double = Arc::new(StdMutex::new(Double::default()));
+    double.lock().unwrap().admitted = json!([admitted("web", 'a')]);
+    let client = Client::new(&serve(Arc::clone(&double)).await).unwrap();
+    let (held, mut retired) = (Held::default(), vec![]);
+    refresh(&client, &held, POLL, &mut Uncertain, &mut retired)
+        .await
+        .unwrap();
+    let report = double.lock().unwrap().reports[0].clone();
+    assert_eq!(report["ready"], json!([]));
+    assert_eq!(report["checks"][0]["state"], "uncertain");
+    assert_eq!(report["checks"][0]["error_category"], "backend_failure");
+    assert_eq!(
+        serde_json::to_value(held.report()).unwrap()[0]["failure"]["kind"],
+        "uncertain"
+    );
+    assert!(held.get(&definition(&admitted("web", 'a'))).is_none());
+    let mut daemon = Daemon::default();
+    refresh(&client, &held, POLL, &mut daemon, &mut retired)
+        .await
+        .unwrap();
+    assert_eq!(held.report()[0].state, TemplateState::Pulled);
+    double.lock().unwrap().admitted = json!([]);
+    refresh(&client, &held, POLL, &mut daemon, &mut retired)
+        .await
+        .unwrap();
+    assert!(held.report().is_empty());
+}
+
+#[tokio::test]
+async fn ready_requests_include_checks_without_probes() {
+    let double = Arc::new(StdMutex::new(Double::default()));
+    let client = Client::new(&serve(Arc::clone(&double)).await).unwrap();
+    client.ready(&[digest('a')], &[]).await.unwrap();
+    client.ready(&[], &[]).await.unwrap();
+    let reports = &double.lock().unwrap().reports;
+    assert_eq!(
+        reports.as_slice(),
+        [
+            json!({"ready": [digest('a')], "checks": []}),
+            json!({"ready": [], "checks": []})
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_changed_image_reference_is_checked_even_when_the_digest_is_held() {
+    let double = Arc::new(StdMutex::new(Double::default()));
+    let mut web = admitted("web", 'a');
+    double.lock().unwrap().admitted = json!([web]);
+    let client = Client::new(&serve(Arc::clone(&double)).await).unwrap();
+    let (held, mut daemon, mut retired) = (Held::default(), Daemon::default(), vec![]);
+    refresh(&client, &held, POLL, &mut daemon, &mut retired)
+        .await
+        .unwrap();
+    web["image"] = json!(format!("other.example/template@{}", digest('a')));
+    double.lock().unwrap().admitted = json!([web]);
+    daemon.refuse.push(digest('a'));
+    refresh(&client, &held, POLL, &mut daemon, &mut retired)
+        .await
+        .unwrap();
+    assert_eq!(daemon.pulled.lock().unwrap().len(), 2);
+    assert_eq!(held.report().len(), 1);
+    assert!(matches!(
+        held.report()[0].state,
+        TemplateState::NotPulled { .. }
+    ));
+    assert_eq!(double.lock().unwrap().reports[1]["ready"], json!([]));
+}
+
+#[tokio::test]
+async fn a_server_refusing_checks_is_probed_only_once_per_client() {
+    for refuse_ready in [false, true] {
+        let double = Arc::new(StdMutex::new(Double {
+            refuse_checks: true,
+            refuse_ready,
+            ..Double::default()
+        }));
+        let client = Client::new(&serve(Arc::clone(&double)).await).unwrap();
+        for _ in 0..451 {
+            let result = client.ready(&[digest('a')], &[]).await;
+            assert_eq!(result.is_err(), refuse_ready);
+        }
+        let d = double.lock().unwrap();
+        assert_eq!(d.reports.len(), 452);
+        assert_eq!(d.reports[0], json!({"ready": [digest('a')], "checks": []}));
+        assert!(
+            d.reports[1..]
+                .iter()
+                .all(|r| *r == json!({"ready": [digest('a')]}))
+        );
+    }
+}
+
+#[test]
+fn wire_observations_count_repeats_reset_on_change_and_tolerate_clock_rollback() {
+    let check = TemplateCheck {
+        digest: digest('a'),
+        image: "registry.example/template".into(),
+        state: TemplateState::Pulled,
+    };
+    let now = Instant::now();
+    let mut record = CheckRecord {
+        check: check.clone(),
+        next_log: now,
+        first_seen_ms: 0,
+        last_seen_ms: 0,
+        repeat_count: 0,
+    };
+    assert!(!record.update_at(check.clone(), now, 10));
+    assert!(!record.update_at(check.clone(), now, 20));
+    assert!(!record.update_at(check.clone(), now, 5));
+    assert_eq!(
+        (
+            record.first_seen_ms,
+            record.last_seen_ms,
+            record.repeat_count
+        ),
+        (10, 20, 3)
+    );
+    let failed = TemplateCheck {
+        state: TemplateState::NotPulled {
+            failure: PullError::Failed("diagnostic".into()),
+        },
+        ..check.clone()
+    };
+    assert!(record.update_at(failed.clone(), now, 30));
+    assert_eq!(
+        (
+            record.first_seen_ms,
+            record.last_seen_ms,
+            record.repeat_count
+        ),
+        (30, 30, 1)
+    );
+    let different_diagnostic = TemplateCheck {
+        state: TemplateState::NotPulled {
+            failure: PullError::Failed("another diagnostic".into()),
+        },
+        ..check.clone()
+    };
+    assert!(
+        record.update_at(different_diagnostic.clone(), now, 31),
+        "changed diagnostics still log immediately"
+    );
+    assert_eq!(
+        (
+            record.first_seen_ms,
+            record.last_seen_ms,
+            record.repeat_count
+        ),
+        (30, 31, 2)
+    );
+    record.repeat_count = i64::MAX;
+    assert!(!record.update_at(different_diagnostic, now, 32));
+    assert_eq!(record.repeat_count, i64::MAX);
+    assert!(!record.update_at(check, now, 40));
+    assert_eq!(
+        (
+            record.first_seen_ms,
+            record.last_seen_ms,
+            record.repeat_count
+        ),
+        (40, 40, 1)
+    );
+}
+
+#[test]
+fn wire_checks_are_bounded_unique_and_contain_only_contract_fields() {
+    let held = Held::default();
+    let mut environment: AdmittedEnvironment =
+        serde_json::from_value(admitted("web", 'a')).unwrap();
+    for i in 0..257 {
+        environment.digest = format!("sha256:{i:064x}");
+        held.record(
+            &environment,
+            TemplateState::NotPulled {
+                failure: PullError::Failed("unbounded diagnostic".into()),
+            },
+        );
+    }
+    environment.digest = format!("sha256:{:064x}", 0);
+    environment.image = "another.reference".into();
+    held.record(&environment, TemplateState::Pulled);
+    environment.digest = "sha256:INVALID".into();
+    held.record(&environment, TemplateState::Pulled);
+    let checks = serde_json::to_value(held.wire_checks()).unwrap();
+    let checks = checks.as_array().unwrap();
+    assert_eq!(checks.len(), 256);
+    assert_eq!(checks[0]["state"], "pulled");
+    assert_eq!(checks[0]["error_category"], Value::Null);
+    assert_eq!(checks[1]["state"], "failed");
+    assert_eq!(checks[1]["error_category"], "other");
+    for check in checks {
+        assert_eq!(check.as_object().unwrap().len(), 6);
+        assert!(check["first_seen_ms"].as_i64().unwrap() > 0);
+        assert!(
+            check["last_seen_ms"].as_i64().unwrap() >= check["first_seen_ms"].as_i64().unwrap()
+        );
+        assert_eq!(check["repeat_count"], 1);
+    }
+    assert_eq!(
+        held.report().len(),
+        259,
+        "wire limits do not trim the local snapshot"
+    );
 }

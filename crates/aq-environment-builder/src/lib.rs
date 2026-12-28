@@ -15,6 +15,7 @@
 #![cfg(feature = "project_environments")]
 pub mod client;
 pub mod node;
+pub mod qualify;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;

@@ -16,6 +16,9 @@ pub enum Format {
     ClaudeV1Jsonl9a9b8e8,
     GeminiRecording6814e00,
     OpenCodeSessionDto6c24ec9,
+    // Antigravity CLI stream-json stdout; the native session key is
+    // the stream's `conversation_id`.
+    AntigravityStreamJson1525,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +74,10 @@ impl Source {
             Format::OpenCodeSessionDto6c24ec9 => (
                 "opencode-session-dto-6c24ec9",
                 include_bytes!("formats/opencode.rs").as_slice(),
+            ),
+            Format::AntigravityStreamJson1525 => (
+                aq_harness_catalog::ANTIGRAVITY_PARSER_ID,
+                include_bytes!("formats/antigravity.rs").as_slice(),
             ),
         };
         ArtifactRef {
@@ -157,6 +164,10 @@ pub struct Context {
     /// Open oversized-record chain; absent between records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oversized_chain: Option<OversizedChain>,
+    /// Antigravity: the run's stderr `AGY_ERROR` line, consumed by the next
+    /// failed `result` record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_error: Option<crate::AgyError>,
 }
 fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -184,6 +195,7 @@ impl Context {
             seen_first: 0,
             seen_next: 0,
             oversized_chain: None,
+            agy_error: None,
         })
     }
     pub fn bind_scoped_record_channel(mut self, key: &str) -> Result<Self> {
@@ -379,8 +391,14 @@ impl Normalizer<'_> {
         frame: &Frame,
         observed_at_ms: u64,
     ) -> Result<(Self, Vec<ObservationRecord>)> {
+        let large = frame.bytes.len() > crate::framing::MAX_RECORD_BYTES;
         ensure!(
-            !frame.bytes.is_empty() && frame.bytes.len() <= crate::framing::MAX_RECORD_BYTES,
+            !frame.bytes.is_empty()
+                && (!large
+                    || (self.source.format == Format::CodexRollout67f0994
+                        && !frame.oversized
+                        && self.oversized_chain.is_none()
+                        && frame.bytes.len() <= crate::MAX_CODEX_TOOL_RECORD_BYTES)),
             "frame byte bound"
         );
         self.source.validate()?;
@@ -436,8 +454,13 @@ impl Normalizer<'_> {
                 format!("oversized:{}:{}", self.source.generation, frame.start),
             )]
         } else {
-            match crate::json::parse(&frame.bytes) {
-                Ok(value) => {
+            let parsed = if large {
+                formats::codex::parse_tool_record(&frame.bytes)
+            } else {
+                crate::json::parse(&frame.bytes).ok()
+            };
+            match parsed {
+                Some(value) => {
                     let result = match next.source.format {
                         Format::CodexRollout67f0994 => {
                             formats::codex::normalize(&mut next, &value, &raw_digest)
@@ -450,6 +473,9 @@ impl Normalizer<'_> {
                         }
                         Format::OpenCodeSessionDto6c24ec9 => {
                             formats::opencode::normalize(&mut next, &value)
+                        }
+                        Format::AntigravityStreamJson1525 => {
+                            formats::antigravity::normalize(&mut next, &value)
                         }
                     };
                     match result {
@@ -469,7 +495,7 @@ impl Normalizer<'_> {
                         }
                     }
                 }
-                Err(_) => vec![gap(
+                None => vec![gap(
                     GapReason::Malformed,
                     format!("malformed:{}:{}", self.source.generation, frame.start),
                 )],

@@ -9,7 +9,7 @@ pub(super) fn settings(config: &NativeConfig) -> CodexSettings {
     let manifest = &fixture["native_offer"]["offered"]["offer"]["manifest"];
     let mut harness: HarnessSettings = serde_json::from_value(manifest["harness"].clone()).unwrap();
     harness.harness = Text::new("codex").unwrap();
-    harness.cli_version = Text::new("0.166.0").unwrap();
+    harness.cli_version = Text::new(aq_codex_mapper::CODEX_CLI_VERSION).unwrap();
     harness.adapter = config.adapter.clone();
     harness.required_capabilities.clear();
     let root = config.state_dir.join("host");

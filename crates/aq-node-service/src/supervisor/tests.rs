@@ -1,6 +1,7 @@
 mod capacity;
 mod control;
 mod handoff;
+mod owed_push;
 mod recovery;
 mod retry;
 use super::*;
@@ -17,6 +18,10 @@ enum Step {
     Down,
     /// Fails after admission: the journal holds the attempt.
     ErrorAdmitted,
+    ObservationRefused,
+    /// Fails before its launch: preparation of this attempt failed.
+    LaunchFail(Uuid),
+    AdmissionRace(Uuid),
     /// Finishes an admitted attempt (its journal holds it).
     Finished,
     /// Waits for the forced shutdown.
@@ -26,6 +31,9 @@ enum Step {
     Observe,
     /// Admitted and running (journal and driver.json written) until the task is aborted.
     Running,
+    /// Admitted, then stopped: lists its slot as finishing (as the native runner does before
+    /// it reports the stop) and reports its result when the receiver turns `true`.
+    Finishing(watch::Receiver<bool>),
 }
 #[derive(Default)]
 struct FakeBackend {
@@ -40,6 +48,8 @@ struct FakeBackend {
     observed: Mutex<Option<watch::Receiver<bool>>>,
     released: Mutex<Option<Instant>>,
     retained_empty: bool,
+    retained_identity: Option<Uuid>,
+    retention_check_error: bool,
     /// release_claimed fails this many times; the slots it was called for.
     release_failures: Mutex<u32>,
     releases: Mutex<Vec<u32>>,
@@ -53,6 +63,27 @@ struct FakeBackend {
     room: Option<watch::Receiver<bool>>,
     /// While set, the sandbox runtime does not answer.
     runtime_down: std::sync::atomic::AtomicBool,
+    /// Attempts whose retention receipt is not yet confirmed per slot.
+    unconfirmed: Mutex<HashMap<u32, VecDeque<Option<Uuid>>>>,
+    pending_worktree_claim: Mutex<Option<Uuid>>,
+    /// The attempt whose source push each slot owes, until a push lands.
+    owed: Mutex<HashMap<u32, Uuid>>,
+    /// The owed pushes fail this many times before one lands.
+    push_failures: Mutex<u32>,
+    /// What the failed owed pushes say (a connection reset by default).
+    push_error: Mutex<Option<&'static str>>,
+    /// The server confirms the attempt no longer holds its task (a 403 refusal is final).
+    superseded: std::sync::atomic::AtomicBool,
+    /// Checking whether a push is owed fails while set.
+    owed_check_fails: std::sync::atomic::AtomicBool,
+    /// The worktree still owes work after its push landed or its commit was kept.
+    stays_owed: std::sync::atomic::AtomicBool,
+    /// The slot's agent still runs.
+    host_alive: std::sync::atomic::AtomicBool,
+    /// The worker build ("" by default).
+    build: String,
+    /// Keeping an ended push's commit fails while set.
+    keep_fails: std::sync::atomic::AtomicBool,
 }
 impl FakeBackend {
     async fn report_until_ready(
@@ -142,9 +173,25 @@ impl SlotBackend for FakeBackend {
             }
             Some(Step::Error) | Some(Step::Down) => anyhow::bail!("boom"),
             Some(Step::Fail(text)) => anyhow::bail!(text),
+            Some(Step::AdmissionRace(attempt)) => {
+                Err(anyhow::anyhow!("capability snapshot changed")
+                    .context(AdmissionRaceExhausted { attempt }))
+            }
+            Some(Step::LaunchFail(attempt)) => {
+                std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
+                let failure = LaunchFailure {
+                    attempt,
+                    stage: "preparation",
+                };
+                Err(anyhow::anyhow!("source fetch refused").context(failure))
+            }
             Some(Step::Finished) => {
                 std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
                 Ok(AttemptOutcome::AttemptStopped)
+            }
+            Some(Step::ObservationRefused) => {
+                std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
+                anyhow::bail!("observation_refusal: upload recovery window exhausted")
             }
             Some(Step::ErrorAdmitted) => {
                 std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
@@ -171,6 +218,12 @@ impl SlotBackend for FakeBackend {
                 let owner = serde_json::json!({"owner": {"attempt_id": Uuid::from_u128(43)}});
                 std::fs::write(dir.join("driver.json"), owner.to_string()).unwrap();
                 std::future::pending().await
+            }
+            Some(Step::Finishing(mut reported)) => {
+                std::fs::write(ctx.state_dir.join("journal"), b"j").unwrap();
+                self.session.finishing(ctx.slot).await;
+                let _ = reported.wait_for(|v| *v).await;
+                Ok(AttemptOutcome::AttemptStopped)
             }
             Some(Step::Observe) => {
                 *self.observed.lock().unwrap() = Some(pause.clone());
@@ -209,7 +262,73 @@ impl SlotBackend for FakeBackend {
         Ok(if self.retained_empty && !journal {
             vec![]
         } else {
-            vec![Uuid::nil()]
+            vec![self.retained_identity.unwrap_or_else(Uuid::nil)]
+        })
+    }
+    fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        if self.retention_check_error {
+            anyhow::bail!("retention receipt unreadable");
+        }
+        let mut map = self.unconfirmed.lock().unwrap();
+        let Some(queue) = map.get_mut(&ctx.slot) else {
+            return Ok(None);
+        };
+        if queue.len() > 1 {
+            Ok(queue.pop_front().flatten())
+        } else {
+            Ok(queue.front().copied().flatten())
+        }
+    }
+    fn unconfirmed_worktree_claim(&self, _ctx: &SlotContext) -> Result<Option<Uuid>> {
+        Ok(*self.pending_worktree_claim.lock().unwrap())
+    }
+    fn host_alive(&self, _: &SlotContext) -> bool {
+        self.host_alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn build(&self) -> &str {
+        &self.build
+    }
+    async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        if self
+            .owed_check_fails
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("worktree unreadable");
+        }
+        let owed = self.owed.lock().unwrap().get(&ctx.slot).copied();
+        // As the real backend: only the work in this slot's `current` is owed.
+        Ok(owed.filter(|_| ctx.state_dir.join("journal").exists()))
+    }
+    async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
+        (self.calls.lock().unwrap()).push(format!("push:{}", ctx.slot));
+        let mut failures = self.push_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            let error = *self.push_error.lock().unwrap();
+            anyhow::bail!(
+                "{}",
+                error.unwrap_or("push to refs/heads/aq/task failed 3 times: connection reset")
+            );
+        }
+        assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        Ok(())
+    }
+    async fn owed_push_final(&self, _: &SlotContext, _: Uuid, error: &anyhow::Error) -> bool {
+        // As the real backend: only a 403 refusal, and only once the server confirms it.
+        let superseded = self.superseded.load(std::sync::atomic::Ordering::SeqCst);
+        format!("{error:#}").contains("refused (HTTP 403)") && superseded
+    }
+    async fn keep_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<KeptPush> {
+        (self.calls.lock().unwrap()).push(format!("keep:{}", ctx.slot));
+        if self.keep_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("node repository unwritable");
+        }
+        if !self.stays_owed.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(self.owed.lock().unwrap().remove(&ctx.slot), Some(attempt));
+        }
+        Ok(KeptPush {
+            reference: format!("refs/aq-kept/{attempt}"),
+            commit: "86b330a0".repeat(5),
         })
     }
 }
@@ -217,12 +336,23 @@ struct FakeControl {
     /// An error is (status, whether the body is AQ's error schema).
     replies: Mutex<VecDeque<Result<ControlResponse, (u16, bool)>>>,
     polls: Mutex<Vec<Instant>>,
-    /// Each notice with the slot it was posted for.
-    handoffs: Mutex<Vec<(u32, HandoffNotice)>>,
-    hang_handoffs: Mutex<bool>,
+    /// Each decline sent with the slot it was sent for.
+    declines: Mutex<Vec<(u32, WorkerDecline)>>,
+    /// The next declines fail like a lost connection.
+    unreachable_declines: Mutex<u32>,
+    /// Each kept-commit report with the slot it was sent for.
+    kept: Mutex<Vec<(u32, KeptPushReport)>>,
+    /// The next kept-commit reports get this status.
+    kept_refusals: Mutex<VecDeque<u16>>,
+    server_build: Mutex<Option<String>>,
+    /// Each bundle report handed over for the next control request.
+    reports: Mutex<Vec<Vec<aq_protocol::HarnessBundleStatus>>>,
 }
 #[async_trait::async_trait]
 impl ControlSource for FakeControl {
+    fn report_harnesses(&self, report: Vec<aq_protocol::HarnessBundleStatus>) {
+        self.reports.lock().unwrap().push(report);
+    }
     async fn control(&self) -> Result<ControlResponse> {
         self.polls.lock().unwrap().push(Instant::now());
         let mut q = self.replies.lock().unwrap();
@@ -236,13 +366,24 @@ impl ControlSource for FakeControl {
             LinkError { status, code }.into()
         })
     }
-    async fn handoff(&self, slot: u32, n: &HandoffNotice) -> Result<()> {
-        self.handoffs.lock().unwrap().push((slot, n.clone()));
-        let hang = *self.hang_handoffs.lock().unwrap();
-        if hang {
-            std::future::pending::<()>().await;
+    async fn decline(&self, slot: u32, d: &WorkerDecline) -> Result<()> {
+        let mut unreachable = self.unreachable_declines.lock().unwrap();
+        if *unreachable > 0 {
+            *unreachable -= 1;
+            anyhow::bail!("request to /v2/worker/launch-failure failed: connection refused");
         }
+        self.declines.lock().unwrap().push((slot, d.clone()));
         Ok(())
+    }
+    async fn kept_push(&self, slot: u32, report: &KeptPushReport) -> Result<()> {
+        if let Some(status) = self.kept_refusals.lock().unwrap().pop_front() {
+            return Err(LinkError { status, code: None }.into());
+        }
+        self.kept.lock().unwrap().push((slot, report.clone()));
+        Ok(())
+    }
+    fn server_build(&self) -> Option<String> {
+        self.server_build.lock().unwrap().clone()
     }
 }
 struct FakeGit;
@@ -278,8 +419,12 @@ fn control(replies: Vec<Result<ControlResponse, (u16, bool)>>) -> Arc<FakeContro
     Arc::new(FakeControl {
         replies: Mutex::new(replies.into()),
         polls: Mutex::default(),
-        handoffs: Mutex::default(),
-        hang_handoffs: Mutex::default(),
+        declines: Mutex::default(),
+        unreachable_declines: Mutex::default(),
+        kept: Mutex::default(),
+        kept_refusals: Mutex::default(),
+        server_build: Mutex::default(),
+        reports: Mutex::default(),
     })
 }
 fn reply(
@@ -295,6 +440,7 @@ fn reply(
         qualification,
         slots: None,
         limits: None,
+        harnesses: None,
     })
 }
 fn wall() -> u64 {
@@ -343,6 +489,7 @@ fn rig(slots: u32) -> Rig {
         manual: None,
         shutdown_grace_ms: 10_000,
         retry: Default::default(),
+        kept: Default::default(),
         observations: Default::default(),
         #[cfg(feature = "project_environments")]
         environments: Default::default(),
@@ -417,7 +564,13 @@ fn driver(rig: &Rig, slot: u32, attempt: Uuid) -> PathBuf {
 }
 
 fn journal(rig: &Rig, slot: u32) {
-    std::fs::create_dir_all(rig.layout.current(slot)).unwrap();
+    // Match fresh_current: recovery takes an owner lock on a private state root,
+    // even when the test process has a permissive umask.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(rig.layout.current(slot))
+        .unwrap();
     std::fs::write(rig.layout.current(slot).join("journal"), b"j").unwrap();
 }
 
@@ -428,7 +581,6 @@ fn assert_recoverable_without_marker(current: &Path, host: &Path) {
         !host.join("driver-1/handoff").exists(),
         "no owner or service marker"
     );
-    assert!(!current.join(SERVICE_STOP_MARKER).exists());
 }
 
 const REFUSED: &str = "native endpoint returned 409 Conflict";

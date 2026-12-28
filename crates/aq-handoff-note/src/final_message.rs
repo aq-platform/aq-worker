@@ -2,8 +2,12 @@
 //! the driver posts the agent's whole final message (at most 16 KiB, clipped with
 //! an explicit marker) as an agent comment on the task, once per attempt. The
 //! result report's conclusion stays a bounded summary. Without a channel only the
-//! summary exists. The post runs after the result claim, within [`POST_BUDGET`]
+//! summary exists. For a native stop without a claim, the post runs after source
+//! retention and never creates a claim. The post runs within [`POST_BUDGET`]
 //! (R2-M2): a slow channel or a host stop never leaves the attempt unclaimed.
+mod stopped;
+pub use stopped::{PostStatus, post_from_transcript};
+
 use anyhow::{Context, Result, ensure};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -56,6 +60,20 @@ pub fn comment_body(attempt: Uuid, message: &str) -> String {
 /// spec 0006 §5), which adds the attempt's credential. A 200 reply, including a
 /// replay of the same operation, means the comment exists.
 pub fn post(root: &Path, attempt: Uuid, message: &str) -> Result<()> {
+    post_before(
+        root,
+        attempt,
+        message,
+        std::time::Instant::now() + POST_BUDGET,
+    )
+}
+
+fn post_before(
+    root: &Path,
+    attempt: Uuid,
+    message: &str,
+    deadline: std::time::Instant,
+) -> Result<()> {
     let socket = root
         .join(attempt.to_string())
         .join(aq_agent_channel::SOCKET_NAME);
@@ -64,7 +82,6 @@ pub fn post(root: &Path, attempt: Uuid, message: &str) -> Result<()> {
         "operation_id": comment_operation(attempt),
         "body": comment_body(attempt, message),
     }))?;
-    let deadline = std::time::Instant::now() + POST_BUDGET;
     let left = || {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         (!left.is_zero())
@@ -79,9 +96,16 @@ pub fn post(root: &Path, attempt: Uuid, message: &str) -> Result<()> {
     );
     stream.write_all(head.as_bytes())?;
     stream.write_all(&body)?;
-    stream.set_read_timeout(Some(left()?))?;
     let mut reply = Vec::new();
-    stream.take(64 * 1024).read_to_end(&mut reply)?;
+    let mut chunk = [0; 4096];
+    while reply.len() < 64 * 1024 {
+        stream.set_read_timeout(Some(left()?))?;
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        reply.extend_from_slice(&chunk[..n]);
+    }
     left()?;
     let status = reply.split(|b| *b == b'\n').next().unwrap_or_default();
     ensure!(
@@ -151,6 +175,8 @@ mod tests {
         assert!(body.contains("abcdefghijklmn"), "{body:?}");
     }
     /// R2-M2: a channel that accepts and never answers costs at most two seconds.
+    /// The channel stays silent until the post returns, so a post without its
+    /// own deadline would never return.
     #[test]
     fn a_silent_channel_costs_at_most_two_seconds() {
         let dir = tempfile::tempdir().unwrap();
@@ -161,15 +187,14 @@ mod tests {
             .join(attempt.to_string())
             .join(aq_agent_channel::SOCKET_NAME);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let hold = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            let _ = released.recv();
             drop(s);
         });
-        let started = std::time::Instant::now();
         assert!(post(dir.path(), attempt, "The answer.").is_err());
-        let took = started.elapsed();
-        assert!(took <= std::time::Duration::from_millis(2500), "{took:?}");
+        release.send(()).unwrap();
         hold.join().unwrap();
     }
     fn read_comment_request(stream: &mut std::os::unix::net::UnixStream) -> String {

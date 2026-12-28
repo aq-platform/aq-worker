@@ -22,6 +22,9 @@
 //!
 //! These are library APIs; B6a2 owns wiring them into `run_as_agent`.
 use super::confinement::{AuthorizedConfinement, ConfinementMode};
+use crate::native::adapter::antigravity::{
+    self, AntigravityPaths, AntigravityRecipe, AntigravityRoute,
+};
 use crate::native::adapter::claude::{self, ClaudePaths, ClaudeRecipe};
 use crate::native::adapter::gemini::{self, GeminiAuth, GeminiPaths, GeminiRecipe};
 use crate::native::adapter::opencode::{self, OpenCodePaths, OpenCodeRecipe, OpenCodeRoute};
@@ -30,26 +33,16 @@ use anyhow::{Context, Result, ensure};
 use aq_codex_mapper::{LoopbackResponsesEndpoint, Paths, Recipe, Settings};
 use aq_session_protocol::{HarnessSettings, ModelSettings};
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    fs::OpenOptions,
     io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
-/// Create a fresh owner-only directory; an existing path is refused.
-pub(super) fn create_private_home(path: &Path) -> Result<PathBuf> {
-    DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .with_context(|| format!("create private harness home {}", path.display()))?;
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_dir() && meta.mode() & 0o777 == 0o700 && meta.uid() == unsafe { libc::geteuid() },
-        "private harness home is not an owner-only directory"
-    );
-    Ok(path.to_owned())
-}
+pub(super) use aq_antigravity_mapper::home::create_private_home;
+pub(crate) use aq_antigravity_mapper::home::ensure_root_secure;
+use aq_antigravity_mapper::home::write_root_settings;
 
 pub(super) fn write_private(home: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
@@ -213,86 +206,29 @@ impl GeminiAgentHome {
                 .context("Gemini system settings directory has no parent")?,
         )?;
         create_private_home(paths.private_home)?;
-        let settings = dir.join(gemini::SYSTEM_SETTINGS_FILE);
-        as_root(|| {
-            DirBuilder::new()
-                .mode(0o755)
-                .create(dir)
-                .with_context(|| format!("create Gemini system settings {}", dir.display()))?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&settings)?;
-            file.set_permissions(fs::Permissions::from_mode(0o644))?;
-            file.write_all(&recipe.system_settings_json)?;
-            file.sync_all()?;
-            Ok(())
-        })?;
-        ensure_root_secure(&settings)?;
+        write_root_settings(
+            dir,
+            &dir.join(gemini::SYSTEM_SETTINGS_FILE),
+            &recipe.system_settings_json,
+        )?;
         Ok(recipe)
     }
 }
 
-/// Gemini CLI 0.67.0's rule for system settings, made strict: `path` and
-/// every ancestor are owned by uid 0, not group/other writable and not
-/// symlinks; directories are traversable and a file is readable by others,
-/// so the agent uid can read it rather than see it as absent.
-pub(crate) fn ensure_root_secure(path: &Path) -> Result<()> {
-    ensure!(
-        path.is_absolute(),
-        "Gemini system settings path must be absolute"
-    );
-    for (depth, at) in path.ancestors().enumerate() {
-        let meta = fs::symlink_metadata(at)
-            .with_context(|| format!("inspect Gemini system settings {}", at.display()))?;
-        let mode = meta.mode();
-        let reachable = if meta.is_dir() {
-            mode & 0o001 != 0
-        } else {
-            depth == 0 && meta.is_file() && mode & 0o004 != 0
-        };
-        ensure!(
-            meta.uid() == 0 && mode & 0o022 == 0 && reachable,
-            "Gemini CLI ignores system settings unless every path element is \
-             root-owned and not group/other writable: {} (uid {}, mode {:o})",
-            at.display(),
-            meta.uid(),
-            mode & 0o7777
-        );
+pub struct AntigravityAgentHome;
+impl AntigravityAgentHome {
+    /// Creates an empty private home and installs the session settings outside it.
+    pub fn install(
+        confinement: &AuthorizedConfinement,
+        harness: &HarnessSettings,
+        model: &ModelSettings,
+        paths: AntigravityPaths<'_>,
+        route: AntigravityRoute<'_>,
+    ) -> Result<AntigravityRecipe> {
+        let recipe = antigravity::map(harness, model, paths, confinement.mode(), route)?;
+        aq_antigravity_mapper::home::install(paths)?;
+        Ok(recipe)
     }
-    Ok(())
-}
-
-/// Run `op` with effective uid and gid 0. A root runner runs it inline; the
-/// separated non-root runner switches one scoped thread through its retained
-/// `CAP_SETUID`/`CAP_SETGID` (raw syscalls change only that thread).
-fn as_root<T: Send>(op: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-    if unsafe { libc::geteuid() } == 0 && unsafe { libc::getegid() } == 0 {
-        return op();
-    }
-    std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let keep = libc::c_long::from(-1i32);
-                ensure!(
-                    unsafe { libc::syscall(libc::SYS_setresgid, keep, 0 as libc::c_long, keep) }
-                        == 0
-                        && unsafe {
-                            libc::syscall(libc::SYS_setresuid, keep, 0 as libc::c_long, keep)
-                        } == 0
-                        && unsafe { libc::geteuid() } == 0
-                        && unsafe { libc::getegid() } == 0,
-                    "root identity for Gemini system settings refused: {}",
-                    std::io::Error::last_os_error()
-                );
-                op()
-            })
-            .join()
-            .map_err(|_| anyhow::anyhow!("Gemini system settings operation panicked"))?
-    })
 }
 
 #[cfg(test)]

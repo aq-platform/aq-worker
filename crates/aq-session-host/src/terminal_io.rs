@@ -488,6 +488,13 @@ impl TerminalHandle {
         self.directory_guard.verify()?;
         Ok(claim)
     }
+    /// The output claim the first observer saved, for a later owner process to resume with.
+    pub(crate) fn saved_output_claim(&self) -> Result<Uuid> {
+        self.output_settings()?;
+        load(&self.directory, &self.binding)?
+            .output_claim
+            .context("no output claim to resume")
+    }
     pub(crate) fn viewer_claim(&self) -> Result<Uuid> {
         self.output_settings()?;
         ensure!(!self.pending_observation, "viewer requires actual Running");

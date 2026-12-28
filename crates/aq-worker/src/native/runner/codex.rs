@@ -19,7 +19,13 @@ use aq_session_host::{
 };
 use aq_session_protocol::{ArtifactRef, Digest, HarnessSettings};
 use aq_terminal_bridge::http::{NodeCredential, RelayHttp};
+<<<<<<< HEAD
 pub(crate) use running::{DriveDisposition, DriveOptions, RunningHost};
+=======
+pub use running::Detached;
+pub(super) use running::UnclaimedStopReport;
+pub(crate) use running::{DriveOptions, DriveOutcome, RunningHost};
+>>>>>>> refs/remotes/central/main
 use serde::Deserialize;
 use std::path::PathBuf;
 
@@ -40,16 +46,16 @@ pub struct CodexSettings {
 #[derive(Clone, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum ExecutorConfig {
-    #[serde(rename = "codex-0.166-exec-stdin-v1")]
+    #[serde(rename = "codex-exec-stdin-v1")]
     Codex { settings: CodexSettings },
     /// Operator-selected trusted-node profile. This does not promise isolation
     /// from other processes running as the worker UID.
-    #[serde(rename = "codex-0.166-trusted-node-named-readonly-v1")]
+    #[serde(rename = "codex-trusted-node-named-readonly-v1")]
     TrustedNodeNamedReadonly {
         settings: CodexSettings,
         environment: ArtifactRef,
     },
-    #[serde(rename = "codex-0.166-trusted-node-named-readonly-result-local-v1")]
+    #[serde(rename = "codex-trusted-node-named-readonly-result-local-v1")]
     TrustedNodeNamedReadonlyResultLocal {
         settings: CodexSettings,
         environment: ArtifactRef,
@@ -58,12 +64,12 @@ pub enum ExecutorConfig {
         composite_definition: PathBuf,
     },
     /// MS1: Claude Code in a docker-local sandbox (`runner::claude_docker`).
-    #[serde(rename = "claude-2.1.318-docker-local-result-local-v1")]
+    #[serde(rename = "claude-docker-local-result-local-v1")]
     ClaudeDockerLocalResultLocal {
         settings: Box<super::claude_docker::ClaudeDockerSettings>,
         composite_definition: PathBuf,
     },
-    #[serde(rename = "codex-0.166-chatgpt-interactive-result-local-v1")]
+    #[serde(rename = "codex-chatgpt-interactive-result-local-v1")]
     ChatgptInteractiveResultLocal {
         settings: CodexSettings,
         environment: ArtifactRef,
@@ -349,7 +355,15 @@ impl NativeExecutor for CodexExecutor {
                     },
                 )
                 .await
+<<<<<<< HEAD
                 .map(drop)
+=======
+                .map(|report| {
+                    if let DriveOutcome::Unclaimed(report) = report {
+                        report.record();
+                    }
+                })
+>>>>>>> refs/remotes/central/main
         })
     }
 }
@@ -441,7 +455,7 @@ pub(crate) type PreStop = Box<
 /// an expired grant is never turned into a claim-recording error. A durably
 /// recorded in-session result claim then ends the session at once instead of
 /// holding it open until the wall deadline and reporting Expired (I0 run 13c).
-async fn loop_stop_cause<P>(
+pub(super) async fn loop_stop_cause<P>(
     cancelled: bool,
     expired: impl FnOnce() -> Result<bool>,
     running: impl FnOnce() -> Result<bool>,

@@ -8,7 +8,9 @@ description = "Route-agnostic AQ forwarding: the per-attempt agent channel (spec
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22"
+bytes = "1"
 chrono.workspace = true
+http-body-util = { version = "0.1", features = ["channel"] }
 libc.workspace = true
 reqwest.workspace = true
 serde.workspace = true

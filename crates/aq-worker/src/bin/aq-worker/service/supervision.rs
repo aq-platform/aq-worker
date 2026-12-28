@@ -4,32 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use tokio::task::{JoinHandle, JoinSet};
 
-/// D2, proof (b): before any slot starts a process, check that the unit's cgroup holds only
-/// this invocation; then a lost guardian older than this process is known dead. The proof is
-/// named when such a slot is held (the stopped contract cannot carry it yet).
-fn attest_prior_invocation() {
-    let attested = aq_node_service::invocation::prior_invocation_gone().and_then(|gone| {
-        if let Some((invocation, unit)) = &gone {
-            let own = aq_session_host::ownership::process_evidence(std::process::id())?;
-            aq_session_host::lost_guardian::attest_prior_invocation_gone(
-                own.start_ticks,
-                invocation.clone(),
-                unit.clone(),
-            )?;
-        }
-        Ok(gone)
-    });
-    match attested {
-        Ok(Some((invocation, unit))) => tracing::info!(
-            %invocation, %unit,
-            "the unit's cgroup holds no process of a previous invocation"
-        ),
-        Ok(None) => tracing::info!(
-            "not under systemd, or the unit's cgroup holds other processes: no teardown proof"
-        ),
-        Err(e) => tracing::warn!("previous invocation check: {e:#}"),
-    }
-}
+#[cfg(feature = "provider_records")]
+mod legacy_holds;
+mod lost_attempts;
 
 fn watch_shutdown() -> (JoinHandle<()>, watch::Receiver<bool>) {
     let (tx, rx) = watch::channel(false);
@@ -122,6 +99,7 @@ impl Nodes {
         conversation_root: &Path,
     ) -> Result<(Arc<NativeSlotBackend>, Vec<ObservationNode>)> {
         let mut native_backend = NativeSlotBackend::new(config.native_template.clone());
+        native_backend.source_recovery_pass_limit = config.retry.recovery_pass_limit - 1;
         native_backend.conversation_root = Some(conversation_root.to_owned());
         native_backend.manual_pause = std::mem::take(&mut self.manual_pause);
         native_backend.native_active = std::mem::take(&mut self.native_active);
@@ -136,6 +114,13 @@ impl Nodes {
             let session = self.sessions[&worker.node_id].clone();
             enrolled.push((worker, session));
         }
+        #[cfg(feature = "provider_records")]
+        for (worker, _) in &enrolled {
+            native_backend.bundles.insert(
+                worker.node_id,
+                aq_node_service::harness_bundles::NodeBundles::open(&config.state_root),
+            );
+        }
         let (observation_nodes, observations) = start_node_observations(config, enrolled);
         native_backend.observations = observations;
         #[cfg(feature = "project_environments")]
@@ -144,7 +129,6 @@ impl Nodes {
             native_backend.environments = held.collect();
         }
         native_backend.sessions = std::mem::take(&mut self.sessions);
-
         Ok((Arc::new(native_backend), observation_nodes))
     }
 }
@@ -185,9 +169,21 @@ impl Supervisors<'_> {
         let worker = WorkerConfig::load(&view.slot_enrollment(1))?;
         let session = self.backend.sessions[&worker.node_id].clone();
         let history = session.recovery_slots.clone();
+        let losses = tokio::spawn(lost_attempts::run(
+            worker.node_id,
+            view.clone(),
+            self.backend.clone(),
+            node_link.clone(),
+            node_rx.clone(),
+        ));
         let reporting = tokio::spawn(report_node(
             worker.node_id,
             node == 1,
+            view.clone(),
+            disk::Reporting {
+                config: self.backend.load_native_config(worker.node_id).ok(),
+                policy: self.config.kept.clone(),
+            },
             session,
             node_link.clone(),
             self.samples.clone(),
@@ -205,12 +201,22 @@ impl Supervisors<'_> {
             self.backend.environments[&worker.node_id].clone(),
             node_rx.clone(),
         ));
-        let repositories = tokio::spawn(hold_repositories(
+        #[cfg(feature = "project_environments")]
+        let qualifications = tokio::spawn(qualify_node(
             worker.clone(),
-            self.config.native_template.clone(),
+            self.config.clone(),
+            self.backend.clone(),
             node_rx.clone(),
         ));
-        let heartbeat = tokio::spawn(node_heartbeat(worker, node_stop, node_rx));
+        let repositories = tokio::spawn(hold_repositories(
+            worker.clone(),
+            self.backend.clone(),
+            node_rx.clone(),
+        ));
+        #[cfg(feature = "provider_records")]
+        let bundles = self.backend.bundles[&worker.node_id].clone();
+        let heartbeat = tokio::spawn(node_heartbeat(worker.clone(), node_stop, node_rx.clone()));
+        let presence = tokio::spawn(super::node_presence(worker, self.backend.clone(), node_rx));
         let sup = Supervisor::new(
             self.config.clone(),
             view,
@@ -220,17 +226,23 @@ impl Supervisors<'_> {
         )
         .with_slot_history(history)
         .retiring(node > self.config.nodes);
+        #[cfg(feature = "provider_records")]
+        let sup = sup.with_harness_bundles(bundles);
         // Each node is isolated; a refused sibling never stops this supervisor.
         self.tasks.spawn(async move {
             // heartbeat sends stop on fatal refusal; machine stop is forwarded above.
             let result = sup.run(supervisor_rx).await;
             forwarding.abort();
             heartbeat.abort();
+            presence.abort();
             reporting.abort();
+            losses.abort();
             conversations.abort();
             repositories.abort();
             #[cfg(feature = "project_environments")]
             environments.abort();
+            #[cfg(feature = "project_environments")]
+            qualifications.abort();
             result
         });
         Ok(())
@@ -258,11 +270,11 @@ impl Supervisors<'_> {
 /// stops at once when one starts or the node stops.
 async fn hold_repositories(
     worker: WorkerConfig,
-    template: PathBuf,
+    backend: Arc<NativeSlotBackend>,
     mut stop: watch::Receiver<bool>,
 ) {
     let node = worker.node_id;
-    let config = match NativeConfig::load(&template) {
+    let config = match backend.load_native_config(node) {
         Ok(native) => native.node_git,
         Err(e) => return tracing::error!(%node, "repositories not seeded: {e:#}"),
     };
@@ -320,13 +332,15 @@ pub(crate) async fn run_service(service_config: &Path) -> Result<()> {
     let layout = Layout::for_service(config_dir, &config);
     // Every socket lives under the runtime root (D1): create and check it before any slot.
     layout.prepare_runtime()?;
-    attest_prior_invocation();
+    aq_session_host::lost_guardian::attest_from_own_unit();
     let (sample_tx, samples) = watch::channel(None);
     let (watcher, rx) = watch_shutdown();
     let machine = machine_reporter(&layout, sample_tx, rx.clone());
     tracing::info!(profile = %config.profile, machine = %config.machine_key, nodes = config.nodes,
         runtime = %layout.runtime_root.display(), "worker service starting");
     let mut nodes = Nodes::load(&layout, &config)?;
+    #[cfg(feature = "provider_records")]
+    legacy_holds::prune(&config, &nodes.views).await;
     let manual = nodes.start_manual(&config, &layout, &rx);
     let conversations = config.state_root.join("attempt-conversations");
     let (backend, observations) = nodes.start_native(&config, &conversations)?;

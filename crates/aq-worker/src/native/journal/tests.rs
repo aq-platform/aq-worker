@@ -465,12 +465,18 @@ mod refresh_physical_scenarios;
 fn salvage_and_restarted_update_gates() {
     let (_dir, root, mut live) = journal_fixture();
     let id = Uuid::new_v4();
-    let e = live.salvage_result(id, None).err().unwrap();
+    let e = live
+        .salvage_result(id, None, aq_admission::transport::ProcessOutcome::Failed)
+        .err()
+        .unwrap();
     assert!(e.to_string().contains("restarted owner only"), "{e:#}");
     drop(live);
     let mut restarted = reopen(&root).unwrap();
     assert!(restarted.recovery_required());
-    let e = restarted.salvage_result(id, None).err().unwrap();
+    let e = restarted
+        .salvage_result(id, None, aq_admission::transport::ProcessOutcome::Failed)
+        .err()
+        .unwrap();
     assert!(
         e.to_string().contains("salvage attempt absent"),
         "past the gate: {e:#}"
@@ -480,6 +486,7 @@ fn salvage_and_restarted_update_gates() {
     for salvaged in [None, Some(3)] {
         let mut h = crate::native::result::tests::history();
         h.salvaged = salvaged;
+        h.intake_closed = true;
         a.result = Some(h);
         restarted.state.attempts.insert(id, a.clone());
         let e = restarted
@@ -492,4 +499,17 @@ fn salvage_and_restarted_update_gates() {
         };
         assert!(e.to_string().contains(expected), "{salvaged:?}: {e:#}");
     }
+    // R13: a re-adopted host that still runs may hand in its claim, and change nothing else.
+    let h = crate::native::result::tests::history();
+    assert!(!h.intake_closed && h.claim.is_none());
+    let digest = h.digest().unwrap();
+    a.result = Some(h);
+    restarted.state.attempts.insert(id, a);
+    let close_only = |h: &mut crate::native::result::history::ResultHistory, _| {
+        h.intake_closed = true;
+        Ok(())
+    };
+    let e = restarted.update_result(id, &digest, close_only).err();
+    let e = e.unwrap().to_string();
+    assert!(e.contains("may only record its claim"), "{e}");
 }

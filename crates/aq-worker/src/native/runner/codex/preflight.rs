@@ -108,7 +108,10 @@ impl<'a> Selection<'a> {
             "executor and selected result mode differ"
         );
         ensure!(
-            !definition.is_claude_docker() && !definition.is_codex_docker(),
+            !definition.is_claude_docker()
+                && !definition.is_codex_docker()
+                && !definition.is_antigravity_docker()
+                && !definition.is_opencode_docker(),
             "docker-local result definitions select the docker-local executor"
         );
         definition.validate_selected(ExpectedResultAdapter {

@@ -47,6 +47,7 @@ pub fn documents() -> Vec<(&'static str, serde_json::Value)> {
     }
     let caps = formats
         .into_iter()
+        .chain([Format::AntigravityStreamJson1525])
         .map(|f| capabilities(&source(f)))
         .collect::<Vec<_>>();
     vec![

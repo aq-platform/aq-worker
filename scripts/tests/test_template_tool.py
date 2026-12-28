@@ -264,6 +264,14 @@ class TemplateTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'credential'):
                         scanner.scan_oci(archive)
 
+    def test_url_userinfo_ends_at_binary_control_bytes(self):
+        scanner = load('credential_scan')
+        for boundary in (b'\x00', b'\x06', b'\x1f', b'\x7f'):
+            for fragment in (b'https://name' + boundary + b':value@',
+                             b'https://name:value' + boundary + b'@'):
+                self.assertFalse(scanner.secret_shaped(fragment))
+                self.assertTrue(scanner.secret_shaped(fragment + b'https://user:p%00ss@host'))
+
     def test_credential_metadata_labels_are_not_secret_assignments(self):
         scanner = load('credential_scan')
         for label in ['api_key_model_discovery=enabled', 'cli_auth_credentials_store=file',
@@ -436,6 +444,24 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(failure.exception.step, 'check')
             self.assertIn('initdb missing', failure.exception.log)
 
+    def test_playwright_capability_requires_an_offline_browser_test(self):
+        tool = load('template_tool')
+        env = {'provides': ['playwright'], 'checks': ['node --version'], 'install_steps': []}
+        self.assertEqual(tool.environment_checks(env), [tool.PLAYWRIGHT_CHECK, 'node --version'])
+        rendered = tool.environment_dockerfile(env, config()['os_image'], config())
+        checks = [line for line in rendered.splitlines() if line.startswith('RUN --network=none ')]
+        self.assertEqual(len(checks), 1)
+        argv = json.loads(checks[0].removeprefix('RUN --network=none '))
+        self.assertIn('npx --offline --prefix /opt/aq-browser playwright test', argv[2])
+        self.assertIn('--project chromium', argv[2])
+        with tempfile.TemporaryDirectory() as paths:
+            Path(paths, '0.exit').write_text('1')
+            Path(paths, '0.out').write_text('Chromium launch failed')
+            with self.assertRaises(tool.BuildFailed) as failure:
+                tool.check_results({**env, 'checks': []}, paths, 2048)
+            self.assertEqual(failure.exception.step, 'check')
+            self.assertIn('Chromium launch failed', failure.exception.log)
+
     def test_dockerfile_sets_single_use_cargo_environment_after_installs(self):
         tool = load('template_tool')
         cfg = config()
@@ -448,6 +474,18 @@ class TemplateTests(unittest.TestCase):
         self.assertLess(rendered.index(env), rendered.index('COPY --from='))
         universal = {**cfg, 'universal_image': 'codex-universal@sha256:' + 'c' * 64}
         self.assertEqual(tool.dockerfile(recipe(), universal['universal_image'], universal).count(env), 1)
+
+    def test_universal_template_uses_the_sandbox_os_tmux(self):
+        tool = load('template_tool')
+        cfg = {**config(), 'universal_image': 'codex-universal@sha256:' + 'c' * 64}
+        text = tool.dockerfile(recipe(), cfg['universal_image'], cfg)
+        apt = next(line for line in text.splitlines() if line.startswith('RUN apt-get'))
+        self.assertNotIn(' tmux ', apt)
+        copy = 'COPY --from=' + cfg['os_image'] + ' /usr/local/bin/tmux /usr/local/bin/tmux\n'
+        self.assertEqual(text.count(copy), 1)
+        self.assertLess(text.index(copy), text.index('RUN ["/usr/local/bin/tmux", "-V"]'))
+        self.assertLess(text.index('RUN ["/usr/local/bin/tmux", "-V"]'), text.index('RUN ["sh"'))
+        self.assertNotIn('/usr/local/bin/tmux', tool.dockerfile(recipe(), cfg['os_image'], cfg))
 
     def test_dockerfile_disables_node_compile_cache_before_install_steps(self):
         tool = load('template_tool')
@@ -528,6 +566,15 @@ class BuildTests(unittest.TestCase):
             derived = recipe()
             derived['parent'] = 'test-tools@1'
             self.assertEqual(tool.parent_image(derived, config(), [entry]), entry['image_reference'])
+
+    def test_slim_reviewed_entry_omits_template_harness_versions(self):
+        tool = load('template_tool')
+        build = tool.TemplateBuild(recipe(), config(), 'base@sha256:' + 'a' * 64)
+        entry = build.reviewed_entry({'image_digest': 'sha256:' + 'c' * 64,
+                                      'bundle_manifest': {'harnesses': []}})
+        self.assertNotIn('harness_versions', entry)
+        self.assertNotIn('harness_versions', entry['provenance'])
+        tool.validate_entry(entry)
 
     def test_failed_scan_and_build_never_publish_allowlist(self):
         tool = load('template_tool')

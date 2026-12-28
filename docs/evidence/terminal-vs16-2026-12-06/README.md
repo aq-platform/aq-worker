@@ -1,8 +1,10 @@
 # tmux widths of emoji with VS16 (U+FE0F), 2026-12-06
 
 Task ba8ac577 (terminal stream: resize policy and VS16 widths). Follow-up: task
-`02006333-e08e-4faf-a345-0dd6d5e39d64`. Policy and workaround:
-[docs/operations/terminal-stream.md](../../operations/terminal-stream.md).
+`02006333-e08e-4faf-a345-0dd6d5e39d64`, resolved by
+[terminal-vs16-2026-12-07](../terminal-vs16-2026-12-07/README.md): the workaround below
+(a one-column viewer for tmux 3.4) is replaced by a patched tmux 3.4 and a two-column
+viewer. Policy: [docs/operations/terminal-stream.md](../../operations/terminal-stream.md).
 
 ## Inputs
 

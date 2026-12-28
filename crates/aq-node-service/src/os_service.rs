@@ -124,6 +124,9 @@ pub struct SystemdUser<H: HostProbe> {
 /// network-online.target, so none is named: the slots retry the server with backoff instead.
 /// TimeoutStopSec is per instance (`render_stop_dropin`); 150 s is the default grace's.
 /// UMask is [`WORKER_UMASK`], whatever the user manager's default umask is.
+/// KillMode=process: a stop or restart signals only the worker. The session hosts it started
+/// keep their agents running and the next start re-adopts them; the worker's aq-git children
+/// die with it (parent-death signal).
 pub fn render_unit(spec: &UnitSpec) -> String {
     let sandbox = if spec.requires_sandbox_unit {
         "Requires=aq-sandbox-podman.service\nAfter=aq-sandbox-podman.service\n"
@@ -142,7 +145,7 @@ UMask={:04o}\n\
 ExecStart={} run --service-config %h/.config/agent-q/service/%i/service.toml\n\
 Restart=always\n\
 RestartSec=10\n\
-KillMode=mixed\n\
+KillMode=process\n\
 TimeoutStopSec=150\n\
 Environment=RUST_LOG=info\n\
 \n\
@@ -365,7 +368,7 @@ UMask=0022
 ExecStart=/opt/aq/aq-worker run --service-config %h/.config/agent-q/service/%i/service.toml
 Restart=always
 RestartSec=10
-KillMode=mixed
+KillMode=process
 TimeoutStopSec=150
 Environment=RUST_LOG=info
 

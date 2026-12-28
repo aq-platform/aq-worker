@@ -72,3 +72,77 @@ because the long schema and the manifest label changed. No earlier digest is acc
 Recompute with
 `cargo test -p aq-worker --locked --all-features --test native_phase_terminal e0_qual -- --nocapture`.
 A node's `negotiation.contract` in `native.json` must carry the first row.
+
+## 0.1.13, Antigravity docker-local launch
+
+The worker's long-phase admission table admits the pinned Antigravity 1.5.25
+result adapter with terminal input disabled and container confinement declared.
+The wire schema and transport contracts keep their existing digests.
+
+## 0.1.13, OpenCode docker-local result adapter
+
+The worker's long-phase admission table admits OpenCode 1.18.35 under
+`aq.opencode-result-local-adapter` without terminal input and with container
+confinement. The row pins the public recipe from `aq-worker ms1-definitions`.
+Server result startup needs the same row for the OpenCode subscription route.
+The wire schema and transport contracts keep their existing digests.
+
+## Catalog 0.1.2 dependency
+
+Advance the active legacy vendor's exact aq-harness-catalog dependency from
+0.1.1 to 0.1.2 so it resolves with the workspace catalog release. No admission
+source, CLI pin, wire schema or contract digest changes. The catalog adds
+route-specific Antigravity model lists and per-model quota pools.
+
+## 0.1.13, optional local provider inventory
+
+Mirror the InventoryV2 additions and scoped inventory schema from aq-server
+2b7b3ee9d2d15a59488d682c2b36a9eede2cd3e6. Both optional fields are
+omitted when empty, preserving the request digest on existing nodes.
+
+Mirror aq-server's endpoint-only OpenCode grant validation. An Ollama launch
+has an empty credential list and a single local-endpoint lease bound to the
+provider record, the length and digest of the public empty JSON store. It
+cannot carry login material. Other providers retain credential matching.
+
+## 0.1.13, agent turns on the stopped and result reports
+
+`stopped::Request` and `transport::ResultReport` gain an optional
+`agent_turns` (u32): the completed model responses the worker counted in the
+launch's harness transcript. Absent means unknown; an absent field is not
+serialized, so every earlier request, report and digest is unchanged. The field
+is `#[schemars(skip)]`: the published schemas, and with them the negotiated
+phase-terminal contract digest, stay as they are. aq-server's
+`crates/aq-admission` must carry the same two fields with the same attributes.
+
+## 0.1.13 provider limit and started head (self-repair R11, R12)
+
+Mirror of aq-server `crates/aq-admission` after sr2/s7: `ResultReport` gains two
+optional members outside its schema, like `agent_turns`: `provider_limit`
+(`ProviderLimit { reset_at_ms }`, the typed provider-limit stop) and
+`started_head` (the head the agent started from after the worker's own merge
+of main). `result_record::validate_report` requires `started_head` to be a
+commit id. A report without them is byte-identical to before.
+
+## Claude Code 2.1.357 and catalog 0.1.4
+
+Advance the active legacy vendor's exact catalog dependency to 0.1.4 and
+refresh Claude's image recipe digest to match the worker's compiled Definition.
+The catalog supplies the CLI version. Server admission and Definitions must
+use the same release. Wire schemas and transport contract digests are unchanged.
+
+## Codex 0.180.0 and catalog 0.1.5
+
+Advance the active legacy vendor's exact catalog dependency to 0.1.5 and
+refresh Codex's image recipe digest to match the worker's compiled Definition.
+Catalog 0.1.5 keeps catalog 0.1.4's Claude Code 2.1.357 pins. Server admission
+and Definitions must use the same release. Wire schemas and transport contract
+digests are unchanged.
+
+## OpenCode 1.19.6 and catalog 0.1.6
+
+Advance the active legacy vendor's exact catalog dependency to 0.1.6 and
+its OpenCode docker-local image recipe digest to the compiled 1.19.6 recipe.
+Catalog 0.1.6 keeps catalog 0.1.5's Codex 0.180.0 and Claude Code 2.1.357 pins.
+Keep the version-free profile, adapter and recipe IDs. The standalone sandbox
+admission publication is 0.3.11; prior published archives remain unchanged.

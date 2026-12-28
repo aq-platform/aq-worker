@@ -1,6 +1,7 @@
 //! Initial-only qualified physical facts; neither inventory nor receipt is authority.
 use super::*;
 mod inventory;
+pub(crate) use inventory::build_inventory_v2;
 mod observation;
 use aq_admission::{scoped_presence as wire, transport::WorkerIdentity};
 use aq_session_protocol::{ArtifactRef, Validate};
@@ -258,6 +259,7 @@ fn current_inventory(state: &ProducerState, inventory: &AcknowledgedInventory) -
     Ok(())
 }
 pub struct ScopedPresenceProducer {
+    pub(crate) ollama: Option<aq_opencode_mapper::ollama::Endpoints>,
     pipeline: Arc<InputPipeline>,
     profile: Arc<QualifiedPresenceProfile>,
     harnesses: Vec<ArtifactRef>,
@@ -327,6 +329,7 @@ impl InputPipeline {
             .storage(move |owner| qualified.inventory_attempts(&owner.journal))
             .await?;
         let producer = ScopedPresenceProducer {
+            ollama: None,
             pipeline: self.clone(),
             profile,
             harnesses,

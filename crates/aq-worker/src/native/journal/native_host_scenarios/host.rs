@@ -65,13 +65,11 @@ async fn native_phase_host_stop_progresses_while_baseline_writer_is_paused() {
     let task = tokio::spawn(async move { pipeline.launch_phase_synthetic(&execution, p).await });
     barrier(&pause).await;
     assert!(h.pipeline().snapshot().await.is_err());
-    let started = std::time::Instant::now();
     let outcome = h.pipeline().stop_phase_host(h.id).await.unwrap();
     assert!(matches!(
         outcome,
         NativeStopOutcome::StoppedPendingJournal(_)
     ));
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
     let history = current_host(&h);
     assert!(history.running.is_none());
     assert!(

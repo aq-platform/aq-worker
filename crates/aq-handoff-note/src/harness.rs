@@ -1,5 +1,5 @@
 //! The harness the node driver runs in a docker-local sandbox, and the secrets of a
-//! Codex ChatGPT login that must never leave it.
+//! Codex or OpenCode ChatGPT login that must never leave it.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -12,7 +12,41 @@ pub enum DriverHarness {
     #[default]
     Claude,
     Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    Antigravity,
 }
+/// The deterministic test harness: Claude's docker-local recipe run with the
+/// template image's own CLI (a scripted agent in test templates). It has no
+/// catalog entry, so no bundle, and a node is offered it only when its native
+/// configuration declares it.
+pub const FIXTURE_HARNESS: &str = "fixture";
+/// The harnesses that run Claude's recipe.
+pub fn runs_claude_recipe(harness: &str) -> bool {
+    matches!(harness, "claude" | FIXTURE_HARNESS)
+}
+/// The offered manifest's `harness.harness` to the harness this node launches.
+/// Codex and OpenCode need the node's configuration of them; anything else is refused.
+pub fn select_harness(
+    harness: &str,
+    codex: bool,
+    opencode: bool,
+    antigravity: bool,
+) -> Result<DriverHarness> {
+    match harness {
+        "claude" | FIXTURE_HARNESS => Ok(DriverHarness::Claude),
+        "codex" if codex => Ok(DriverHarness::Codex),
+        "codex" => anyhow::bail!("this docker-local node has no Codex harness configured"),
+        "opencode" if opencode => Ok(DriverHarness::OpenCode),
+        "opencode" => anyhow::bail!("this docker-local node has no OpenCode harness configured"),
+        "antigravity" if antigravity => Ok(DriverHarness::Antigravity),
+        "antigravity" => {
+            anyhow::bail!("this docker-local node has no Antigravity harness configured")
+        }
+        other => anyhow::bail!("docker-local harness {other:?} is not supported"),
+    }
+}
+
 impl DriverHarness {
     pub fn is_claude(&self) -> bool {
         *self == Self::Claude
@@ -22,16 +56,43 @@ impl DriverHarness {
         match self {
             Self::Claude => "claude.jsonl",
             Self::Codex => "codex.jsonl",
+            Self::OpenCode => "opencode.jsonl",
+            Self::Antigravity => "antigravity.jsonl",
         }
     }
     /// Where the harness writes its session transcripts inside the sandbox: Claude's
     /// project directory of `/aq/work` in its config directory `/aq/home`, Codex's
-    /// `sessions` in its `CODEX_HOME` `/aq/home/codex`. The only part of the private
-    /// harness home the node mounts.
+    /// `sessions` in its `CODEX_HOME` `/aq/home/codex`, and the `--format json` event
+    /// stream the OpenCode runner keeps in `events` of its `HOME` `/aq/home/opencode`.
+    /// The only part of the private harness home the node mounts.
     pub fn transcript_dir(&self) -> &'static str {
         match self {
             Self::Claude => "/aq/home/projects/-aq-work",
             Self::Codex => "/aq/home/codex/sessions",
+            Self::OpenCode => "/aq/home/opencode/events",
+            Self::Antigravity => "/aq/events/antigravity",
+        }
+    }
+    /// The leased login file inside the sandbox, which the harness refreshes in place:
+    /// Codex's `$CODEX_HOME/auth.json`, OpenCode's `$XDG_DATA_HOME/opencode/auth.json`.
+    pub fn login_file(&self) -> Option<&'static str> {
+        match self {
+            Self::Claude => None,
+            Self::Codex => Some("/aq/home/codex/auth.json"),
+            Self::OpenCode => Some("/aq/home/opencode/data/opencode/auth.json"),
+            Self::Antigravity => Some(aq_agent_channel::login::antigravity::FILE),
+        }
+    }
+    /// The secrets of this harness's login material (the parsed Claude token, or a
+    /// shape-checked `auth.json`) that must never leave the sandbox.
+    pub fn login_secrets(&self, login: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+        match self {
+            Self::Antigravity if aq_agent_channel::login::antigravity::is_login(login) => {
+                Ok(aq_agent_channel::login::antigravity::Login::parse(login)?.secrets())
+            }
+            Self::Claude | Self::Antigravity => Ok(vec![Zeroizing::new(login.to_vec())]),
+            Self::Codex => codex_login_tokens(login),
+            Self::OpenCode => opencode_login_tokens(login),
         }
     }
     /// The harness's name in the conclusion line (`Codex exit 0`).
@@ -39,6 +100,8 @@ impl DriverHarness {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -54,6 +117,23 @@ pub fn codex_login_tokens(auth: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>> {
             .filter(|t| !t.is_empty())
             .map(|t| Zeroizing::new(t.as_bytes().to_vec()))
             .context("Codex login token absent")
+    });
+    tokens.into_iter().collect()
+}
+
+/// The access and refresh tokens of an OpenCode ChatGPT login (`auth.json`).
+/// An empty credential store (`{}`, the Ollama route's material) holds none.
+pub fn opencode_login_tokens(auth: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    let parsed: serde_json::Value = serde_json::from_slice(auth).context("OpenCode login JSON")?;
+    if parsed == serde_json::json!({}) {
+        return Ok(Vec::new());
+    }
+    let tokens = ["access", "refresh"].map(|name| {
+        parsed["openai"][name]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(|t| Zeroizing::new(t.as_bytes().to_vec()))
+            .context("OpenCode login token absent")
     });
     tokens.into_iter().collect()
 }
@@ -93,14 +173,71 @@ echo "aq-runner: claude exit $rc login_file=$login_file"
 exit "$rc"
 "#;
 
+/// Fixed in-sandbox runner of headless OpenCode (`opencode run --format json --pure`).
+/// Public configuration, no secret. The leased login goes to the private home's
+/// `$XDG_DATA_HOME/opencode/auth.json` (0600) and the C6a `opencode.json` to
+/// `$OPENCODE_CONFIG`; the prompt is on stdin, the JSON events go to the terminal and
+/// to the transcript directory. When OpenCode exits 0, its last `text` or `error`
+/// event becomes the stop marker (`stop_stream` reads it); otherwise there is none.
+pub const OPENCODE_RUNNER: &str = r#"set -uo pipefail
+umask 077
+in=/aq/in; out=/aq/out; m=/aq/private/material
+mkdir -p "$out"
+[ -s "$m" ] || { echo "aq-runner: material missing"; exit 90; }
+while IFS= read -r kv; do [ -n "$kv" ] && export "$kv"; done < "$in/env"
+[ -n "${HOME:-}" ] && [ -n "${XDG_DATA_HOME:-}" ] && [ -n "${OPENCODE_CONFIG:-}" ] || { echo "aq-runner: OpenCode home unset"; exit 92; }
+auth="$XDG_DATA_HOME/opencode/auth.json"; events="$HOME/events/run.jsonl"
+mkdir -p "$XDG_DATA_HOME/opencode" "$HOME/events" && cp "$in/settings.json" "$OPENCODE_CONFIG" || exit 92
+cp "$m" "$auth" && chmod 0600 "$auth" || exit 92
+rm -f "$m"
+[ -e "$m" ] && { echo "aq-runner: material not wiped"; exit 91; }
+set --; while IFS= read -r a; do set -- "$@" "$a"; done < "$in/args"
+exe="$(cat "$in/executable")"
+cd /aq/work || exit 93
+echo "aq-runner: opencode $("$exe" --version 2>/dev/null) uid=$(id -u) capeff=$(awk '/^CapEff:/ {print $2}' /proc/self/status) nnp=$(awk '/^NoNewPrivs:/ {print $2}' /proc/self/status)"
+"$exe" "$@" < "$in/prompt" | tee "$events"
+rc=${PIPESTATUS[0]}
+echo "$rc" > "$out/rc"
+if [ "$rc" -eq 0 ]; then
+  grep -E '^\{"type":"(text|error)"' "$events" | tail -n 1 > "$out/stop.tmp"
+  [ -s "$out/stop.tmp" ] && mv "$out/stop.tmp" "$out/stop.json"
+fi
+echo "aq-runner: opencode exit $rc"
+exit "$rc"
+"#;
+
 /// Appended to the startup context inside the sandbox.
 pub const RUNNER_NOTE: &str = "\n\nRunner note (docker-local sandbox): AQ_AGENT_RESULT_DIR and AQ_AGENT_RESULT_COMMAND are not available here. Do not write request.json or run the \
 result client. The node runner submits your final message as the AQ result claim and ends this session when your turn ends. A background build or test does not resume a finished session. Run checks in the foreground or wait on the original background task ID and read its exit status. Polling process names can match the monitor itself. Continue the task after reading the result. End with exactly one line: Changes: ...; Checks: exact commands \
 and outcomes; Limits: ... (write Changes: none when you changed no file), and above it one line Outcome: done, or Outcome: blocked when you could not \
 do the task. Your worktree is retained as is: keep build outputs out of it (for a Rust crate add a .gitignore with /target, or run cargo clean).\n";
+/// Appended after [`RUNNER_NOTE`]: the one supported way to capture a web page
+/// in a docker-local sandbox (the opt-in `playwright` project environment,
+/// `.aq/environments/playwright.md`). What to capture comes from the server.
+pub const CAPTURE_NOTE: &str = "To capture a web page you built (a screenshot the task asks for): \
+only a sandbox built from the playwright project environment has a browser, headless Chromium under /opt/aq-browser; \
+elsewhere there is none, and one downloaded at run time cannot start because its system libraries are missing. \
+There, serve the page from /aq/work on 127.0.0.1 and run: PLAYWRIGHT_BROWSERS_PATH=/opt/aq-browser/browsers \
+/opt/aq-browser/node_modules/.bin/playwright screenshot --full-page http://127.0.0.1:PORT/ /tmp/capture/page.png \
+(a PNG). A video needs a Playwright script with recordVideo, which writes WebM, not MP4. Keep captures under /tmp \
+unless the task asks you to commit them.\n";
 /// Appended when the attempt has an agent channel.
-pub const CHANNEL_NOTE: &str = "The aq CLI (/opt/aq/bin/aq, where installed) reaches AQ from this \
-sandbox through AQ_CHANNEL; no credential is needed or accepted. `aq commands` lists what you may run.\n";
+pub const CHANNEL_NOTE: &str = "Reach AQ through the Unix socket in AQ_CHANNEL; no credential is needed or accepted. \
+List permitted commands with `curl --fail-with-body --silent --show-error --unix-socket \
+\"${AQ_CHANNEL#unix:}\" http://aq/api/v1/commands`. To call a listed command, POST its JSON parameters \
+to `http://aq/api/v1/commands/<command>` through the same socket with Content-Type: application/json. \
+If the aq CLI is installed, `aq commands` lists the same permitted commands.\n";
+
+/// Instructions for the Claude and Codex harnesses that share the agent channel.
+pub const SUSPENSION_NOTE: &str = "\nWhile waiting for an AQ owner question, keep the original question open. \
+Between checks for the answer, run `/opt/aq/bin/aq-worker harness-checkpoint --wait-id <AQ wait UUID>` \
+with your own summary JSON on stdin. The summary has `text` (progress, next action, and original question or approval identity), \
+`context_references` (retained artifact references), and `pending_operation_ids` (unresolved AQ \
+effect operation UUIDs). Use empty arrays only when there are no corresponding references or effects. \
+Omit secrets. If there is no matching request, continue waiting on the same question. A refused \
+submission can mean input raced the checkpoint, so account for new input before trying again. \
+An accepted submission keeps the command running until the worker parks the attempt. Do not answer, cancel, recreate, \
+or resolve the owner's question.\n";
 
 /// Instructions for the Claude and Codex harnesses that share the agent channel.
 pub const SUSPENSION_NOTE: &str = "\nWhile waiting for an AQ owner question, keep the original question open. \
@@ -152,21 +289,78 @@ pub fn claude_interactive(arguments: &mut Vec<String>, settings: &[u8]) -> Resul
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
+/// A checked runner may refuse before a CLI starts or reads its login. Report
+/// its digest diagnostic through the same driver path that claims other failures.
+pub fn checked_stop_stream(
+    marker: Option<&[u8]>,
+    harness: DriverHarness,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(value) =
+        marker.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+    else {
+        return Ok(None);
+    };
+    if value["type"] == "aq-harness-bundle-digest-mismatch" {
+        let sha =
+            |digest: &str| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+        if let (Some(expected), Some(actual)) =
+            (value["expected"].as_str(), value["actual"].as_str())
+            && sha(expected)
+            && sha(actual)
+            && expected != actual
+        {
+            anyhow::bail!(
+                "harness bundle {} digest mismatch: expected {expected}, actual {actual}; restore using packaging/worker/restore-harness.py",
+                harness.label()
+            );
+        }
+        return Ok(None);
+    }
+    Ok(stop_marker_stream(&value))
+}
+
 /// The final-result stream of an interactive turn, from the stop hook's JSON:
-/// Claude's `Stop`/`StopFailure` hook input or Codex's `notify` payload. One
+/// Claude's `Stop`/`StopFailure` hook input, Codex's `notify` payload or OpenCode's
+/// last `text` or `error` event (`OPENCODE_RUNNER`). One
 /// `result` event in the shape `proven_success` and `conclusion` read; a failed
 /// turn is an error result. None: no (whole) marker yet.
 pub fn stop_stream(marker: &[u8]) -> Option<Vec<u8>> {
-    let hook: serde_json::Value = serde_json::from_slice(marker).ok()?;
-    let failed = hook["hook_event_name"] == "StopFailure";
+    stop_marker_stream(&serde_json::from_slice(marker).ok()?)
+}
+
+fn stop_marker_stream(hook: &serde_json::Value) -> Option<Vec<u8>> {
+    if hook["type"] == "result" {
+        return Some(format!("{hook}\n").into_bytes());
+    }
+    let opencode = hook["type"]
+        .as_str()
+        .filter(|t| matches!(*t, "text" | "error"));
+    let failed = hook["hook_event_name"] == "StopFailure" || opencode == Some("error");
     let mut line = serde_json::json!({
         "type": "result",
         "subtype": if failed { "error" } else { "success" },
         "is_error": failed,
     });
-    let text = hook["last_assistant_message"]
-        .as_str()
-        .or(hook["last-assistant-message"].as_str());
+    let errors = [
+        hook["error"]["data"]["message"].as_str(),
+        hook["error"]["message"].as_str(),
+        hook["error_message"].as_str(),
+        hook["error_details"].as_str(),
+        hook["error"].as_str(),
+    ];
+    let assistant = [
+        hook["last_assistant_message"].as_str(),
+        hook["last-assistant-message"].as_str(),
+        hook["part"]["text"]
+            .as_str()
+            .filter(|_| opencode == Some("text")),
+    ];
+    let text = errors
+        .into_iter()
+        .filter(|_| failed)
+        .chain(assistant)
+        .flatten()
+        .find(|s| !s.trim().is_empty());
     // Codex also notifies for its own thread-title turn (`{"title":"..."}`): not the agent's turn.
     let title = |t: &str| {
         serde_json::from_str::<serde_json::Value>(t).is_ok_and(|v| v["title"].is_string())
@@ -184,6 +378,15 @@ pub fn stop_stream(marker: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::{final_text, proven_success};
+    #[test]
+    fn channel_note_works_without_an_installed_cli() {
+        assert!(!CHANNEL_NOTE.contains("/opt/aq/bin/aq"));
+        assert!(CHANNEL_NOTE.contains("${AQ_CHANNEL#unix:}"));
+        assert!(CHANNEL_NOTE.contains("--unix-socket"));
+        assert!(CHANNEL_NOTE.contains("http://aq/api/v1/commands"));
+        assert!(CHANNEL_NOTE.contains("Content-Type: application/json"));
+    }
+
     #[test]
     fn rejects_a_self_matching_background_monitor_without_interfering_with_other_waits() {
         use std::{
@@ -328,6 +531,55 @@ mod tests {
             None,
             "the title turn"
         );
+    }
+    #[test]
+    fn opencode_text_event_is_the_result_and_an_error_event_is_not_a_success() {
+        let done = "Fixed.\nOutcome: done\nChanges: none; Checks: none; Limits: none";
+        let text = serde_json::json!({"type":"text","sessionID":"ses_1","part":{"type":"text","text":done}});
+        let stream = stop_stream(text.to_string().as_bytes()).unwrap();
+        assert_eq!(final_text(&stream).as_deref(), Some(done));
+        assert_eq!(proven_success(&stream, Some(0), &[]), Ok(()));
+        let error = serde_json::json!({"type":"error","error":{"name":"APIError"}});
+        let stream = stop_stream(error.to_string().as_bytes()).unwrap();
+        assert!(proven_success(&stream, Some(0), &[]).is_err());
+        // Another event's `part.text` is not a final message.
+        let tool = serde_json::json!({"type":"tool_use","part":{"text":done}});
+        let stream = stop_stream(tool.to_string().as_bytes()).unwrap();
+        assert!(final_text(&stream).is_none());
+    }
+    #[test]
+    fn opencode_login_secrets_are_its_access_and_refresh_tokens() {
+        let token = |name: &str| format!("fixture-{name}-{}", "q".repeat(24));
+        let auth = serde_json::json!({"openai":{"type":"oauth","access":token("access"),
+            "refresh":token("refresh"),"expires":1,"accountId":"acct"}});
+        let secrets = DriverHarness::OpenCode
+            .login_secrets(auth.to_string().as_bytes())
+            .unwrap();
+        let secrets: Vec<&[u8]> = secrets.iter().map(|s| s.as_slice()).collect();
+        assert_eq!(
+            secrets,
+            [token("access").as_bytes(), token("refresh").as_bytes()]
+        );
+        assert!(
+            DriverHarness::OpenCode
+                .login_secrets(b"{}")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            DriverHarness::OpenCode
+                .login_secrets(br#"{"openai":{}}"#)
+                .is_err()
+        );
+        assert_eq!(
+            DriverHarness::OpenCode.login_file(),
+            Some("/aq/home/opencode/data/opencode/auth.json")
+        );
+        let ok = std::process::Command::new("bash")
+            .args(["-n", "-c", OPENCODE_RUNNER])
+            .status()
+            .unwrap();
+        assert!(ok.success());
     }
     #[test]
     fn interactive_claude_drops_print_mode_answers_the_dialog_and_hooks_the_turn_end() {

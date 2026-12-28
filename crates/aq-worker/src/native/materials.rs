@@ -333,6 +333,25 @@ impl MaterialStore {
         installed.read_private()?;
         Ok(installed)
     }
+    /// Remove only the independently pinned files of an unlaunched admission.
+    pub(crate) fn release_admission_race(&self, receipt: &MaterialReceipt) -> Result<()> {
+        let installed = self.reopen_pinned(receipt)?;
+        for name in [c"material.bin", c"record.json"] {
+            ensure!(
+                unsafe { libc::unlinkat(installed.directory.as_raw_fd(), name.as_ptr(), 0) } == 0,
+                "admission material unlink"
+            );
+        }
+        installed.directory.sync_all()?;
+        let name = CString::new(receipt.lease_id.to_string())?;
+        ensure!(
+            unsafe { libc::unlinkat(self.root.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
+                == 0,
+            "admission material directory unlink"
+        );
+        self.root.sync_all()?;
+        Ok(())
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn inject_fault(&mut self, fault: InstallFault) {
         self.next_fault = Some(fault);

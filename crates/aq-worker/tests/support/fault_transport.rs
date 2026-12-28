@@ -33,6 +33,45 @@ impl<T> FaultTransport<T> {
 }
 
 impl<T: DockerTransport> DockerTransport for FaultTransport<T> {
+    async fn workspace(
+        &self,
+        request: aq_sandbox_archive::docker_engine::WorkspaceRequest,
+    ) -> Result<aq_sandbox_archive::docker_engine::WorkspaceResponse, TransportError> {
+        use aq_sandbox_archive::docker_engine::WorkspaceResponse;
+        let method = if request.upload.is_some() {
+            DockerMethod::Put
+        } else {
+            DockerMethod::Get
+        };
+        self.requests
+            .lock()
+            .unwrap()
+            .push((method, request.path.clone()));
+        let effect = {
+            let mut rules = self.rules.lock().unwrap();
+            rules
+                .iter()
+                .position(|r| r.method == method && request.path.starts_with(&r.path_prefix))
+                .map(|i| rules.remove(i).effect)
+        };
+        match effect {
+            None | Some(Effect::Pass) => self.inner.workspace(request).await,
+            Some(Effect::StallBeforeApply) => std::future::pending().await,
+            Some(Effect::FailBefore(status)) => Ok(WorkspaceResponse {
+                status,
+                archive: tempfile::NamedTempFile::new().map_err(TransportError::io)?,
+            }),
+            Some(Effect::LieOkWithoutApply) => Ok(WorkspaceResponse {
+                status: 200,
+                archive: tempfile::NamedTempFile::new().map_err(TransportError::io)?,
+            }),
+            Some(Effect::DropReplyAfterApply) => {
+                self.inner.workspace(request).await?;
+                Err(TransportError::io("connection reset after apply"))
+            }
+        }
+    }
+
     async fn send(&self, request: DockerRequest) -> Result<DockerResponse, TransportError> {
         self.requests
             .lock()

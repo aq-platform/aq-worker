@@ -5,16 +5,29 @@ use std::path::Path;
 mod preserve;
 mod secret_file;
 pub use preserve::{
-    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, platform_failed, preserved,
-    preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
+    CopyBackIncomplete, PRESERVED_MARKER, driver_exit_success, mark_preserved, platform_failed,
+    preserved, preserved_claim, preserved_claim_bytes, preserved_conclusion, write_exit,
     write_platform_failure, write_transcript,
 };
 pub mod claim;
 pub mod final_message;
 pub mod harness;
 mod stream;
+mod turns;
 pub use secret_file::{parse_token, read_private};
-pub use stream::{conclusion, conclusion_of, final_text, proven_success};
+pub use stream::{conclusion, conclusion_of, final_text, proven_success, provider_limit};
+pub use turns::agent_turns;
+
+/// `println!` for a driver line on the pane, without its panic. The pane may be what
+/// failed (a broken pane write ends the attempt): a line that cannot be written is
+/// dropped, so the driver still reaches its exit marker and claim.
+#[macro_export]
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
 
 /// Review R2-M3, R3-M2: a character the result text keeps. Dropped: control
 /// characters other than tab; every Unicode format (Cf) character (bidi embeddings,
@@ -278,7 +291,7 @@ pub fn holds_secret(haystack: &[u8], token: &[u8]) -> bool {
 /// any other value is, and so is the login token wherever it appears.
 pub struct Secrets<'a> {
     tokens: Vec<&'a [u8]>,
-    base: std::collections::BTreeSet<Vec<u8>>,
+    base: std::collections::BTreeSet<[u8; 32]>,
 }
 impl<'a> Secrets<'a> {
     /// `base`: every path, file content and link target of the workspace as it was
@@ -289,16 +302,106 @@ impl<'a> Secrets<'a> {
     /// `new` for a login made of several secrets (a Codex ChatGPT login: its id,
     /// access and refresh tokens). Each one is refused wherever it appears.
     pub fn of_tokens(tokens: Vec<&'a [u8]>, base: impl IntoIterator<Item = &'a [u8]>) -> Self {
-        let shapes = |bytes| aq_agent_channel::agent_credentials(bytes).map(<[u8]>::to_vec);
+        use sha2::{Digest, Sha256};
+        let shapes =
+            |bytes| aq_agent_channel::agent_credentials(bytes).map(|b| Sha256::digest(b).into());
         Self {
             tokens,
             base: base.into_iter().flat_map(shapes).collect(),
         }
     }
+    /// Extend baseline custody from a disk-backed worker workspace without
+    /// retaining file contents or credential strings in memory.
+    pub fn extend_base_reader(
+        &mut self,
+        input: impl std::io::Read + std::io::Seek,
+    ) -> std::io::Result<()> {
+        credential_digests(input, |digest| {
+            self.base.insert(digest);
+        })
+    }
+    /// Exact login matches and complete credential identities, including across
+    /// chunk boundaries. A long credential run uses constant working memory.
+    pub fn holds_reader(
+        &self,
+        mut input: impl std::io::Read + std::io::Seek,
+    ) -> std::io::Result<bool> {
+        use std::io::SeekFrom;
+        let overlap = self.window_overlap();
+        let mut bytes = vec![0; 64 * 1024 + overlap];
+        let mut held = 0;
+        loop {
+            let n = input.read(&mut bytes[held..])?;
+            if n == 0 {
+                break;
+            }
+            let end = held + n;
+            if self
+                .tokens
+                .iter()
+                .any(|token| holds_token(&bytes[..end], token))
+            {
+                return Ok(true);
+            }
+            held = end.min(overlap);
+            bytes.copy_within(end - held..end, 0);
+        }
+        input.seek(SeekFrom::Start(0))?;
+        let mut leaked = false;
+        credential_digests(input, |digest| leaked |= !self.base.contains(&digest))?;
+        Ok(leaked)
+    }
+    /// Overlap required by a bounded workspace scan for exact login tokens.
+    pub fn window_overlap(&self) -> usize {
+        self.tokens
+            .iter()
+            .map(|t| t.len())
+            .max()
+            .unwrap_or(0)
+            .max(256)
+    }
     pub fn holds(&self, haystack: &[u8]) -> bool {
         self.tokens.iter().any(|token| holds_token(haystack, token))
-            || aq_agent_channel::agent_credentials(haystack).any(|c| !self.base.contains(c))
+            || aq_agent_channel::agent_credentials(haystack).any(|c| {
+                use sha2::{Digest, Sha256};
+                !self.base.contains(&<[u8; 32]>::from(Sha256::digest(c)))
+            })
     }
+}
+
+/// Hash the full run at every credential prefix. Seek back after each candidate
+/// so nested prefixes retain the byte scanner's existing semantics.
+fn credential_digests(
+    input: impl std::io::Read + std::io::Seek,
+    mut visit: impl FnMut([u8; 32]),
+) -> std::io::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut input = std::io::BufReader::new(input);
+    let prefix = aq_agent_channel::CREDENTIAL_PREFIX.as_bytes();
+    let mut window = [0; 4];
+    let mut byte = [0];
+    while input.read(&mut byte)? != 0 {
+        window.rotate_left(1);
+        window[3] = byte[0];
+        if window != prefix {
+            continue;
+        }
+        let resume = input.stream_position()?;
+        let mut hash = Sha256::new_with_prefix(prefix);
+        let mut len = 0;
+        while input.read(&mut byte)? != 0
+            && (byte[0].is_ascii_alphanumeric() || matches!(byte[0], b'-' | b'_'))
+        {
+            hash.update(byte);
+            len += 1;
+        }
+        if len >= aq_agent_channel::MIN_CREDENTIAL_TAIL {
+            visit(hash.finalize().into());
+        }
+        input.seek(SeekFrom::Start(resume))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -387,28 +490,30 @@ mod tests {
         assert!(!note.contains("Last agent message") && !note.contains("sekrit"));
         assert!(note.contains("node restart"));
     }
-    /// The aq-worker repository's own tree holds a credential-shaped fixture
-    /// (`manual_stream/redact.rs`), and every attempt on it was refused.
+    /// Normal handoff can recognize a fixture from the base tree. Stopped
+    /// sandbox salvage cannot, so keep the complete value out of source.
     #[test]
     fn a_credential_shape_already_in_the_base_is_not_a_leak_and_a_new_one_is() {
         let token = b"fixture-login-0123456789abcdef";
-        let fixture = b"let sample = b\"x aqa_abcdefghijklmnopqrstuvwxyz0123456789.\";";
+        let tail = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let example = format!("aqa_{tail}");
+        let fixture = format!("let sample = b\"x {example}.\";");
         let other = format!("aqa_{}", "Q".repeat(43));
-        let base: [&[u8]; 2] = [b"src/redact.rs", fixture];
+        let base: [&[u8]; 2] = [b"src/redact.rs", fixture.as_bytes()];
         let secrets = Secrets::new(token, base);
         // Unchanged, moved into another file, or read into the transcript.
-        assert!(!secrets.holds(fixture));
-        assert!(!secrets.holds(b"notes: aqa_abcdefghijklmnopqrstuvwxyz0123456789 again"));
+        assert!(!secrets.holds(fixture.as_bytes()));
+        assert!(!secrets.holds(format!("notes: {example} again").as_bytes()));
         // Any other value of the shape, also a longer or shorter one.
         assert!(secrets.holds(other.as_bytes()));
-        assert!(secrets.holds(b"aqa_abcdefghijklmnopqrstuvwxyz0123456789A"));
-        assert!(secrets.holds(b"aqa_abcdefghijklmnopqrstuvwxyz012345678"));
+        assert!(secrets.holds(format!("{example}A").as_bytes()));
+        assert!(secrets.holds(&example.as_bytes()[..example.len() - 1]));
         // The login token is refused wherever it is, base or not.
         assert!(secrets.holds(b"export T=fixture-login-0123456789abcdef"));
         let with_token: [&[u8]; 1] = [b"T=fixture-login-0123456789abcdef"];
         assert!(Secrets::new(token, with_token).holds(with_token[0]));
         // Without a base, the same fixture is refused (it was newly written).
-        assert!(Secrets::new(token, None).holds(fixture));
+        assert!(Secrets::new(token, None).holds(fixture.as_bytes()));
         assert!(!Secrets::new(token, None).holds(b"if t.starts_with(\"aqa_\") {}"));
     }
     /// A Codex login is several secrets; each one is refused on its own.

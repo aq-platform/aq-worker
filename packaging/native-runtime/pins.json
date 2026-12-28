@@ -3,16 +3,30 @@
   "platform": "linux/amd64",
   "builder": "rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663",
   "runtime": "debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3",
+  "patches": {
+    "tmux-3.4-vs16-padding.patch": {
+      "path": "packaging/tmux/tmux-3.4-vs16-padding.patch",
+      "applies_to": "tmux-3.4.tar.gz",
+      "sha256": "2d87c9026274d8d024114eea34524c9edab7d7e1f640c852d98a38e6cd4dabf4"
+    }
+  },
   "inputs": {
     "aq-git-source.tar.gz": {
-      "version": "0.1.0",
-      "source_revision": "f3660a89cbeac0e068105af2926dfdcb06a1daad",
-      "sha256": "8f6a2f8ce04361c3cabaff5de7274505e28a042235da18cc346086f47e4c6cd5"
+      "version": "0.2.0",
+      "repository": "https://github.com/aq-platform/aq-git",
+      "source_revision": "1b13a48ca41847a02314bad6d500d61cda753e0d",
+      "sha256": "13ea6cd9707e80462bf831211da9fb2eb3ec4de94ed263905996fe70c5122857"
     },
     "git-2.56.0.tar.xz": {
       "version": "2.56.0",
       "url": "https://www.kernel.org/pub/software/scm/git/git-2.56.0.tar.xz",
       "sha256": "26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3"
+    },
+    "git-lfs-linux-amd64-v3.8.1.tar.gz": {
+      "version": "3.8.1",
+      "url": "https://github.com/git-lfs/git-lfs/releases/download/v3.8.1/git-lfs-linux-amd64-v3.8.1.tar.gz",
+      "archive_member": "git-lfs-3.8.1/git-lfs",
+      "sha256": "e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75"
     },
     "tmux-3.4.tar.gz": {
       "version": "3.4",
@@ -20,29 +34,28 @@
       "sha256": "551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa"
     },
     "codex-code-mode-host": {
-      "version": "0.166.0",
       "target": "x86_64-unknown-linux-musl",
       "source_path": "bin/codex-code-mode-host",
-      "bytes": 77997328,
-      "sha256": "657f4e902726e05867c937b583049d5997e057f8cd0ab40450633c9c9ef8d630"
+      "bytes": 58960408,
+      "sha256": "9bfdaf2e6b076332cef23bc463e7546688400a5cb2ea9ccce45d31c0be907012",
+      "version_catalog": "codex"
     },
     "codex-path/rg": {
-      "version": "0.166.0",
       "target": "x86_64-unknown-linux-musl",
-      "bytes": 5408904,
-      "sha256": "e62198eb19b136b88c330af83647b5a962cb99b6b1f066758568f12de1974849"
+      "bytes": 5220648,
+      "sha256": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
+      "version_catalog": "codex"
     },
     "codex-resources/bwrap": {
-      "version": "0.166.0",
       "target": "x86_64-unknown-linux-musl",
-      "bytes": 529776,
-      "sha256": "77360cb751ccedc5971391444ac86a8a33c15b04d6b4a6fe45f5d25496e62c4c"
+      "bytes": 492984,
+      "sha256": "91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74",
+      "version_catalog": "codex"
     },
     "codex": {
-      "version": "0.166.0",
       "target": "x86_64-unknown-linux-musl",
-      "bytes": 319346888,
-      "sha256": "b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8"
+      "version_catalog": "codex",
+      "catalog_binary": "codex"
     }
   }
 }

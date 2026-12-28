@@ -1,4 +1,6 @@
 //! Actual loopback transport over published fixtures, not daemon authorization.
+#[path = "support/dropping_front.rs"]
+mod dropping_front;
 #[path = "native_control/terminal_retention_contract.rs"]
 mod terminal_retention_contract;
 
@@ -142,6 +144,7 @@ struct Server {
     peer: Arc<Peer>,
     client: NativeClient,
     task: tokio::task::JoinHandle<()>,
+    front: Option<dropping_front::DroppingFront>,
 }
 impl Server {
     async fn new() -> Self {
@@ -151,6 +154,13 @@ impl Server {
         Self::with_git_author_support(fixture, true).await
     }
     async fn with_git_author_support(fixture: Value, checkpoint_author: bool) -> Self {
+        Self::start(fixture, checkpoint_author, None).await
+    }
+    /// The server behind a front that drops its first `drops` connections.
+    async fn restarting(drops: usize) -> Self {
+        Self::start(fixture(), true, Some(drops)).await
+    }
+    async fn start(fixture: Value, checkpoint_author: bool, drops: Option<usize>) -> Self {
         let peer = Arc::new(Peer {
             fixture,
             checkpoint_author,
@@ -161,8 +171,17 @@ impl Server {
             release: Semaphore::new(0),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = match drops {
+            Some(drops) => Some(
+                dropping_front::DroppingFront::new(listener.local_addr().unwrap(), drops).await,
+            ),
+            None => None,
+        };
         let config = WorkerConfig {
-            server_url: format!("http://{}", listener.local_addr().unwrap()),
+            server_url: front.as_ref().map_or_else(
+                || format!("http://{}", listener.local_addr().unwrap()),
+                |front| front.url(),
+            ),
             node_id: request::<Poll>("poll").identity.node_id,
             credential: "synthetic-machine".into(),
             cf_client_id: None,
@@ -178,6 +197,7 @@ impl Server {
                 .unwrap()
                 .with_git_author_support(checkpoint_author),
             task,
+            front,
         }
     }
     async fn prepared(&self) -> Preparation {
@@ -338,6 +358,48 @@ async fn exact_control_roundtrips_and_retries_preserve_deadlines_and_owner_bytes
     let current = s.client.reconcile(&request("reconcile")).await.unwrap();
     assert_eq!(current.attempts.len(), 1);
     assert_eq!(s.peer.nonces.lock().unwrap().len(), 8);
+}
+
+/// P19: an accept or prepare the unreachable server never answered is resent with the same
+/// operation until the offer's deadline; the third send succeeds.
+#[tokio::test]
+async fn accept_and_prepare_outlast_two_dropped_connections() {
+    let s = Server::restarting(2).await;
+    let deadline = boot_ns() + 60_000_000_000;
+    let plan = s
+        .client
+        .accept(&request("accept"), deadline, None)
+        .await
+        .unwrap();
+    let connections = &s.front.as_ref().unwrap().connections;
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
+    // The handler checks that each send carried the fixture's exact operation bytes.
+    assert_eq!(s.peer.nonces.lock().unwrap().len(), 1);
+    let offer: NativeOffer = serde_json::from_value(fixture()["native_offer"].clone()).unwrap();
+    s.client
+        .prepare(&request("prepare"), &plan, &offer, None)
+        .await
+        .unwrap();
+}
+
+/// P19: past the offer's deadline an unreachable server is not asked again: one decline.
+#[tokio::test]
+async fn an_unreachable_accept_past_its_deadline_declines_once() {
+    let s = Server::restarting(usize::MAX).await;
+    let error = s
+        .client
+        .accept(&request("accept"), boot_ns() + 1_000_000, None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("disposition unknown"),
+        "{error:#}"
+    );
+    assert_eq!(
+        s.front.as_ref().unwrap().connections.load(Ordering::SeqCst),
+        1
+    );
 }
 
 #[tokio::test]

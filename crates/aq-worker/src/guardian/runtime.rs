@@ -124,7 +124,7 @@ impl<'a> Guardian<'a> {
         Ok(false)
     }
     fn handle_stream(&mut self, stream: &mut UnixStream, token: &str) -> Result<()> {
-        let read_ms = 20;
+        let read_ms = 250;
         #[cfg(feature = "test-support")]
         let read_ms = std::env::var("AQ_GUARDIAN_TEST_READ_MS")
             .ok()
@@ -165,7 +165,7 @@ impl<'a> Guardian<'a> {
         let _ = write_bounded(
             stream,
             &serde_json::to_vec(&reply)?,
-            Duration::from_millis(20),
+            Duration::from_millis(250),
         );
         Ok(())
     }

@@ -79,6 +79,18 @@ pub struct ScopeRecord {
     pub artifact_limit_bytes: u64,
     pub operations: SourceOperations,
 }
+impl ScopeRecord {
+    /// The presence file of this scope's channel, as its first owner published it.
+    pub fn presence(&self) -> Result<local::Presence> {
+        Ok(local::Presence {
+            schema_version: 1,
+            binding_digest: self.binding.digest()?,
+            kernel_boot_id: self.kernel_boot_id,
+            original_execution_deadline_boot_ns: self.original_deadline_ns,
+            original_hard_deadline_boot_ns: self.original_hard_deadline_ns,
+        })
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimRecord {
@@ -131,12 +143,52 @@ pub struct SourceHistory {
     pub transfer: Option<TransferManifest>,
     pub upload: Option<UploadState>,
     pub receipt: Option<CentralRetentionReceipt>,
-    /// What the push to central aq-git did: the branch
-    /// ref is the record of the result, no retention receipt.
+    /// What the push to central aq-git did: the branch ref and commit pushed
+    /// before confirming the server terminal-retention receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed: Option<aq_node_git::Pushed>,
+    /// Whether the final pushed commit's tree differs from the admitted base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_tree_changed: Option<bool>,
+    /// The head the agent started from after the node's own start-up merge of main
+    /// (`aq_node_git::Worktree::prepared`); the report's `started_head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_head: Option<String>,
+    /// Server-confirmed terminal-retention receipt reference for a pushed worktree
+    /// attempt (`POST /v1/worker/profiled/terminal-retention`), durably persisted
+    /// before the result report or slot release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_retention_receipt: Option<ArtifactRef>,
 }
 impl SourceHistory {
+    /// True only when central source custody has been durably confirmed by a server
+    /// retention receipt: either a `CentralRetentionReceipt` (bundle upload) or a
+    /// pushed task branch confirmed by a server terminal-retention receipt.
+    pub fn has_confirmed_retention(&self) -> bool {
+        self.receipt.is_some()
+            || (matches!(self.pushed, Some(aq_node_git::Pushed::Pushed { .. }))
+                && self.terminal_retention_receipt.is_some())
+    }
+    pub(super) fn result_conclusion(&self, claim: &str) -> String {
+        let changes = match self.commit_tree_changed {
+            Some(true) => "committed tree differs from attempt base",
+            Some(false) => "none; Final tree matches attempt base",
+            None => return claim.to_owned(),
+        };
+        let (outcome, narrative) = claim
+            .split_once(';')
+            .filter(|(first, _)| first.starts_with("Outcome:"))
+            .map_or((String::new(), claim), |(first, rest)| {
+                (format!("{first}; "), rest.trim_start())
+            });
+        // The driver already labels copy-back separately. Keep its original
+        // summary visible without a second authoritative Changes field.
+        let narrative = match narrative.strip_prefix("Changes:") {
+            Some(original) => format!("Agent change summary:{original}"),
+            None => format!("Agent report: {narrative}"),
+        };
+        aq_handoff_note::fold_claim(format!("{outcome}Changes: {changes}; {narrative}"))
+    }
     /// What the report names as the result's source.
     pub fn receipt_ids(&self) -> Result<Vec<Uuid>> {
         if self.pushed.is_some() {

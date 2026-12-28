@@ -23,7 +23,8 @@ async fn actual_git_hydration(retain_grant: bool, phase_mode: bool) {
         id: rid,
     }
     .export(&repository, oid);
-    let service = crate::source::GitService::start(&exe, &pin, &worker).unwrap();
+    let service =
+        crate::source::GitService::start_with_git(&exe, &pin, &worker, &fixture_git()).unwrap();
     let h = Inputs::new_count(repository, phase_mode, if phase_mode { 126 } else { 0 }).await;
     if phase_mode {
         assert_phase_hydration(&h, &service.client).await;

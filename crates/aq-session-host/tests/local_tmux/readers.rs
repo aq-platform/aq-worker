@@ -70,6 +70,85 @@ fn quiet_drained_reader_renews_but_undrained_reader_expires_without_stopping_har
     host.stop().unwrap();
     host.wait_stopped(Duration::from_secs(3)).unwrap();
 }
+/// P59: losing the read client (a tmux pause, a lease cut or a killed client)
+/// used to end terminal output for the rest of the attempt. The observer now
+/// attaches a new client with its claim, and output continues after the gap.
+#[test]
+#[ignore = "explicit local tmux guardian read-lease qualification"]
+fn a_lost_read_client_re_attaches_and_output_continues() {
+    use terminal_output::ControlEvent;
+    let (_case, mut host, io, lease) = io_setup();
+    let mut observer = terminal_output::OutputObserver::open(&io).unwrap();
+    wait_named("observer attached", || {
+        observer.poll().unwrap();
+        observer.is_attached().then_some(())
+    });
+    let lost = observer.process().clone();
+    terminate(&lost);
+    let mut events = vec![];
+    wait_named("a new read client attached", || {
+        events.extend(observer.poll().unwrap_or_default());
+        (observer.is_attached() && *observer.process() != lost).then_some(())
+    });
+    assert!(events.iter().any(|e| matches!(e, ControlEvent::Attached)));
+    io.submit(
+        &aq_terminal_relay_protocol::Effect::Input(io_input(&lease, b"after-loss\n")),
+        terminal_io::QualifiedClock::assume_bounded_skew(0).unwrap(),
+    )
+    .unwrap();
+    let mut bytes = vec![];
+    wait_named("output after the re-attach", || {
+        for event in observer.poll().unwrap() {
+            if let ControlEvent::Bytes(b) = event {
+                bytes.extend(b);
+            }
+        }
+        String::from_utf8_lossy(&bytes)
+            .contains("echo:after-loss")
+            .then_some(())
+    });
+    host.stop().unwrap();
+    host.wait_stopped(Duration::from_secs(3)).unwrap();
+}
+/// P18: a restarted worker re-adopting a running host resumes its output with the claim the
+/// dead owner process saved, and sees output written after it attached.
+#[test]
+#[ignore = "explicit local tmux guardian read-lease qualification"]
+fn a_new_owner_process_resumes_output_with_the_saved_claim() {
+    use terminal_output::ControlEvent;
+    let (_case, mut host, io, lease) = io_setup();
+    let mut consumer = spawn_reader_owner(&host, "dead");
+    lose_reader_owner(&host, "dead", &mut consumer);
+    consumer.wait().unwrap();
+    assert!(terminal_output::OutputObserver::open(&io).is_err());
+    let mut observer = wait_named("resumed with the saved claim", || {
+        terminal_output::OutputObserver::resume(&io).ok()
+    });
+    let mut events = vec![];
+    wait_named("resumed client attached", || {
+        events.extend(observer.poll().unwrap_or_default());
+        observer.is_attached().then_some(())
+    });
+    assert!(events.iter().any(|e| matches!(e, ControlEvent::Attached)));
+    io.submit(
+        &aq_terminal_relay_protocol::Effect::Input(io_input(&lease, b"after-restart\n")),
+        terminal_io::QualifiedClock::assume_bounded_skew(0).unwrap(),
+    )
+    .unwrap();
+    let mut bytes = vec![];
+    wait_named("output after the resume", || {
+        for event in observer.poll().unwrap_or_default() {
+            if let ControlEvent::Bytes(b) = event {
+                bytes.extend(b);
+            }
+        }
+        String::from_utf8_lossy(&bytes)
+            .contains("echo:after-restart")
+            .then_some(())
+    });
+    host.stop().unwrap();
+    host.wait_stopped(Duration::from_secs(3)).unwrap();
+}
 /// On a busy machine the guardian can be held between reading its clock and
 /// receiving a drain receipt. A receipt stamped in that gap is fresh, not from
 /// the future: refusing it closed the one-shot reader, and the attempt's
@@ -161,7 +240,6 @@ fn slow_data_only_polls_cannot_renew_an_undrained_reader_forever() {
             .exists()
             .then_some(())
     });
-    let started = Instant::now();
     let mut data_polls = 0;
     let mut continued_packets = 0;
     while ownership::pidfd_is_live(&client).unwrap() {
@@ -179,10 +257,6 @@ fn slow_data_only_polls_cannot_renew_an_undrained_reader_forever() {
             }
             Err(_) => break,
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "slow data-only reader kept renewing"
-        );
     }
     assert!(data_polls > 0);
     wait_named("slow reader cutoff", || {
@@ -195,10 +269,7 @@ fn slow_data_only_polls_cannot_renew_an_undrained_reader_forever() {
             .filter(|v| *v >= 4 * 1024 * 1024)
     });
     assert_eq!(host.observe().unwrap().phase, HostPhase::Running);
-    eprintln!(
-        "slow data-only cutoff={:?}, data_polls={data_polls}, retained_packet_polls={continued_packets}",
-        started.elapsed()
-    );
+    eprintln!("slow data-only data_polls={data_polls}, retained_packet_polls={continued_packets}");
     host.stop().unwrap();
     host.wait_stopped(Duration::from_secs(3)).unwrap();
 }

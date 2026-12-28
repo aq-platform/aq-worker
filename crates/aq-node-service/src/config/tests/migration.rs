@@ -21,6 +21,22 @@ fn migrate(text: &str) -> (Result<ServiceConfig>, tempfile::TempDir, PathBuf) {
     write_private(&path, text.as_bytes()).unwrap();
     (ServiceConfig::load(&path), dir, path)
 }
+
+#[test]
+fn inspecting_legacy_configuration_preserves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.toml");
+    let old = format!("repositories = []\n{MINIMAL}\n[measurement]\nenabled = true\n");
+    write_private(&path, old.as_bytes()).unwrap();
+    let inspected = ServiceConfig::inspect(&path).unwrap();
+    assert_eq!(
+        inspected.nodes,
+        ServiceConfig::parse(MINIMAL).unwrap().nodes
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    assert_eq!(names(dir.path()), ["service.toml"]);
+}
+
 /// A machine updated remotely still has the configuration its installer wrote. The worker
 /// rewrites it once: the measurement setting goes, its token file becomes the manual
 /// sessions' token file, every other key keeps its value, the comments and the order

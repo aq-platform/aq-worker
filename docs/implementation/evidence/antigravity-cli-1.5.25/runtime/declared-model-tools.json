@@ -1,0 +1,192 @@
+[
+ {
+  "name": "read_file",
+  "parameters": {
+   "ByteOffset": "integer",
+   "EndLine": "integer",
+   "Path": "string",
+   "StartLine": "integer"
+  },
+  "required": [
+   "Path"
+  ]
+ },
+ {
+  "name": "run_command",
+  "parameters": {
+   "CommandLine": "string",
+   "IsDaemon": "boolean",
+   "NotificationTimeoutSeconds": "integer",
+   "WaitMsBeforeAsync": "integer",
+   "toolSummary": "string"
+  },
+  "required": [
+   "CommandLine",
+   "toolSummary",
+   "WaitMsBeforeAsync"
+  ]
+ },
+ {
+  "name": "manage_task",
+  "parameters": {
+   "Action": "string",
+   "Input": "string",
+   "TaskId": "string"
+  },
+  "required": [
+   "Action"
+  ]
+ },
+ {
+  "name": "update_steps",
+  "parameters": {
+   "steps": "array"
+  },
+  "required": [
+   "steps"
+  ]
+ },
+ {
+  "name": "send_message",
+  "parameters": {
+   "Message": "string",
+   "Recipient": "string"
+  },
+  "required": [
+   "Recipient",
+   "Message"
+  ]
+ },
+ {
+  "name": "schedule",
+  "parameters": {
+   "CronExpression": "string",
+   "DurationSeconds": "integer",
+   "ExactTiming": "boolean",
+   "IsDaemon": "boolean",
+   "MaxIterations": "integer",
+   "Prompt": "string",
+   "TimerCondition": "string"
+  },
+  "required": [
+   "Prompt"
+  ]
+ },
+ {
+  "name": "invoke_subagent",
+  "parameters": {
+   "Model": "string",
+   "Prompt": "string",
+   "Role": "string",
+   "TypeName": "string",
+   "Workspace": "string"
+  },
+  "required": [
+   "TypeName",
+   "Role",
+   "Prompt"
+  ]
+ },
+ {
+  "name": "define_subagent",
+  "parameters": {
+   "Description": "string",
+   "EnableMCPTools": "boolean",
+   "EnableSubagentTools": "boolean",
+   "EnableWriteTools": "boolean",
+   "Name": "string",
+   "SystemPrompt": "string"
+  },
+  "required": [
+   "Name",
+   "Description",
+   "SystemPrompt"
+  ]
+ },
+ {
+  "name": "manage_subagents",
+  "parameters": {
+   "Action": "string",
+   "ConversationIds": "array"
+  },
+  "required": [
+   "Action"
+  ]
+ },
+ {
+  "name": "write_file",
+  "parameters": {
+   "Append": "boolean",
+   "ArtifactMetadata": "object",
+   "Content": "string",
+   "Overwrite": "boolean",
+   "Path": "string"
+  },
+  "required": [
+   "Path",
+   "Content"
+  ]
+ },
+ {
+  "name": "edit_file",
+  "parameters": {
+   "ArtifactMetadata": "object",
+   "Edits": "array",
+   "Path": "string",
+   "Replacement": "string",
+   "Target": "string"
+  },
+  "required": [
+   "Path"
+  ]
+ },
+ {
+  "name": "search_web",
+  "parameters": {
+   "domain": "string",
+   "query": "string"
+  },
+  "required": [
+   "query"
+  ]
+ },
+ {
+  "name": "run_workflow",
+  "parameters": {
+   "Args": "object",
+   "Cwd": "string",
+   "Description": "string",
+   "Script": "string",
+   "ScriptPath": "string",
+   "WaitMsBeforeAsync": "integer"
+  },
+  "required": []
+ },
+ {
+  "name": "swarm",
+  "parameters": {
+   "action": "string",
+   "all": "boolean",
+   "brief": "string",
+   "fork": "string",
+   "model": "string",
+   "n": "integer",
+   "name": "string",
+   "tasks": "array",
+   "title": "string",
+   "workspace": "string"
+  },
+  "required": [
+   "action"
+  ]
+ },
+ {
+  "name": "ask_question",
+  "parameters": {
+   "questions": "array"
+  },
+  "required": [
+   "questions"
+  ]
+ }
+]

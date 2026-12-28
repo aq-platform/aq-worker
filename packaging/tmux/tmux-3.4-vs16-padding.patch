@@ -1,0 +1,18 @@
+Place the padding cell of a VS16-widened character next to it, not one column
+further right. This is the one-line change tmux 3.5a made to
+screen_write_combine. Without it tmux 3.4 leaves the second column of, for
+example, U+26A0 U+FE0F an ordinary blank, redraws it as `ESC[1X ESC[C`, and
+drops the last character of a full row from the redraw.
+Evidence: docs/evidence/terminal-vs16-2026-12-07/README.md (aq-worker).
+
+--- a/screen-write.c
++++ b/screen-write.c
+@@ -2148,7 +2148,7 @@
+ 	/* Set the new cell. */
+ 	grid_view_set_cell(gd, cx - n, cy, &last);
+ 	if (force_wide)
+-		grid_view_set_padding(gd, cx, cy);
++		grid_view_set_padding(gd, cx - 1, cy);
+ 
+ 	/*
+ 	 * Redraw the combined cell. If forcing the cell to width 2, reset the

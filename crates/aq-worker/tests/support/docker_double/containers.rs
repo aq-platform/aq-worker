@@ -120,6 +120,15 @@ impl State {
             Runner::ExitsWith(code) => code,
             _ => 0,
         };
+        for (path, data) in self.any_start_files.clone() {
+            let file = File {
+                data,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            };
+            write_file(self, name, &path, file);
+        }
         if has_material {
             let output = File {
                 data: b"fixture-complete\n".to_vec(),

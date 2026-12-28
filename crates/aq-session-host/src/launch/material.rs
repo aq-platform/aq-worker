@@ -203,12 +203,10 @@ impl LaunchRequest<'_> {
         let digest = canonical_digest(&manifest)?;
         let interactive = manifest.terminal().input_enabled
             && matches!(&startup, StartupInput::Observed(value) if value.spec.interactive());
-        permit.validate_at_scoped(
-            manifest.session(),
-            &digest,
-            ownership::raw_boot_ms(),
-            interactive,
-        )?;
+        let cap = (!interactive)
+            .then(|| absence_cap(manifest.resources()))
+            .flatten();
+        permit.validate_window(manifest.session(), &digest, ownership::raw_boot_ms(), cap)?;
 
         check_environment(local)?;
         check_authority(&manifest, local, &permit)?;

@@ -34,4 +34,6 @@ timeout 25s "$bindir/initdb" -D "$root/data" --no-sync --no-locale --encoding=UT
   -o "-c listen_addresses='$PGHOST' -c unix_socket_directories='$root/socket' -c unix_socket_permissions=0777 -c port=$PGPORT -c shared_buffers=32MB -c max_connections=100" \
   start >/dev/null 2>&1 || fail 96
 [ "$(timeout 5s "$bindir/psql" -XqAtc 'SELECT 1')" = 1 ] || fail 96
+"$bindir/postgres" --version >"$root/version" 2>/dev/null || true
+chmod 0644 "$root/version" 2>/dev/null || true
 status 0 || fail 96

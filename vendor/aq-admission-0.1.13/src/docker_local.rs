@@ -16,24 +16,43 @@ pub struct DockerLocalProfile {
     pub recipe_digest: Option<&'static str>,
 }
 
-pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 2] = [
+pub const OPENCODE_DOCKER_LOCAL_PROFILE: DockerLocalProfile = DockerLocalProfile {
+    harness: "opencode",
+    cli_version: aq_harness_catalog::OPENCODE_CLI_VERSION,
+    adapter: "aq.opencode-result-local-adapter",
+    profile: "opencode-docker-local-result-local-v1",
+    recipe_id: "aq.opencode-docker-local-result-local-recipe",
+    recipe_digest: Some("dc9fb49a0915b5b85593bdd2fc5924e5306edd0cfccdcbd0456bbd6b9a6a39d0"),
+};
+
+pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; 4] = [
     // MS1: aq-worker `docker_local_recipe_artifact()` (`aq-worker ms1-definitions`).
     DockerLocalProfile {
         harness: "claude",
-        cli_version: "2.1.318",
+        cli_version: aq_harness_catalog::CLAUDE_CLI_VERSION,
         adapter: "aq.claude-result-local-adapter",
-        profile: "claude-2.1.318-docker-local-result-local-v1",
+        profile: "claude-docker-local-result-local-v1",
         recipe_id: "aq.claude-docker-local-result-local-recipe",
-        recipe_digest: Some("16f60ca10678169804096f15c0c98f0e935f6ba53784d3086fc7bcf55f633524"),
+        recipe_digest: Some("464d2e58fc3f09e07e71d5657ed1530aaeb36d6a83d511ae1f97ffccf5d58d53"),
     },
     // aq-worker W1: `aq_codex_mapper::docker_local::recipe_artifact()`
     // (`codex_recipe` in `aq-worker ms1-definitions`).
     DockerLocalProfile {
         harness: "codex",
-        cli_version: "0.166.0",
+        cli_version: aq_harness_catalog::CODEX_CLI_VERSION,
         adapter: "aq.codex-docker-result-local-adapter",
-        profile: "codex-0.166-docker-local-result-local-v1",
+        profile: "codex-docker-local-result-local-v1",
         recipe_id: "aq.codex-docker-local-result-local-recipe",
-        recipe_digest: Some("453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9"),
+        recipe_digest: Some("6c899d207145f8e9ac8e7bf795f55258efe9d2d66a7e6cbd1e3a968535e6dfdd"),
     },
+    // aq-worker Antigravity mapper (`antigravity_recipe` in `aq-worker ms1-definitions`).
+    DockerLocalProfile {
+        harness: "antigravity",
+        cli_version: aq_harness_catalog::ANTIGRAVITY_CLI_VERSION,
+        adapter: "aq.antigravity-docker-result-local-adapter",
+        profile: "antigravity-docker-local-result-local-v1",
+        recipe_id: "aq.antigravity-docker-local-result-local-recipe",
+        recipe_digest: Some("22f29d392bd899e3e20c47410601e967f63851ce6a5e65b2a387cdb8546c3279"),
+    },
+    OPENCODE_DOCKER_LOCAL_PROFILE,
 ];

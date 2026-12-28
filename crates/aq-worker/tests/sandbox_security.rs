@@ -2,6 +2,9 @@ use aq_worker::native::runner::sandbox::{private::RunnerFiles, proxy::AqApiProxy
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "sandbox_security/antigravity_home.rs"]
+mod antigravity_home;
+
 #[test]
 fn runner_private_layout_refuses_unsafe_secret_files() {
     let root = tempfile::tempdir().unwrap();
@@ -47,10 +50,10 @@ async fn aq_proxy_injects_access_header_without_exposing_token() {
     let upstream = format!("http://{}", listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {
         for response in [
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
-            "HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\nrunner-only-secret",
-            "HTTP/1.1 200 OK\r\nCf-Access-Client-Secret: runner-only-secret\r\nContent-Length: 2\r\n\r\n{}",
-            "HTTP/1.1 302 Found\r\nLocation: https://example.invalid/runner-only-secret\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 18\r\n\r\nrunner-only-secret",
+            "HTTP/1.1 200 OK\r\nCf-Access-Client-Secret: runner-only-secret\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 302 Found\r\nLocation: https://example.invalid/runner-only-secret\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
         ] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut head = Vec::new();
@@ -97,7 +100,12 @@ async fn aq_proxy_injects_access_header_without_exposing_token() {
             assert_eq!(body, "{}");
         }
     }
-    peer.await.unwrap();
+    // A locally generated 502 can satisfy the status check without reaching the
+    // mock upstream. Require the peer to have served all four responses.
+    tokio::time::timeout(std::time::Duration::from_secs(5), peer)
+        .await
+        .expect("mock upstream did not serve all four requests")
+        .unwrap();
     proxy.stop().await.unwrap();
 }
 
@@ -1041,10 +1049,17 @@ fn claude_recipe_maps_reasoning_to_effort() {
 /// updates this value together with the server's pinned Definition.
 /// 2026-11-18: the interactive TUI recipe (owner decision: every agent runs in
 /// tmux): new runner, `terminal` and `result_claim`.
+/// 2026-12-11: with `provider_records` the worker runs the version 2 recipe, the same body
+/// plus `harness_bundle` (spec 0022 §3); the image recipe bytes stay pinned for default builds.
 #[test]
 fn claude_docker_local_recipe_bytes_are_pinned() {
+    let expected = if cfg!(feature = "provider_records") {
+        r#"{"cli_version":"2.1.357","confinement":"container","harness_bundle":"node_bundle_read_only_mount_sha256_checked_else_image_v1","profile":"claude-docker-local-result-local-v1","result_claim":"node_driver_stop_hook_final_message_v1","runner_sha256":"9f104e358f7736b762d3c6248f9fe21f562ad37e1cafc02b71d13ae36c2a25ce","schema_version":1,"terminal":"interactive_tty_v1","token_delivery":"private_material_env_only_v1","workspace":"copy_in_copy_out_v1"}"#
+    } else {
+        r#"{"cli_version":"2.1.357","confinement":"container","profile":"claude-docker-local-result-local-v1","result_claim":"node_driver_stop_hook_final_message_v1","runner_sha256":"9f104e358f7736b762d3c6248f9fe21f562ad37e1cafc02b71d13ae36c2a25ce","schema_version":1,"terminal":"interactive_tty_v1","token_delivery":"private_material_env_only_v1","workspace":"copy_in_copy_out_v1"}"#
+    };
     assert_eq!(
         aq_worker::native::adapter::claude::docker_local_recipe_body(),
-        r#"{"cli_version":"2.1.318","confinement":"container","profile":"claude-2.1.318-docker-local-result-local-v1","result_claim":"node_driver_stop_hook_final_message_v1","runner_sha256":"9f104e358f7736b762d3c6248f9fe21f562ad37e1cafc02b71d13ae36c2a25ce","schema_version":1,"terminal":"interactive_tty_v1","token_delivery":"private_material_env_only_v1","workspace":"copy_in_copy_out_v1"}"#
+        expected
     );
 }

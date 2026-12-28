@@ -233,6 +233,7 @@ async fn refresh_unpolled_request_retains_actual_bundle_before_network_and_retry
 
 #[tokio::test]
 async fn refresh_fsync_loss_reopens_history_without_live_authority_and_keeps_every_capacity_hold() {
+    let _clock = crate::native::http::test_clock::TestClock::new();
     for fault in [
         WriteFault::BeforeWrite,
         WriteFault::AfterFileSync,
@@ -275,6 +276,7 @@ async fn refresh_fsync_loss_reopens_history_without_live_authority_and_keeps_eve
 
 #[tokio::test]
 async fn refresh_shared_saved_owner_cannot_be_rehashed_around_capture_or_mixed_profile_history() {
+    let _clock = crate::native::http::test_clock::TestClock::new();
     let (h, git) = refresh_inputs().await;
     let _inputs = phase_join(&h, git.client.clone()).await;
     let saved = h.pipeline().snapshot().await.unwrap();

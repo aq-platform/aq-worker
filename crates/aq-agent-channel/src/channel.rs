@@ -104,6 +104,8 @@ struct Shared {
     access: Option<AccessHeaders>,
     credential: RwLock<Credential>,
     closed: watch::Sender<bool>,
+    /// Closed by the drop of a channel that keeps its directory: the serving task leaves it.
+    detached: std::sync::atomic::AtomicBool,
     /// An upstream 401 for a credential version: re-issue now if that is
     /// still the held version (bounded).
     stale: StaleSignal,
@@ -112,6 +114,8 @@ struct Shared {
     exchanges: tokio::sync::RwLock<()>,
     #[cfg(feature = "environment-try")]
     checkpoint: RwLock<Option<(crate::Checkpoint, bool)>>,
+    #[cfg(feature = "environment-try")]
+    fetch: RwLock<Option<crate::Fetch>>,
     #[cfg(feature = "environment-try")]
     checkpointing: Arc<tokio::sync::Mutex<()>>,
 }
@@ -148,9 +152,9 @@ impl Credentials for Shared {
     /// Bounded by the request timeout, so it fails as `checkpoint_push_failed`
     /// before the exchange itself times out.
     #[cfg(feature = "environment-try")]
-    fn checkpoint(&self, record: Option<String>) -> Option<crate::CheckpointFuture> {
+    fn checkpoint(&self, record: Option<crate::CommitRecord>) -> Option<crate::CheckpointFuture> {
         let (push, record_only) = self.checkpoint.read().ok()?.clone()?;
-        if record_only && record.is_none() {
+        if record_only && record.as_ref().is_none_or(|r| r.merge.is_some()) {
             return None;
         }
         let Ok(guard) = self.checkpointing.clone().try_lock_owned() else {
@@ -160,6 +164,22 @@ impl Credentials for Shared {
             let late = Err(crate::CheckpointError::PushFailed);
             let pushed = push(crate::CheckpointGuard(guard), record);
             tokio::time::timeout(REQUEST_TIMEOUT, pushed)
+                .await
+                .unwrap_or(late)
+        }))
+    }
+    /// Shares the checkpoint's one-at-a-time guard: a fetch never runs beside
+    /// a snapshot or record of the same attempt.
+    #[cfg(feature = "environment-try")]
+    fn fetch(&self, reference: String) -> Option<crate::CheckpointFuture> {
+        let fetch = self.fetch.read().ok()?.clone()?;
+        let Ok(guard) = self.checkpointing.clone().try_lock_owned() else {
+            return Some(Box::pin(async { Err(crate::CheckpointError::Busy) }));
+        };
+        Some(Box::pin(async move {
+            let late = Err(crate::CheckpointError::PushFailed);
+            let fetched = fetch(crate::CheckpointGuard(guard), reference);
+            tokio::time::timeout(REQUEST_TIMEOUT, fetched)
                 .await
                 .unwrap_or(late)
         }))
@@ -187,6 +207,8 @@ pub struct AgentChannel {
     serve: Option<JoinHandle<()>>,
     rotate: Option<JoinHandle<()>>,
     _lock: std::fs::File,
+    /// Set by [`AgentChannel::keep_directory`]: the directory outlives this channel.
+    keep: bool,
 }
 
 fn now_ms() -> u64 {
@@ -381,6 +403,7 @@ impl AgentChannel {
                 expires_at_ms: issued.expires_at_ms,
             }),
             closed: watch::channel(false).0,
+            detached: false.into(),
             stale: StaleSignal::default(),
             not_after_ms: config.not_after_ms,
             suspension: Default::default(),
@@ -388,9 +411,11 @@ impl AgentChannel {
             #[cfg(feature = "environment-try")]
             checkpoint: RwLock::new(None),
             #[cfg(feature = "environment-try")]
+            fetch: RwLock::new(None),
+            #[cfg(feature = "environment-try")]
             checkpointing: Arc::default(),
         });
-        let serving = shared.clone();
+        let (serving, ended) = (shared.clone(), shared.clone());
         let directory = config.directory.clone();
         let serve = tokio::spawn(async move {
             let closed = serving.closed.subscribe();
@@ -405,7 +430,9 @@ impl AgentChannel {
             )
             .await;
             // However the channel closed, later calls fail at connect.
-            let _ = remove(&directory);
+            if !ended.detached.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = remove(&directory);
+            }
         });
         let rotate = tokio::spawn(rotate(shared.clone(), issuer));
         tracing::info!(target: "aq_agent_channel", attempt_id = %config.attempt_id, "agent channel open");
@@ -415,6 +442,7 @@ impl AgentChannel {
             serve: Some(serve),
             rotate: Some(rotate),
             _lock: lock,
+            keep: false,
         })
     }
     pub fn directory(&self) -> &Path {
@@ -453,6 +481,13 @@ impl AgentChannel {
     pub fn set_recorder(&self, checkpoint: crate::Checkpoint) {
         self.set_snapshot(checkpoint, true);
     }
+    /// Installs the agent's branch fetch ([`crate::FETCH_PATH`]).
+    #[cfg(feature = "environment-try")]
+    pub fn set_fetcher(&self, fetch: crate::Fetch) {
+        if let Ok(mut held) = self.shared.fetch.write() {
+            *held = Some(fetch);
+        }
+    }
     #[cfg(feature = "environment-try")]
     fn set_snapshot(&self, checkpoint: crate::Checkpoint, record_only: bool) {
         if let Ok(mut held) = self.shared.checkpoint.write() {
@@ -462,6 +497,27 @@ impl AgentChannel {
     /// Stop accepting (cancel, closure, revocation). Never blocks.
     pub fn close(&self) {
         self.shared.close("stopped by the node");
+    }
+    /// Stops serving but leaves the socket directory, which the sandbox has mounted, for a
+    /// later node process to open again in place (re-adoption of a running agent). Until
+    /// then the agent's calls fail at connect.
+    pub fn detach(mut self) {
+        self.keep_directory();
+    }
+    /// Resolves once the serving task has ended, aborted or not.
+    #[cfg(test)]
+    pub(crate) fn serving(&self) -> impl std::future::Future<Output = ()> + use<> {
+        let serve = self.serve.as_ref().unwrap().abort_handle();
+        async move {
+            while !serve.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    /// From now on dropping the channel detaches it; only [`AgentChannel::stop`] and its own
+    /// closure remove the directory.
+    pub fn keep_directory(&mut self) {
+        self.keep = true;
     }
     /// Close, wait for the serving tasks and remove the socket directory.
     pub async fn stop(mut self) -> Result<()> {
@@ -477,14 +533,19 @@ impl AgentChannel {
 }
 impl Drop for AgentChannel {
     fn drop(&mut self) {
-        self.shared.close("dropped");
+        // Said before the close: an abort does not interrupt a serving task that is running,
+        // and that task may still reach its removal.
+        (self.shared.detached).store(self.keep, std::sync::atomic::Ordering::SeqCst);
         for task in [self.rotate.take(), self.serve.take()]
             .into_iter()
             .flatten()
         {
             task.abort();
         }
-        let _ = remove(&self.directory);
+        self.shared.close("dropped");
+        if !self.keep {
+            let _ = remove(&self.directory);
+        }
     }
 }
 
@@ -497,6 +558,7 @@ fn remove(directory: &Path) -> Result<()> {
 
 async fn handle(shared: Arc<Shared>, mut stream: UnixStream) {
     let started = Instant::now();
+    let request_id = uuid::Uuid::new_v4();
     let mut seen = Seen::default();
     let rules = Rules {
         host: None,
@@ -514,13 +576,13 @@ async fn handle(shared: Arc<Shared>, mut stream: UnixStream) {
     )
     .await
     .unwrap_or(Err(Failure::Upstream));
-    let done = outcome.unwrap_or_else(|failure| failure_response(failure, &seen.path));
+    let done = outcome.unwrap_or_else(|failure| failure_response(failure, &seen.path, request_id));
     let status = done.status;
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.write_all(&done.response)).await;
     let _ = stream.shutdown().await;
     drain_refused_input(&mut stream).await;
     tracing::info!(target: "aq_agent_channel", attempt_id = %shared.attempt_id,
-        method = %seen.method, path = %seen.path, status,
+        request_id = %request_id, method = %seen.method, path = %seen.path, status,
         duration_ms = started.elapsed().as_millis() as u64, "agent channel request");
     match done.refused.as_deref() {
         // The server has revoked the verifier (cancel, closure, disposition).
@@ -553,15 +615,63 @@ async fn drain_refused_input(stream: &mut UnixStream) {
     .await;
 }
 
-fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
-    let (status, code, message, effect) = match failure {
-        Failure::Refused(why) => (403, "channel_refused", why, "not_applied"),
+pub(crate) fn failure_response(
+    failure: Failure,
+    path: &str,
+    request_id: uuid::Uuid,
+) -> crate::forward::Forwarded {
+    let (status, code, message, effect) = match &failure {
+        Failure::Refused(why) => (403, "channel_refused", *why, "not_applied"),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::RecordFailed { landed, .. }) => (
+            502,
+            "commit_failed",
+            "workspace recording failed; inspect the cause and recording ref outcome",
+            match landed {
+                Some(true) => "applied",
+                Some(false) => "not_applied",
+                None => "unknown",
+            },
+        ),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::Failed(_)) => (
+            502,
+            "commit_failed",
+            "the node could not prepare the workspace snapshot",
+            "not_applied",
+        ),
+        #[cfg(feature = "environment-try")]
+        Failure::Record(crate::CheckpointError::MergeRefused(reason))
+        | Failure::Checkpoint(crate::CheckpointError::MergeRefused(reason)) => {
+            (422, "merge_refused", reason.as_str(), "not_applied")
+        }
+        #[cfg(feature = "environment-try")]
+        Failure::Fetch(crate::CheckpointError::FetchRefused(reason)) => {
+            (422, "fetch_refused", reason.as_str(), "not_applied")
+        }
+        #[cfg(feature = "environment-try")]
+        Failure::Fetch(crate::CheckpointError::Busy) => (
+            502,
+            "fetch_failed",
+            "a try, commit or fetch is already in progress for this attempt; nothing was fetched",
+            "not_applied",
+        ),
+        #[cfg(feature = "environment-try")]
+        Failure::Fetch(_) => (
+            502,
+            "fetch_failed",
+            "the node could not fetch the branch; retry",
+            "not_applied",
+        ),
         Failure::Framing => (
             400,
             "channel_refused",
             "the request framing was refused",
             "not_applied",
         ),
+        Failure::CommitRouteRefused { code, .. } => {
+            (426, *code, crate::COMMIT_UPGRADE_MESSAGE, "none")
+        }
         #[cfg(feature = "environment-try")]
         Failure::Checkpoint(crate::CheckpointError::Refused) => (
             422,
@@ -570,7 +680,12 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
             "not_applied",
         ),
         #[cfg(feature = "environment-try")]
-        Failure::Checkpoint(crate::CheckpointError::PushFailed) => (
+        Failure::Checkpoint(
+            crate::CheckpointError::PushFailed
+            | crate::CheckpointError::FetchRefused(_)
+            | crate::CheckpointError::Failed(_)
+            | crate::CheckpointError::RecordFailed { .. },
+        ) => (
             502,
             "checkpoint_push_failed",
             "the node could not push the workspace for this try; nothing was sent to aq-server",
@@ -591,7 +706,9 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
             "not_applied",
         ),
         #[cfg(feature = "environment-try")]
-        Failure::Record(crate::CheckpointError::PushFailed) => (
+        Failure::Record(
+            crate::CheckpointError::PushFailed | crate::CheckpointError::FetchRefused(_),
+        ) => (
             502,
             "commit_failed",
             "the node could not confirm the workspace commit; retry the same snapshot",
@@ -614,11 +731,47 @@ fn failure_response(failure: Failure, path: &str) -> crate::forward::Forwarded {
     // A refusal is a commands-1 `Refusal` (spec 0006 §6.8): the CLI
     // reads only that shape. An upstream failure is not a refusal.
     let mut body = serde_json::json!({"code": code, "message": message, "effect": effect});
+    body["request_id"] = serde_json::json!(request_id);
+    if let Failure::CommitRouteRefused {
+        replacement_route, ..
+    } = &failure
+    {
+        body["route"] = serde_json::json!(crate::COMMIT_PATH);
+        body["retryable"] = serde_json::json!(false);
+        if let Some(route) = replacement_route {
+            body["replacement_route"] = serde_json::json!(route);
+        }
+    }
+    #[cfg(feature = "environment-try")]
+    if path == crate::COMMIT_PATH {
+        body["cause_code"] = serde_json::json!(code);
+    }
+    #[cfg(feature = "environment-try")]
+    match &failure {
+        Failure::Record(crate::CheckpointError::RecordFailed {
+            cause,
+            commit,
+            head,
+            landed,
+        }) => {
+            body["cause_code"] = serde_json::json!(cause);
+            body["commit"] = serde_json::json!(commit);
+            body["observed_head"] = serde_json::json!(head);
+            body["landed"] = serde_json::json!(landed);
+            body["observed_ref"] = serde_json::json!("HEAD");
+        }
+        Failure::Record(crate::CheckpointError::Failed(cause)) => {
+            body["cause_code"] = serde_json::json!(cause);
+        }
+        Failure::Record(crate::CheckpointError::PushFailed) => {
+            body["cause_code"] = serde_json::json!("checkpoint_unconfirmed");
+        }
+        _ => {}
+    }
     if effect == "not_applied" {
         body["command"] = serde_json::json!(command_name(path));
         body["grant"] = serde_json::Value::Null;
         body["held"] = serde_json::json!([]);
-        body["request_id"] = serde_json::Value::Null;
     }
     let body = body.to_string();
     let head = format!(
@@ -729,7 +882,7 @@ impl<'a> Rotation<'a> {
         let base = RETRY.as_millis() as u64;
         if reissue {
             self.probed = Some(version);
-            self.spacing = (self.spacing * 2).min(base * u64::from(STALE_BACKOFF_MAX));
+            self.spacing = stale_spacing(self.spacing);
         }
         self.last_issue = now;
         let expected = version + self.lost;
@@ -753,6 +906,11 @@ impl<'a> Rotation<'a> {
         }
         true
     }
+}
+
+/// The spacing before the next 401-driven re-issue: double, up to the cap.
+pub(crate) fn stale_spacing(spacing: u64) -> u64 {
+    (spacing * 2).min(RETRY.as_millis() as u64 * u64::from(STALE_BACKOFF_MAX))
 }
 
 impl Shared {
@@ -788,8 +946,9 @@ fn rotation_due(
 /// Removes the stale attempt directories under `root`: those no live channel
 /// holds locked (their node process is gone; today `reconcile-native` stops
 /// those sandboxes). Live channels and foreign entries are left alone.
-/// Sandbox readoption must keep the directories of readopted attempts
-/// instead; [`AgentChannel::open`] already rebinds inside an existing one.
+/// The worker no longer sweeps: a running agent's directory waits there for
+/// re-adoption ([`AgentChannel::detach`]), and [`AgentChannel::open`] rebinds
+/// inside an existing one.
 /// A directory an open is still creating may be removed; the open's claim
 /// notices and creates it again.
 pub fn sweep(root: &Path) -> Result<usize> {

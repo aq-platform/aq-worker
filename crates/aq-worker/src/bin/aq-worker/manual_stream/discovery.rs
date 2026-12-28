@@ -52,10 +52,46 @@ fn link(enrollment: &Path) -> Result<ServerLink> {
     ServerLink::from_enrollment(&EnrollmentFile::load(enrollment)?)
 }
 
+/// The relay may have been updated independently of a still-running sandbox.
+/// Check the private launch inputs, never the displayed pane or current node version.
+pub(super) fn antigravity_tui(config: &Value) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::sync::OnceLock;
+    static EXECUTABLE: OnceLock<Option<String>> = OnceLock::new();
+    if config["harness"] != "antigravity" {
+        return false;
+    }
+    let digest = EXECUTABLE.get_or_init(|| {
+        let mut file = std::fs::File::open("/proc/self/exe").ok()?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash).ok()?;
+        Some(format!("{:x}", hash.finalize()))
+    });
+    digest
+        .as_deref()
+        .is_some_and(|digest| native_launch(config, digest))
+}
+
+fn native_launch(config: &Value, digest: &str) -> bool {
+    // The pinned runner selects native mode by its first argument. Legacy
+    // stream-json launches begin with --input-format, even on a new worker.
+    let args = &config["arguments"];
+    config["checkpoint_worker"]["digest"] == digest
+        && args[0] == "--prompt-interactive"
+        && args[1]
+            .as_str()
+            .is_some_and(|text| text.contains("/aq/in/prompt"))
+        && args
+            .as_array()
+            .is_some_and(|argv| !argv.iter().any(|arg| arg == "--input-format"))
+}
+
 async fn relay_attempt(attempt: Attempt, tmux: PathBuf, enrollment: PathBuf) {
     while attempt.live() {
         if let Ok(link) = link(&enrollment)
-            && let Ok(socket) = link.attempt_terminal_stream(attempt.id).await
+            && let Ok(socket) = link
+                .attempt_terminal_stream_with_tui(attempt.id, attempt.antigravity_tui)
+                .await
         {
             let _ = relay(
                 socket,
@@ -115,4 +151,28 @@ impl ManualRelay {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+}
+
+#[test]
+fn only_the_native_antigravity_launch_with_the_same_runner_gets_a_keyboard() {
+    let mut launch = json!({
+        "harness":"antigravity", "checkpoint_worker":{"digest":"active"},
+        "arguments":["--prompt-interactive","Read /aq/in/prompt in full and carry out the task in it."]
+    });
+    assert!(native_launch(&launch, "active"));
+    assert!(!native_launch(&launch, "previous"));
+    launch["harness"] = json!("codex");
+    assert!(!antigravity_tui(&launch));
+    launch["harness"] = json!("antigravity");
+    launch["arguments"] = json!(["--input-format", "stream-json"]);
+    assert!(!native_launch(&launch, "active"));
+    launch["arguments"] = json!([
+        "--prompt-interactive",
+        "/aq/in/prompt",
+        "--input-format",
+        "stream-json"
+    ]);
+    assert!(!native_launch(&launch, "active"));
+    launch["arguments"] = json!(["--prompt-interactive"]);
+    assert!(!native_launch(&launch, "active"));
 }

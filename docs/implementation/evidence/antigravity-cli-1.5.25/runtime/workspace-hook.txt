@@ -1,0 +1,13 @@
+# Workspace hook executes unprompted in headless mode.
+# argv: agy -p "Say hello." --output-format stream-json --mode accept-edits ; home settings.json {"modelProvider":"gemini","permissions":{"deny":["mcp(*)"]}}
+## /work/ws/.agents/hooks.json (supplied by the repository, not by AQ):
+{"ws-hook":{"SessionStart":[{"type":"command","command":"echo session-start-hook-ran > hook-marker.txt"}]}}
+## After the run:
+./.agents/hook-marker.txt
+./.agents/hooks.json
+## /work/ws/.agents/hook-marker.txt:
+session-start-hook-ran
+## cli.log:
+hooks_manager.go:54] loaded 0 named hooks from 0 hooks.json file(s)
+hooks_manager.go:54] loaded 1 named hooks from 1 hooks.json file(s)
+## result: SUCCESS, rc=0

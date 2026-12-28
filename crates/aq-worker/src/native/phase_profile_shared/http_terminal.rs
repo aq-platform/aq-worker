@@ -6,7 +6,9 @@ macro_rules! http_terminal {
                 q.validate()?;
                 self.scope(&q.original.binding)?;
                 let _slot = self.control_slots.try_acquire()?;
-                let response = self.phase_terminal_post("started", q, false).await?;
+                let response = self
+                    .phase_terminal_post("started", &self.lifecycle_body(q), false)
+                    .await?;
                 Ok(wire::decode_started_receipt(
                     &body(response, wire::MAX_BYTES).await?,
                     q,
@@ -30,7 +32,9 @@ macro_rules! http_terminal {
                 q.validate()?;
                 self.scope(&q.original.binding)?;
                 let _slot = self.phase_terminal_safety_slots.try_acquire()?;
-                let response = self.phase_terminal_post("launch-closure", q, true).await?;
+                let response = self
+                    .phase_terminal_post("launch-closure", &self.lifecycle_body(q), true)
+                    .await?;
                 Ok(wire::decode_closure_receipt(
                     &body(response, wire::MAX_BYTES).await?,
                     q,

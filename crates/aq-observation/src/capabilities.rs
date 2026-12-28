@@ -23,6 +23,11 @@ pub fn capabilities(source: &Source) -> Value {
             "opencode",
             "scoped_public_message",
         ),
+        Format::AntigravityStreamJson1525 => (
+            aq_harness_catalog::ANTIGRAVITY_PARSER_ID,
+            "antigravity",
+            "native_step_call",
+        ),
     };
     let inventory = format_inventory();
     let row = inventory["source_formats"]

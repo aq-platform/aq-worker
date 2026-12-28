@@ -7,9 +7,12 @@ use crate::{
         UploadState,
         steps::{self, UploadAcknowledgment},
     },
-    transfer_client::TransferClient,
+    transfer_client::{TransferClient, TransferHttpError},
 };
-use aq_worker_protocol::{AttemptRef, NodeIdentity, SourceRole, TransferManifest, Validate as _};
+use aq_worker_protocol::{
+    AttemptRef, NodeIdentity, SourceRole, TransferFile, TransferManifest, TransferStatus,
+    TransferStatusRequest, Validate as _,
+};
 use export::verify_export;
 use sha2::{Digest as _, Sha256};
 use std::io::Read;
@@ -17,36 +20,73 @@ use std::io::Read;
 #[path = "../../../tests/source/managed_recording.rs"]
 mod managed_recording;
 impl InputPipeline {
-    /// Only an actual stopped owner can checkpoint/export. Fresh current grant
-    /// is intentionally unnecessary for preserving already-produced source.
-    pub async fn capture_result_source(&self, stopped: &DurableStoppedResult) -> Result<()> {
-        let _lane = self
-            .bulk_slots
-            .clone()
-            .try_acquire_owned()
-            .context("native source capture overloaded")?;
-        capture(&Live(self, stopped)).await
+    /// Retains any committed or pushed worktree branch head in the durable result journal.
+    /// Returns `Ok(true)` if the branch head is already pushed to the remote task ref.
+    pub async fn retain_branch_head_if_pushed(&self, id: Uuid) -> Result<bool> {
+        let node = self
+            .results
+            .custody(id)?
+            .and_then(|c| c.scope.inputs.workspace().git().node.clone());
+        self.retain_branch_head_with_node(id, node).await
     }
-    /// One bounded authenticated transfer step; intent precedes I/O and the
-    /// original pending chunk/finalize is reused after response loss.
-    pub async fn transfer_result_source_step(
+
+    pub(crate) async fn retain_branch_head_with_node(
+        &self,
+        id: Uuid,
+        node: Option<Arc<aq_node_git::Node>>,
+    ) -> Result<bool> {
+        let (worktree, already_pushed) = self
+            .storage(move |owner| {
+                let a = owner.journal.state().result_attempt(id)?;
+                let worktree = a.source.as_ref().and_then(|s| s.worktree.clone());
+                let pushed = a.result.as_ref().is_some_and(|h| h.source.pushed.is_some());
+                Ok((worktree, pushed))
+            })
+            .await?;
+        if already_pushed {
+            return Ok(true);
+        }
+        let (Some(node), Some(path)) = (node, worktree) else {
+            return Ok(false);
+        };
+        let branch = node.inspect_branch_head(path, id).await?;
+        if !branch.committed && branch.pushed.is_none() {
+            return Ok(false);
+        }
+        let is_pushed = branch.pushed.is_some();
+        self.storage(move |owner| {
+            let digest = owner.journal.state().result_history(id)?.digest()?;
+            owner.journal.update_result(id, &digest, move |h, _| {
+                if h.source.head.is_none() {
+                    h.source.head = Some(branch.head);
+                }
+                if h.source.pushed.is_none() {
+                    h.source.pushed = branch.pushed;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .await?;
+        Ok(is_pushed)
+    }
+
+    /// Retains source through the stopped owner, with a bounded upload and durable intents.
+    pub async fn retain_result_source(
         &self,
         stopped: &DurableStoppedResult,
         client: &TransferClient,
-    ) -> Result<bool> {
-        let _lane = self
-            .bulk_slots
-            .clone()
-            .try_acquire_owned()
-            .context("native result transfer overloaded")?;
-        transfer_step(&Live(self, stopped), client).await
+    ) -> Result<()> {
+        retain(&Live(self, stopped), client, &self.client).await
     }
-}
-impl InputPipeline {
-    /// Spec 0016 §5.3: a worktree attempt commits and pushes its task ref
-    /// instead of checkpoint, export and upload. False: not a worktree attempt.
-    pub async fn push_result_source(&self, stopped: &DurableStoppedResult) -> Result<bool> {
-        push(&Live(self, stopped)).await
+    /// Retains the worktree source of a stop that left no result claim: checkpoint commit
+    /// (uncommitted changes included), push to the attempt's aq-git task branch and the
+    /// durable terminal-retention receipt. Returns `None` when the attempt has no worktree.
+    pub async fn retain_unclaimed_source(
+        &self,
+        stopped: &UnclaimedStop,
+    ) -> Result<Option<UnclaimedRetention>> {
+        retain_unclaimed(&UnclaimedLive(self, stopped), &self.client).await
     }
     /// Removes a worktree attempt's worktree once its report is recorded.
     pub async fn end_result_source(&self, stopped: &DurableStoppedResult) {
@@ -61,26 +101,34 @@ pub(super) async fn cleanup<O: StoppedOwner>(o: &O) {
     if let Err(error) = node.end_siblings(&h.scope.workspace.path).await {
         tracing::warn!(attempt_id=%id, %error, "sibling worktrees not removed");
     }
-    if h.source.pushed.is_some()
+    if h.source.has_confirmed_retention()
+        && h.receipt.is_some()
         && let Err(error) = node.end(h.scope.workspace.path).await
     {
         tracing::warn!(attempt_id=%id, %error, "attempt worktree not removed");
     }
 }
 /// After the stopped-writer proof: commit and push under the grant's lease.
-pub(super) async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
+async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
     o.verify()?;
     let id = o.attempt_id();
-    let (at, required) = o
+    let (path, required) = o
         .journal(move |j| {
             let attempt = &j.state().attempts[&id];
             Ok((
-                attempt.source.clone(),
+                attempt.source.as_ref().and_then(|s| s.worktree.clone()),
                 attempt.reservation.workspace_required,
             ))
         })
         .await?;
     let expected = snapshot(o).await?;
+    let needs_tree_observation = expected.claim.is_some() && expected.report.is_none();
+    if path.is_some()
+        && expected.source.has_confirmed_retention()
+        && (!needs_tree_observation || expected.source.commit_tree_changed.is_some())
+    {
+        return Ok(true);
+    }
     ensure!(
         required == aq_node_git::workspaces::load(&expected.scope.workspace.path)?.has_resources(),
         "workspace_required_mismatch: frozen supplemental result plan absent or changed",
@@ -90,59 +138,304 @@ pub(super) async fn push<O: StoppedOwner>(o: &O) -> Result<bool> {
         "supplemental result needs node Git"
     );
     if let Some(node) = o.git().node.clone() {
-        o.roots().verify()?;
-        node.finish_siblings(
+        node.finish_siblings_with_checkpoint(
             id,
             &expected.scope.workspace.path,
             expected.scope.git_author.clone(),
+            Some(expected.scope.operations.checkpoint),
         )
         .await?;
         o.verify()?;
     }
-    let Some(path) = at.and_then(|s| s.worktree) else {
+    let Some(path) = path else {
         return Ok(false);
     };
-    if expected.source.pushed.is_some() {
-        return Ok(true);
-    }
     let node = o.git().node.clone().context("node git is not configured")?;
-    // A moved task ref is recorded as push_conflict and reported; never forced.
-    let (_, pushed) = node
-        .finish_as(
-            path,
-            format!("AQ attempt {id}"),
+    // A legacy push projection is not a retention receipt. Retry under the
+    // original lease using the exact frozen head, including after a lost reply.
+    let frozen = expected
+        .source
+        .head
+        .clone()
+        .or_else(|| match &expected.source.pushed {
+            Some(aq_node_git::Pushed::Pushed { commit, .. }) => {
+                Some(aq_worker_protocol::ObjectId {
+                    algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
+                    hex: commit.clone(),
+                })
+            }
+            _ => None,
+        });
+    // A failed push (a moved task ref included) is an error: the commit stays on the
+    // worktree's HEAD, the report waits, and each recovery pass retries. Never forced.
+    let pushed = if let Some(pushed) = expected
+        .source
+        .pushed
+        .as_ref()
+        .filter(|_| expected.source.has_confirmed_retention())
+    {
+        pushed.clone()
+    } else {
+        node.finish_result_with_checkpoint(
+            path.clone(),
+            id,
             expected.scope.git_author.clone(),
+            frozen.clone(),
+            Some(aq_node_git::lfs::LfsCheckpoint {
+                operation: expected.scope.operations.checkpoint,
+                binding_generation: expected.scope.source.binding_generation,
+            }),
+            async |head| {
+                update(o, expected.digest()?, move |h| {
+                    h.source.head = Some(head);
+                    Ok(())
+                })
+                .await?;
+                o.verify()
+            },
         )
-        .await?;
-    o.verify()?;
-    o.journal(move |journal| {
-        let digest = expected.digest()?;
-        journal.update_result(id, &digest, |h, _| {
-            h.source.pushed = Some(pushed);
-            Ok(())
-        })?;
-        Ok(true)
+        .await?
+    };
+    // Only tells the server a zero-turn stop pushed nothing of the agent's: never blocks.
+    let started_head = node.started_head(path.clone(), id).await.ok().flatten();
+    // A legacy report is immutable. Repair its source without changing its conclusion.
+    let tree_changed = if needs_tree_observation {
+        Some(
+            node.result_tree_changed(path, id, expected.scope.source.base.hex.clone(), &pushed)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let digest = snapshot(o).await?.digest()?;
+    update(o, digest, move |h| {
+        if h.source.head.is_none() {
+            h.source.head = frozen;
+        }
+        if let Some(tree_changed) = tree_changed {
+            h.source.commit_tree_changed = Some(tree_changed);
+        }
+        h.source.pushed = Some(pushed);
+        h.source.started_head = started_head;
+        Ok(())
     })
-    .await
+    .await?;
+    Ok(true)
 }
 pub(super) async fn snapshot<O: StoppedOwner>(o: &O) -> Result<ResultHistory> {
     o.verify()?;
     let id = o.attempt_id();
-    o.journal(move |journal| {
-        Ok(journal.state().attempts[&id]
-            .result
-            .as_ref()
-            .context("result history absent")?
-            .clone())
-    })
-    .await
+    o.journal(move |j| j.state().result_history(id).cloned())
+        .await
 }
-pub(super) async fn capture<O: StoppedOwner>(o: &O) -> Result<()> {
-    git_effect(o, "checkpoint").await?;
-    git_effect(o, "export").await
+async fn update(
+    o: &impl StoppedOwner,
+    digest: Digest,
+    change: impl FnOnce(&mut ResultHistory) -> Result<()> + Send + 'static,
+) -> Result<ResultHistory> {
+    o.verify()?;
+    let id = o.attempt_id();
+    o.journal(move |j| j.update_result(id, &digest, |h, _| change(h)))
+        .await
+}
+pub(super) async fn retain(
+    o: &impl StoppedOwner,
+    transfer: &TransferClient,
+    client: &NativeClient,
+) -> Result<()> {
+    if push(o).await? {
+        confirm_terminal_retention(o, client).await?;
+    } else {
+        {
+            let _lane = o.source_lane()?;
+            git_effect(o, "checkpoint").await?;
+            git_effect(o, "export").await?;
+        }
+        complete_upload(o, transfer).await?;
+    }
+    Ok(())
+}
+/// What a stop without a result claim retained centrally.
+#[derive(Clone, Debug)]
+pub struct UnclaimedRetention {
+    pub attempt_id: Uuid,
+    /// The checkpoint commit pushed to the attempt's task branch.
+    pub head: aq_worker_protocol::ObjectId,
+    pub pushed: aq_node_git::Pushed,
+    /// The server's terminal-retention receipt reference.
+    pub terminal_retention: aq_session_protocol::ArtifactRef,
+}
+/// A stop without a result claim: commit the worktree (uncommitted changes included), push
+/// it to the attempt's task branch and durably journal the server terminal-retention receipt,
+/// through the same crash-safe steps as a claimed worktree result. No claim, no report.
+/// `None`: the attempt has no linked worktree (a bundle capture needs a claim).
+pub(super) async fn retain_unclaimed<O: StoppedOwner>(
+    o: &O,
+    client: &NativeClient,
+) -> Result<Option<UnclaimedRetention>> {
+    ensure!(
+        snapshot(o).await?.claim.is_none(),
+        "unclaimed source retention for a claimed result"
+    );
+    if !push(o).await? {
+        return Ok(None);
+    }
+    confirm_terminal_retention(o, client).await?;
+    let h = snapshot(o).await?;
+    Ok(Some(UnclaimedRetention {
+        attempt_id: o.attempt_id(),
+        head: h.source.head.context("retained head absent")?,
+        pushed: h.source.pushed.context("retained push absent")?,
+        terminal_retention: h
+            .source
+            .terminal_retention_receipt
+            .context("terminal retention receipt absent")?,
+    }))
+}
+/// After the worktree commit has been pushed to central `aq-git`, obtain and durably
+/// journal the server terminal-retention receipt before reporting the result or releasing
+/// the slot. Uses the crash-safe request/receipt outbox (`terminal_retention::Operation`).
+async fn confirm_terminal_retention<O: StoppedOwner>(o: &O, client: &NativeClient) -> Result<()> {
+    o.verify()?;
+    let id = o.attempt_id();
+    let (state_dir, node_id, expected_digest, already, attempt) = o
+        .journal(move |j| {
+            let state_dir = j.state_dir().to_path_buf();
+            let node_id = j.state().identity.node_id;
+            let a = j.state().result_attempt(id)?;
+            let h = a.result.as_ref().context("result history absent")?;
+            let already = h.source.terminal_retention_receipt.is_some();
+            let digest = h.digest()?;
+            Ok((state_dir, node_id, digest, already, Box::new(a.clone())))
+        })
+        .await?;
+    if already {
+        return Ok(());
+    }
+    let retention =
+        super::terminal_retention::confirm_pushed_attempt(client, &state_dir, &attempt, node_id)
+            .await?;
+    o.verify()?;
+    update(o, expected_digest, move |h| {
+        h.source.terminal_retention_receipt = Some(retention);
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+pub(super) async fn complete_upload(
+    o: &impl StoppedOwner,
+    transfer: &TransferClient,
+) -> Result<()> {
+    for _ in 0..transfer_bound(&snapshot(o).await?)? {
+        let _lane = o.source_lane()?;
+        if transfer_step(o, transfer).await? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("native result source transfer step bound exhausted")
+}
+pub(super) async fn verify_upload_replay(client: &TransferClient, h: &ResultHistory) -> Result<()> {
+    let upload = h.source.upload.as_ref().context("frozen upload missing")?;
+    let manifest = h
+        .source
+        .transfer
+        .as_ref()
+        .context("frozen transfer missing")?;
+    // Complete transfers can finalize from the server's staged bytes.
+    if upload.is_complete(manifest) {
+        return Ok(());
+    }
+    inspect_frozen_upload(client, h).await?;
+    let history = h.clone();
+    tokio::task::spawn_blocking(move || {
+        let export = history
+            .source
+            .export
+            .as_ref()
+            .context("frozen output export missing")?;
+        let saved = history
+            .source
+            .operations
+            .get("export")
+            .and_then(|op| op.result.as_ref())
+            .context("frozen export operation result missing")?;
+        let actual = verify_export(&history.scope.managed_root, saved, &history)?;
+        ensure!(
+            actual.manifest_digest == export.manifest_digest
+                && actual.manifest_bytes == export.manifest_bytes,
+            "frozen output export bytes changed; preserve the checkout and contact the AQ owner"
+        );
+        Ok(())
+    })
+    .await?
+}
+pub(super) async fn inspect_frozen_upload(
+    client: &TransferClient,
+    history: &ResultHistory,
+) -> Result<Option<TransferStatus>> {
+    let upload = history
+        .source
+        .upload
+        .as_ref()
+        .context("original frozen output upload missing")?;
+    let manifest = history
+        .source
+        .transfer
+        .as_ref()
+        .context("original frozen output transfer missing")?;
+    let request = TransferStatusRequest {
+        identity: upload.identity.clone(),
+        operation_id: Uuid::new_v4(),
+        transfer_id: manifest.transfer_id,
+    };
+    let status = match client.status(&request).await {
+        Ok(status) => status,
+        Err(error)
+            if !upload.begun
+                && error
+                    .downcast_ref::<TransferHttpError>()
+                    .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error)
+                .context("inspect original stopped output transfer with the AQ server");
+        }
+    };
+    let offsets = (status.manifest_offset, status.bundle_offset);
+    let local = (upload.manifest_offset, upload.bundle_offset);
+    let pending = upload.pending.as_ref().map(|p| match p.file {
+        TransferFile::Manifest => (local.0 + u64::from(p.length), local.1),
+        TransferFile::Bundle => (local.0, local.1 + u64::from(p.length)),
+    });
+    ensure!(
+        offsets == local || Some(offsets) == pending,
+        "AQ server upload offsets conflict with the original stopped upload; reconcile the transfer with the AQ owner"
+    );
+    let Some(receipt) = &status.receipt else {
+        return Ok(None);
+    };
+    ensure!(
+        upload.is_complete(manifest),
+        "AQ server receipt conflicts with local upload progress; reconcile the transfer with the AQ owner"
+    );
+    let export = history
+        .source
+        .export
+        .as_ref()
+        .context("original frozen output export missing")?;
+    steps::validate_retention_claim(
+        receipt,
+        manifest,
+        &export.manifest,
+        (&history.scope.source, &export.manifest.source),
+    )?;
+    Ok(Some(status))
 }
 /// Finite transfer bound: every manifest and bundle chunk, plus begin and finalize.
-pub(crate) fn transfer_bound(h: &ResultHistory) -> Result<u64> {
+fn transfer_bound(h: &ResultHistory) -> Result<u64> {
     let export = h
         .source
         .export
@@ -158,7 +451,6 @@ pub(crate) fn transfer_bound(h: &ResultHistory) -> Result<u64> {
 }
 async fn git_effect<O: StoppedOwner>(o: &O, key: &'static str) -> Result<()> {
     o.verify()?;
-    let id = o.attempt_id();
     let expected = snapshot(o).await?;
     if expected
         .source
@@ -189,26 +481,23 @@ async fn git_effect<O: StoppedOwner>(o: &O, key: &'static str) -> Result<()> {
         Ok((value, export))
     })
     .await??;
-    o.verify()?;
-    o.journal(move |journal| {
-        journal.update_result(id, &expected_digest, |h, _| {
-            let op = h
-                .source
-                .operations
-                .get_mut(key)
-                .context("result source intent absent")?;
-            ensure!(op.result.is_none(), "result source effect raced");
-            op.result = Some(value.clone());
-            if key == "checkpoint" {
-                h.source.checkpoint = Some(serde_json::from_value(value)?)
-            } else {
-                h.source.export = export
-            }
-            Ok(())
-        })?;
+    update(o, expected_digest, move |h| {
+        let op = h
+            .source
+            .operations
+            .get_mut(key)
+            .context("result source intent absent")?;
+        ensure!(op.result.is_none(), "result source effect raced");
+        op.result = Some(value.clone());
+        if key == "checkpoint" {
+            h.source.checkpoint = Some(serde_json::from_value(value)?)
+        } else {
+            h.source.export = export
+        }
         Ok(())
     })
     .await
+    .map(drop)
 }
 async fn prepare_git_intent<O: StoppedOwner>(
     o: &O,
@@ -219,7 +508,6 @@ async fn prepare_git_intent<O: StoppedOwner>(
     if expected.source.operations.contains_key(key) {
         return Ok(expected);
     }
-    let id = o.attempt_id();
     // Query/census before freezing ONLY the first checkpoint intent.
     // A retry always uses the original expected head/generation/UUID.
     let (head, size) = if key == "checkpoint" {
@@ -228,16 +516,14 @@ async fn prepare_git_intent<O: StoppedOwner>(
     } else {
         (None, None)
     };
-    o.verify()?;
     ensure!(
         key != "checkpoint"
             || expected.scope.git_author.is_none()
             || git.supports_checkpoint_author(),
         "local aq-git no longer supports the reserved checkpoint author"
     );
-    o.journal(move |journal| {
-        let digest = expected.digest()?;
-        journal.update_result(id, &digest, |h, _| freeze_operation(h, key, head, size))
+    update(o, expected.digest()?, move |h| {
+        freeze_operation(h, key, head, size)
     })
     .await
 }
@@ -327,19 +613,9 @@ fn freeze_operation(
     Ok(())
 }
 pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClient) -> Result<bool> {
-    let id = o.attempt_id();
-    let mut history = snapshot(o).await?;
+    let mut history = prepare_upload(o).await?;
     if history.source.receipt.is_some() {
         return Ok(true);
-    }
-    if history.source.transfer.is_none() {
-        let old = history.clone();
-        history = o
-            .journal(move |journal| {
-                let digest = old.digest()?;
-                journal.update_result(id, &digest, |h, _| start_upload(h))
-            })
-            .await?;
     }
     let manifest = history.source.transfer.as_ref().unwrap().clone();
     let upload = history.source.upload.as_ref().unwrap();
@@ -349,14 +625,11 @@ pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClien
     let observed = history.digest()?;
     let state = plan.state;
     let action = plan.action;
-    history = o
-        .journal(move |journal| {
-            journal.update_result(id, &observed, |h, _| {
-                h.source.upload = Some(state);
-                Ok(())
-            })
-        })
-        .await?;
+    history = update(o, observed, move |h| {
+        h.source.upload = Some(state);
+        Ok(())
+    })
+    .await?;
     o.verify()?;
     let status = action.execute(client).await?;
     o.verify()?;
@@ -367,29 +640,27 @@ pub(super) async fn transfer_step<O: StoppedOwner>(o: &O, client: &TransferClien
         node,
     )?;
     let digest = history.digest()?;
-    let done = o
-        .journal(move |journal| {
-            let updated = journal.update_result(id, &digest, |h, _| {
-                match next {
-                    UploadAcknowledgment::Progress(state) => h.source.upload = Some(state),
-                    UploadAcknowledgment::RetentionClaim(receipt) => {
-                        let e = h.source.export.as_ref().unwrap();
-                        steps::validate_retention_claim(
-                            &receipt,
-                            &manifest,
-                            &e.manifest,
-                            (&h.scope.source, &e.manifest.source),
-                        )?;
-                        h.source.receipt = Some(receipt);
-                    }
-                }
-                Ok(())
-            })?;
-            Ok(updated.source.receipt.is_some())
-        })
-        .await?;
-    Ok(done)
+    let updated = update(o, digest, move |h| {
+        match next {
+            UploadAcknowledgment::Progress(state) => h.source.upload = Some(state),
+            UploadAcknowledgment::RetentionClaim(receipt) => h.source.receipt = Some(receipt),
+        }
+        // Journal persistence validates the exact export against any new receipt.
+        Ok(())
+    })
+    .await?;
+    Ok(updated.source.receipt.is_some())
 }
+
+pub(super) async fn prepare_upload(o: &impl StoppedOwner) -> Result<ResultHistory> {
+    let history = snapshot(o).await?;
+    if history.source.transfer.is_some() {
+        return Ok(history);
+    }
+    // Commit the transport ID and original attempt binding before the first request.
+    update(o, history.digest()?, start_upload).await
+}
+
 fn start_upload(h: &mut ResultHistory) -> Result<()> {
     let e = h.source.export.as_ref().context("result export absent")?;
     let b = &h.scope.binding.launch;
@@ -433,100 +704,5 @@ fn start_upload(h: &mut ResultHistory) -> Result<()> {
     Ok(())
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    fn export() -> (tempfile::TempDir, ResultHistory, serde_json::Value, Vec<u8>) {
-        let root = tempfile::tempdir().unwrap();
-        let mut h = super::super::tests::history();
-        let checkpoint = aq_worker_protocol::ObjectId {
-            algorithm: aq_worker_protocol::ObjectAlgorithm::Sha1,
-            hex: "b".repeat(40),
-        };
-        h.source.checkpoint = Some(crate::source::Checkpoint {
-            workspace_id: h.scope.workspace.workspace_id,
-            workspace_generation: 2,
-            source: checkpoint.clone(),
-            retention_handle: Uuid::new_v4(),
-        });
-        let bundle = b"actual finite bundle bytes for file verifier only".to_vec();
-        let id = Uuid::new_v4();
-        let native = GitManifest {
-            format_version: 1,
-            repository_id: h.scope.source.repository_id,
-            repository_identity: h.scope.source.logical_identity.clone(),
-            binding_generation: h.scope.source.binding_generation,
-            transfer_id: id,
-            object_format: "sha1".into(),
-            base: h.scope.source.base.clone(),
-            source: checkpoint,
-            prerequisites: vec![h.scope.source.base.clone()],
-            bundle_size: bundle.len() as u64,
-            bundle_sha256: Some(format!("{:x}", Sha256::digest(&bundle))),
-            producer_installation_id: Uuid::new_v4(),
-            reference_only: false,
-            caller_correlation: serde_json::json!({}),
-        };
-        let dir = root.path().join("artifacts").join(id.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        let bytes = serde_json::to_vec_pretty(&native).unwrap();
-        for (name, data) in [
-            ("manifest.json", bytes.as_slice()),
-            ("objects.bundle", bundle.as_slice()),
-        ] {
-            let p = dir.join(name);
-            std::fs::write(&p, data).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        (
-            root,
-            h,
-            serde_json::json!({"artifact_handle":id,"manifest":native}),
-            bytes,
-        )
-    }
-    #[test]
-    fn result_export_distinguishes_raw_upload_hash_from_native_receipt_hash() {
-        let (root, h, value, bytes) = export();
-        let actual = verify_export(root.path(), &value, &h).unwrap();
-        assert_eq!(
-            actual.manifest_digest,
-            format!("{:x}", Sha256::digest(&bytes))
-        );
-        assert_ne!(
-            actual.manifest_digest,
-            actual.manifest.canonical_digest().unwrap(),
-            "pretty raw upload bytes must not be silently relabeled canonical"
-        );
-        assert_eq!(actual.manifest_bytes, bytes.len() as u64);
-    }
-    #[test]
-    fn result_export_rejects_changed_bundle_before_retention() {
-        let (root, h, value, _) = export();
-        let first = verify_export(root.path(), &value, &h).unwrap();
-        std::fs::write(
-            root.path()
-                .join("artifacts")
-                .join(first.artifact.to_string())
-                .join("objects.bundle"),
-            vec![b'x'; first.manifest.bundle_size as usize],
-        )
-        .unwrap();
-        assert!(verify_export(root.path(), &value, &h).is_err());
-    }
-    #[test]
-    fn result_export_refuses_symlink_manifest_and_out_of_scope_reply() {
-        let (root, h, mut value, _) = export();
-        let actual = verify_export(root.path(), &value, &h).unwrap();
-        let dir = root
-            .path()
-            .join("artifacts")
-            .join(actual.artifact.to_string());
-        let manifest = dir.join("manifest.json");
-        std::fs::rename(&manifest, dir.join("retained.json")).unwrap();
-        std::os::unix::fs::symlink(dir.join("retained.json"), &manifest).unwrap();
-        assert!(verify_export(root.path(), &value, &h).is_err());
-        value["manifest"]["repository_id"] = Uuid::new_v4().to_string().into();
-        assert!(verify_export(root.path(), &value, &h).is_err());
-    }
-}
+#[path = "../../../tests/source/frozen_output.rs"]
+mod tests;

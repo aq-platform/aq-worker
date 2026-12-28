@@ -1,3 +1,7 @@
+#[path = "../../aq-observation/tests/normalizers/antigravity.rs"]
+mod antigravity;
+#[path = "normalizers/codex.rs"]
+mod codex;
 #[path = "normalizers/framing.rs"]
 mod frame_tests;
 mod support;
@@ -38,6 +42,66 @@ fn usages(events: &[ObservationRecord]) -> Vec<&Usage> {
         })
         .collect()
 }
+#[test]
+fn codex_current_cli_session_preserves_messages_turns_and_per_call_usage() {
+    // Sanitized rollout written by the actual selected CLI against a scripted local
+    // Responses endpoint (two calls; usage 100/10/7/1, then 200/20/14/2).
+    let rows: Vec<Value> =
+        include_str!("../../aq-worker/tests/fixtures/codex-offline-0.180.0.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    let mut src = source(Format::CodexRollout67f0994);
+    src.native_session_key = Text::new(rows[0]["payload"]["id"].as_str().unwrap()).unwrap();
+    // Version bumps need a new native replay and parser review. The parser
+    // digest covers format code, whereas CLI selection lives in the catalog.
+    let selected = aq_harness_catalog::CODEX_CLI_VERSION;
+    assert_eq!(rows[0]["payload"]["cli_version"], selected);
+    let pair = format!("{selected}:{}", src.parser().digest.as_str());
+    assert_eq!(
+        Digest::of(pair.as_bytes()).as_str(),
+        "ea688dacd9ec2e31a4e04e40b91f8d44e7d47b0c9b6df8e70449fe0ffd550b81",
+        "requalify the selected Codex CLI and parser against native usage before updating this pair"
+    );
+    let mut state = Normalizer::new(src, 128).unwrap();
+    let events: Vec<_> = rows.iter().flat_map(|row| apply(&mut state, row)).collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.body.kind, ObservationKind::Gap { .. }))
+    );
+    let roles: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.body.kind {
+            ObservationKind::TextReference { role, .. } => Some(role.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(roles, [TextRole::User, TextRole::Assistant]);
+    let boundaries: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e.body.kind {
+            ObservationKind::TurnBoundary { in_turn } => Some(in_turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(boundaries, [true, false]);
+    let usage = usages(&events);
+    assert_eq!(usage.len(), 2);
+    for (call, scale) in usage.iter().zip([1, 2]) {
+        assert_eq!(call.call.model.as_str(), "gpt-6.3-astra");
+        assert_eq!(call.basis, CounterBasis::PerCall);
+        assert_eq!(call.counters.input, Counter::Known { value: 100 * scale });
+        assert_eq!(call.counters.output, Counter::Known { value: 7 * scale });
+        assert_eq!(
+            call.counters.cache_read,
+            Counter::Known { value: 10 * scale }
+        );
+        assert_eq!(call.counters.cache_write, Counter::Known { value: 0 });
+        assert_eq!(call.counters.reasoning, Counter::Known { value: scale });
+    }
+}
+
 #[test]
 fn codex_cumulative_native_counts_unknown_zero_and_repeated_last_are_distinct() {
     let mut s = Normalizer::new(source(Format::CodexRollout67f0994), 128).unwrap();
@@ -164,6 +228,29 @@ fn codex_recorded_stream_keeps_models_and_deltas_sum_to_final_totals() {
     let final_totals = fields.map(|key| total[key].as_u64().unwrap());
     assert_eq!(summed_deltas, final_totals);
     assert_eq!(summed_deltas, [115950, 85760, 0, 1060, 66]);
+}
+
+#[test]
+fn codex_0_166_auxiliary_rollout_rows_preserve_model_attribution() {
+    let mut s = Normalizer::new(source(Format::CodexRollout67f0994), 128).unwrap();
+    let rows = fixtures()["codex"].as_array().unwrap().clone();
+    apply(&mut s, &rows[0]);
+    apply(&mut s, &rows[1]);
+    let mut gaps = Vec::new();
+    for auxiliary in [
+        json!({"type":"world_state","payload":{"full":true,"state":{}}}),
+        json!({"type":"token_usage_record","payload":{
+            "usage":{"input_tokens":100},"thread_token_usage":{"input_tokens":100}
+        }}),
+    ] {
+        gaps.extend(apply(&mut s, &auxiliary));
+    }
+    let out = apply(&mut s, &rows[2]);
+    assert_eq!(usages(&out)[0].call.model.as_str(), "model-a");
+    assert!(
+        gaps.is_empty(),
+        "auxiliary rows emit neither usage nor gaps"
+    );
 }
 
 #[test]

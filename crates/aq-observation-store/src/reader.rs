@@ -120,6 +120,41 @@ pub(super) fn control_parser() -> ArtifactRef {
         digest: Digest::of(include_bytes!("reader.rs")),
     }
 }
+enum Extended {
+    Complete(usize),
+    Partial,
+    TooLong,
+    Changed(SourceChange),
+}
+
+/// Only called when the next Codex record crosses the ordinary frame limit.
+/// Retain the original bytes and offset. Every extra read uses the same pinned
+/// file and verifies the previous chunk's cursor and anchor.
+fn extend_codex_record(file: &SourceFile, read: &mut ReadChunk) -> Result<Extended> {
+    use engine::{MAX_CODEX_TOOL_RECORD_BYTES as MAX, framing::MAX_READ_BYTES};
+    if let Some(i) = read.bytes.iter().position(|&b| b == b'\n') {
+        return Ok(Extended::Complete(i + 1));
+    }
+    let mut cursor = read.cursor_after(read.bytes.len())?;
+    while read.bytes.len() < MAX {
+        let limit = MAX_READ_BYTES.min(MAX - read.bytes.len());
+        let part = match file.read(&cursor, limit)? {
+            ReadOutcome::Ready(chunk) => chunk,
+            ReadOutcome::Changed(reason) => return Ok(Extended::Changed(reason)),
+        };
+        if let Some(i) = part.bytes.iter().position(|&b| b == b'\n') {
+            read.bytes.extend_from_slice(&part.bytes[..=i]);
+            return Ok(Extended::Complete(read.bytes.len()));
+        }
+        if part.bytes.len() < limit {
+            return Ok(Extended::Partial);
+        }
+        cursor = part.cursor_after(part.bytes.len())?;
+        read.bytes.extend_from_slice(&part.bytes);
+    }
+    Ok(Extended::TooLong)
+}
+
 impl Store {
     pub fn attach_file_engine(
         &self,
@@ -170,13 +205,56 @@ impl Store {
         if let Some(change) = reader.change()? {
             return self.source_change(id, &reader.permit, change, observed_at_ms);
         }
-        let read = match file.read(&reader.cursor, engine::framing::MAX_READ_BYTES)? {
+        let mut read = match file.read(&reader.cursor, engine::framing::MAX_READ_BYTES)? {
             ReadOutcome::Changed(reason) => {
                 return self.source_change(id, &reader.permit, reason, observed_at_ms);
             }
             ReadOutcome::Ready(read) => read,
         };
-        let framed = engine::framing::frame(&read.bytes, read.start, reader.discarding)?;
+        let mut framed = engine::framing::frame(&read.bytes, read.start, reader.discarding)?;
+        if row.source.format == aq_observation::Format::CodexRollout67f0994
+            && let Some(i) = framed.records.iter().position(|frame| frame.oversized)
+        {
+            // Commit the complete prefix first, then collect just one long
+            // record. Never parse a tail from an existing discard chain.
+            if reader.discarding {
+                // Stop on the previous record's newline. The next record
+                // may itself need the extended reader on the next poll.
+                if let Some(end) = framed
+                    .records
+                    .iter()
+                    .position(|frame| frame.bytes.ends_with(b"\n"))
+                {
+                    framed.records.truncate(end + 1);
+                }
+            } else if i > 0 {
+                framed.records.truncate(i);
+            } else {
+                match extend_codex_record(file, &mut read)? {
+                    Extended::Changed(reason) => {
+                        return self.source_change(id, &reader.permit, reason, observed_at_ms);
+                    }
+                    Extended::Complete(bytes) => {
+                        framed.records = vec![engine::framing::Frame {
+                            start: read.start,
+                            bytes: read.bytes[..bytes].to_vec(),
+                            oversized: false,
+                        }]
+                    }
+                    // Keep the start cursor until the producer finishes the line.
+                    // A terminal drain must report incomplete collection here.
+                    Extended::Partial => {
+                        return Ok(CollectedFrame {
+                            consumed_bytes: 0,
+                            facts_added: 0,
+                            indexed_lookups: 0,
+                            blocked: true,
+                        });
+                    }
+                    Extended::TooLong => {} // Keep the existing oversized gap chain.
+                }
+            }
+        }
         let input = FileBatch {
             expected: reader,
             chunk: &read,

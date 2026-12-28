@@ -5,6 +5,8 @@ use aq_session_protocol::TerminalIdentity;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeLaunchIntent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisioning: Option<crate::native::launch::services::Provisioning>,
     pub execution_digest: Digest,
     pub binding: aq_session_protocol::LaunchBinding,
     pub grant_id: Uuid,
@@ -74,6 +76,15 @@ pub struct NativeHostHistory {
     /// can never start; only the exact request is replayed to the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure: Option<NativeClosure>,
+}
+impl NativeHostHistory {
+    /// It reached Running and nothing recorded says that it ended.
+    pub fn may_run(&self) -> bool {
+        self.running.is_some()
+            && self.stopped.is_none()
+            && self.closure.is_none()
+            && self.uncertain.is_none()
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

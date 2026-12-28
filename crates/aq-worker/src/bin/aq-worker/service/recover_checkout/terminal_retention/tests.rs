@@ -470,7 +470,7 @@ fn terminal_retention_refuses_to_replace_mismatched_journal_request() {
     );
     assert_eq!(
         fs::read(path(&custody.current, custody.attempt, "request")).unwrap(),
-        operation.bytes
+        operation.request_bytes()
     );
     custody.assert_preserved("copy_back_refused");
 }

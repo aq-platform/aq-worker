@@ -1,6 +1,8 @@
 //! Native CLI refusals expose useful causes before their conservative disposition.
 #[path = "native_cli/docker_local_executor.rs"]
 mod docker_local_executor;
+#[path = "native_cli/git_features.rs"]
+mod git_features;
 #[path = "native_cli/opencode_adapter.rs"]
 mod opencode_adapter;
 #[path = "native_cli/result_profile.rs"]
@@ -93,7 +95,7 @@ fn legacy_executor_config(root: &Path) -> serde_json::Value {
         "harness_qualifications": [artifact("harness-qualification")],
         "inventory_ttl_ms": 1000,
         "executor": {
-            "kind": "codex-0.166-exec-stdin-v1",
+            "kind": "codex-exec-stdin-v1",
             "settings": {
                 "host_root": root.join("not-created-host"),
                 "harness": manifest["harness"],

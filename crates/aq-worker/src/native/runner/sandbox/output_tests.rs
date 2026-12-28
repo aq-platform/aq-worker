@@ -198,3 +198,49 @@ async fn output_flood_does_not_delay_renewal() {
     assert!(!http.authority_lost());
     server.abort();
 }
+
+#[tokio::test]
+async fn sandbox_refused_upload_exits_with_specific_reason_while_output_flows() {
+    let _clock = crate::native::http::test_clock::TestClock::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router =
+        Router::new().fallback(|| async { (StatusCode::SERVICE_UNAVAILABLE, "handler_deadline") });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (_dir, http, _) = client(&origin, false);
+    let channels = SandboxChannels::new(&http).unwrap();
+    channels
+        .set_demand(TerminalDemand {
+            subscriptions: 1,
+            controllers: 0,
+        })
+        .unwrap();
+    let lane = channels
+        .output_from(blank_output(http.launch_binding().session))
+        .unwrap();
+    lane.accept(&ControlEvent::Bytes(b"first".to_vec()))
+        .unwrap();
+    let (_cancel, shutdown) = watch::channel(false);
+    let producer = async {
+        loop {
+            lane.accept(&ControlEvent::Bytes(b"flow".to_vec())).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::select! {
+            result = lane.run_with_window(shutdown, std::time::Duration::from_millis(100)) => result,
+            () = producer => unreachable!(),
+        }
+    }).await.unwrap().unwrap_err();
+    assert!(stopped.to_string().starts_with("observation_refusal:"));
+    assert!(
+        !http.authority_lost(),
+        "availability loss does not relax or revoke identity"
+    );
+    assert!(
+        lane.has_gap().unwrap(),
+        "bounded tail continued consuming producer events"
+    );
+    server.abort();
+}

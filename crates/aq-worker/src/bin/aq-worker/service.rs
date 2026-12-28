@@ -1,8 +1,11 @@
 //! `aq-worker run --service-config` and `aq-worker service ...` (spec 0007 phase 1):
 //! the glue between `aq-node-service` and the native pipeline.
+mod disk;
 mod enrollment;
+mod journal_snapshot;
 mod lost_attempt;
 mod machine_reporting;
+mod owed_push;
 mod recover_checkout;
 mod recovery;
 mod release_sandbox;
@@ -29,8 +32,9 @@ use aq_worker::{
     native::journal::{Journal, RecoveryHold},
     native::runner::{
         ClaudeDockerExecutor, ExecutorConfig, NativeConfig, NativeExecutor, RunDisposition,
-        SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, lock_recovery_scope,
-        retained_attempts, run_node_slot, run_until_attempt, salvage_interrupted,
+        SalvageDisposition, claimed_attempts, destroy_claimed_sandboxes, forget_agent_channel,
+        lock_recovery_scope, readopt_running, retained_attempts, run_node_slot, run_until_attempt,
+        salvage_interrupted, settled_claimed_attempts, unconfirmed_retention_attempt,
     },
 };
 use clap::{Args, Subcommand};
@@ -70,6 +74,27 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
+    /// Queue a retained reconciliation archive after its recovery failure is fixed.
+    RecoverArchive {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        node: u32,
+        #[arg(long)]
+        slot: u32,
+        #[arg(long)]
+        archive_id: Uuid,
+    },
+    /// Verify this worker's digest and checkpoint command in a pinned sandbox image.
+    #[cfg(feature = "provider_records")]
+    CheckSandboxWorker {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        image: String,
+    },
+    /// Read the current hold and journal identity for one slot of an enrolled node.
+    DiagnoseHold(recover_checkout::diagnose::DiagnoseHold),
     /// Destroy the stopped sandbox an attempt of this slot preserved (its work was never
     /// copied back, so the service never destroys it). The reason is recorded as the destroy
     /// evidence.
@@ -109,6 +134,43 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
+        ServiceCmd::RecoverArchive {
+            profile,
+            node,
+            slot,
+            archive_id,
+        } => {
+            let (machine, _) = loaded(&profile)?;
+            ensure!(
+                machine.enrolled_nodes().contains(&node)
+                    && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&slot),
+                "unknown node or slot"
+            );
+            machine
+                .for_node(node)
+                .request_archived_recovery(slot, archive_id)
+        }
+        #[cfg(feature = "provider_records")]
+        ServiceCmd::CheckSandboxWorker { socket, image } => {
+            use aq_sandbox_archive::docker_engine::{Api, UnixSocketTransport, validate_socket};
+            let (_, digest) = image
+                .rsplit_once('@')
+                .context("sandbox image must be pinned")?;
+            aq_worker::backend::TemplateDigest::parse(digest)?;
+            validate_socket(&socket).map_err(anyhow::Error::msg)?;
+            let worker = aq_worker::native::launch::claude_docker::own_driver()?
+                .0
+                .checkpoint_worker();
+            let api = Api::new(
+                UnixSocketTransport::new(socket),
+                "/v1.44",
+                std::time::Duration::from_secs(15),
+            );
+            worker.probe(&api, &image).await?;
+            println!("sandbox checkpoint worker self-check passed");
+            Ok(())
+        }
+        ServiceCmd::DiagnoseHold(diagnose) => diagnose.run(),
         ServiceCmd::ReleaseSandbox(release) => release.run().await,
     }
 }
@@ -116,6 +178,7 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
 /// The native pipeline behind the supervisor: one `run_until_attempt` per call.
 pub struct NativeSlotBackend {
     template: PathBuf,
+    source_recovery_pass_limit: u32,
     conversation_root: Option<PathBuf>,
     /// Attempts whose restart handoff notice the server accepted; a retried recovery does
     /// not post them again.
@@ -131,6 +194,10 @@ pub struct NativeSlotBackend {
     /// Spec 0017: each node's pulled admitted environments, shared by its slots.
     #[cfg(feature = "project_environments")]
     environments: std::collections::BTreeMap<Uuid, aq_environment_builder::node::Held>,
+    /// Each supervisor shares its report and template advertisements with its slots.
+    /// Installs, holds and removals meet on disk under `<state_root>/harnesses`.
+    #[cfg(feature = "provider_records")]
+    bundles: std::collections::BTreeMap<Uuid, aq_node_service::harness_bundles::NodeBundles>,
     /// The sandbox daemon's storage roots, read once for every node and slot of this service
     /// (they share the template's daemon), not on each admission check.
     daemon: aq_sandbox_archive::docker_engine::DaemonCache,
@@ -170,6 +237,7 @@ fn start_observations(
             poll: ms(o.poll_ms),
             retry_start: ms(o.retry_start_ms),
             retry_max: ms(o.retry_max_ms),
+            refusal_window: std::time::Duration::from_secs(60),
             finish_drain: ms(o.finish_drain_ms),
         };
         let directory = config.state_root.join("observations");
@@ -241,6 +309,8 @@ impl NativeSlotBackend {
     pub fn new(template: PathBuf) -> Self {
         Self {
             template,
+            source_recovery_pass_limit: aq_node_service::RetryConfig::default().recovery_pass_limit
+                - 1,
             conversation_root: None,
             notified: Default::default(),
             manual_pause: Default::default(),
@@ -250,14 +320,32 @@ impl NativeSlotBackend {
             transcript_bound: None,
             #[cfg(feature = "project_environments")]
             environments: Default::default(),
+            #[cfg(feature = "provider_records")]
+            bundles: Default::default(),
             daemon: Default::default(),
         }
     }
+    fn load_native_config(&self, _node: Uuid) -> Result<NativeConfig> {
+        #[cfg(feature = "provider_records")]
+        if let Some(bundles) = self
+            .bundles
+            .get(&_node)
+            .and_then(|bundles| bundles.0.as_ref())
+        {
+            return NativeConfig::load_for_node(bundles.template_allowlist(&self.template));
+        }
+        NativeConfig::load(&self.template)
+    }
     fn native_config(&self, ctx: &SlotContext) -> Result<NativeConfig> {
-        let mut cfg = slot_native_config(&self.template, ctx)?;
+        let cfg = configure_slot(self.load_native_config(ctx.node_id)?, ctx)?;
+        Ok(self.node_settings(cfg, ctx.node_id))
+    }
+    /// The node's live Settings, held environments and bundles over its template: what a
+    /// slot's admission check and a qualification job (`qualification`) both see.
+    fn node_settings(&self, mut cfg: NativeConfig, node_id: Uuid) -> NativeConfig {
         // The node's Settings, live: a change applies at the slot's next admission check.
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(node)) =
-            (&mut cfg.executor, self.sessions.get(&ctx.node_id))
+            (&mut cfg.executor, self.sessions.get(&node_id))
         {
             let limits = aq_sandbox_archive::LiveLimits(node.limits.clone());
             if let Some(cache) = &mut settings.host.build_cache {
@@ -266,13 +354,21 @@ impl NativeSlotBackend {
             settings.host.docker_local.node_limits = limits;
             settings.host.docker_local.daemon = self.daemon.clone();
         }
+        // Spec 0022: a bundle installed since the last cycle is used at this one, no restart.
+        #[cfg(feature = "provider_records")]
+        if let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+            &mut cfg.executor
+        {
+            settings.host.docker_local.harness_bundles =
+                self.bundles.get(&node_id).cloned().unwrap_or_default();
+        }
         #[cfg(feature = "project_environments")]
         if let (Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }), Some(held)) =
-            (&mut cfg.executor, self.environments.get(&ctx.node_id))
+            (&mut cfg.executor, self.environments.get(&node_id))
         {
             settings.host.docker_local.environments = held.clone();
         }
-        Ok(cfg)
+        cfg
     }
 }
 /// Recovery's `launch_closure_pending`: an execution was granted and the journal holds no
@@ -288,7 +384,6 @@ fn held_if_permanent(recovered: Result<RecoverOutcome>) -> Result<RecoverOutcome
     match recovered {
         Err(e) => match e.downcast_ref::<RecoveryHold>() {
             Some(RecoveryHold(reason, cause)) => {
-                tracing::error!("recovery held: {reason}: {cause:#}");
                 Ok(RecoverOutcome::Held(format!("{reason}: {cause:#}")))
             }
             None => Err(e),
@@ -311,7 +406,9 @@ fn registration_host_root(executor: &mut Option<ExecutorConfig>, ctx: &SlotConte
 /// The native template, pointed at the slot's state (journal, Git) and runtime directory
 /// (aq-git's socket, the session host root). The renderer is the template's own.
 fn slot_native_config(template: &Path, ctx: &SlotContext) -> Result<NativeConfig> {
-    let mut cfg = NativeConfig::load(template)?;
+    configure_slot(NativeConfig::load(template)?, ctx)
+}
+fn configure_slot(mut cfg: NativeConfig, ctx: &SlotContext) -> Result<NativeConfig> {
     cfg.capacity.slots = 1;
     cfg.state_dir = ctx.state_dir.clone();
     cfg.git_socket = ctx.git_socket.clone();
@@ -356,12 +453,23 @@ async fn stop_attempt_sandboxes(
     }
     Ok(())
 }
-/// What a restarted node tells the server about an interrupted attempt: the reason the service
-/// recorded before the cut (a deliberate stop stays exempt from budgets), else a plain restart.
+/// What a restarted node tells the server about an interrupted attempt: the reason recorded
+/// before the cut (an owner stop stays exempt from budgets), else a plain restart.
 fn restart_reason(ctx: &SlotContext, attempt: Uuid) -> HandoffReason {
-    recorded_handoff(&ctx.host_root, &ctx.state_dir, attempt).unwrap_or(HandoffReason::Restart)
+    recorded_handoff(&ctx.host_root, attempt).unwrap_or(HandoffReason::Restart)
 }
 
+impl NativeSlotBackend {
+    /// Failed source recovery passes before its hold: one pass before the supervisor's own
+    /// limit, which follows the server's Setting once a control reply carried it.
+    fn source_pass_limit(&self, node: Uuid) -> u32 {
+        let limits = self.sessions.get(&node).and_then(|session| {
+            *(session.limits.read()).unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let configured = self.source_recovery_pass_limit + 1;
+        aq_protocol::NodeLimits::recovery_pass_limit(limits.as_ref(), configured) - 1
+    }
+}
 #[async_trait::async_trait]
 impl SlotBackend for NativeSlotBackend {
     async fn node_control(
@@ -381,12 +489,15 @@ impl SlotBackend for NativeSlotBackend {
             .register_current(|operation_id, slots| async move {
                 let worker = WorkerConfig::load(&ctx.enrollment)?;
                 let template = self.template.display();
-                let mut config = NativeConfig::load(&self.template)
+                let mut config = self
+                    .load_native_config(ctx.node_id)
                     .with_context(|| format!("native template {template}"))?;
                 registration_host_root(&mut config.executor, &ctx)?;
                 ClaudeDockerExecutor::configured(&worker)?
                     .preflight(&config)
                     .with_context(|| format!("executor of native template {template}"))?;
+                // Reprobed on every registration, so no source feature outlives its runtime.
+                let capabilities = config.registered_capabilities()?;
                 let client = aq_worker::native::http::NativeClient::from_config(&worker)?
                     .for_node_slot(1, slots);
                 client
@@ -398,7 +509,7 @@ impl SlotBackend for NativeSlotBackend {
                             boot_id: session.boot_id,
                         },
                         runtime: config.runtime.runtime,
-                        capabilities: config.capabilities,
+                        capabilities,
                         features: config.features,
                     })
                     .await?;
@@ -438,7 +549,7 @@ impl SlotBackend for NativeSlotBackend {
     }
     async fn release_claimed(&self, ctx: SlotContext) -> Result<usize> {
         let cfg = self.native_config(&ctx)?;
-        let claimed = destroyable(&ctx.state_dir, claimed_attempts(&cfg, ctx.node_id)?);
+        let claimed = destroyable(&ctx.state_dir, settled_claimed_attempts(&cfg, ctx.node_id)?);
         let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &cfg.executor
         else {
             return Ok(0);
@@ -452,8 +563,52 @@ impl SlotBackend for NativeSlotBackend {
         let root = &settings.host.root;
         destroy_claimed_sandboxes(&mut backend, root, ctx.node_id, &claimed).await
     }
+    fn reclamation_receipts(
+        &self,
+        ctx: &SlotContext,
+    ) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+        aq_worker::native::runner::reclamation_receipts(&self.native_config(ctx)?, ctx.node_id)
+    }
+    fn host_alive(&self, ctx: &SlotContext) -> bool {
+        aq_session_host::SessionHost::any_running(&ctx.host_root)
+    }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
         retained_attempts(&self.native_config(ctx)?, ctx.node_id)
+    }
+    fn unconfirmed_retention(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        unconfirmed_retention_attempt(&self.native_config(ctx)?, ctx.node_id)
+    }
+    fn unconfirmed_worktree_claim(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        let pending = aq_worker::native::runner::unconfirmed_worktree_claim(
+            &self.native_config(ctx)?,
+            ctx.node_id,
+        )?;
+        let kept = recovery::terminal_retention::released(&ctx.state_dir)?;
+        Ok(pending.filter(|attempt| kept.as_ref().is_none_or(|k| k.attempt_id != *attempt)))
+    }
+    fn build(&self) -> &str {
+        env!("AQ_WORKER_VERSION")
+    }
+    async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
+        self.owed_source_push(ctx).await
+    }
+    async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
+        self.push_owed_source(ctx, attempt).await
+    }
+    async fn owed_push_final(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+        error: &anyhow::Error,
+    ) -> bool {
+        self.owed_push_refused_for_good(ctx, attempt, error).await
+    }
+    async fn keep_owed(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+    ) -> Result<aq_node_service::KeptPush> {
+        self.keep_owed_source(ctx, attempt).await
     }
 }
 
@@ -523,9 +678,25 @@ impl aq_environment_builder::node::Templates for NodeTemplates {
         let mut docker = self.0.clone();
         docker.admit(std::slice::from_ref(environment))?;
         let digest = aq_worker::backend::TemplateDigest::parse(environment.digest.clone())?;
+        let transport =
+            aq_worker::backend::docker_local::UnixSocketTransport::new(docker.socket.clone());
         let mut backend =
-            aq_worker::backend::docker_local::DockerLocalBackend::connect_unix(docker).await?;
-        Ok(backend.pull_template(&digest).await?)
+            aq_worker::backend::docker_local::DockerLocalBackend::connect_template_checker(
+                docker, transport,
+            )
+            .await
+            .map_err(|error| {
+                use aq_environment_builder::node::PullError;
+                use aq_worker::backend::BackendError;
+                let detail = format!("connect sandbox daemon: {error}");
+                match error {
+                    BackendError::Uncertain(_) | BackendError::Unavailable(_) => {
+                        PullError::Uncertain(detail)
+                    }
+                    _ => PullError::Failed(detail),
+                }
+            })?;
+        Ok(backend.ensure_template(&digest).await?)
     }
     async fn remove(
         &mut self,
@@ -573,6 +744,107 @@ async fn hold_environments(
         tracing::error!(%node, "admitted environments not held: {e:#}");
     }
 }
+/// Self-repair P47, R16: runs the node's qualification jobs (the projects' `node_check`) in
+/// sandboxes set up as its attempts' are, from the same live settings a slot admits with.
+#[cfg(feature = "project_environments")]
+async fn qualify_node(
+    worker: WorkerConfig,
+    config: ServiceConfig,
+    backend: Arc<NativeSlotBackend>,
+    stop: watch::Receiver<bool>,
+) {
+    use aq_environment_builder::qualify;
+    use aq_worker::backend::{Ownership, docker_local::DockerLocalBackend};
+    let node = worker.node_id;
+    let (Ok(native), Some(session)) = (
+        backend.load_native_config(node),
+        backend.sessions.get(&node),
+    ) else {
+        return tracing::error!(%node, "qualification jobs not run: no native config or session");
+    };
+    let boot = session.boot_id;
+    let cf = (worker.cf_client_id.as_deref()).zip(worker.cf_client_secret.as_deref());
+    let remote = || aq_node_git::Remote::new(&worker.server_url, &worker.credential, cf);
+    let git = native.node_git.as_ref().map(|c| c.node(remote()));
+    let server = aq_environment_builder::Server {
+        url: worker.server_url.clone(),
+        credential: worker.credential.clone(),
+        cf_access: worker
+            .cf_client_id
+            .clone()
+            .zip(worker.cf_client_secret.clone()),
+        max_reply_bytes: config.environments.max_reply_bytes,
+    };
+    // As often as an idle node renews its presence (`NodeInventory::poll_need`).
+    let interval = std::time::Duration::from_millis(native.inventory_ttl_ms / 2);
+    let work = config
+        .state_root
+        .join("qualifications")
+        .join(node.to_string());
+    let sandbox = |job: qualify::Job, tree: PathBuf| {
+        let (backend, stop) = (backend.clone(), stop.clone());
+        async move {
+            let cfg = backend.node_settings(backend.load_native_config(node)?, node);
+            let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = cfg.executor
+            else {
+                bail!("this node has no docker-local executor");
+            };
+            use aq_worker::sandbox_driver::qualify::{driver_config, harness};
+            if harness(&job.harness).is_none() {
+                let reason = format!(
+                    "harness {:?} does not run in a docker-local sandbox",
+                    job.harness
+                );
+                return Ok(qualify::refused(reason));
+            }
+            let owner = Ownership {
+                node_id: node,
+                boot_id: boot,
+                attempt_id: job.job_id,
+            };
+            // An environment the node does not hold is the job's failure, with that reason.
+            let limit =
+                (job.limit_secs > 0).then(|| std::time::Duration::from_secs(job.limit_secs));
+            let (driver, _lease) = driver_config(&settings, owner, &job, tree)?;
+            let connect = DockerLocalBackend::connect_unix;
+            let commands = &job.commands;
+            aq_worker::sandbox_driver::qualify::run(&driver, commands, limit, connect, stop).await
+        }
+    };
+    if let Err(e) = qualify::run(&server, git, work, interval, stop.clone(), sandbox).await {
+        tracing::error!(%node, "qualification jobs stopped: {e:#}");
+    }
+}
+/// The node's one heartbeat. Only AQ's own refusal of the credential (revoked or invalid) stops
+async fn node_presence(
+    worker: WorkerConfig,
+    backend: Arc<NativeSlotBackend>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let node = worker.node_id;
+    let Ok(base) = backend.load_native_config(node) else {
+        return;
+    };
+    let Some(session) = backend.sessions.get(&node).cloned() else {
+        return;
+    };
+    let interval = std::time::Duration::from_millis((base.inventory_ttl_ms / 3).clamp(250, 5_000));
+    while !*stop.borrow() {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = stop.changed() => break,
+        }
+        let Ok(raw) = backend.load_native_config(node) else {
+            continue;
+        };
+        let cfg = backend.node_settings(raw, node);
+        if let Err(e) = aq_worker::native::runner::keep_node_presence(&worker, &cfg, &session).await
+        {
+            tracing::warn!(%node, "node presence keepalive failed: {e:#}");
+        }
+    }
+}
+
 /// The node's one heartbeat. Only AQ's own refusal of the credential (revoked or invalid) stops
 /// the node; any other error (an edge 401/403, a 5xx AQ did not mark transient, a protocol
 /// refusal) is logged and the loop is started again after a jittered back-off.
@@ -719,6 +991,9 @@ fn status(profile: &str) -> Result<()> {
                 if let Some(enrolled) = &enrolled {
                     recover_checkout::detach::print_custody(&view, slot, enrolled.node_id);
                 }
+                for (attempt, why) in push_failures(&view.current(slot).join("git/worktrees")) {
+                    println!("    recorded commits of attempt {attempt} not pushed yet: {why}");
+                }
             }
             println!("  {}", usable_line(&view, &slots));
         }
@@ -732,6 +1007,26 @@ fn status(profile: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+/// The background pushes of recorded commits that failed (`<worktree>.push-failed`), by
+/// attempt. The next record or the result push retries them.
+fn push_failures(worktrees: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(worktrees) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|e| e == aq_node_git::PUSH_FAILED)
+        })
+        .filter_map(|path| {
+            let attempt = path.file_stem()?.to_string_lossy().into_owned();
+            let why = std::fs::read_to_string(&path).ok()?;
+            Some((attempt, why.trim().chars().take(240).collect()))
+        })
+        .collect()
 }
 /// The service's umask line of `service status`. A umask that leaves group or world write on
 /// the worktrees the worker's Git creates fails every attempt's result source check.
@@ -784,17 +1079,28 @@ fn recovery_action(profile: &str, node: u32, slot: u32, why: &str) -> String {
         )
     };
     match hold_code(why) {
-        "sandbox_absent" => command("the retained checkout's commit", ""),
+        "sandbox_absent" => format!(
+            "{} Add `--terminal-retention --detach` to keep the stopped generation in custody and return the slot to polling after confirmation.",
+            command("the retained checkout's commit", "")
+        ),
         "credential_in_workspace" | "copy_back_refused" => command(
             "the attempt's original input checkpoint",
             " --original-checkpoint",
         ),
         "terminal_retention_pending" | "terminal_detach_failed" => format!(
-            "recovery: automatic terminal retention rechecks attempt {attempt}. Resolve the recorded cause with the AQ owner"
+            "recovery: automatic terminal retention rechecks attempt {attempt}. Run `aq-worker service diagnose-hold --profile {profile} --node {node} --node-id <node-uuid> --slot {slot} --expected-attempt-id {attempt}` and share the original output identity and recorded cause with the AQ owner."
+        ),
+        "result_source_workspace_missing" => format!(
+            "recovery: source retention is held for stopped attempt {attempt}. Ask the enrolled host owner and AQ owner to check local custody and central aq-git receipts for the original assignment."
+        ),
+        "result_source_workspace_changed" => format!(
+            "recovery: source retention is held for stopped attempt {attempt}. Verify the original workspace route, directory identity and permissions with the enrolled host owner."
+        ),
+        "result_source_retention_failed" => format!(
+            "recovery: source retention is held for stopped attempt {attempt}. Share this reason with the AQ owner"
         ),
         aq_node_service::RECOVERY_EXHAUSTED => format!(
-            "recovery: retries stopped after {} failures in a row; the attempt's sandbox and the slot's state are kept, and the slot is rechecked every minute and freed once recovery succeeds. Fix the cause in this reason, or escalate it with attempt {attempt} to the AQ owner",
-            aq_node_service::RECOVERY_RETRY_BOUND
+            "recovery: the slot reached its recovery pass limit. The attempt's sandbox and the slot's state are kept. The slot is rechecked every minute and freed once recovery succeeds. Fix the recorded cause or escalate it with attempt {attempt} to the AQ owner"
         ),
         code => format!(
             "recovery: no local recovery command for {code}; escalate to the AQ owner with this slot's reason (the slot takes no work until then)"

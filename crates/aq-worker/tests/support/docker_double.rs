@@ -88,6 +88,9 @@ struct State {
     /// Extra files the fixture runner writes when it starts with material
     /// (a harness's own output, for driver tests).
     start_files: Vec<(String, Vec<u8>)>,
+    /// Files the fixture runner writes whenever it starts (a runner without
+    /// material, such as a qualification's).
+    any_start_files: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Clone)]
@@ -124,6 +127,7 @@ impl ScriptedDocker {
                 volume_sizes: BTreeMap::new(),
                 volume_opts: BTreeMap::new(),
                 start_files: Vec::new(),
+                any_start_files: Vec::new(),
             })),
             paused: Arc::new(watch::channel(false).0),
         }
@@ -165,6 +169,11 @@ impl ScriptedDocker {
     pub fn runner(self, runner: Runner) -> Self {
         self.state.lock().unwrap().runner = runner;
         self
+    }
+    /// The fixture runner writes `data` at `path` whenever it starts.
+    #[allow(dead_code)]
+    pub fn on_any_start_write(&self, path: &str, data: Vec<u8>) {
+        (self.state.lock().unwrap().any_start_files).push((path.into(), data));
     }
     /// The fixture runner also writes `data` at `path` when it starts with material.
     pub fn on_start_write(&self, path: &str, data: Vec<u8>) {
@@ -247,6 +256,41 @@ impl ScriptedDocker {
 }
 
 impl DockerTransport for ScriptedDocker {
+    async fn workspace(
+        &self,
+        request: aq_sandbox_archive::docker_engine::WorkspaceRequest,
+    ) -> Result<aq_sandbox_archive::docker_engine::WorkspaceResponse, TransportError> {
+        use std::io::{Read, Seek, Write};
+        let mut bytes = Vec::new();
+        let method = if let Some(file) = request.upload {
+            file.reopen()
+                .map_err(TransportError::io)?
+                .read_to_end(&mut bytes)
+                .map_err(TransportError::io)?;
+            DockerMethod::Put
+        } else {
+            DockerMethod::Get
+        };
+        let response = self
+            .send(DockerRequest {
+                method,
+                path: request.path,
+                content_type: Some("application/x-tar"),
+                body: zeroize::Zeroizing::new(bytes),
+                max_response_bytes: usize::MAX,
+            })
+            .await?;
+        let mut archive = tempfile::NamedTempFile::new().map_err(TransportError::io)?;
+        archive
+            .write_all(&response.body)
+            .map_err(TransportError::io)?;
+        archive.rewind().map_err(TransportError::io)?;
+        Ok(aq_sandbox_archive::docker_engine::WorkspaceResponse {
+            status: response.status,
+            archive,
+        })
+    }
+
     async fn send(&self, request: DockerRequest) -> Result<DockerResponse, TransportError> {
         self.state
             .lock()
@@ -386,6 +430,7 @@ fn route(state: &mut State, request: &DockerRequest) -> DockerResponse {
             }
             ok_json(200, json!({}))
         }
+<<<<<<< HEAD
         (Post, ["containers", name, "stop"]) => {
             let canonical = state
                 .containers
@@ -393,6 +438,10 @@ fn route(state: &mut State, request: &DockerRequest) -> DockerResponse {
                 .find_map(|(key, container)| (container.id == *name).then(|| key.clone()));
             state.stop_container(canonical.as_deref().unwrap_or(name))
         }
+=======
+        (Post, ["containers", name, "stop"]) => state.stop_container(name),
+        (Post, ["containers", name, "kill"]) => state.stop_container(name),
+>>>>>>> refs/remotes/central/main
         (Delete, ["containers", name]) => state.delete_container(name),
         (Get, ["volumes"]) => state.list_volumes(&query),
         (Post, ["volumes", "create"]) => state.create_volume(&request.body),

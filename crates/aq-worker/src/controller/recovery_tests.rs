@@ -71,13 +71,16 @@ impl PermitProvider for Provider {
                     }
                     let mut p = p.clone();
                     p.binding.node = r.current.clone();
-                    ReadoptionResult::Rebound { permit: p }
+                    ReadoptionResult::Rebound {
+                        permit: p,
+                        last_output_sequence: None,
+                    }
                 })
                 .collect(),
         };
         response.validate_for(r, &old, now_ms())?;
         for result in &response.results {
-            if let ReadoptionResult::Rebound { permit } = result {
+            if let ReadoptionResult::Rebound { permit, .. } = result {
                 self.permits
                     .insert(permit.binding.attempt_id, permit.clone());
             }

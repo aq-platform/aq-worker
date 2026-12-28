@@ -197,7 +197,8 @@ impl HostPlan {
     }
     pub fn validate_permit_at(&self, permit: &ExecutionPermit, boot: Uuid, now: u64) -> Result<()> {
         self.validate()?;
-        permit.validate_at(&self.session, &self.digest()?, now)?;
+        let cap = super::absence_cap(&self.resources);
+        permit.validate_window(&self.session, &self.digest()?, now, cap)?;
         ensure!(
             boot == self.machine_boot_id
                 && now >= self.admitted_boot_ms

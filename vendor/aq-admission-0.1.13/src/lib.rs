@@ -246,7 +246,44 @@ pub struct MaterialLease {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
 }
+/// The local OpenCode route installs an empty credential store. The lease
+/// identifies an authorized endpoint record, never a model secret.
+pub const LOCAL_ENDPOINT_PURPOSE: &str = "local-endpoint";
+pub const EMPTY_OPENCODE_STORE: &[u8] = b"{}";
+
+pub fn local_ollama(manifest: &aq_session_protocol::LaunchManifest) -> bool {
+    manifest.harness.harness.as_str() == "opencode" && manifest.model.provider.as_str() == "ollama"
+}
+
+fn endpoint_profile(profile: &ArtifactRef) -> bool {
+    profile.version.as_str() == "1"
+        && profile
+            .id
+            .as_str()
+            .strip_prefix("aq.provider-record/")
+            .and_then(|id| id.parse::<Uuid>().ok())
+            .is_some_and(|id| !id.is_nil())
+}
+
 impl MaterialLease {
+    fn matches_manifest(&self, manifest: &aq_session_protocol::LaunchManifest) -> bool {
+        if self.provider.as_str() != manifest.model.provider.as_str() {
+            return false;
+        }
+        if local_ollama(manifest) {
+            return manifest.credentials.is_empty()
+                && self.purpose.as_str() == LOCAL_ENDPOINT_PURPOSE
+                && endpoint_profile(&self.credential_profile)
+                && self.material_bytes == EMPTY_OPENCODE_STORE.len() as u64
+                && self.material_digest == Digest::of(EMPTY_OPENCODE_STORE);
+        }
+        self.purpose.as_str() != LOCAL_ENDPOINT_PURPOSE
+            && manifest.credentials.iter().any(|c| {
+                c.credential_profile == self.credential_profile
+                    && c.purpose.as_str() == self.purpose.as_str()
+            })
+    }
+
     pub fn validate(&self) -> Result<()> {
         require(self.schema_version == 1, "material version")?;
         id(self.lease_id)?;
@@ -279,12 +316,7 @@ impl MaterialLease {
         offer.validate().map_err(|_| Invalid("profiled offer"))?;
         current(self.issued_at_ms, self.expires_at_ms, now)?;
         require(
-            self.binding == offer.binding
-                && self.provider.as_str() == offer.manifest.model.provider.as_str()
-                && offer.manifest.credentials.iter().any(|c| {
-                    c.credential_profile == self.credential_profile
-                        && c.purpose.as_str() == self.purpose.as_str()
-                }),
+            self.binding == offer.binding && self.matches_manifest(&offer.manifest),
             "material offer scope mismatch",
         )
     }

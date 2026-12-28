@@ -1,5 +1,8 @@
 //! Request bodies for the retained-source path through local aq-git.
-use crate::{ObjectId, SourceBinding, git_author::GitAuthor};
+use crate::{
+    CentralRetentionReceipt, ObjectId, SourceBinding, TransferManifest, Validate,
+    git_author::GitAuthor,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -169,4 +172,28 @@ impl GitManifest {
         use sha2::{Digest, Sha256};
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
     }
+}
+
+/// Association validation only: the caller must own the authenticated central
+/// exchange and actual retained export. A deserialized receipt is not authority.
+pub fn validate_retention_claim(
+    receipt: &CentralRetentionReceipt,
+    transfer: &TransferManifest,
+    native: &GitManifest,
+    (binding, checkpoint): (&SourceBinding, &ObjectId),
+) -> Result<()> {
+    receipt.validate()?;
+    anyhow::ensure!(
+        receipt.transfer_id == transfer.transfer_id
+            && receipt.retention_handle == native.transfer_id
+            && receipt.manifest_digest == native.canonical_digest()?,
+        "central receipt manifest/transfer mismatch"
+    );
+    anyhow::ensure!(
+        receipt.repository_id == binding.repository_id
+            && receipt.binding_generation == binding.binding_generation
+            && receipt.source == *checkpoint,
+        "central source receipt binding mismatch"
+    );
+    Ok(())
 }

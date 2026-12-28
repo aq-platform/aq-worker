@@ -1,6 +1,12 @@
 //! Disposable output publication is independent of host stop/control. A missing
 //! human Watch is normal; exact pending exchanges remain owned by the relay.
+use super::upload_recovery::{REFUSAL, Recovery, WINDOW};
 use crate::native::launch::PhaseOutputRelay;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tracing::instrument::WithSubscriber;
 
 #[derive(Default)]
 struct PublisherStatus {
@@ -62,12 +68,26 @@ impl PublisherStatus {
 pub(crate) struct OutputPublisher {
     upload: tokio::task::JoinHandle<()>,
     polling: tokio::task::JoinHandle<()>,
+    refused: Arc<AtomicBool>,
 }
 impl OutputPublisher {
     pub(crate) fn start(relay: PhaseOutputRelay) -> Self {
+        Self::start_with_window(relay, WINDOW)
+    }
+    pub(crate) fn start_with_window(relay: PhaseOutputRelay, window: std::time::Duration) -> Self {
         let polling = tokio::spawn(poll_watches(relay.clone()));
-        let upload = tokio::spawn(upload_output(relay));
-        Self { upload, polling }
+        let refused = Arc::new(AtomicBool::new(false));
+        let upload =
+            tokio::spawn(upload_output(relay, refused.clone(), window).with_current_subscriber());
+        Self {
+            upload,
+            polling,
+            refused,
+        }
+    }
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.refused.load(Ordering::SeqCst), REFUSAL);
+        Ok(())
     }
 }
 async fn poll_watches(relay: PhaseOutputRelay) {
@@ -88,51 +108,78 @@ async fn poll_watches(relay: PhaseOutputRelay) {
     }
 }
 
-fn upload_interval(failures: u32) -> std::time::Duration {
-    if failures == 0 {
-        return std::time::Duration::from_millis(50);
-    }
-    let base = 1000_u64.saturating_mul(u64::from(failures.min(4)));
-    std::time::Duration::from_millis(base + u64::from(rand::random::<u8>()))
-}
-
-async fn upload_output(relay: PhaseOutputRelay) {
+async fn upload_output(
+    relay: PhaseOutputRelay,
+    refused: Arc<AtomicBool>,
+    window: std::time::Duration,
+) {
     let mut registered = false;
-    let mut failures = 0_u32;
+    let mut recovery = Recovery::new(window);
     let mut registration_status = PublisherStatus::default();
     let mut upload_status = PublisherStatus::default();
     loop {
-        let result = if registered {
-            let result = relay.upload_once().await;
-            upload_status.record(
-                &relay,
-                "upload",
-                result.as_ref().map(|ack| {
-                    if ack.is_some() {
-                        "acknowledged"
-                    } else {
-                        "idle"
-                    }
-                }),
-            );
-            result.map(|_| ())
-        } else {
-            let result = relay.register().await;
-            registration_status.record(&relay, "register", result.as_ref().map(|_| "registered"));
-            result.map(|_| {
-                registered = true;
-            })
+        if recovery.expired() {
+            report_refusal(&relay, &refused);
+            return;
+        }
+        let deadline = recovery.deadline();
+        let exchange = async {
+            if registered {
+                let result = relay.upload_once().await;
+                upload_status.record(
+                    &relay,
+                    "upload",
+                    result.as_ref().map(|ack| {
+                        if ack.is_some() {
+                            "acknowledged"
+                        } else {
+                            "idle"
+                        }
+                    }),
+                );
+                result.map(|ack| ack.is_some())
+            } else {
+                let result = relay.register().await;
+                registration_status.record(
+                    &relay,
+                    "register",
+                    result.as_ref().map(|_| "registered"),
+                );
+                result.map(|_| {
+                    registered = true;
+                    true
+                })
+            }
         };
-        if result.is_ok() {
-            failures = 0;
-        } else {
-            failures = failures.saturating_add(1);
+        let result = tokio::time::timeout_at(deadline, exchange).await;
+        let no_watch = registered
+            && matches!(&result, Ok(Err(error)) if error.downcast_ref::<aq_terminal_bridge::http::RelayRefusal>().is_some_and(|e| e.0 == 409));
+        if no_watch || matches!(result, Ok(Ok(true))) {
+            recovery.succeeded();
+        } else if !matches!(result, Ok(Ok(false))) {
+            recovery.failed();
+        }
+        if recovery.expired() || result.is_err() {
+            report_refusal(&relay, &refused);
+            return;
         }
         // Errors do not discard pending bytes or grant any new right.
         // Transport retry is explicit, bounded and output-only; no
         // execution/terminal-input operation uses this policy.
-        tokio::time::sleep(upload_interval(failures)).await;
+        let delay = if no_watch {
+            std::time::Duration::from_secs(1)
+        } else {
+            recovery.delay()
+        };
+        tokio::time::sleep(delay).await;
     }
+}
+
+fn report_refusal(relay: &PhaseOutputRelay, refused: &AtomicBool) {
+    refused.store(true, Ordering::SeqCst);
+    tracing::error!(terminal_id = %relay.terminal().terminal_id,
+        reason = "observation_refusal", alarm = "output_upload_stalled",
+        "upload recovery window exhausted; stopping blind attempt");
 }
 
 impl Drop for OutputPublisher {

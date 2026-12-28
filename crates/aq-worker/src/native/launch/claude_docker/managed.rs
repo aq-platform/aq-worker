@@ -36,6 +36,7 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 impl SnapshotSource {
+    // The managed source profile is independent of the legacy worker copy ceiling.
     pub(super) fn limit(&self, max: u64) -> u64 {
         match self {
             Self::Worktree(_) => max,
@@ -48,34 +49,27 @@ impl SnapshotSource {
         allocation: Option<serde_json::Value>,
         entry: &Arc<Entry>,
         launch: &HarnessLaunch,
-    ) -> Result<Option<(Self, bool)>> {
+    ) -> Result<Option<Self>> {
         let git = input.git().clone();
         let workspace = input.workspace().clone();
         let Some(allocation) = allocation else {
-            return Ok(git.node.map(|node| (Self::Worktree(node), false)));
+            return Ok(git.node.map(Self::Worktree));
         };
         let Some(executable) = aq_node_git::managed::available(&workspace.path) else {
             return Ok(None);
         };
-        let tokens = if launch.harness.is_claude() {
-            vec![launch.token.clone()]
-        } else {
-            aq_handoff_note::harness::codex_login_tokens(&launch.token)?
-        };
+        let tokens = launch.harness.login_secrets(&launch.token)?;
         let root = RootGuard::open(&workspace.path, None)?;
-        Ok(Some((
-            Self::Managed(Arc::new(ManagedRecording {
-                git,
-                executable,
-                binding: input.manifest().source.clone(),
-                workspace,
-                root,
-                allocation,
-                entry: Arc::downgrade(entry),
-                tokens,
-            })),
-            true,
-        )))
+        Ok(Some(Self::Managed(Arc::new(ManagedRecording {
+            git,
+            executable,
+            binding: input.manifest().source.clone(),
+            workspace,
+            root,
+            allocation,
+            entry: Arc::downgrade(entry),
+            tokens,
+        }))))
     }
 }
 
@@ -91,7 +85,7 @@ impl ManagedRecording {
             let _guard = guard;
             let tokens = self.tokens.iter().map(|token| token.as_slice()).collect();
             let secrets = aq_handoff_note::Secrets::of_tokens(tokens, []);
-            if workspace::token_leak(&entries, message.as_bytes(), &secrets).is_some()
+            if workspace::try_token_leak(&entries, message.as_bytes(), &secrets)?.is_some()
                 || entries.iter().any(|entry| {
                     entry
                         .path()

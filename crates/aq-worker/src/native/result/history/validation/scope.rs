@@ -4,7 +4,8 @@ impl ResultHistory {
     pub(super) fn validate_scope_identity(&self) -> Result<()> {
         let s = &self.scope;
         s.binding.validate()?;
-        s.installation.validate()?;
+        s.installation
+            .check(self.receipt.as_ref().map(|_| &s.runtime.runtime))?;
         s.source.validate()?;
         ensure!(
             self.schema_version == 1

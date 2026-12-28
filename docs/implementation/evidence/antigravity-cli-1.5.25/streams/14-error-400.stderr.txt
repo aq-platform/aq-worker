@@ -1,0 +1,2 @@
+error: agent executor error: generating and executing: Error 400, Message: stub: refused, Status: INVALID_ARGUMENT, Details: []
+AGY_ERROR: {"short_error":"agent executor error: generating and executing: Error 400, Message: stub: refused, Status: INVALID_ARGUMENT, Details: []","status":"INVALID_ARGUMENT","error_code":400,"code_kind":"http","retryable":false,"error_id":"b6d66516-e183-42ec-993a-f36a9c242df5-1"}

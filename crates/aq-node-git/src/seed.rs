@@ -284,7 +284,7 @@ pub enum State {
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub state: State,
-    /// Blob-less (seeded) rather than a full repository an attempt cloned.
+    /// Uses the blob:none promisor configuration (some blobs may be hydrated).
     pub partial: bool,
     pub bytes: u64,
     /// Unix seconds: the last time the server named it or an attempt fetched it.
@@ -439,7 +439,7 @@ const FETCH: [&str; 5] = [
 ];
 
 /// Why a fetch failed, without the remote's secrets.
-fn fetched_ok(out: &Output, via: Via) -> Result<()> {
+pub(crate) fn fetched_ok(out: &Output, via: Via) -> Result<()> {
     if !out.ok {
         let said = settled(&format!("{}{}", out.stdout, out.stderr));
         bail!(
@@ -461,6 +461,42 @@ impl NodeGit {
     fn fetched(&self, repo: &Path) -> Result<bool> {
         let refs = ["for-each-ref", "--count=1", "--format=%(refname)", TRACKING];
         Ok(!self.ok(repo, &refs, None)?.is_empty())
+    }
+
+    // A retained ref is outside refs/heads/*. Fetch just this immutable tip,
+    // without introducing another tracking branch or an alternate remote.
+    pub(crate) fn fetch_retained(
+        &self,
+        repo: &Path,
+        remote: &crate::Remote,
+        attempt: uuid::Uuid,
+        endpoint: &str,
+        pin: &crate::BranchPin,
+    ) -> Result<()> {
+        let remote = remote.retained(pin.retention_handle);
+        let via = Via::new(&remote, crate::transport::Scope::Attempt(attempt));
+        let reference = format!("refs/aq-git/retained/{}", pin.retention_handle);
+        let out = self.fetch_with(
+            repo,
+            via,
+            endpoint,
+            &reference,
+            &["--write-fetch-head"],
+            None,
+            &|| false,
+        )?;
+        fetched_ok(&out, via)?;
+        anyhow::ensure!(
+            self.ok(
+                repo,
+                &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+                None
+            )?
+            .trim()
+                == pin.head,
+            "retained branch differs from the approved commit"
+        );
+        Ok(())
     }
 
     /// An incremental fetch of every branch into a seeded repository (blob-less
@@ -564,6 +600,13 @@ impl NodeGit {
                     return Err(e);
                 }
             }
+            if !fetched && !self.fetched(repo)? {
+                let _ = std::fs::remove_file(&path);
+                let reason = "repository has no advertised branches";
+                seed.progress = format!("stopped: {reason}");
+                publish(&self.repositories, &seed);
+                anyhow::bail!("{reason}");
+            }
             unmoved = shallow.is_some() && std::fs::read(repo.join("shallow")).ok() == shallow;
             seed.stored_bytes = stored(repo);
         }
@@ -573,7 +616,7 @@ impl NodeGit {
     /// blob-less when `via` names a promisor remote, stopped at once when
     /// `interrupt` holds.
     #[allow(clippy::too_many_arguments)]
-    fn fetch_with<'a>(
+    pub(crate) fn fetch_with<'a>(
         &self,
         repo: &Path,
         via: Via,
@@ -635,7 +678,10 @@ impl NodeGit {
     /// under [`Scope::Seed`], in the steps of [`NodeGit::seed_steps`], stopping as
     /// soon as `interrupt` holds or anything else of this process waits for the
     /// repository. A new repository is blob-less; one an attempt cloned in full stays
-    /// as it is.
+    /// as it is. Adoption never deletes blobs, refs or worktrees to save space;
+    /// its report remains `partial=false`. A partial report describes the
+    /// blob:none promisor configuration, not a promise that no checkout has
+    /// hydrated any blobs.
     pub fn seed(&self, remote: &Remote, id: Uuid, interrupt: &dyn Fn() -> bool) -> Result<Seeded> {
         if interrupt() {
             return Ok(Seeded::Interrupted);
@@ -666,6 +712,16 @@ impl NodeGit {
             record = None;
         }
         let partial = self.partial(&repo)?;
+        if partial {
+            // Persist the partial-clone contract, but never the scoped URL or
+            // credentials. This also upgrades legacy extension-only seeds.
+            self.ok(&repo, &["config", "remote.central.promisor", "true"], None)?;
+            self.ok(
+                &repo,
+                &["config", "remote.central.partialclonefilter", "blob:none"],
+                None,
+            )?;
+        }
         let mut record = record.unwrap_or(Record {
             state: State::Seeding,
             partial,

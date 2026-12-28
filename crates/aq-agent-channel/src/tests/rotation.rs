@@ -230,9 +230,9 @@ async fn an_unauthorized_answer_reissues_and_a_revoked_attempt_closes() {
     );
 }
 
-/// Finding 6, bounded: repeated 401s re-issue with exponential backoff
-/// (200 ms, 400 ms, 800 ms, … under test; 5 s doubling to 320 s in
-/// production), and a re-issue that succeeds keeps the channel open.
+/// Finding 6, bounded: a 401 re-issues and a re-issue that succeeds keeps the
+/// channel open. Repeated 401s back off exponentially (200 ms, 400 ms, 800 ms,
+/// … under test; 5 s doubling to 320 s in production).
 #[tokio::test]
 async fn unauthorized_answers_reissue_with_exponential_backoff() {
     let (origin, _) = stub().await;
@@ -244,24 +244,26 @@ async fn unauthorized_answers_reissue_with_exponential_backoff() {
     )
     .await
     .unwrap();
-    let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_millis(2_500) {
-        let (status, _) = call(
-            &channel.socket_path(),
-            "POST",
-            "/api/v1/commands/unauthorized",
-            "",
-        )
-        .await;
-        assert_eq!(status, 401);
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    let (status, _) = call(
+        &channel.socket_path(),
+        "POST",
+        "/api/v1/commands/unauthorized",
+        "",
+    )
+    .await;
+    assert_eq!(status, 401);
+    while issuer.calls.load(Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    // Open, then re-issues at about 0, 0.4, 1.2 and 2.8 s; a fixed 200 ms
-    // spacing would have allowed about 13.
-    let calls = issuer.calls.load(Ordering::SeqCst);
-    assert!((3..=5).contains(&calls), "{calls} issuances");
     assert!(!channel.is_closed());
+    let mut spacing = 200;
+    let spacings: Vec<u64> = (0..8)
+        .map(|_| {
+            spacing = crate::channel::stale_spacing(spacing);
+            spacing
+        })
+        .collect();
+    assert_eq!(spacings, [400, 800, 1600, 3200, 6400, 12800, 12800, 12800]);
     channel.stop().await.unwrap();
 }
 
@@ -313,4 +315,59 @@ fn a_late_401_for_an_older_version_keeps_the_newer_signal() {
     assert!(!signal.raised_for(1));
     signal.raise(3);
     assert!(signal.raised_for(3));
+}
+
+/// P18: a detached channel leaves its directory, which the sandbox has mounted, and the next
+/// node process opens the channel again in that same directory.
+#[tokio::test]
+async fn a_detached_channel_keeps_its_directory_for_the_next_open() {
+    use std::os::unix::fs::MetadataExt;
+    let (origin, _) = stub().await;
+    let root = tempfile::tempdir().unwrap();
+    let open = || {
+        AgentChannel::open(
+            config(root.path(), &origin, now() + 60_000),
+            scripted(60_000, u64::MAX),
+        )
+    };
+    let channel = open().await.unwrap();
+    let directory = channel.directory().to_owned();
+    let inode = std::fs::metadata(&directory).unwrap().ino();
+    channel.detach();
+    assert_eq!(std::fs::metadata(&directory).unwrap().ino(), inode);
+    let again = open().await.unwrap();
+    assert_eq!(std::fs::metadata(again.directory()).unwrap().ino(), inode);
+    let (status, _) = call(&again.socket_path(), "POST", "/api/v1/commands/whoami", "").await;
+    assert_eq!(status, 200);
+    again.stop().await.unwrap();
+}
+
+/// R13: a request that ends as the channel is dropped has its serving task running, which an
+/// abort does not interrupt: that task must not remove the kept directory either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_directory_outlives_a_drop_beside_an_ending_request() {
+    let (origin, _) = stub().await;
+    let root = tempfile::tempdir().unwrap();
+    for turn in 0..300 {
+        let mut channel = AgentChannel::open(
+            config(root.path(), &origin, now() + 60_000),
+            scripted(60_000, u64::MAX),
+        )
+        .await
+        .unwrap();
+        channel.keep_directory();
+        let directory = channel.directory().to_owned();
+        let (status, _) = call(
+            &channel.socket_path(),
+            "POST",
+            "/api/v1/commands/whoami",
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let serving = channel.serving();
+        drop(channel);
+        serving.await;
+        assert!(directory.is_dir(), "removed on turn {turn}");
+    }
 }

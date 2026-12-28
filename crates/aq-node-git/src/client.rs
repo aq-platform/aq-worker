@@ -3,7 +3,7 @@ use crate::{Node, managed};
 use anyhow::{Context, Result, ensure};
 use aq_worker_protocol::{
     ObjectId, SourceBinding, Validate,
-    retained_git::{GitAction, Workspace},
+    retained_git::{Checkpoint, GitAction, Workspace},
 };
 use serde_json::{Value, json};
 use std::{
@@ -56,6 +56,16 @@ pub(super) fn validate_git_paths(socket: &Path, root: &Path) -> Result<PathBuf> 
     Ok(root)
 }
 
+#[derive(Debug)]
+pub struct WorkspaceChanged(pub(crate) String);
+
+impl std::fmt::Display for WorkspaceChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for WorkspaceChanged {}
+
 fn exchange(socket: &Path, request: &Value) -> Result<Value> {
     let mut stream =
         UnixStream::connect(socket).context("aq-git unavailable; retain operation identity")?;
@@ -95,6 +105,15 @@ fn exchange(socket: &Path, request: &Value) -> Result<Value> {
             response.get("operation_id") == request.get("operation_id"),
             "successful aq-git mutation lacks matching operation identity"
         );
+    }
+    if request["operation"] == "workspace.checkpoint"
+        && response["ok"] == false
+        && matches!(
+            response["error"]["code"].as_str(),
+            Some("workspace_changed" | "workspace_generation")
+        )
+    {
+        return Err(WorkspaceChanged(response["error"]["message"].to_string()).into());
     }
     ensure!(
         response["ok"] == true,
@@ -247,6 +266,75 @@ impl GitClient {
         )?;
         inspect_checkpoint_workspace(&inspection, allocation, binding, workspace)
     }
+    /// Re-registers the stopped result's binding and checks any recorded checkpoint before
+    /// the worker resumes transferring its source.
+    pub async fn register_result(
+        &self,
+        binding: SourceBinding,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<()> {
+        let git = self.clone();
+        tokio::task::spawn_blocking(move || {
+            git.registering(&binding, || git.validate_binding(&binding))?;
+            if let Some(checkpoint) = checkpoint {
+                git.verify_result_checkpoint(&binding, &checkpoint)?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Checks the live workspace against a checkpoint whose reply was already retained.
+    pub fn verify_result_checkpoint(
+        &self,
+        binding: &SourceBinding,
+        checkpoint: &Checkpoint,
+    ) -> Result<()> {
+        let inspection = self.query(
+            binding,
+            "workspace.inspect",
+            json!({"workspace_id": checkpoint.workspace_id}),
+        )?;
+        let head: ObjectId = serde_json::from_value(inspection["head"].clone())?;
+        if head != checkpoint.source
+            || inspection["workspace"]["generation"] != checkpoint.workspace_generation
+        {
+            return Err(
+                WorkspaceChanged("workspace differs from its retained checkpoint".into()).into(),
+            );
+        }
+        Ok(())
+    }
+    /// Verify the journaled allocation and physical checkout without changing files or refs.
+    pub fn verify_retained_workspace(
+        &self,
+        binding: &SourceBinding,
+        workspace: &Workspace,
+        allocation: &Value,
+        expected: &ObjectId,
+    ) -> Result<()> {
+        let git_dir = workspace.path.join(".git");
+        ensure!(
+            workspace.path.canonicalize()? == workspace.path
+                && git_dir.is_dir()
+                && git_dir.canonicalize()? == git_dir,
+            "retained workspace or Git directory follows a symlink"
+        );
+        self.validate_workspace(workspace)?;
+        self.validate_binding(binding)?;
+        let inspection = self.query(
+            binding,
+            "workspace.inspect",
+            json!({"workspace_id": workspace.workspace_id}),
+        )?;
+        let head = inspect_checkpoint_workspace(&inspection, allocation, binding, workspace)?;
+        ensure!(&head == expected, "retained checkout revision differs");
+        ensure!(
+            inspection["clean"] == true && inspection["status"] == "",
+            "retained checkout has uncommitted changes"
+        );
+        Ok(())
+    }
     /// Adopt retained history before checkpointing. The caller must establish
     /// that the sandbox writer has stopped before calling this method.
     pub fn stopped_checkpoint_head(
@@ -307,7 +395,7 @@ fn inspect_checkpoint_workspace(
             && allocation["binding_generation"] == binding.binding_generation
             && allocation["base"] == binding.base.hex
             && allocation["lifecycle"] == "active",
-        "result workspace changed before checkpoint"
+        "workspace differs from its recorded AQ Git allocation"
     );
     let head: ObjectId = serde_json::from_value(inspection["head"].clone())?;
     head.validate()?;

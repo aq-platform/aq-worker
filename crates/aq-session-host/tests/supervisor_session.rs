@@ -522,3 +522,37 @@ fn supervisor_session_guardian_loss_is_unknown_even_after_processes_exit() {
     assert!(h.stopped_proof().is_err());
     assert!(SessionHost::observe_existing(c.dir.path(), h.identity()).is_err());
 }
+/// P16: the guardian is not tied to the process that launched it. That process exits (as the
+/// worker service does on a restart) and the host keeps running; a later process re-observes
+/// it, and an explicit stop still stops it at once.
+#[test]
+fn supervisor_session_guardian_outlives_the_process_that_launched_it() {
+    if let Some(out) = std::env::var_os("AQ_HOST_LAUNCHER_OUT") {
+        let mut c = Case::new();
+        let h = c.launch(14_000).unwrap();
+        let record = serde_json::json!({"dir": c.dir.path(), "identity": h.identity()});
+        std::fs::write(out, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::process::exit(0); // no destructor runs: nothing is stopped or removed
+    }
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "supervisor_session_guardian_outlives_the_process_that_launched_it",
+            "--nocapture",
+        ])
+        .env("AQ_HOST_LAUNCHER_OUT", out.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.path()).unwrap()).unwrap();
+    let dir = std::path::PathBuf::from(record["dir"].as_str().unwrap());
+    let identity: GuardianIdentity = serde_json::from_value(record["identity"].clone()).unwrap();
+    let h = SessionHost::observe_existing(&dir, &identity).unwrap();
+    assert_eq!(h.observe().unwrap().phase, HostPhase::Running);
+    h.stop().unwrap();
+    wait(|| h.stopped_proof().is_ok());
+    assert!(SessionHost::observe_existing(&dir, &identity).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1,4 +1,4 @@
-//! MS1 executor: Claude Code 2.1.318 in a docker-local sandbox, driven from the
+//! MS1 executor: Claude Code in a docker-local sandbox, driven from the
 //! node through the existing native pipeline (grant, Started/Stopped, result
 //! channel, source capture and report are unchanged).
 use super::parking::{LiveParking, ParkingClient, directory as parking_directory};
@@ -7,12 +7,12 @@ mod sandbox;
 use crate::native::{
     adapter::result_profile::{ExpectedResultAdapter, ResultAdapterDefinition},
     launch::claude_docker::{
-        ClaudeDockerHostConfig, ClaudeDockerHostProfile, CodexDockerHost, DockerHarness,
-        select_harness,
+        AntigravityDockerHost, ClaudeDockerHostConfig, ClaudeDockerHostProfile, CodexDockerHost,
+        DockerHarness, select_harness,
     },
     result::ResultInstallationPins,
 };
-use aq_session_protocol::{ArtifactRef, Digest};
+use aq_session_protocol::{ArtifactRef, Digest, HarnessSettings};
 use aq_terminal_bridge::http::{NodeCredential, RelayHttp};
 pub(crate) use sandbox::stop_attempt_sandbox;
 pub use sandbox::{
@@ -32,30 +32,18 @@ pub struct ClaudeDockerSettings {
     #[serde(default)]
     pub permissions_digest: Option<Digest>,
     /// Codex in the same sandbox template, for offers that select the `codex`
-    /// harness. Absent: this node launches Claude only.
+    /// harness.
     #[serde(default)]
     pub codex: Option<CodexDockerSettings>,
+    #[serde(default)]
+    pub opencode: Option<OpenCodeDockerSettings>,
+    #[serde(default)]
+    pub antigravity: Option<AntigravityDockerSettings>,
 }
 
-/// The node's Codex harness beside Claude: the same docker-local host, sandbox
-/// template and driver, with Codex's own result adapter selection.
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodexDockerSettings {
-    /// The selected Codex docker-local result adapter
-    /// (`aq.codex-docker-result-local-adapter`) that Codex offers name.
-    pub adapter: ArtifactRef,
-    /// The template environment that Codex offers name (`harness.environment`).
-    pub environment: ArtifactRef,
-    /// Its exact canonical result adapter Definition bytes (0600 file).
-    pub composite_definition: PathBuf,
-    /// Codex CLI inside the template image (`/opt/aq/bin/codex`).
-    pub executable: PathBuf,
-    /// The pinned Codex helper bundle (`packaging/native-runtime`, the directory
-    /// `[manual.codex] runtime_bundle` names). Codex's shell tool needs it.
-    #[serde(default)]
-    pub runtime_bundle: Option<PathBuf>,
-}
+pub use aq_antigravity_mapper::docker_local::AntigravityDockerSettings;
+pub use aq_codex_mapper::docker_local::CodexDockerSettings;
+pub use aq_opencode_mapper::docker_local::OpenCodeDockerSettings;
 
 /// The result pins of one selected docker-local result adapter definition.
 fn result_pins(
@@ -77,20 +65,35 @@ fn codex_result_pins(
         codex.adapter != config.adapter && codex.executable.is_absolute(),
         "Codex docker-local settings must select their own result adapter"
     );
-    let definition = ResultAdapterDefinition::decode(&config::private_file(
+    installed_pins(
+        config,
         &codex.composite_definition,
-        16384,
-    )?)?;
+        &codex.adapter,
+        &codex.environment,
+        ResultAdapterDefinition::is_codex_docker,
+        "Codex",
+    )
+}
+
+fn installed_pins(
+    config: &NativeConfig,
+    file: &std::path::Path,
+    adapter: &ArtifactRef,
+    environment: &ArtifactRef,
+    matches_profile: fn(&ResultAdapterDefinition) -> bool,
+    name: &str,
+) -> Result<ResultInstallationPins> {
+    let definition = ResultAdapterDefinition::decode(&config::private_file(file, 16384)?)?;
     ensure!(
-        definition.is_codex_docker(),
-        "selected Codex result adapter is not the Codex docker-local profile"
+        matches_profile(&definition),
+        "selected result adapter is not the {name} docker-local profile"
     );
     definition.validate_selected(ExpectedResultAdapter {
-        adapter: &codex.adapter,
+        adapter,
         runtime: &config.runtime,
-        environment: &codex.environment,
+        environment,
     })?;
-    result_pins(&codex.adapter, &definition)
+    result_pins(adapter, &definition)
 }
 /// Spec 0017: an offer in an admitted environment names that environment's result
 /// adapter Definition (`harness.adapter`) and definition (`harness.environment`). The
@@ -113,11 +116,20 @@ pub fn launch_pins(
     harness: &str,
     claude: Option<&ResultInstallationPins>,
     codex: Option<&ResultInstallationPins>,
+    opencode: Option<&ResultInstallationPins>,
+    antigravity: Option<&ResultInstallationPins>,
 ) -> Result<(DockerHarness, ResultInstallationPins)> {
-    let selected = select_harness(harness, codex.is_some())?;
+    let selected = select_harness(
+        harness,
+        codex.is_some(),
+        opencode.is_some(),
+        antigravity.is_some(),
+    )?;
     let pins = match selected {
         DockerHarness::Claude => claude.context("Claude result pins absent")?,
         DockerHarness::Codex => codex.context("Codex result pins absent")?,
+        DockerHarness::OpenCode => opencode.context("OpenCode result pins absent")?,
+        DockerHarness::Antigravity => antigravity.context("Antigravity result pins absent")?,
     };
     Ok((selected, pins.clone()))
 }
@@ -130,33 +142,27 @@ pub struct ClaudeDockerExecutor {
     pins: Option<ResultInstallationPins>,
     /// Set when the node also runs Codex (`ClaudeDockerSettings::codex`).
     codex_pins: Option<ResultInstallationPins>,
+    opencode_pins: Option<ResultInstallationPins>,
+    antigravity_pins: Option<ResultInstallationPins>,
     result_root: Option<PathBuf>,
+    /// The node's Git configuration (install-link checks of a sandbox copy-back).
+    node_git: Option<aq_node_git::Config>,
     conversation_outbox: Option<PathBuf>,
     /// The node's enrollment (origin, credential, Access), for the agent channel.
     issuance: aq_agent_channel::NodeLink,
+<<<<<<< HEAD
     lifecycle: Option<ParkingClient>,
     state_dir: Option<PathBuf>,
+=======
+    lifecycle: Option<super::parking::Transport>,
+>>>>>>> refs/remotes/central/main
     /// The node's observation store, set by the service before the preflight.
     pub observations: Option<aq_observation_store::node::Observations>,
     pub transcript_bound: Option<aq_handoff_note::TranscriptBound>,
 }
 impl ClaudeDockerExecutor {
     pub fn configured(worker: &WorkerConfig) -> Result<Self> {
-        let access = match (&worker.cf_client_id, &worker.cf_client_secret) {
-            (Some(id), Some(secret)) => Some((id, secret)),
-            (None, None) => None,
-            _ => anyhow::bail!("Access client id and secret must both be set"),
-        };
-        let credential = NodeCredential::new(worker.credential.clone())?;
-        let local = reqwest::Url::parse(&worker.server_url).is_ok_and(|u| u.scheme() == "http");
-        let mut relay = if local {
-            RelayHttp::trusted_local_node(&worker.server_url, &credential)?
-        } else {
-            RelayHttp::new(&worker.server_url, &credential)?
-        };
-        if let Some((id, secret)) = access {
-            relay = relay.with_access(id, secret)?;
-        }
+        let relay = node_relay(worker)?;
         Ok(Self {
             node_id: worker.node_id,
             relay,
@@ -164,7 +170,10 @@ impl ClaudeDockerExecutor {
             profile: None,
             pins: None,
             codex_pins: None,
+            opencode_pins: None,
+            antigravity_pins: None,
             result_root: None,
+            node_git: None,
             conversation_outbox: None,
             observations: None,
             transcript_bound: None,
@@ -175,15 +184,64 @@ impl ClaudeDockerExecutor {
                 worker.cf_client_secret.as_deref(),
             )?,
             lifecycle: None,
+<<<<<<< HEAD
             state_dir: None,
+=======
+>>>>>>> refs/remotes/central/main
         })
     }
 }
+/// The node's terminal relay connection.
+pub(crate) fn node_relay(worker: &WorkerConfig) -> Result<RelayHttp> {
+    let access = match (&worker.cf_client_id, &worker.cf_client_secret) {
+        (Some(id), Some(secret)) => Some((id, secret)),
+        (None, None) => None,
+        _ => anyhow::bail!("Access client id and secret must both be set"),
+    };
+    let credential = NodeCredential::new(worker.credential.clone())?;
+    let local = reqwest::Url::parse(&worker.server_url).is_ok_and(|u| u.scheme() == "http");
+    let mut relay = if local {
+        RelayHttp::trusted_local_node(&worker.server_url, &credential)?
+    } else {
+        RelayHttp::new(&worker.server_url, &credential)?
+    };
+    if let Some((id, secret)) = access {
+        relay = relay.with_access(id, secret)?;
+    }
+    Ok(relay)
+}
 impl ClaudeDockerExecutor {
     pub fn with_lifecycle(mut self, worker: &WorkerConfig) -> Result<Self> {
+<<<<<<< HEAD
         self.lifecycle = Some(ParkingClient::from_config(worker)?);
         Ok(self)
     }
+=======
+        self.lifecycle = Some(super::parking::Transport::new(worker)?);
+        Ok(self)
+    }
+    /// Select installed result pins for an offered harness.
+    pub fn select_launch_pins(
+        &self,
+        harness: &HarnessSettings,
+    ) -> Result<(DockerHarness, ResultInstallationPins)> {
+        let (selected, pins) = launch_pins(
+            harness.harness.as_str(),
+            self.pins.as_ref(),
+            self.codex_pins.as_ref(),
+            self.opencode_pins.as_ref(),
+            self.antigravity_pins.as_ref(),
+        )?;
+        if selected == DockerHarness::OpenCode {
+            ensure!(
+                harness.adapter == pins.adapter && harness.environment == pins.environment,
+                "OpenCode offer differs from the installed result adapter or environment"
+            );
+        }
+        Ok((selected, pins))
+    }
+
+>>>>>>> refs/remotes/central/main
     pub fn with_conversation_outbox(mut self, directory: Option<PathBuf>) -> Self {
         self.conversation_outbox = directory;
         self
@@ -202,18 +260,14 @@ impl NativeExecutor for ClaudeDockerExecutor {
         else {
             anyhow::bail!("Claude docker-local executor settings absent");
         };
-        let definition =
-            ResultAdapterDefinition::decode(&config::private_file(composite_definition, 16384)?)?;
-        ensure!(
-            definition.is_claude_docker(),
-            "selected result adapter is not the Claude docker-local profile"
-        );
-        definition.validate_selected(ExpectedResultAdapter {
-            adapter: &config.adapter,
-            runtime: &config.runtime,
-            environment: &settings.environment,
-        })?;
-        let pins = result_pins(&config.adapter, &definition)?;
+        let pins = installed_pins(
+            config,
+            composite_definition,
+            &config.adapter,
+            &settings.environment,
+            ResultAdapterDefinition::is_claude_docker,
+            "Claude",
+        )?;
         let codex_pins = settings
             .codex
             .as_ref()
@@ -235,16 +289,52 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 runtime_bundle: codex.runtime_bundle.clone(),
             })?;
         }
+<<<<<<< HEAD
         if self.lifecycle.is_some() {
             profile.suspension_root = Some(config.state_dir.join("parking"));
             self.state_dir = Some(config.state_dir.clone());
         }
+=======
+        let opencode_pins = if let Some(opencode) = &settings.opencode {
+            let pins = installed_pins(
+                config,
+                &opencode.composite_definition,
+                &opencode.adapter,
+                &opencode.environment,
+                ResultAdapterDefinition::is_opencode_docker,
+                "OpenCode",
+            )?;
+            profile = profile.with_opencode(opencode.host()?)?;
+            Some(pins)
+        } else {
+            None
+        };
+        let antigravity_pins = if let Some(antigravity) = &settings.antigravity {
+            let pins = installed_pins(
+                config,
+                &antigravity.composite_definition,
+                &antigravity.adapter,
+                &antigravity.environment,
+                ResultAdapterDefinition::is_antigravity_docker,
+                "Antigravity",
+            )?;
+            profile = profile.with_antigravity(AntigravityDockerHost {
+                executable: antigravity.executable.clone(),
+            })?;
+            Some(pins)
+        } else {
+            None
+        };
+>>>>>>> refs/remotes/central/main
         profile.observations = self.observations.clone();
         profile.transcript_bound = self.transcript_bound;
         self.profile = Some(Arc::new(profile));
         self.pins = Some(pins);
         self.codex_pins = codex_pins;
+        self.opencode_pins = opencode_pins;
+        self.antigravity_pins = antigravity_pins;
         self.result_root = Some(config.state_dir.join("result"));
+        self.node_git = config.node_git.clone();
         Ok(())
     }
     fn execute<'a>(
@@ -270,11 +360,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
                     offered.lifecycle_binding.clone(),
                 )
             };
-            let (_, mut pins) = launch_pins(
-                harness.harness.as_str(),
-                self.pins.as_ref(),
-                self.codex_pins.as_ref(),
-            )?;
+            let (_, mut pins) = self.select_launch_pins(&harness)?;
             // Spec 0017: held for the whole attempt; an unheld environment is refused here.
             #[cfg(feature = "project_environments")]
             let _lease = {
@@ -286,10 +372,13 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 }
                 lease
             };
+            // Server task 3a7e1c58 owns discovery of the continuation ID for a
+            // fresh native grant. The notice must be available before this
+            // launch boundary so attachment and hydration can precede execution.
             let root = self.result_root.clone().context("result root absent")?;
             pins.permission_digest = pipeline.phase_permission_digest(&grant).await?;
             let channel = pipeline
-                .create_result_channel_in_namespace(&grant, root, pins)
+                .create_result_channel_in_namespace(&grant, root.clone(), pins)
                 .await?;
             let launched = pipeline
                 .launch_phase_claude_docker_result(&grant, profile.clone(), channel)
@@ -308,6 +397,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 driver_dir.clone(),
                 self.issuance.clone(),
             );
+<<<<<<< HEAD
             let lifecycle =
                 self.lifecycle
                     .clone()
@@ -318,6 +408,31 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         directory: parking_directory(state, id),
                         docker: docker.clone(),
                     });
+=======
+            // A stop without a result claim: the driver may not have copied the sandbox's
+            // work back. Copy it from the stopped sandbox before the worktree is retained.
+            let workspace = {
+                let state = pipeline.snapshot().await?;
+                let attempt = state.attempts.get(&id).context("native attempt absent")?;
+                let history = attempt.result.as_ref().context("result history absent")?;
+                history.scope.workspace.path.clone()
+            };
+            let (copy_docker, node_git) = (docker.clone(), self.node_git.clone());
+            let before_unclaimed_retention: super::codex::PreStop = Box::new(move || {
+                Box::pin(async move {
+                    let copied = super::recovery::copy_back_stopped_sandbox(
+                        copy_docker,
+                        node,
+                        id,
+                        &workspace,
+                        node_git.as_ref(),
+                    )
+                    .await?;
+                    tracing::warn!(attempt_id = %id, changed = copied.len(), "stopped sandbox work copied back before unclaimed retention");
+                    Ok(())
+                })
+            });
+>>>>>>> refs/remotes/central/main
             let driven = super::codex::RunningHost::new(pipeline, host, grant.deadline_ns())
                 .drive(
                     self.relay.clone(),
@@ -326,16 +441,48 @@ impl NativeExecutor for ClaudeDockerExecutor {
                         transfer: Some(self.transfer.clone()),
                         local_renewal: true,
                         pre_stop: Some(pre_stop),
+<<<<<<< HEAD
                         lifecycle,
+=======
+                        parking: self
+                            .lifecycle
+                            .clone()
+                            .map(|transport| super::parking::Parking {
+                                transport,
+                                state: super::parking::directory(
+                                    root.parent().expect("slot state root"),
+                                    id,
+                                ),
+                                binding,
+                                docker: docker.clone(),
+                            }),
+                        before_unclaimed_retention: Some(before_unclaimed_retention),
+>>>>>>> refs/remotes/central/main
                         ..Default::default()
                     },
                 )
                 .await;
+<<<<<<< HEAD
             let driven = match driven {
                 Ok(super::codex::DriveDisposition::Parked) => return Ok(()),
                 Err(error) if error.is::<super::ParkingHeld>() => return Err(error),
                 other => other.map(drop),
             };
+=======
+            if driven
+                .as_ref()
+                .is_err_and(|e| e.is::<super::codex::Detached>())
+            {
+                return driven.map(drop); // still running: its driver keeps its files
+            }
+            // Without a claim the stopped sandbox is kept for the operator, even once its
+            // work is retained centrally: only a reported claim releases it here.
+            let claimed = matches!(driven, Ok(super::codex::DriveOutcome::Reported));
+            if let Ok(super::codex::DriveOutcome::Unclaimed(report)) = &driven {
+                report.record();
+            }
+            let driven = driven.map(drop);
+>>>>>>> refs/remotes/central/main
             if let Some(dir) = &driver_dir {
                 crate::native::launch::wipe_claude_driver_secrets(dir);
             }
@@ -343,7 +490,7 @@ impl NativeExecutor for ClaudeDockerExecutor {
             // preserved it (work never copied back). One retry; a service slot's settle
             // (release_claimed_sandboxes) or the operator releases what is left.
             let host_root = driver_dir.as_deref().and_then(std::path::Path::parent);
-            if let (Ok(()), Some(root)) = (&driven, host_root) {
+            if let (Ok(()), Some(root), true) = (&driven, host_root, claimed) {
                 sandbox::release_reported_sandbox(&docker, root, node, id).await;
             }
             driven

@@ -59,13 +59,13 @@ The tail observer is a fixed read-only, size-neutral tmux3.4 control client. It
 decodes bounded octal payloads into literal bytes without ANSI interpretation or
 lossy UTF-8 conversion. Pause, exit or malformed input makes it Discontinuous.
 Every initial tail is Incomplete; none can emit a Snapshot. The one-shot producer
-claim lives in encrypted host metadata as well as a marker. Startup failure,
-loss, expiry or pause can strand the tail until a new qualified producer/baseline
-or independently authorized attempt; same-terminal reattachment/epoch reset is
-not an implicit recovery path.
+claim lives in encrypted host metadata as well as a marker. After a pause or loss
+the tail refuses bytes until the observer's re-attached client reports `Attached`;
+the lost bytes then get one missing sequence (a gap) and output continues. The
+epoch is never reset.
 
 Tail queues honor lower sealed frame/replay bounds, retain at most1024 frames and
-64 merged exact eviction gaps. Unknown missing bytes have no invented range.
+64 merged gaps (eviction and re-attach). Unknown missing bytes have no invented range.
 `OutputTails` reserves at most32 tails and16MiB payload capacity before attachment;
 metadata/allocator and tmux buffers are additional costs. HTTP has a separate
 one-request output lane using the existing outbound upload route. It forbids

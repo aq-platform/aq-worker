@@ -496,7 +496,7 @@ mod tests {
         .unwrap();
         let expected = ArtifactRef {
             id: aq_session_protocol::Text::new("aq.codex.native-executable").unwrap(),
-            version: aq_session_protocol::Text::new("0.166.0").unwrap(),
+            version: aq_session_protocol::Text::new(aq_codex_mapper::CODEX_CLI_VERSION).unwrap(),
             digest,
         };
         let size = std::fs::metadata(&path).unwrap().len();

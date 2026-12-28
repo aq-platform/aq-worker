@@ -216,6 +216,11 @@ fn inbox(s: &Peer, raw: &[u8]) -> Value {
     let mut value = messaging("mailbox-page");
     match s.mode {
         20 | 22 => value["messages"][0]["sender"] = supervisor_sender(),
+        24 => {
+            value["messages"][0]["sender"] =
+                json!({"kind":"system","component":"execution_deadline"})
+        }
+        25 => value["messages"][0]["sender"] = json!({"kind":"system","component":"stall_ladder"}),
         21 => value["messages"][0]["sender"] = json!({"kind":"owner","user_id":Uuid::from_u128(7)}),
         _ => {}
     }

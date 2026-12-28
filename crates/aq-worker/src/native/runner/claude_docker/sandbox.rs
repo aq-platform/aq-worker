@@ -21,7 +21,7 @@ pub(super) fn before_host_stop(
             match written.await {
                 Ok(None) => {}
                 outcome => {
-                    tracing::warn!(attempt_id = %id, ?outcome, "Codex login write-back")
+                    tracing::warn!(attempt_id = %id, ?outcome, "login write-back")
                 }
             }
             Ok(())
@@ -66,9 +66,7 @@ pub(crate) async fn stop_attempt_sandbox(
     stop_owned_sandboxes(&mut backend, node, attempt).await
 }
 
-/// C5b: a Codex login that the attempt's stopped sandbox refreshed goes back to the
-/// server's login store as the next version of this attempt's lease. Nothing to do
-/// without a lease file (Claude, or a login delivered without a version).
+/// Write a refresh from the stopped sandbox back under its versioned C5b lease.
 pub async fn write_back_login<T: crate::backend::docker_local::DockerTransport>(
     backend: &mut crate::backend::docker_local::DockerLocalBackend<T>,
     (node, attempt): (uuid::Uuid, uuid::Uuid),
@@ -81,21 +79,31 @@ pub async fn write_back_login<T: crate::backend::docker_local::DockerTransport>(
         return Ok(None);
     };
     let lease: LoginLease = serde_json::from_slice(&lease)?;
-    let auth = [
-        crate::native::launch::claude_docker::CODEX_HOME,
-        "/auth.json",
-    ]
-    .concat();
+    let harness = aq_handoff_note::read_private(&driver_dir.join("driver.json"), 1 << 20)
+        .ok()
+        .and_then(|c| serde_json::from_slice::<serde_json::Value>(&c).ok())
+        .and_then(|c| serde_json::from_value::<DockerHarness>(c["harness"].clone()).ok())
+        .unwrap_or(DockerHarness::Codex);
+    let valid = |auth: &[u8]| match harness {
+        DockerHarness::OpenCode => {
+            crate::native::adapter::opencode::validate_chatgpt_auth_json(auth).is_ok()
+        }
+        DockerHarness::Antigravity => aq_antigravity_mapper::login::Login::parse(auth).is_ok(),
+        _ => aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(auth).is_ok(),
+    };
+    let auth = harness.login_file().context("harness login file")?;
     for entry in backend.list_owned(node).await? {
         if entry.sandbox.owner.attempt_id != attempt {
             continue;
         }
-        let after = zeroize::Zeroizing::new(backend.read_file(&entry.sandbox, &auth).await?);
-        if aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&after).is_ok()
-            && lease.refreshed(&after)
-        {
+        let after = zeroize::Zeroizing::new(backend.read_file(&entry.sandbox, auth).await?);
+        if valid(&after) && lease.refreshed(&after) {
             let digest = serde_json::to_value(Digest::of(&after))?;
-            return Ok(Some(link.write_back_login(&lease, &after, digest).await?));
+            let written = link.write_back_login(&lease, &after, digest).await;
+            if harness == DockerHarness::Antigravity && written.is_err() {
+                aq_handoff_note::mark_preserved(&driver_dir.join("driver.json"))?;
+            }
+            return written.map(Some);
         }
     }
     Ok(None)
@@ -116,7 +124,7 @@ pub(crate) async fn stop_owned_sandboxes<B: crate::backend::PlacementBackend>(
         {
             continue;
         }
-        let stopped = backend.stop(&entry.sandbox).await;
+        let stopped = backend.stop_or_kill(&entry.sandbox).await;
         tracing::warn!(attempt_id = %attempt, sandbox = %entry.sandbox.backend_id,
             confirmed = stopped.is_confirmed(), "attempt sandbox stop");
         ensure!(

@@ -24,6 +24,8 @@
 //!
 //! A variant is a toolchain key. Only the newest `build_cache_keys_kept` of a project (the
 //! node's Setting) stay; an older one goes once nothing uses it.
+//! Disk pressure can also evict idle outputs within retained keys.
+mod pressure;
 use crate::{LiveLimits, tar::TreeEntry};
 use anyhow::{Context, Result, bail, ensure};
 use aq_handoff_note::now_ms;
@@ -196,6 +198,11 @@ impl BuildCacheConfig {
         })
     }
 
+    /// The node-owned cache root, for disk accounting.
+    pub fn root(&self) -> &Path {
+        &self.0.root
+    }
+
     /// Applies the node's Settings, as the last control reply carried them.
     pub fn with_node_limits(&mut self, node: LiveLimits) {
         self.0.node = node;
@@ -285,11 +292,14 @@ impl Drop for CacheLock {
 
 /// An exclusive `flock`; without `wait`, an error when another process holds it.
 fn lock(path: &Path, wait: bool) -> Result<CacheLock> {
-    use std::os::fd::AsRawFd;
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
+    lock_file(file, path, wait)
+}
+fn lock_file(file: fs::File, path: &Path, wait: bool) -> Result<CacheLock> {
+    use std::os::fd::AsRawFd;
     let how = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
     // SAFETY: `file` is an open descriptor for the whole call.
     ensure!(
@@ -326,6 +336,8 @@ fn disk_bytes(path: &Path) -> u64 {
 }
 /// A build writes read-only directories (the cargo registry) that plain removal refuses.
 fn remove(path: &Path) {
+    let bytes = disk_bytes(path);
+    let existed = path.exists();
     fn writable(path: &Path) {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.is_dir()
@@ -339,6 +351,10 @@ fn remove(path: &Path) {
     if fs::remove_dir_all(path).is_err() {
         writable(path);
         let _ = fs::remove_dir_all(path);
+    }
+    if existed && !path.exists() {
+        tracing::info!(category="sandbox_images_caches", path=%path.display(), bytes,
+            retention_receipt="no_attempt:idle_cache_lease", "reclaimed build cache");
     }
 }
 fn name(path: &Path) -> &str {
@@ -710,6 +726,20 @@ impl Opened {
         })?)
     }
 
+    /// Disk-backed form used for worker-owned workspace uploads.
+    pub async fn work_spool(
+        &self,
+        entries: &[TreeEntry],
+        socket: &Path,
+        image: Option<&str>,
+    ) -> Result<tempfile::NamedTempFile> {
+        let stamped = self.stamp(entries)?;
+        if let (Some(job), Some(image)) = (&stamped.warm, image) {
+            let _ = job.start(socket, image).await;
+        }
+        crate::tar::spool::archive("aq/work", entries, &|p| stamped.mtime(p))
+    }
+
     /// Records the tree being uploaded and gives every file its mtime: the one
     /// it had when this content was last uploaded (0 for the generation's own
     /// content), else now. Starts a generation when the tree calls for one.
@@ -721,16 +751,20 @@ impl Opened {
         let mut ledger = Ledger::new();
         let mut tree = Sha256::new();
         for entry in entries {
-            let TreeEntry::File { path, data, .. } = entry else {
+            let Some(digest) = crate::tar::spool::file_digest(entry) else {
                 continue;
             };
-            let sha = hex(Sha256::new_with_prefix(data));
+            let path = entry.path();
+            let sha = digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
             tree.update(format!("{path}\0{sha}\n"));
             let mtime = match known.get(path) {
                 Some((old, mtime)) if *old == sha => *mtime,
                 _ => now / 1000,
             };
-            ledger.insert(path.clone(), (sha, mtime));
+            ledger.insert(path.to_owned(), (sha, mtime));
         }
         write_ledger(&self.slot.join("ledger.json"), &ledger)?;
         let warm = if self.fresh && !self.cache.cache.warm.is_empty() {
@@ -771,6 +805,12 @@ impl Opened {
             match entry {
                 TreeEntry::Dir { .. } => mkdir(&path)?,
                 TreeEntry::Symlink { target, .. } => std::os::unix::fs::symlink(target, &path)?,
+                TreeEntry::SpoolFile { mode, data, .. } => {
+                    let mut file = fs::File::create(&path)?;
+                    std::io::copy(&mut data.reader()?, &mut file)?;
+                    file.set_modified(UNIX_EPOCH)?;
+                    file.set_permissions(fs::Permissions::from_mode(*mode))?;
+                }
                 TreeEntry::File { mode, data, .. } => {
                     use std::io::Write;
                     let mut file = fs::File::create(&path)?;
@@ -813,6 +853,17 @@ impl Opened {
 
 /// The workspace upload: `Opened::work_archive` on `daemon` (its socket and the
 /// template image) with a cache, the plain `tree_archive` without one.
+pub async fn work_spool(
+    cache: Option<&Opened>,
+    entries: &[TreeEntry],
+    daemon: (&Path, Option<&str>),
+) -> Result<tempfile::NamedTempFile> {
+    match cache {
+        Some(cache) => cache.work_spool(entries, daemon.0, daemon.1).await,
+        None => crate::tar::spool::archive("aq/work", entries, &|_| 0),
+    }
+}
+
 pub async fn work_archive(
     cache: Option<&Opened>,
     entries: &[TreeEntry],
@@ -904,6 +955,7 @@ async fn post(socket: &Path, path: &str, body: &[u8]) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod pressure;
 
     fn config(root: &Path, project: Uuid, max_bytes: u64) -> BuildCacheConfig {
         serde_json::from_value(serde_json::json!({
@@ -1005,6 +1057,7 @@ mod tests {
         let limits = aq_protocol::NodeLimits {
             sandbox_headroom_bytes: 1,
             build_cache_keys_kept: 2,
+            recovery_pass_limit: None,
         };
         config.with_node_limits(LiveLimits(std::sync::Arc::new(std::sync::RwLock::new(
             Some(limits),

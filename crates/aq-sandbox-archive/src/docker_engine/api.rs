@@ -20,6 +20,7 @@ pub struct Api<T> {
     transport: T,
     prefix: &'static str,
     timeout: Duration,
+    warn_on_timeout: bool,
 }
 
 impl<T: DockerTransport> Api<T> {
@@ -28,7 +29,14 @@ impl<T: DockerTransport> Api<T> {
             transport,
             prefix,
             timeout,
+            warn_on_timeout: true,
         }
+    }
+
+    /// Pollers that report failures with their own backoff suppress per-call warnings.
+    pub fn with_timeout_warnings(mut self, enabled: bool) -> Self {
+        self.warn_on_timeout = enabled;
+        self
     }
 
     pub async fn call(
@@ -48,7 +56,7 @@ impl<T: DockerTransport> Api<T> {
             max_response_bytes,
         };
         let result = call(&self.transport, request, timeout).await;
-        if matches!(result, Err(CallError::Timeout)) {
+        if self.warn_on_timeout && matches!(result, Err(CallError::Timeout)) {
             let operation = path
                 .split_once('?')
                 .map_or(path, |(operation, _)| operation);
@@ -116,6 +124,16 @@ impl<T: DockerTransport> Api<T> {
             .any(|d| d.ends_with(&suffix)))
     }
 
+    pub async fn workspace(
+        &self,
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, CallError> {
+        self.transport.workspace(request).await.map_err(|error| {
+            tracing::warn!(cause=%error.message,"workspace transfer failed; preserved sandbox can be retried");
+            CallError::Transport
+        })
+    }
+
     pub async fn archive(&self, path: String, max: usize) -> Result<Option<Vec<u8>>, CallError> {
         archive(&self.transport, path, max, self.timeout).await
     }
@@ -166,4 +184,13 @@ pub fn image_path(image: &str) -> String {
         false => format!("%{c:02X}"),
     });
     format!("/images/{}", encoded.collect::<String>())
+}
+
+/// One bind mount of the create body.
+pub fn bind(
+    source: impl serde::Serialize,
+    target: impl serde::Serialize,
+    read_only: bool,
+) -> Value {
+    json!({ "Type": "bind", "Source": source, "Target": target, "ReadOnly": read_only })
 }

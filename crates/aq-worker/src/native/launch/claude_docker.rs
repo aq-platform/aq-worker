@@ -25,6 +25,14 @@ pub struct PinnedFile {
     pub path: PathBuf,
     pub artifact: ArtifactRef,
 }
+impl PinnedFile {
+    pub fn checkpoint_worker(&self) -> crate::backend::docker_local::CheckpointWorker {
+        crate::backend::docker_local::CheckpointWorker {
+            source: self.path.clone(),
+            digest: self.artifact.digest.as_str().to_owned(),
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaudeDockerHostConfig {
@@ -38,6 +46,7 @@ pub struct ClaudeDockerHostConfig {
     pub template: TemplateDigest,
     /// Claude Code inside the template image.
     pub claude_executable: PathBuf,
+    /// Legacy configuration compatibility; streamed workspace transfers ignore this value.
     pub max_workspace_bytes: u64,
     /// Spec 0006 §5.4: every attempt gets an agent channel or does not
     /// launch. Only an explicit `"disabled"` runs agents with no path back.
@@ -55,36 +64,21 @@ pub enum ChannelMode {
     Disabled,
 }
 impl ChannelMode {
-    fn is_required(&self) -> bool {
+    pub(crate) fn is_required(&self) -> bool {
         *self == Self::Required
     }
 }
-/// Codex in the same docker-local sandbox template, beside Claude.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodexDockerHost {
-    /// Codex CLI inside the template image (`/opt/aq/bin/codex`).
-    pub executable: PathBuf,
-    /// The pinned Codex helper bundle on the node, uploaded to each Codex sandbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_bundle: Option<PathBuf>,
-}
-/// The harness an offer selects on a docker-local node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DockerHarness {
-    Claude,
-    Codex,
-}
-/// The offered manifest's `harness.harness` to the harness this node launches.
-/// Codex needs the node's Codex configuration; anything else is refused.
-pub fn select_harness(harness: &str, codex_configured: bool) -> Result<DockerHarness> {
-    match harness {
-        "claude" => Ok(DockerHarness::Claude),
-        "codex" if codex_configured => Ok(DockerHarness::Codex),
-        "codex" => anyhow::bail!("this docker-local node has no Codex harness configured"),
-        other => anyhow::bail!("docker-local harness {other:?} is not supported"),
+impl ClaudeDockerHostConfig {
+    /// Where each attempt's agent channel directory lives (`<root>/<attempt>`).
+    pub fn channel_root(&self) -> PathBuf {
+        self.root.join("channels")
     }
 }
+pub use aq_antigravity_mapper::docker_local::AntigravityDockerHost;
+pub use aq_codex_mapper::docker_local::CodexDockerHost;
+pub use aq_opencode_mapper::docker_local::{OPENCODE_HOME, OpenCodeDockerHost};
+
+pub use aq_handoff_note::harness::{DriverHarness as DockerHarness, select_harness};
 /// In-sandbox private home of a Codex attempt (`CODEX_HOME`).
 pub const CODEX_HOME: &str = "/aq/home/codex";
 pub struct ClaudeDockerHostProfile {
@@ -99,6 +93,8 @@ pub struct ClaudeDockerHostProfile {
     pub(crate) suspension_root: Option<PathBuf>,
     /// Codex beside Claude; None runs Claude only.
     codex: Option<CodexDockerHost>,
+    opencode: Option<OpenCodeDockerHost>,
+    antigravity: Option<AntigravityDockerHost>,
     /// The node's observation store; None leaves attempts unobserved.
     pub(crate) observations: Option<aq_observation_store::node::Observations>,
     pub(crate) transcript_bound: Option<aq_handoff_note::TranscriptBound>,
@@ -120,8 +116,7 @@ impl ClaudeDockerHostConfig {
                 && self.rows > 0
                 && self.rows <= 120
                 && u32::from(self.columns) * u32::from(self.rows) <= 12000
-                && self.claude_executable.is_absolute()
-                && self.max_workspace_bytes > 0,
+                && self.claude_executable.is_absolute(),
             "closed Claude docker-local host profile"
         );
         Ok(())
@@ -130,13 +125,27 @@ impl ClaudeDockerHostConfig {
 impl ClaudeDockerHostProfile {
     pub fn new(config: ClaudeDockerHostConfig) -> Result<Self> {
         config.validate_dimensions()?;
+        if config.agent_channel.is_required() {
+            tracing::info!(
+                worker_version = env!("AQ_WORKER_VERSION"),
+                project_environments = cfg!(feature = "project_environments"),
+                channel_environment_try = aq_agent_channel::COMMIT_RECORDING_ENABLED,
+                commit_route = aq_agent_channel::COMMIT_PATH,
+                "worker-local commit capabilities"
+            );
+            ensure!(
+                cfg!(feature = "project_environments"),
+                "upgrade_required: {} needs a worker built with project_environments; upgrade the worker image (project_environments={}, channel_environment_try={})",
+                aq_agent_channel::COMMIT_PATH,
+                cfg!(feature = "project_environments"),
+                aq_agent_channel::COMMIT_RECORDING_ENABLED,
+            );
+            aq_agent_channel::require_commit_support()?;
+        }
         for pin in [&config.helper, &config.tmux] {
             pin.artifact.id.validate()?;
             pin.artifact.version.validate()?;
-            ensure!(
-                pin.path.is_absolute() && std::fs::canonicalize(&pin.path)? == pin.path,
-                "pinned program path canonical"
-            );
+            crate::native::require_canonical_path(&pin.path, "pinned program", None)?;
         }
         ensure!(
             config
@@ -163,12 +172,14 @@ impl ClaudeDockerHostProfile {
             conversation_outbox: None,
             suspension_root: None,
             codex: None,
+            opencode: None,
+            antigravity: None,
             observations: None,
             transcript_bound: None,
         };
         profile.verify_installation()?;
-        // Channels die with their node process; drop what a dead one left.
-        aq_agent_channel::sweep(&profile.channel_root())?;
+        // No sweep: a running agent's channel directory waits for re-adoption, and recovery
+        // removes the directory of an attempt it stops (`runner::forget_agent_channel`).
         Ok(profile)
     }
     pub fn verify_installation(&self) -> Result<()> {
@@ -203,15 +214,44 @@ impl ClaudeDockerHostProfile {
                 && codex.executable != self.config.claude_executable,
             "closed Codex docker-local host profile"
         );
-        self.digest = crate::native::journal::canonical_digest(&(&self.config, &codex))?;
         self.codex = Some(codex);
+        self.refresh_digest()?;
         Ok(self)
     }
     pub fn codex(&self) -> Option<&CodexDockerHost> {
         self.codex.as_ref()
     }
+    /// Lets offers select OpenCode as well; the digest covers it only when it is set.
+    pub fn with_opencode(mut self, opencode: OpenCodeDockerHost) -> Result<Self> {
+        let path = &opencode.executable;
+        ensure!(
+            crate::native::adapter::recipe::normalized(path)
+                && path.to_str().is_some()
+                && *path != self.config.claude_executable
+                && self.codex.as_ref().is_none_or(|c| c.executable != *path),
+            "closed OpenCode docker-local host profile"
+        );
+        self.opencode = Some(opencode);
+        self.refresh_digest()?;
+        Ok(self)
+    }
+    pub fn with_antigravity(mut self, antigravity: AntigravityDockerHost) -> Result<Self> {
+        antigravity.validate()?;
+        self.antigravity = Some(antigravity);
+        self.refresh_digest()?;
+        Ok(self)
+    }
+    fn refresh_digest(&mut self) -> Result<()> {
+        self.digest = profile_digest(
+            &self.config,
+            self.codex.as_ref(),
+            self.opencode.as_ref(),
+            self.antigravity.as_ref(),
+        )?;
+        Ok(())
+    }
     fn channel_root(&self) -> PathBuf {
-        self.config.root.join("channels")
+        self.config.channel_root()
     }
     /// 0006 §5.4 Launch: credential issued and proxy listening before the
     /// driver (and so the sandbox) exists; any failure refuses the launch.
@@ -254,24 +294,57 @@ impl ClaudeDockerHostProfile {
         ))
     }
 }
+/// The host profile's digest: each optional harness is covered only when set, so a
+/// Claude-only or Claude and Codex profile keeps its digest.
+pub fn profile_digest(
+    config: &ClaudeDockerHostConfig,
+    codex: Option<&CodexDockerHost>,
+    opencode: Option<&OpenCodeDockerHost>,
+    antigravity: Option<&AntigravityDockerHost>,
+) -> Result<Digest> {
+    use crate::native::journal::canonical_digest;
+    if let Some(antigravity) = antigravity {
+        return canonical_digest(&(config, codex, opencode, antigravity));
+    }
+    match (codex, opencode) {
+        (None, None) => canonical_digest(config),
+        (Some(codex), None) => canonical_digest(&(config, codex)),
+        (codex, Some(opencode)) => canonical_digest(&(config, codex, opencode)),
+    }
+}
+/// The node work of a linked worktree's channel: commits, tries and branch fetches. The launch
+/// installs it, and so does a worker that re-adopts the running agent.
+#[cfg(feature = "project_environments")]
+pub(crate) fn serve_worktree(
+    channel: &aq_agent_channel::AgentChannel,
+    docker: &DockerLocalConfig,
+    node: Arc<aq_node_git::Node>,
+    (owner, workspace): (Ownership, PathBuf),
+    author: Option<aq_worker_protocol::git_author::GitAuthor>,
+) {
+    channel.set_fetcher(branch_fetch(node.clone(), workspace.clone()));
+    let source = SnapshotSource::Worktree(node);
+    channel.set_checkpoint(try_checkpoint(docker, source, owner, workspace, author));
+}
 /// `aq environment try` (aq-server spec 0017 §6.2): the running sandbox's
 /// `/aq/work`, read as the copy-back reads it, refused on a credential shape,
 /// then committed and pushed to the attempt's try ref, or recorded (aq-node-git).
 #[cfg(feature = "project_environments")]
 fn try_checkpoint(
-    profile: &ClaudeDockerHostProfile,
+    docker: &DockerLocalConfig,
     source: SnapshotSource,
     owner: Ownership,
     workspace: PathBuf,
     author: Option<aq_worker_protocol::git_author::GitAuthor>,
 ) -> aq_agent_channel::Checkpoint {
     use crate::backend::{PlacementBackend as _, SandboxState, docker_local as dl};
-    use aq_agent_channel::CheckpointError::{PushFailed, Refused};
-    let (docker, max) = (
-        profile.config.docker_local.clone(),
-        source.limit(profile.config.max_workspace_bytes),
-    );
-    Arc::new(move |guard, record: Option<String>| {
+    use aq_agent_channel::{
+        CheckpointError::{PushFailed, Refused},
+        CommitRecord,
+    };
+    let docker = docker.clone();
+    let source_profile = source.limit(u64::MAX);
+    Arc::new(move |guard, record: Option<CommitRecord>| {
         let (docker, source, owner, workspace) = (
             docker.clone(),
             source.clone(),
@@ -297,36 +370,87 @@ fn try_checkpoint(
                     &sandbox.sandbox,
                     &container_id,
                 )?;
-                let bound = usize::try_from(max)?.saturating_mul(2);
-                let archive = backend
-                    .get_archive(&sandbox.sandbox, dl::WORK_TARGET, bound)
+                let entries = backend
+                    .workspace_tree(&sandbox.sandbox, dl::WORK_TARGET)
                     .await?;
                 ensure!(
                     backend.container_id(&sandbox.sandbox).await?.as_deref()
                         == Some(container_id.as_str()),
                     "sandbox container changed during checkpoint"
                 );
-                anyhow::Ok(dl::tar::read_tree(&archive, max)?)
+                anyhow::Ok(entries)
             };
             let failed = |error: anyhow::Error| {
                 tracing::warn!(attempt_id = %owner.attempt_id, error = %format!("{error:#}"), "workspace snapshot failed");
                 PushFailed
             };
-            let entries = read.await.map_err(failed)?;
-            if aq_sandbox_archive::workspace::credential_shaped(&entries) {
+            let entries = read.await.map_err(|error| {
+                failed(error);
+                aq_agent_channel::CheckpointError::Failed("snapshot_read_failed")
+            })?;
+            if aq_sandbox_archive::workspace::try_credential_shaped(&entries).map_err(|error| {
+                failed(error);
+                aq_agent_channel::CheckpointError::Failed("snapshot_scan_failed")
+            })? {
                 return Err(Refused);
             }
+            // A running sandbox's archive returns a read-only child's mounted
+            // files with /aq/work: they never enter the parent's snapshot, and
+            // the trusted placeholder comes back so its gitlink stays.
+            let entries =
+                crate::sandbox_driver::projects::without_children(&workspace, None, entries)
+                    .map_err(|error| {
+                        if aq_sandbox_archive::workspace::refusal_code(&error).is_some() {
+                            Refused
+                        } else {
+                            failed(error);
+                            aq_agent_channel::CheckpointError::Failed(
+                                "snapshot_project_filter_failed",
+                            )
+                        }
+                    })?;
+            // Read-only children never consume the independent managed source
+            // allowance on return. The legacy worker copy setting is ignored.
+            aq_sandbox_archive::projects::after_tree(source_profile, &entries).map_err(|_| {
+                aq_agent_channel::CheckpointError::Failed("snapshot_bound_exceeded")
+            })?;
             match source {
                 SnapshotSource::Worktree(node) => {
                     let fill = move |tree: &Path| {
                         crate::sandbox_driver::sync_tree(tree, &entries).map(drop)
                     };
-                    node.checkpoint(workspace, record, author, fill, guard)
-                        .await
-                        .map_err(failed)
+                    node.checkpoint(
+                        workspace,
+                        record.map(|r| (r.message, r.merge)),
+                        author,
+                        fill,
+                        guard,
+                    )
+                    .await
+                    .map_err(|error| {
+                        match error.downcast_ref::<aq_node_git::MergeRefused>() {
+                            Some(reason) => {
+                                aq_agent_channel::CheckpointError::MergeRefused(reason.to_string())
+                            }
+                            None => match error.downcast_ref::<aq_node_git::RecordFailure>() {
+                                Some(failure) => aq_agent_channel::CheckpointError::RecordFailed {
+                                    cause: failure.cause,
+                                    commit: failure.commit.clone(),
+                                    head: failure.head.clone(),
+                                    landed: failure.landed,
+                                },
+                                None => failed(error),
+                            },
+                        }
+                    })
                 }
                 SnapshotSource::Managed(managed) => managed
-                    .record(entries, record.ok_or(Refused)?, author, guard)
+                    .record(
+                        entries,
+                        record.filter(|r| r.merge.is_none()).ok_or(Refused)?.message,
+                        author,
+                        guard,
+                    )
                     .await
                     .map_err(|error| {
                         if error.is::<managed::Refused>() {
@@ -336,6 +460,32 @@ fn try_checkpoint(
                         }
                     }),
             }
+        })
+    })
+}
+/// `POST /v1/agent/workspace/fetch`: the node fetches `main` or `aq/<task>`
+/// of the attempt's project (aq-node-git) and adds it to the attempt's
+/// `/aq/git-source`.
+#[cfg(feature = "project_environments")]
+fn branch_fetch(node: Arc<aq_node_git::Node>, workspace: PathBuf) -> aq_agent_channel::Fetch {
+    use aq_agent_channel::CheckpointError::{FetchRefused, PushFailed};
+    Arc::new(move |guard, reference| {
+        let (node, workspace) = (node.clone(), workspace.clone());
+        Box::pin(async move {
+            let primary = workspace.clone();
+            let publish = move |alias: &str, commit: &str| {
+                aq_sandbox_archive::git_source::refresh(&primary, alias, commit)
+            };
+            let fetched = node.fetch(workspace, reference, publish, guard).await;
+            fetched.map_err(
+                |error| match error.downcast_ref::<aq_node_git::FetchRefused>() {
+                    Some(reason) => FetchRefused(reason.to_string()),
+                    None => {
+                        tracing::warn!(error = %format!("{error:#}"), "branch fetch failed");
+                        PushFailed
+                    }
+                },
+            )
         })
     })
 }
@@ -383,6 +533,7 @@ impl ObservedHarnessAdapter for Adapter {
 use aq_sandbox_archive::{TokenGuard, private_write};
 /// What one harness puts into the driver: its private login material and the
 /// in-sandbox command.
+#[derive(Default)]
 struct HarnessLaunch {
     token: zeroize::Zeroizing<Vec<u8>>,
     executable: String,
@@ -393,6 +544,7 @@ struct HarnessLaunch {
     codex_runtime_bundle: Option<PathBuf>,
     /// The public half of a leased Codex login, kept for its write-back.
     login_lease: Option<aq_agent_channel::login::LoginLease>,
+    ollama: Option<aq_opencode_mapper::ollama::Target>,
 }
 /// Exactly one material of `provider` that this manifest asks for.
 fn provider_material<'a>(
@@ -459,8 +611,7 @@ fn claude_launch(
         environment: recipe.environment,
         settings_json,
         harness: crate::sandbox_driver::DriverHarness::Claude,
-        codex_runtime_bundle: None,
-        login_lease: None,
+        ..Default::default()
     })
 }
 /// Codex in the same template: the ChatGPT login (`auth.json`) is this attempt's
@@ -483,20 +634,7 @@ fn codex_launch(
     );
     let auth = logins[0].read_private()?;
     aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&auth)?;
-    // C5b: without the stored version there is no base for a write-back.
-    let record = logins[0].metadata();
-    let lease = &record.delivery.lease;
-    let login_lease = (record.login_version)
-        .map(|version| {
-            aq_agent_channel::login::LoginLease::of(
-                &auth,
-                serde_json::to_value(&record.worker)?,
-                serde_json::to_value(&lease.binding)?,
-                lease.lease_id,
-                version,
-            )
-        })
-        .transpose()?;
+    let login_lease = login_lease(logins[0], &auth)?;
     let mode = ConfinementMode::declared(m)?;
     ensure!(
         mode == ConfinementMode::Container,
@@ -534,6 +672,61 @@ fn codex_launch(
         harness: crate::sandbox_driver::DriverHarness::Codex,
         codex_runtime_bundle: codex.runtime_bundle.clone(),
         login_lease,
+        ollama: None,
+    })
+}
+/// C5b: the public half of a leased login that the harness refreshes in place;
+/// without the stored version there is no base for a write-back.
+fn login_lease(
+    material: &crate::native::materials::InstalledMaterial,
+    auth: &[u8],
+) -> Result<Option<aq_agent_channel::login::LoginLease>> {
+    let record = material.metadata();
+    let lease = &record.delivery.lease;
+    let of = |version| {
+        let (worker, binding) = (&record.worker, &lease.binding);
+        let (worker, binding) = (
+            serde_json::to_value(worker)?,
+            serde_json::to_value(binding)?,
+        );
+        aq_agent_channel::login::LoginLease::of(auth, worker, binding, lease.lease_id, version)
+    };
+    record.login_version.map(of).transpose()
+}
+/// Headless OpenCode in the same template, on the route the offer's provider
+/// names and the node enabled. Subscription: the ChatGPT login (`auth.json`) is this
+/// attempt's private material, which `OPENCODE_RUNNER` installs 0600 at
+/// `data/opencode/auth.json` of the private home; OpenCode refreshes it in place
+/// (I3), so it is leased for the C5b write-back like Codex's. Ollama: no login.
+fn opencode_launch(
+    scope: &LaunchExecutionScope,
+    m: &aq_session_protocol::LaunchManifest,
+    profile: &ClaudeDockerHostProfile,
+) -> Result<HarnessLaunch> {
+    use crate::native::runner::sandbox::confinement::ConfinementMode;
+    let opencode = (profile.opencode.as_ref()).context("OpenCode docker-local settings absent")?;
+    let materials = provider_material(scope, m, "openai");
+    let logins =
+        (materials.iter().map(|login| login.read_private())).collect::<Result<Vec<_>>>()?;
+    let container = ConfinementMode::declared(m)? == ConfinementMode::Container;
+    let (recipe, token, ollama) = opencode.launch(logins, &m.harness, &m.model, container)?;
+    let login_lease = match ollama {
+        Some(_) => None,
+        None => Some(
+            login_lease(materials[0], &token)?
+                .context("OpenCode docker-local requires a versioned OpenAI ChatGPT login lease")?,
+        ),
+    };
+    Ok(HarnessLaunch {
+        token,
+        executable: recipe.executable.to_str().context("OpenCode UTF-8")?.into(),
+        arguments: recipe.arguments,
+        environment: recipe.environment,
+        settings_json: String::from_utf8(recipe.config_json)?,
+        harness: crate::sandbox_driver::DriverHarness::OpenCode,
+        codex_runtime_bundle: None,
+        login_lease,
+        ollama,
     })
 }
 /// Registers the launched attempt's transcript with the node's observation store;
@@ -548,19 +741,27 @@ pub fn observe(
     use aq_observation_store::node::SourceSpec;
     let (m, attempt_id) = (&offer.manifest, offer.binding.attempt_id);
     let harness = m.harness.harness.as_str();
-    let provider = ["anthropic", "openai"][usize::from(harness == "codex")];
+    let provider = match harness {
+        "claude" => "anthropic",
+        "codex" | "opencode" => "openai",
+        "antigravity" => "google",
+        other => {
+            tracing::warn!(%attempt_id, "transcript not observed: no provider for harness {other:?}");
+            return None;
+        }
+    };
     let registered = (|| {
         let account = account(provider).context("login lease absent")?;
         let binding = aq_admission::transport::lifecycle_binding(offer)?;
-        let (store, modules) = (observations, &m.modules);
-        let spec = SourceSpec::of_launch(binding, modules, harness, transcript, provider, &account);
-        let registered = spec?.and_then(|spec| Some(store?.register(spec)));
-        registered.transpose()
+        let store = observations.context("node observation store absent")?;
+        let spec =
+            SourceSpec::of_launch(binding, &m.modules, harness, transcript, provider, &account)?;
+        spec.map(|s| store.register(s)).transpose()
     })();
     match &registered {
-        Ok(None) => tracing::info!(%attempt_id, "no observation store or catalog entry"),
+        Ok(None) => tracing::info!(%attempt_id, harness, "no observation source in launch modules"),
         Err(error) => tracing::warn!(%attempt_id, "transcript not observed: {error:#}"),
-        Ok(Some(_)) => {}
+        Ok(Some(h)) => tracing::info!(%attempt_id, source = %h.source_id(), "registered source"),
     }
     registered.ok().flatten()
 }

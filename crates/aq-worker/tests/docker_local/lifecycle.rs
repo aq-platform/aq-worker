@@ -494,7 +494,7 @@ async fn resumed_reconciles<T: DockerTransport>(
 }
 
 #[tokio::test]
-async fn stopped_archive_limits_are_content_refusals_and_preserve_the_sandbox() {
+async fn stopped_archives_ignore_legacy_limits_and_preserve_the_sandbox() {
     let mut h = harness().await;
     let request = request(1, 2, 3);
     let sandbox = h.backend.create(&request).await.unwrap();
@@ -506,15 +506,55 @@ async fn stopped_archive_limits_are_content_refusals_and_preserve_the_sandbox() 
     assert!(h.backend.stop(&sandbox).await.is_confirmed());
     h.docker
         .put_file(&request.name, "/aq/work/big", vec![7; 5000]);
-    // The first archive fits the wire cap but exceeds the expanded-tree cap;
-    // the second is refused while downloading. Both are content refusals.
+    // Expanded contents and tar overhead both exceed the old byte limits.
     for max in [4096, 128] {
-        assert!(matches!(
-            h.backend.stopped_work_tree(&sandbox, max).await,
-            Err(BackendError::ArchiveRefused(_))
-        ));
+        let entries=h.backend.stopped_work_tree(&sandbox,max).await.unwrap();
+        assert_eq!(aq_sandbox_archive::tar::spool::file_len(entries.iter().find(|e|e.path()=="big").unwrap()),Some(5000));
         let retained = h.backend.inspect(&sandbox).await.unwrap();
         assert_eq!(retained.sandbox, sandbox);
         assert_eq!(retained.state, SandboxState::Stopped);
     }
+}
+
+#[tokio::test]
+async fn running_checkpoint_streams_beyond_legacy_limit_without_changing_checkout() {
+    use aq_sandbox_archive::{tar::spool, workspace};
+    let mut h = harness_with(ScriptedDocker::new().runner(Runner::StaysRunning), |_| {}).await;
+    let request = request(1, 2, 3);
+    let sandbox = h.backend.create(&request).await.unwrap();
+    h.backend
+        .deliver_private_material(&sandbox, PrivateMaterial::new(b"fixture".to_vec()))
+        .await
+        .unwrap();
+    h.backend.start_runner(&sandbox).await.unwrap();
+    h.docker
+        .put_file(&request.name, "/aq/work/large", vec![7; 128 * 1024]);
+    let before = h.docker.container(&request.name).unwrap().id;
+    let entries = h
+        .backend
+        .workspace_tree(&sandbox, WORK_TARGET)
+        .await
+        .unwrap();
+    assert_eq!(before, h.docker.container(&request.name).unwrap().id);
+    assert_eq!(
+        spool::file_len(entries.iter().find(|e| e.path() == "large").unwrap()),
+        Some(128 * 1024)
+    );
+    let checkpoint = tempfile::tempdir().unwrap();
+    workspace::sync_tree(checkpoint.path(), &entries).unwrap();
+    assert!(
+        workspace::sync_tree(checkpoint.path(), &entries)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        std::fs::metadata(checkpoint.path().join("large"))
+            .unwrap()
+            .len(),
+        128 * 1024
+    );
+    assert_eq!(
+        h.backend.inspect(&sandbox).await.unwrap().state,
+        SandboxState::Running
+    );
 }

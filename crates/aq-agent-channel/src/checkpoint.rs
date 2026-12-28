@@ -4,28 +4,63 @@
 //! A `commit` the agent sent is never forwarded.
 //!
 //! The same snapshot records a commit on the attempt's own history for
-//! `POST` [`COMMIT_PATH`] (a failing test before its fix): the channel answers
+//! `POST` [`crate::COMMIT_PATH`] (a failing test before its fix): the channel answers
 //! it itself, and nothing reaches aq-server.
 use crate::forward::{Credentials, Failure, Forwarded};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 /// The one route whose body the channel rewrites.
 pub const TRY_PATH: &str = "/v1/agent/environments/try";
-/// The route the channel answers itself: `{"message": "..."}` records the live
-/// workspace as a commit and answers `{"commit": "<oid>"}`.
-pub const COMMIT_PATH: &str = "/v1/agent/workspace/commits";
+/// The route the channel answers itself: `{"ref": "main"}` or `{"ref":
+/// "aq/<task-id>"}` has the node fetch that branch of the attempt's project
+/// into `/aq/git-source` and answers `{"ref", "commit"}`.
+pub const FETCH_PATH: &str = "/v1/agent/workspace/fetch";
 /// The most bytes of a recorded commit's message.
 pub const MAX_COMMIT_MESSAGE: usize = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckpointError {
     /// The workspace holds a credential shape; nothing was pushed.
     Refused,
     /// The snapshot, commit or push failed, or outran the request timeout.
     PushFailed,
+    /// A known failing stage, without exposing host paths or credentials.
+    Failed(&'static str),
+    /// A recording failed at a known stage, with ref confirmation if an update
+    /// may have taken effect. An absent `landed` means confirmation failed.
+    RecordFailed {
+        cause: &'static str,
+        commit: Option<String>,
+        head: Option<String>,
+        landed: Option<bool>,
+    },
     /// Another try of this attempt still holds its [`CheckpointGuard`].
     Busy,
+    /// The trusted node refused to merge this snapshot before recording any commit.
+    MergeRefused(String),
+    /// The node refused the fetch (not `main` or `aq/<task>`, no such branch,
+    /// or no Git history to fetch into); nothing was recorded.
+    FetchRefused(String),
 }
+
+/// A workspace checkpoint record, with an optional approved branch alias.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitRecord {
+    pub message: String,
+    pub merge: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchRequest {
+    #[serde(rename = "ref")]
+    reference: String,
+}
+
+/// Fetches the named branch for the attempt and answers its commit; it keeps
+/// the guard until all of its work has ended, like a [`Checkpoint`].
+pub type Fetch = Arc<dyn Fn(CheckpointGuard, String) -> CheckpointFuture + Send + Sync>;
 
 pub type CheckpointFuture = Pin<Box<dyn Future<Output = Result<String, CheckpointError>> + Send>>;
 /// Pushes the attempt's live workspace and answers the pushed commit; with a
@@ -33,7 +68,7 @@ pub type CheckpointFuture = Pin<Box<dyn Future<Output = Result<String, Checkpoin
 /// commit. It keeps the guard until all of its work has ended, a blocking part
 /// that outlives a timed-out request included.
 pub type Checkpoint =
-    Arc<dyn Fn(CheckpointGuard, Option<String>) -> CheckpointFuture + Send + Sync>;
+    Arc<dyn Fn(CheckpointGuard, Option<CommitRecord>) -> CheckpointFuture + Send + Sync>;
 
 /// One checkpoint per attempt at a time: a try while another holds this is
 /// refused before any work, so an attempt holds at most one snapshot.
@@ -63,21 +98,17 @@ pub(crate) async fn attest(body: &[u8], credentials: &dyn Credentials) -> Result
     serde_json::to_vec(&object).map_err(|_| Failure::Framing)
 }
 
-/// The channel's own answer to `POST` [`COMMIT_PATH`]. The message is one
+/// The channel's own answer to `POST` [`crate::COMMIT_PATH`]. The message is one
 /// bounded text without NUL or a credential shape; without a checkpoint the
 /// attempt records nothing.
 pub(crate) async fn record(
     body: &[u8],
     credentials: &dyn Credentials,
 ) -> Result<Forwarded, Failure> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Record {
-        message: String,
-    }
-    let Ok(Record { message }) = serde_json::from_slice(body) else {
+    let Ok(record) = serde_json::from_slice::<CommitRecord>(body) else {
         return Err(Failure::Framing);
     };
+    let message = &record.message;
     let bytes = message.as_bytes();
     let secret = crate::holds_agent_credential(bytes) || crate::holds_claude_token_shape(bytes);
     if message.trim().is_empty() || bytes.len() > MAX_COMMIT_MESSAGE || bytes.contains(&0) || secret
@@ -87,7 +118,7 @@ pub(crate) async fn record(
         ));
     }
     let recorded = credentials
-        .checkpoint(Some(message))
+        .checkpoint(Some(record))
         .ok_or(Failure::Refused(
             "the node records no commits for this attempt",
         ))?;
@@ -95,17 +126,44 @@ pub(crate) async fn record(
     if !object_id(&commit) {
         return Err(Failure::Record(CheckpointError::PushFailed));
     }
-    let body = serde_json::json!({"commit": commit, "effect": "applied"}).to_string();
+    Ok(applied(
+        serde_json::json!({"commit": commit, "effect": "applied"}),
+    ))
+}
+
+/// The channel's own answer to `POST` [`FETCH_PATH`].
+pub(crate) async fn fetch(
+    body: &[u8],
+    credentials: &dyn Credentials,
+) -> Result<Forwarded, Failure> {
+    let Ok(FetchRequest { reference }) = serde_json::from_slice(body) else {
+        return Err(Failure::Framing);
+    };
+    let fetched = credentials
+        .fetch(reference.clone())
+        .ok_or(Failure::Refused(
+            "the node fetches no branches for this attempt",
+        ))?;
+    let commit = fetched.await.map_err(Failure::Fetch)?;
+    if !object_id(&commit) {
+        return Err(Failure::Fetch(CheckpointError::PushFailed));
+    }
+    let body = serde_json::json!({"ref": reference, "commit": commit, "effect": "applied"});
+    Ok(applied(body))
+}
+
+fn applied(body: serde_json::Value) -> Forwarded {
+    let body = body.to_string();
     let head = format!(
         "HTTP/1.1 200 Channel\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    Ok(Forwarded {
+    Forwarded {
         response: [head.into_bytes(), body.into_bytes()].concat(),
         status: 200,
         refused: None,
         not_applied: false,
         version: None,
         foreign_version: false,
-    })
+    }
 }

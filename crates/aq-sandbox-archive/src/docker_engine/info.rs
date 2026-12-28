@@ -13,6 +13,26 @@ pub fn daemon_is_rootless(info: &Value) -> bool {
         })
 }
 
+/// Whether a Podman daemon's user namespace (libpod `/info`, `host.idMappings.uidmap`) maps
+/// every UID in `uids` inside its containers. A single-UID daemon maps only container UID 0;
+/// a missing or malformed map maps nothing.
+pub fn maps_container_uids(libpod_info: &Value, uids: &[u64]) -> bool {
+    let Some(ranges) = libpod_info
+        .pointer("/host/idMappings/uidmap")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let covers = |uid: u64| {
+        ranges.iter().any(|range| {
+            let field = |name| range.get(name).and_then(Value::as_u64);
+            matches!((field("container_id"), field("size")),
+                (Some(first), Some(size)) if first <= uid && uid - first < size)
+        })
+    };
+    uids.iter().all(|&uid| covers(uid))
+}
+
 pub fn graph_root(info: &Value) -> Option<&Path> {
     info.get("DockerRootDir")
         .or_else(|| info.pointer("/Store/GraphRoot"))

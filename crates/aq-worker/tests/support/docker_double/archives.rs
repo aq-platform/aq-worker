@@ -39,7 +39,26 @@ impl State {
                     .next()
                     .unwrap_or_default();
                 let mut body = directory_entry(base);
+                let mut dirs = std::collections::BTreeSet::new();
                 for (rel, file) in files {
+                    let mut prefix = String::new();
+                    for part in rel
+                        .rsplit_once('/')
+                        .map(|(d, _)| d)
+                        .unwrap_or("")
+                        .split('/')
+                    {
+                        if part.is_empty() {
+                            continue;
+                        }
+                        if !prefix.is_empty() {
+                            prefix.push('/');
+                        }
+                        prefix.push_str(part);
+                        if dirs.insert(prefix.clone()) {
+                            body.extend(directory_entry(&format!("{base}/{prefix}")));
+                        }
+                    }
                     body.extend(tar_entry(&format!("{base}/{rel}"), &file));
                 }
                 body.extend_from_slice(&[0u8; 1024]);

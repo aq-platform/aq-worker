@@ -19,15 +19,16 @@ COPY snapshot.sources /etc/apt/sources.list.d/debian.sources
 RUN apt-get update && apt-get install -y --no-install-recommends python3 xz-utils \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /inputs
-COPY aq-git aqv2 codex claude opencode gemini.tgz node.tar.xz SHA256SUMS ./
+COPY aq-git aqv2 codex claude opencode antigravity gemini.tgz node.tar.xz SHA256SUMS ./
 RUN sha256sum --check SHA256SUMS && test "$(uname -m)" = x86_64 \
-    && mkdir -p /opt/aq/bin /opt/aq/node /opt/aq/harnesses/codex /opt/aq/harnesses/claude /opt/aq/harnesses/opencode /opt/aq/harnesses/gemini \
+    && mkdir -p /opt/aq/bin /opt/aq/node /opt/aq/harnesses/codex /opt/aq/harnesses/claude /opt/aq/harnesses/opencode /opt/aq/harnesses/antigravity /opt/aq/harnesses/gemini \
     && cp aq-git /opt/aq/bin/aq-git && cp codex /opt/aq/harnesses/codex/codex \
     && install -o root -g root -m 0755 aqv2 /opt/aq/bin/aq \
     && printf '#!/bin/sh\n# Deprecated (spec 0006 section 9): aq-agent is now aq.\nexec /opt/aq/bin/aq "$@"\n' > /opt/aq/bin/aq-agent \
     && chmod 755 /opt/aq/bin/aq-agent \
     && cp claude /opt/aq/harnesses/claude/claude \
     && cp opencode /opt/aq/harnesses/opencode/opencode \
+    && install -o root -g root -m 0755 antigravity /opt/aq/harnesses/antigravity/agy \
     && tar -xf node.tar.xz -C /opt/aq/node --strip-components=1 \
     && tar -xzf gemini.tgz -C /opt/aq/harnesses/gemini --strip-components=1 --no-same-owner --no-same-permissions \
     && chmod -R a+rX,go-w /opt/aq/harnesses/gemini \
@@ -36,7 +37,8 @@ RUN sha256sum --check SHA256SUMS && test "$(uname -m)" = x86_64 \
     && chmod 755 /opt/aq/bin/aq-git /opt/aq/harnesses/codex/codex /opt/aq/harnesses/claude/claude /opt/aq/harnesses/opencode/opencode \
     && ln -s ../harnesses/codex/codex /opt/aq/bin/codex \
     && ln -s ../harnesses/claude/claude /opt/aq/bin/claude \
-    && ln -s ../harnesses/opencode/opencode /opt/aq/bin/opencode
+    && ln -s ../harnesses/opencode/opencode /opt/aq/bin/opencode \
+    && ln -s ../harnesses/antigravity/agy /opt/aq/bin/agy
 COPY --from=runner-build /out/ /opt/aq/bin/
 COPY pins.json source.json /opt/aq/
 COPY bundle_manifest.py /inputs/bundle_manifest.py
@@ -49,6 +51,7 @@ RUN /opt/aq/bin/aq-worker --version \
     && /opt/aq/bin/codex --version \
     && test "$(DISABLE_AUTOUPDATER=1 /opt/aq/bin/claude --version)" = "$(python3 -c 'import json; print(json.load(open("/opt/aq/pins.json"))["inputs"]["claude"]["version"])') (Claude Code)" \
     && test "$(HOME=/tmp OPENCODE_DISABLE_AUTOUPDATE=1 /opt/aq/bin/opencode --version)" = "$(python3 -c 'import json; print(json.load(open("/opt/aq/pins.json"))["inputs"]["opencode"]["version"])')" \
+    && test "$(HOME=$(mktemp -d) AGY_CLI_DISABLE_AUTO_UPDATE=true /opt/aq/bin/agy --version)" = "$(python3 -c 'import json; print(json.load(open("/opt/aq/pins.json"))["inputs"]["antigravity"]["version"])')" \
     && /opt/aq/node/bin/node --version \
     && python3 -c 'import hashlib,json; p=json.load(open("/opt/aq/pins.json"))["inputs"]["gemini.tgz"]; assert hashlib.sha256(open("/opt/aq/harnesses/gemini/bundle/gemini.js","rb").read()).hexdigest()==p["bundle_sha256"]' \
     && test "$(HOME=$(mktemp -d) GEMINI_CLI_NO_RELAUNCH=true /opt/aq/bin/gemini --version)" = "$(python3 -c 'import json; print(json.load(open("/opt/aq/pins.json"))["inputs"]["gemini.tgz"]["version"])')" \

@@ -58,6 +58,8 @@ struct Admission {
     pipeline: Arc<InputPipeline>,
     producer: ScopedPresenceProducer,
     held: std::fs::File,
+    #[cfg(test)]
+    reserve_refusals: std::sync::Mutex<std::collections::VecDeque<anyhow::Error>>,
 }
 type Found = (AttemptOffer, bool, u64, InFlight);
 impl Admission {
@@ -91,6 +93,8 @@ impl Admission {
         // Each inventory names the template image this node launches, as resolved here.
         let template = config.resolved_launch_template().await;
         client = client.with_sandbox_template(template.as_ref());
+        // And what its sandbox can actually take: copy bound and task PostgreSQL.
+        client = client.with_sandbox_capacity(&config.sandbox_capacity().await);
         let (held, journal) = open_scope(&config, worker.node_id, &node)?;
         let (heartbeat, shutdown) = if serviced {
             (None, shutdown)
@@ -106,8 +110,11 @@ impl Admission {
         let materials =
             MaterialStore::open(&config.state_dir.join("materials"), identity.clone(), 32)?;
         let mut pipeline = InputPipeline::new(journal, materials, client.clone());
-        if let Some((node, _)) = &node {
-            pipeline = pipeline.with_inventory(node.inventory.clone());
+        pipeline.retain_state_root(held.try_clone()?)?;
+        if let Some((node, slot)) = &node {
+            pipeline = pipeline
+                .with_inventory(node.inventory.clone())
+                .with_node_slot(node.clone(), *slot);
         }
         let pipeline = Arc::new(pipeline);
         check_root(&config, &held)?;
@@ -118,14 +125,14 @@ impl Admission {
                     operation_id: Uuid::new_v4(),
                     identity: identity.clone(),
                     runtime: config.runtime.runtime.clone(),
-                    capabilities: config.capabilities.clone(),
+                    capabilities: config.registered_capabilities()?,
                     features: config.features.clone(),
                 })
                 .await?;
         }
-        let producer = pipeline
-            .scoped_presence(profile, config.harness_qualifications.clone(), 0)
-            .await?;
+        let (harnesses, ollama) = config.inventory_profile(template.as_ref());
+        let mut producer = pipeline.scoped_presence(profile, harnesses, 0).await?;
+        producer.ollama = ollama;
         Ok(Self {
             config,
             git,
@@ -137,10 +144,12 @@ impl Admission {
             pipeline,
             producer,
             held,
+            #[cfg(test)]
+            reserve_refusals: Default::default(),
         })
     }
     async fn execute<E: NativeExecutor>(
-        self,
+        &self,
         executor: &mut E,
         found: Found,
     ) -> Result<RunDisposition> {
@@ -160,10 +169,21 @@ impl Admission {
             ..
         } = self;
         let (offer, workspace_required, offer_deadline, in_flight) = found;
-        check_root(&config, &held)?;
+        check_root(config, held)?;
         if *shutdown.borrow() {
             return Ok(RunDisposition::ShutdownBeforeAdmission);
         };
+        // Before its grant the slot declines a failed attempt at once, with this error.
+        let failure = aq_node_service::LaunchFailure {
+            attempt: offer.offer.offered.offer.binding.attempt_id,
+            stage: "preparation",
+        };
+        if let Some(helpers) = config.codex_helpers(&offer.offer.offered.offer.manifest) {
+            let stage = "harness_bundle";
+            let fetch = || codex_package(helpers);
+            (aq_sandbox_archive::codex_runtime::ensure(helpers, fetch).await)
+                .context(aq_node_service::LaunchFailure { stage, ..failure })?;
+        }
         let maximum = crate::native::http::boot_ns()?
             .checked_add(
                 offer
@@ -176,25 +196,32 @@ impl Admission {
             .context("native reservation overflow")?;
         let deadline = maximum.min(offer_deadline);
         let original = offer.offer.clone();
-        let id = pipeline
+        let reserved = pipeline
             .reserve_with_workspaces(
                 offer,
                 config.runtime.clone(),
                 deadline,
-                disk,
+                *disk,
                 workspace_required,
             )
-            .await?;
+            .await;
+        #[cfg(test)]
+        let reserved = match self.reserve_refusals.lock().unwrap().pop_front() {
+            Some(error) => Err(error),
+            None => reserved,
+        };
+        let id = reserved.map_err(|e| preparation_error(e, failure))?;
         let grant = prepare::Preparation {
-            pipeline: &pipeline,
-            inventory: &producer,
-            config: &config,
+            pipeline,
+            inventory: producer,
+            config,
         }
-        .collect(&original, deadline, git)
-        .await?;
+        .collect(&original, deadline, git.clone())
+        .await
+        .map_err(|e| preparation_error(e, failure))?;
         drop(in_flight);
-        check_root(&config, &held)?;
-        if let Some(h) = &heartbeat {
+        check_root(config, held)?;
+        if let Some(h) = heartbeat {
             h.check()?;
         }
         let prepared_state = pipeline.snapshot().await?;
@@ -210,6 +237,7 @@ impl Admission {
         pipeline.check_phase_execution(&grant).await?;
         // Never select/cancel this future on shutdown: the executor owns physical stop
         // and durable evidence. Its guardian enforces the original execution caps.
+<<<<<<< HEAD
         executor.execute(pipeline.clone(), grant, shutdown).await?;
         if super::parking::parking_recorded(&config.state_dir, &original.offered.lifecycle_binding)
             .map_err(|error| super::ParkingHeld::new(id, error))?
@@ -218,29 +246,93 @@ impl Admission {
         }
         check_completed(&config, &pipeline, id).await?;
         if let Some(h) = &heartbeat {
+=======
+        executor
+            .execute(pipeline.clone(), grant, shutdown.clone())
+            .await?;
+        check_completed(config, pipeline, id).await?;
+        // Spec 0022 §3: the stopped attempt no longer holds its harness bundle.
+        #[cfg(feature = "provider_records")]
+        if let Some(super::codex::ExecutorConfig::ClaudeDockerLocalResultLocal {
+            settings, ..
+        }) = &config.executor
+        {
+            settings.host.docker_local.harness_bundles.release(id);
+        }
+        if let Some(h) = heartbeat {
+>>>>>>> refs/remotes/central/main
             h.check()?;
         }
         Ok(RunDisposition::AttemptStopped)
     }
 }
+/// The pinned Codex npm package the helpers come from, downloaded beside their directory.
+async fn codex_package(helpers: &std::path::Path) -> Result<std::fs::File> {
+    use tokio::io::AsyncWriteExt as _;
+    const MAX_BYTES: usize = 512 << 20;
+    let parent = helpers
+        .parent()
+        .context("Codex helper directory has no parent")?;
+    let file = parent.join(format!(".codex-package-{}", Uuid::new_v4()));
+    let url = aq_sandbox_archive::codex_runtime::package_url();
+    let downloaded = async {
+        let mut response = reqwest::get(&url).await?.error_for_status()?;
+        let mut out = tokio::fs::File::create(&file).await?;
+        let mut written = 0;
+        while let Some(chunk) = response.chunk().await? {
+            written += chunk.len();
+            ensure!(
+                written <= MAX_BYTES,
+                "Codex package exceeds {MAX_BYTES} bytes"
+            );
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+        Ok(std::fs::File::open(&file)?)
+    }
+    .await
+    .with_context(|| format!("download {url}"));
+    let _ = std::fs::remove_file(&file);
+    downloaded
+}
 async fn check_completed(config: &NativeConfig, pipeline: &InputPipeline, id: Uuid) -> Result<()> {
     let state = pipeline.snapshot().await?;
-    let host = state
+    let attempt = state
         .attempts
         .get(&id)
-        .and_then(|a| a.native_host.as_ref())
+        .context("native executor returned without retained attempt history")?;
+    let host = attempt
+        .native_host
+        .as_ref()
         .context("native executor returned without retained host history")?;
     ensure!(
         host.stopped.is_some(),
         "native executor returned without retained physical stop"
     );
+    let attempt = &state.attempts[&id];
+    let parking = super::parking::directory(&config.state_dir, id);
+    if parking.join("suspension.json").try_exists()?
+        && crate::hibernation::Suspender::verified_receipt(
+            &parking,
+            &attempt.reservation.offer.offered.lifecycle_binding,
+        )?
+    {
+        return Ok(());
+    }
     ensure!(
-        config
-            .negotiation
-            .profile()
-            .complete(state.attempts.get(&id).unwrap())?,
+        config.negotiation.profile().complete(attempt)?,
         "native executor missing matching durable lifecycle acknowledgments"
     );
+    if let Some(result) = attempt.result.as_ref() {
+        ensure!(
+            result.source.has_confirmed_retention(),
+            "native executor returned without confirmed source retention receipt"
+        );
+        ensure!(
+            result.receipt.is_some(),
+            "native executor returned without recorded result receipt"
+        );
+    }
     Ok(())
 }
 fn open_scope(
@@ -273,3 +365,48 @@ fn open_scope(
     Ok((held, journal))
 }
 mod polling;
+
+// Only definite, typed stale-input refusals bypass the existing preparation failure.
+fn preparation_error(
+    error: anyhow::Error,
+    failure: aq_node_service::LaunchFailure,
+) -> anyhow::Error {
+    if error
+        .downcast_ref::<aq_node_service::native_transport::AdmissionRace>()
+        .is_some()
+    {
+        error
+    } else {
+        error.context(failure)
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_dispatch<E: NativeExecutor>(
+    config: NativeConfig,
+    git: GitClient,
+    pipeline: Arc<InputPipeline>,
+    client: NativeClient,
+    producer: ScopedPresenceProducer,
+    executor: &mut E,
+    refusals: Vec<anyhow::Error>,
+) -> Result<RunDisposition> {
+    let held = std::fs::File::open(&config.state_dir)?;
+    let identity = pipeline.snapshot().await?.identity;
+    let (_, shutdown) = watch::channel(false);
+    Admission {
+        disk: git.native_reservation_bytes()?,
+        config,
+        git,
+        pipeline,
+        client,
+        producer,
+        held,
+        identity,
+        shutdown,
+        heartbeat: None,
+        reserve_refusals: std::sync::Mutex::new(refusals.into()),
+    }
+    .dispatch(executor, None)
+    .await
+}

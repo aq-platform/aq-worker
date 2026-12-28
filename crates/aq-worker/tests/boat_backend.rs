@@ -55,6 +55,44 @@ async fn backend(api: &BoatDouble, dir: &std::path::Path) -> BoatBackend {
     )
     .unwrap()
 }
+#[tokio::test]
+async fn orderly_boat_restart_releases_lock_with_inherited_descriptor() {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+    let api = BoatDouble::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = backend(&api, dir.path()).await;
+    let connect = || {
+        BoatBackend::connect(
+            config(&api, dir.path()),
+            BoatKey::new("fixture-node-key".into()).unwrap(),
+        )
+    };
+    assert!(matches!(connect(), Err(BackendError::Conflict)));
+
+    let (parent, child) = UnixStream::pair().unwrap();
+    let parent_fd = parent.as_raw_fd();
+    let child_fd = child.as_raw_fd();
+    // The child holds a copy of the locked descriptor until the parent finishes
+    // the reopen. Use only async-signal-safe syscalls in the forked child.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        unsafe {
+            libc::close(parent_fd);
+            let mut byte = 0u8;
+            libc::read(child_fd, (&mut byte as *mut u8).cast(), 1);
+            libc::_exit(0);
+        }
+    }
+    drop(child);
+    drop(owner);
+    let reopened = connect();
+    parent.shutdown(std::net::Shutdown::Both).unwrap();
+    assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+    assert!(reopened.is_ok());
+}
+
 struct Fixture {
     backend: BoatBackend,
     api: BoatDouble,

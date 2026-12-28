@@ -36,6 +36,30 @@ use transport::{Api, CallError, MAX_JSON_BYTES, image_path};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+fn workspace_read_error(error: anyhow::Error) -> BackendError {
+    tracing::warn!(cause=%format!("{error:#}"),"workspace staging failed; source sandbox preserved");
+    match error.downcast_ref::<std::io::Error>() {
+        Some(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+            BackendError::Uncertain(UnconfirmedReason::BackendFailure)
+        }
+        _ => BackendError::ArchiveRefused("workspace archive malformed or truncated"),
+    }
+}
+
+// Disk I/O, hashing and archive validation must not hold up runtime heartbeats.
+async fn decode_workspace(
+    raw: tempfile::NamedTempFile,
+    container: bool,
+    directory: Option<String>,
+) -> Result<Vec<tar::TreeEntry>, BackendError> {
+    tokio::task::spawn_blocking(move || {
+        aq_sandbox_archive::tar::spool::read(raw.as_file(), container, directory.as_deref())
+            .map_err(workspace_read_error)
+    })
+    .await
+    .map_err(|_| BackendError::Uncertain(UnconfirmedReason::BackendFailure))?
+}
+
 /// Docker Engine API version; Podman's compat API and Docker 25+ both serve it.
 pub const API_VERSION: &str = "/v1.44";
 /// Allowance for tar headers and padding around a capped file read.
@@ -75,12 +99,30 @@ impl DockerLocalBackend<UnixSocketTransport> {
 impl<T: DockerTransport> DockerLocalBackend<T> {
     /// Validates the configuration and proves the daemon is a rootless one.
     pub async fn connect(config: DockerLocalConfig, transport: T) -> Result<Self, BackendError> {
+        Self::connect_with_timeout_warnings(config, transport, true).await
+    }
+
+    /// The admitted poll owns failure logging and its backoff, including connection timeouts.
+    #[cfg(feature = "project_environments")]
+    pub async fn connect_template_checker(
+        config: DockerLocalConfig,
+        transport: T,
+    ) -> Result<Self, BackendError> {
+        Self::connect_with_timeout_warnings(config, transport, false).await
+    }
+
+    async fn connect_with_timeout_warnings(
+        config: DockerLocalConfig,
+        transport: T,
+        warn_on_timeout: bool,
+    ) -> Result<Self, BackendError> {
         config.validate()?;
         let api = Api::new(
             transport,
             API_VERSION,
             Duration::from_millis(config.api_timeout_ms),
-        );
+        )
+        .with_timeout_warnings(warn_on_timeout);
         let mut backend = Self {
             config,
             api,
@@ -110,6 +152,23 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
 
     pub fn config(&self) -> &DockerLocalConfig {
         &self.config
+    }
+
+    pub(crate) async fn check_checkpoint_worker(
+        &mut self,
+        worker: &CheckpointWorker,
+        template: &TemplateDigest,
+    ) -> anyhow::Result<()> {
+        let image = self
+            .config
+            .template_image(template)
+            .ok_or(MISSING_TEMPLATE)?
+            .to_owned();
+        match worker.probe(&self.api, &image).await {
+            Err(CheckpointWorkerError::ImageMissing) => self.pull_template(template).await?,
+            result => return Ok(result?),
+        }
+        Ok(worker.probe(&self.api, &image).await?)
     }
 
     /// Replaces the host statvfs used to measure the daemon's GraphRoot.
@@ -326,6 +385,77 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         }
     }
 
+    /// Admitted-template readiness uses the same pinned reference as launch. A local
+    /// image is sufficient; registry access is only necessary after a definitive 404.
+    /// Keep this separate from the launch path's explicit pull operation.
+    #[cfg(feature = "project_environments")]
+    pub async fn ensure_template(
+        &mut self,
+        digest: &TemplateDigest,
+    ) -> Result<(), aq_environment_builder::node::PullError> {
+        use aq_environment_builder::node::PullError;
+        let image = self
+            .config
+            .template_image(digest)
+            .ok_or_else(|| PullError::Failed("template digest not allowlisted".into()))?
+            .to_string();
+        if self.inspect_admitted_template(&image).await? {
+            return Ok(());
+        }
+        let path = format!("/images/create?fromImage={}", encode(&image));
+        let operation = format!("POST {API_VERSION}{path}");
+        let pull = self
+            .api
+            .send_with(DockerMethod::Post, &path, None, PULL_TIMEOUT)
+            .await;
+        // Docker can report a registry error in a 200 pull stream. Local inspect
+        // remains the proof, including when a concurrent pull made the image usable.
+        if self.inspect_admitted_template(&image).await? {
+            return Ok(());
+        }
+        let response = pull.map_err(|e| PullError::Uncertain(format!("{operation}: {e:?}")))?;
+        let error = format!(
+            "{operation}: HTTP {}; image inspect returned HTTP 404",
+            response.status
+        );
+        match response.status {
+            200..=299 => Err(PullError::Absent(error)),
+            400..=499 => Err(PullError::Failed(error)),
+            _ => Err(PullError::Uncertain(error)),
+        }
+    }
+
+    #[cfg(feature = "project_environments")]
+    async fn inspect_admitted_template(
+        &self,
+        image: &str,
+    ) -> Result<bool, aq_environment_builder::node::PullError> {
+        use aq_environment_builder::node::PullError;
+        let path = format!("{}/json", image_path(image));
+        let operation = format!("GET {API_VERSION}{path}");
+        let response = self
+            .api
+            .send(DockerMethod::Get, &path, None)
+            .await
+            .map_err(|e| PullError::Uncertain(format!("{operation}: {e:?}")))?;
+        match response.status {
+            200 => {
+                let image: Value = serde_json::from_slice(&response.body).map_err(|_| {
+                    PullError::Uncertain(format!("{operation}: invalid image JSON"))
+                })?;
+                if image["Id"].as_str().is_some_and(|id| !id.is_empty()) {
+                    Ok(true)
+                } else {
+                    Err(PullError::Uncertain(format!(
+                        "{operation}: image Id missing"
+                    )))
+                }
+            }
+            404 => Ok(false),
+            status => Err(PullError::Uncertain(format!("{operation}: HTTP {status}"))),
+        }
+    }
+
     /// The digest of an allowlisted template as this daemon resolves it: `None` while the
     /// node would have to pull it first. Never pulls.
     pub async fn resolve_template(
@@ -439,6 +569,69 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         .await
     }
 
+    /// Upload a worker workspace archive without buffering it in the HTTP client.
+    pub async fn put_workspace(
+        &self,
+        sandbox: &SandboxIdentity,
+        archive: tempfile::NamedTempFile,
+    ) -> Result<(), BackendError> {
+        let observed = self.observe_preparation(sandbox).await?;
+        if !observed.container || observed.entry.state != SandboxState::Created {
+            return Err(BackendError::InvalidState);
+        }
+        let response = self
+            .api
+            .workspace(transport::WorkspaceRequest {
+                path: format!(
+                    "{API_VERSION}/containers/{}/archive?path=%2F",
+                    sandbox.backend_id
+                ),
+                upload: Some(archive),
+            })
+            .await?;
+        if response.status == 200 {
+            Ok(())
+        } else {
+            Err(BackendError::Uncertain(UnconfirmedReason::BackendFailure))
+        }
+    }
+    /// Used by running checkpoints and stopped recovery. The caller checks state
+    /// and container identity before and after this transfer.
+    pub async fn workspace_tree(
+        &self,
+        sandbox: &SandboxIdentity,
+        target: &str,
+    ) -> Result<Vec<tar::TreeEntry>, BackendError> {
+        if !self.observe(sandbox).await?.container {
+            return Err(BackendError::NotFound);
+        }
+        let raw = self
+            .download_workspace(format!(
+                "{API_VERSION}/containers/{}/archive?path={}",
+                sandbox.backend_id,
+                encode(target)
+            ))
+            .await?;
+        let directory = target
+            .rsplit('/')
+            .next()
+            .ok_or(BackendError::InvalidState)?;
+        decode_workspace(raw, true, Some(directory.to_owned())).await
+    }
+    async fn download_workspace(
+        &self,
+        path: String,
+    ) -> Result<tempfile::NamedTempFile, BackendError> {
+        let response = self
+            .api
+            .workspace(transport::WorkspaceRequest { path, upload: None })
+            .await?;
+        match response.status {
+            200 => Ok(response.archive),
+            404 => Err(BackendError::NotFound),
+            _ => Err(BackendError::Uncertain(UnconfirmedReason::BackendFailure)),
+        }
+    }
     async fn observe_preparation(
         &self,
         sandbox: &SandboxIdentity,
@@ -502,7 +695,7 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         &self,
         sandbox: &SandboxIdentity,
         project: uuid::Uuid,
-        max: u64,
+        _max: u64,
     ) -> Result<Vec<tar::TreeEntry>, BackendError> {
         let observed = self.observe(sandbox).await?;
         if observed.entry.state != SandboxState::Stopped || !observed.container {
@@ -514,28 +707,18 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             sandbox.backend_id,
             encode(&target)
         );
-        let raw = self
-            .download_archive(
-                path,
-                max.saturating_mul(2)
-                    .saturating_add(65_536)
-                    .try_into()
-                    .unwrap_or(usize::MAX),
-            )
-            .await?
-            .ok_or(BackendError::NotFound)?;
+        let raw = self.download_workspace(path).await?;
         let after = self.observe(sandbox).await?;
         if after.entry.state != SandboxState::Stopped || !after.container {
             return Err(BackendError::InvalidState);
         }
-        aq_sandbox_archive::tar::read_named_tree(&raw, max, &project.to_string())
-            .map_err(|error| BackendError::ArchiveRefused(error.0))
+        decode_workspace(raw, true, Some(project.to_string())).await
     }
 
     pub async fn stopped_work_tree(
         &self,
         sandbox: &SandboxIdentity,
-        max: u64,
+        _max: u64,
     ) -> Result<Vec<tar::TreeEntry>, BackendError> {
         let observed = self.observe(sandbox).await?;
         if observed.entry.state != SandboxState::Stopped {
@@ -548,16 +731,17 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
             &volume_name(id),
             observed.container,
         );
-        let raw = self
-            .download_archive(path, max.saturating_mul(2).try_into().unwrap_or(usize::MAX))
-            .await?
-            .ok_or(BackendError::NotFound)?;
+        let raw = self.download_workspace(path).await?;
         let after = self.observe(sandbox).await?;
         if after.entry.state != SandboxState::Stopped || after.container != observed.container {
             return Err(BackendError::InvalidState);
         }
-        aq_sandbox_archive::tar::read_workspace_tree(&raw, max, observed.container)
-            .map_err(|error| BackendError::ArchiveRefused(error.0))
+        decode_workspace(
+            raw,
+            observed.container,
+            Some("work".to_owned()).filter(|_| observed.container),
+        )
+        .await
     }
 
     async fn download_archive(
@@ -949,6 +1133,35 @@ impl<T: DockerTransport> PlacementBackend for DockerLocalBackend<T> {
         }
     }
 
+    async fn stop_or_kill(
+        &mut self,
+        sandbox: &SandboxIdentity,
+    ) -> Confirmation<StoppedWriterProof> {
+        let stopped = self.stop(sandbox).await;
+        if stopped.is_confirmed() {
+            return stopped;
+        }
+        let name = &sandbox.backend_id;
+        let path = format!("/containers/{name}/kill?signal=SIGKILL");
+        let timeout = self.api_timeout();
+        match self
+            .api
+            .send_with(DockerMethod::Post, &path, None, timeout)
+            .await
+        {
+            Err(error) => return Confirmation::Unconfirmed(unconfirmed(error.into())),
+            Ok(response) if matches!(response.status, 204 | 304 | 404 | 409) => {}
+            Ok(_) => return Confirmation::Unconfirmed(UnconfirmedReason::BackendFailure),
+        }
+        match self.observe(sandbox).await {
+            Err(error) => Confirmation::Unconfirmed(unconfirmed(error)),
+            Ok(observed) if observed.entry.state == SandboxState::Running => {
+                Confirmation::Unconfirmed(UnconfirmedReason::StillRunning)
+            }
+            Ok(observed) => observed.entry.writer_proof(),
+        }
+    }
+
     async fn destroy(
         &mut self,
         sandbox: &SandboxIdentity,
@@ -982,5 +1195,24 @@ impl<T: DockerTransport> PlacementBackend for DockerLocalBackend<T> {
             preserved_bytes: self.preserved_bytes(preserved).await.ok(),
             ..BackendDiskUsage::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_transfer_tests {
+    use super::*;
+    #[test]
+    fn storage_failures_remain_retryable_and_truncation_is_a_content_refusal() {
+        let disk = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        assert!(matches!(
+            workspace_read_error(disk),
+            BackendError::Uncertain(_)
+        ));
+        let truncated =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        assert!(matches!(
+            workspace_read_error(truncated),
+            BackendError::ArchiveRefused(_)
+        ));
     }
 }

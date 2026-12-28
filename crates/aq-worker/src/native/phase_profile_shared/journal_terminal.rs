@@ -130,6 +130,7 @@ macro_rules! journal_terminal {
                 runtime: i.runtime.runtime.clone(),
                 qualification: i.runtime.qualification.clone(),
                 proof: mapped,
+                agent_turns: crate::native::launch::agent_turns(&i.host_root, i.launch_id),
             };
             let request = wire::StoppedRequest {
                 schema_version: 1,

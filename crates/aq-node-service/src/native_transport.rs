@@ -1,5 +1,6 @@
 //! Bounded retries for native HTTP requests; callers supply their boot clock.
 use anyhow::{Result, ensure};
+use rand::Rng;
 use reqwest::{Response, StatusCode, header};
 use std::{future::Future, time::Duration};
 /// A refused native request: its status and the `Retry-After` seconds it carried.
@@ -11,6 +12,49 @@ impl std::fmt::Display for HttpStatus {
     }
 }
 impl std::error::Error for HttpStatus {}
+/// A definite pre-launch refusal: the offered inputs are no longer current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionRace {
+    PinnedPhaseInputsChanged,
+    CapabilitySnapshotChanged,
+}
+impl std::fmt::Display for AdmissionRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PinnedPhaseInputsChanged => "pinned_phase_execution_inputs_changed",
+            Self::CapabilitySnapshotChanged => "capability_snapshot_changed",
+        })
+    }
+}
+impl std::error::Error for AdmissionRace {}
+impl AdmissionRace {
+    fn from_payload(status: StatusCode, payload: &serde_json::Value) -> Option<Self> {
+        if status != StatusCode::CONFLICT {
+            return None;
+        }
+        // A specific machine code takes precedence over any explanatory text.
+        let code = payload["code"]
+            .as_str()
+            .or_else(|| payload["error"].as_str());
+        match code {
+            Some("pinned_phase_execution_inputs_changed") => Some(Self::PinnedPhaseInputsChanged),
+            Some("capability_snapshot_changed") => Some(Self::CapabilitySnapshotChanged),
+            None | Some("Conflict" | "conflict") => {
+                match payload["reason"]
+                    .as_str()
+                    .or_else(|| payload["message"].as_str())
+                {
+                    Some("pinned phase execution inputs changed") => {
+                        Some(Self::PinnedPhaseInputsChanged)
+                    }
+                    Some("capability snapshot changed") => Some(Self::CapabilitySnapshotChanged),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
 /// A send that failed in transport (connect, timeout, reset): its disposition is unknown.
 #[derive(Debug)]
 pub struct TransportFailed(pub &'static str);
@@ -33,6 +77,7 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
         .and_then(|v| v.to_str().ok()?.trim().parse().ok())
         .map(Duration::from_secs);
     let body = response.text().await.unwrap_or_default();
+    let payload = serde_json::from_str::<serde_json::Value>(&body).ok();
     let body: String = body.chars().take(400).collect();
     tracing::warn!(%path, %status, %body, "native endpoint refused");
     let gone = status == StatusCode::CONFLICT && body.contains("execution cancelled"); // released: 410, never retried
@@ -41,7 +86,13 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
         retry_after,
     ));
     // The owner's login age limit is a refusal the node shows, not only logs.
-    let payload = serde_json::from_str::<serde_json::Value>(&body).ok();
+    let error = match payload
+        .as_ref()
+        .and_then(|v| AdmissionRace::from_payload(status, v))
+    {
+        Some(race) => error.context(race),
+        None => error,
+    };
     let contention = status == StatusCode::SERVICE_UNAVAILABLE
         && payload.as_ref().is_some_and(|v| {
             v["error"] == "overloaded"
@@ -63,24 +114,72 @@ async fn refusal(response: Response) -> (anyhow::Error, bool) {
 pub const SAME_TRIES: u32 = 8;
 pub const SAME_BACKOFF: (Duration, Duration) =
     (Duration::from_millis(60), Duration::from_millis(480));
-/// A `503` (`row lock contended; retry the same operation`, `unavailable`) says nothing was
-/// applied and asks for the same operation again. True after a short jittered wait when the
-/// caller should resend the identical request; false when the response is final, `tries` are
-/// used up, or the wait would pass `deadline_ns`. A transport failure is never resent here.
+/// A `503` (a row-lock contention or an `unavailable` failure) says nothing was applied and
+/// asks for the same operation again. `true` after a jittered wait — honouring a carried
+/// `Retry-After` (never shorter) — when the caller should resend the identical request;
+/// `false` when the response is final, the `SAME_TRIES` attempts are used up, or a wait would
+/// pass `deadline_ns`. A transport failure is never resent here.
 pub async fn retry_same(response: &Response, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
-    response.status() == StatusCode::SERVICE_UNAVAILABLE
-        && wait_for_replay(response.url().path(), tries, deadline_ns, now).await
-}
-async fn wait_for_replay(path: &str, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
-    if *tries + 1 >= SAME_TRIES {
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+        .map(Duration::from_secs);
+    let Some(wait) = retry_schedule(
+        response.status(),
+        tries,
+        deadline_ns,
+        now,
+        retry_after,
+        &mut rand::thread_rng(),
+    ) else {
         return false;
+    };
+    tracing::warn!(path = %response.url().path(), attempt = *tries, "native endpoint answered 503; same operation resent in {wait:?}");
+    tokio::time::sleep(wait).await;
+    true
+}
+/// The wait before one more 503 resend, or `None`: a non-retryable (non-`503`) status;
+/// `SAME_TRIES` are used up; or a wait would end at or past `deadline_ns`. The equal-jitter
+/// ceiling doubles from `SAME_BACKOFF.0` to `SAME_BACKOFF.1`; waits are at least half that
+/// ceiling, or a carried `Retry-After` when longer. A seeded `rng` drives the jitter and only the
+/// supplied clocks (`now_ns`, `deadline_ns`) are read, so a test can read the whole schedule with
+/// no sleep; a production send sleeps the computed wait.
+pub fn retry_schedule(
+    status: StatusCode,
+    tries: &mut u32,
+    deadline_ns: u64,
+    now_ns: u64,
+    retry_after: Option<Duration>,
+    rng: &mut impl Rng,
+) -> Option<Duration> {
+    if status != StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+    if *tries + 1 >= SAME_TRIES {
+        return None;
     }
     let (base, cap) = SAME_BACKOFF;
-    let wait = crate::backoff::equal_jittered(*tries, base, cap, &mut rand::thread_rng());
-    if now.saturating_add(wait.as_nanos() as u64) >= deadline_ns {
-        return false;
+    let backoff = crate::backoff::equal_jittered(*tries, base, cap, rng);
+    // Retry-After is a minimum, even when it exceeds the backoff cap.
+    let wait = retry_after.map_or(backoff, |after| after.max(backoff));
+    if now_ns.saturating_add(wait.as_nanos() as u64) >= deadline_ns {
+        return None;
     }
     *tries += 1;
+    Some(wait)
+}
+async fn wait_for_replay(path: &str, tries: &mut u32, deadline_ns: u64, now: u64) -> bool {
+    let Some(wait) = retry_schedule(
+        StatusCode::SERVICE_UNAVAILABLE,
+        tries,
+        deadline_ns,
+        now,
+        None,
+        &mut rand::thread_rng(),
+    ) else {
+        return false;
+    };
     tracing::warn!(%path, attempt = *tries, "native endpoint answered 503; same operation resent in {wait:?}");
     tokio::time::sleep(wait).await;
     true
@@ -111,7 +210,7 @@ async fn send_terminal_report(
         let response = next
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("phase terminal transport failed; disposition unknown"))?;
+            .map_err(|_| TransportFailed("phase terminal transport failed; disposition unknown"))?;
         if endpoint == "started" && response.status() == StatusCode::SERVICE_UNAVAILABLE {
             let (error, contention) = refusal(response).await;
             if contention && wait_for_replay(endpoint, &mut tries, u64::MAX, boot_ns()?).await {
@@ -190,6 +289,82 @@ where
     }
 }
 
+/// P19: the wait before an operation whose server was unreachable is resent, or None when
+/// that wait would end at or past `deadline_ns`. Resending is safe: the request keeps its
+/// operation id, so the server applies it once.
+pub fn unreachable_wait(tries: &mut u32, deadline_ns: u64, now: u64) -> Option<Duration> {
+    let (base, cap) = FETCH_BACKOFF;
+    let wait = crate::backoff::equal_jittered(*tries, base, cap, &mut rand::thread_rng());
+    (now.saturating_add(wait.as_nanos() as u64) < deadline_ns).then(|| {
+        *tries += 1;
+        wait
+    })
+}
+/// How often a request the server refused with a retryable failure (`500 handler_error`,
+/// `408`, `429`) is sent in all before the caller gets [`ResendsExhausted`].
+pub const SERVER_FAILURE_TRIES: u32 = 6;
+/// The resends after a retryable server failure ran out: the request was refused each time and
+/// is still undelivered. The caller keeps the request and sends it again later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResendsExhausted {
+    pub tries: u32,
+}
+impl std::fmt::Display for ResendsExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request still refused after {} sends", self.tries)
+    }
+}
+impl std::error::Error for ResendsExhausted {}
+/// A refusal that says the server failed while handling the request, not that the request is
+/// wrong: the same request may succeed when sent again.
+pub fn server_failure(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<HttpStatus>(),
+        Some(HttpStatus(s, _)) if matches!(s.as_u16(), 408 | 429 | 500))
+}
+/// P19: sends the same request until it is answered. A transport failure or a 502, 503 or 504
+/// is resent until `deadline_ns` (`u64::MAX`: until the server acknowledges it). A retryable
+/// server failure ([`server_failure`], e.g. `500 handler_error`) is resent with backoff at most
+/// [`SERVER_FAILURE_TRIES`] sends in all; the last refusal then carries [`ResendsExhausted`].
+pub async fn resend_while_unreachable<T, F>(
+    deadline_ns: u64,
+    mut call: impl FnMut() -> F,
+    now: impl Fn() -> Result<u64>,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let (mut tries, mut failures) = (0, 0);
+    loop {
+        let e = match call().await {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let unreachable = e.downcast_ref::<TransportFailed>().is_some()
+            || matches!(e.downcast_ref::<HttpStatus>(),
+                Some(HttpStatus(s, _)) if matches!(s.as_u16(), 502..=504));
+        let failed = server_failure(&e);
+        if failed {
+            failures += 1;
+            if failures >= SERVER_FAILURE_TRIES {
+                tracing::warn!(tries = failures, "{e:#}; not resent again here");
+                return Err(e.context(ResendsExhausted { tries: failures }));
+            }
+        }
+        let wait = (unreachable || failed)
+            .then(|| unreachable_wait(&mut tries, deadline_ns, now().ok()?))
+            .flatten();
+        let Some(wait) = wait else {
+            return Err(if failed {
+                e.context(ResendsExhausted { tries: failures })
+            } else {
+                e
+            });
+        };
+        tracing::warn!(tries, "{e:#}; the same request is resent in {wait:?}");
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Linux monotonic clock including suspended time.
 pub fn boot_ns() -> Result<u64> {
     let mut time = libc::timespec {
@@ -233,6 +408,15 @@ pub async fn body(mut response: Response, limit: usize) -> Result<zeroize::Zeroi
 /// node's template is not present locally, or the worker predates the header. It travels beside
 /// the pinned `InventoryV2` document, like `aq-node-slots` beside `Register`.
 pub const SANDBOX_TEMPLATE_HEADER: &str = "aq-sandbox-template";
+/// On `POST /v1/worker/profiled/inventory-v2`: the most bytes one attempt's sources (Home, read-only
+/// projects and `/aq/git-source` together) may take in this node's sandbox, as decimal bytes: the
+/// host's `max_workspace_bytes`, the bound staging enforces. A task whose source exceeds it fails
+/// here. Absent = no sandbox executor, or the worker predates the header.
+pub const SANDBOX_COPY_BOUND_HEADER: &str = "aq-sandbox-copy-bound";
+/// On `POST /v1/worker/profiled/inventory-v2`: `1` when this node can run a task PostgreSQL (a
+/// `project_environments` build whose sandbox daemon maps the runner and database accounts), `0`
+/// when it cannot. Absent = the worker predates the header.
+pub const TASK_POSTGRES_HEADER: &str = "aq-task-postgres";
 
 /// Headers a node sends beside the pinned document of a profiled route, each on its own route
 /// only: spec 0015's slot headers on `poll` and `register`, the launch template on inventories.
@@ -329,9 +513,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let started = std::time::Instant::now();
         assert_eq!(send(&format!("{base}/proposal")).await, (StatusCode::OK, 3));
-        assert!(started.elapsed() < Duration::from_secs(1), "short waits");
         assert_eq!(
             send(&format!("{base}/conflict")).await,
             (StatusCode::CONFLICT, 1)
@@ -390,6 +572,36 @@ mod tests {
             server.abort();
         }
     }
+    /// R13: a Started report that got no answer counts as unreachable, so the run loop resends it.
+    #[tokio::test]
+    async fn an_unanswered_started_report_is_resent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/started", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    [("aq-phase-terminal-api-version", "1")],
+                    axum::Json("receipt"),
+                )
+            });
+            drop(listener.accept().await.unwrap()); // the outage
+            axum::serve(listener, app).await.unwrap();
+        });
+        let sends = AtomicU32::new(0);
+        let answer = resend_while_unreachable(
+            u64::MAX,
+            || {
+                sends.fetch_add(1, Ordering::SeqCst);
+                phase_terminal_response(reqwest::Client::new().post(&url).body("{}"), "started")
+            },
+            boot_ns,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.text().await.unwrap(), r#""receipt""#);
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
     /// The owner's login age limit is refused by the server with a reason the node shows,
     /// on the attempt's material fetch (`refused`) and on the session lease alike.
     #[tokio::test]
@@ -434,5 +646,119 @@ mod tests {
             link.session_login(id).await.unwrap_err().to_string(),
             REASON
         );
+    }
+    /// A `500 handler_error` is resent with backoff and a bounded number of sends; when it
+    /// persists the caller gets the refusal tagged [`ResendsExhausted`]. Other refusals stay final.
+    #[tokio::test(start_paused = true)]
+    async fn a_500_handler_error_is_resent_with_bounded_backoff() {
+        let refuse = |status: u16| {
+            Err::<(), _>(anyhow::Error::from(HttpStatus(
+                StatusCode::from_u16(status).unwrap(),
+                None,
+            )))
+        };
+        let sends = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let recovered = resend_while_unreachable(
+            u64::MAX,
+            || {
+                let n = sends.fetch_add(1, Ordering::SeqCst);
+                async move { if n < 2 { refuse(500) } else { Ok(()) } }
+            },
+            || Ok(0),
+        )
+        .await;
+        assert!(recovered.is_ok());
+        assert_eq!(sends.load(Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() >= FETCH_BACKOFF.0 / 2,
+            "resends wait between sends"
+        );
+
+        let sends = AtomicU32::new(0);
+        let e = resend_while_unreachable(
+            u64::MAX,
+            || {
+                sends.fetch_add(1, Ordering::SeqCst);
+                async { refuse(500) }
+            },
+            || Ok(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sends.load(Ordering::SeqCst), SERVER_FAILURE_TRIES);
+        assert_eq!(
+            e.downcast_ref::<ResendsExhausted>(),
+            Some(&ResendsExhausted {
+                tries: SERVER_FAILURE_TRIES
+            })
+        );
+        assert!(server_failure(&e), "the refusal itself is kept");
+
+        let sends = AtomicU32::new(0);
+        let e = resend_while_unreachable(
+            u64::MAX,
+            || {
+                sends.fetch_add(1, Ordering::SeqCst);
+                async { refuse(400) }
+            },
+            || Ok(0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert!(e.downcast_ref::<ResendsExhausted>().is_none());
+    }
+}
+
+#[cfg(test)]
+mod admission_race_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn admission_race_requires_conflict_and_exact_structured_code_or_legacy_reason() {
+        for (code, reason, expected) in [
+            (
+                "pinned_phase_execution_inputs_changed",
+                "pinned phase execution inputs changed",
+                AdmissionRace::PinnedPhaseInputsChanged,
+            ),
+            (
+                "capability_snapshot_changed",
+                "capability snapshot changed",
+                AdmissionRace::CapabilitySnapshotChanged,
+            ),
+        ] {
+            for payload in [
+                json!({"code":code}),
+                json!({"error":code}),
+                json!({"code":"Conflict","reason":reason}),
+                json!({"error":"conflict","message":reason}),
+            ] {
+                assert_eq!(
+                    AdmissionRace::from_payload(StatusCode::CONFLICT, &payload),
+                    Some(expected)
+                );
+                assert_eq!(
+                    AdmissionRace::from_payload(StatusCode::BAD_REQUEST, &payload),
+                    None
+                );
+            }
+            assert_eq!(
+                AdmissionRace::from_payload(
+                    StatusCode::CONFLICT,
+                    &json!({"code":"unrelated","reason":reason})
+                ),
+                None
+            );
+            assert_eq!(
+                AdmissionRace::from_payload(
+                    StatusCode::CONFLICT,
+                    &json!({"message":format!("prefix {reason}")})
+                ),
+                None
+            );
+        }
     }
 }

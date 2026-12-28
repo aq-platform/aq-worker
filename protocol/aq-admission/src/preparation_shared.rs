@@ -146,7 +146,7 @@ impl PhasePolicy {
         if self.schema_version == 3 {
             require(manifest.terminal.input_enabled
                 && manifest.harness.harness.as_str() == "codex"
-                && manifest.harness.cli_version.as_str() == "0.166.0"
+                && manifest.harness.cli_version.as_str() == aq_harness_catalog::CODEX_CLI_VERSION
                 && manifest.harness.adapter.id.as_str() == "aq.codex-result-local-adapter",
                 "long execution requires explicit interactive Codex manifest")?;
         }

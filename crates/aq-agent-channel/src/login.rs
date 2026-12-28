@@ -19,6 +19,8 @@ use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
 
+pub mod antigravity;
+
 /// File beside `driver.json` holding the attempt's `LoginLease`.
 pub const LEASE_FILE: &str = "login-lease.json";
 const REFRESH_PATH: &str = "/v1/worker/profiled/material/refresh";
@@ -61,9 +63,32 @@ impl WriteBack {
     }
 }
 
-/// `last_refresh` and the account fingerprint of a ChatGPT `auth.json`.
+/// `last_refresh` and the account fingerprint of a ChatGPT `auth.json`. OpenCode's
+/// login (`{"openai":{"type":"oauth",...}}`) refreshes in place, so its `expires`
+/// advancing is the refresh; its fingerprint never matches a Codex login's.
 fn stamp(auth: &[u8]) -> Result<(Option<DateTime<Utc>>, Uuid)> {
     let login: Value = serde_json::from_slice(auth).context("Codex login JSON")?;
+    if login.get("auth_method").is_some() {
+        let login = antigravity::Login::parse(auth)?;
+        let account = format!("antigravity:{}", login.email());
+        return Ok((
+            Some(login.expiry()),
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, account.as_bytes()),
+        ));
+    }
+    if let Some(opencode) = login.get("openai") {
+        let account = opencode["accountId"].as_str().filter(|a| !a.is_empty());
+        let account = account.context("OpenCode login account")?;
+        let expires = opencode["expires"]
+            .as_i64()
+            .and_then(DateTime::from_timestamp_millis);
+        let expires = expires.context("OpenCode login expires")?;
+        let account = format!("opencode:{account}");
+        return Ok((
+            Some(expires),
+            Uuid::new_v5(&Uuid::NAMESPACE_OID, account.as_bytes()),
+        ));
+    }
     let account = login["tokens"]["account_id"].as_str();
     let account = account
         .filter(|a| !a.is_empty())
@@ -180,6 +205,25 @@ mod tests {
     }
     fn lease(auth: &[u8]) -> LoginLease {
         LoginLease::of(auth, json!({}), json!({}), Uuid::from_u128(1), 3).unwrap()
+    }
+    #[test]
+    fn an_opencode_login_is_refreshed_when_its_expiry_advances() {
+        let opencode = |account: &str, expires: i64| {
+            json!({"openai": {"type": "oauth", "access": "a", "refresh": "r",
+                "expires": expires, "accountId": account}})
+            .to_string()
+            .into_bytes()
+        };
+        let leased = lease(&opencode("acct", 1_793_850_000_000));
+        assert!(leased.refreshed(&opencode("acct", 1_793_860_000_000)));
+        assert!(!leased.refreshed(&opencode("acct", 1_793_850_000_000)));
+        assert!(!leased.refreshed(&opencode("other", 1_793_860_000_000)));
+        // The same account's Codex login is another login.
+        assert!(!leased.refreshed(&login("acct", Some("2027-01-01T00:00:00Z"))));
+        let no_account = json!({"openai": {"type": "oauth", "expires": 1}}).to_string();
+        assert!(
+            LoginLease::of(no_account.as_bytes(), json!({}), json!({}), Uuid::nil(), 1).is_err()
+        );
     }
     #[test]
     fn only_a_later_refresh_of_the_same_account_is_written_back() {

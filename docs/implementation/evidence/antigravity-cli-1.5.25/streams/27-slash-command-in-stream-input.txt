@@ -1,0 +1,6 @@
+# stdin: {"event":"user","message":{"content":"/model"}}  then EOF
+# argv: agy --input-format stream-json --output-format stream-json --mode accept-edits --settings /etc/aq-agy/settings.json [--disable-slash-commands]
+## without --disable-slash-commands: rc=2, last line:
+{"event":"result","result":{"conversation_id":"711f808b-8b0a-4f73-8418-7c17a48914af","status":"ERROR","response":"","error":"/model is answered by the CLI itself and is unavailable with --input-format stream-json; run it as its own --print /model invocation", ...}}
+## with --disable-slash-commands: rc=0, the text reached the model endpoint (1 stub request), last line:
+{"event":"result","result":{"conversation_id":"524b0d75-6149-4254-bc33-f3ce5b28cba0","status":"SUCCESS","response":"Done: stub reply.\n", ...}}

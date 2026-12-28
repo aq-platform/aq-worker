@@ -16,12 +16,7 @@ impl RootGuard {
         &self.path
     }
     pub(super) fn open(path: &Path, expected: Option<(u64, u64)>) -> Result<Self> {
-        ensure!(
-            path.is_absolute()
-                && path.as_os_str().len() <= 2048
-                && std::fs::canonicalize(path)? == path,
-            "native host root must be canonical"
-        );
+        crate::native::require_canonical_path(path, "native host root", Some(2048))?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

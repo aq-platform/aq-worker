@@ -82,6 +82,11 @@ pub struct Request {
     pub runtime: ArtifactRef,
     pub qualification: ArtifactRef,
     pub proof: HostStoppedProof,
+    /// Completed model responses the harness transcript shows. Absent: unknown.
+    /// Outside the schema, so the negotiated phase-terminal contract digest is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub agent_turns: Option<u32>,
 }
 impl Request {
     pub fn grant_id(&self) -> Result<Uuid> {

@@ -50,10 +50,8 @@ class BuildBudgetTests(unittest.TestCase):
     def lines(self, count):
         (self.root / 'src/lib.rs').write_text('// source line\n' * count)
 
-    def budget(self, tests=3, ratchet=12):
-        (self.root / 'build-budget.toml').write_text(
-            f'[test_binaries]\nmax = {tests}\n[lib_lines]\ntarget = 10\n'
-            f'[lib_lines.ratchet]\nfixture = {ratchet}\n')
+    def budget(self, tests=3):
+        (self.root / 'build-budget.toml').write_text(f'[test_binaries]\nmax = {tests}\n')
 
     def run_budget(self, *args, ci=False):
         env = self.env.copy()
@@ -79,44 +77,24 @@ class BuildBudgetTests(unittest.TestCase):
                 self.assertIn('full comparison', output)
                 self.assertIn(message, output)
 
-    def test_unchanged_and_shrinking_sources_pass_both_entry_points(self):
-        self.assert_parity(0, 'fixture lib 8 lines (limit 8, ceiling 12')
-        self.lines(7)
-        self.assert_parity(0, 'fixture lib 7 lines (limit 8, ceiling 12')
-
-    def test_growth_below_ceiling_fails_both_entry_points(self):
-        self.lines(9)
-        self.assert_parity(1, 'fixture lib is 9 lines, more than 8')
+    def test_source_growth_is_independent_of_test_binary_budget(self):
+        self.lines(70000)
+        self.assert_parity(0, 'integration test binaries 1')
         code, output = self.run_budget('--ceilings-only')
         self.assertEqual(code, 0, output)
-        self.assertIn('static ceilings only (no baseline or ratchet comparison)', output)
         self.assertIn('OK (ceilings only', output)
 
     def test_test_binary_ratchet_and_approved_increases(self):
         (self.root / 'tests/two.rs').write_text('// second integration target\n')
         self.assert_parity(1, '2 integration test binaries, more than 1')
-        self.lines(13)
-        self.budget(tests=4, ratchet=13)
-        self.assert_parity(0, 'fixture lib 13 lines (limit 13, ceiling 13')
-        self.lines(14)
-        self.assert_parity(1, 'fixture lib is 14 lines, more than 13')
+        self.budget(tests=4)
+        self.assert_parity(0, 'integration test binaries 2')
 
-    def test_static_ceilings_still_enforced(self):
-        self.lines(13)
-        code, output = self.run_budget('--ceilings-only')
-        self.assertEqual(code, 1, output)
-        self.assertIn('fixture lib is 13 lines, more than 12', output)
-        self.lines(8)
+    def test_static_ceiling_still_enforced(self):
         self.budget(tests=0)
         code, output = self.run_budget('--ceilings-only')
         self.assertEqual(code, 1, output)
         self.assertIn('1 integration test binaries, more than 0', output)
-
-    def test_non_ratcheted_library_target_still_enforced(self):
-        self.lines(11)
-        (self.root / 'build-budget.toml').write_text(
-            '[test_binaries]\nmax = 3\n[lib_lines]\ntarget = 10\n')
-        self.assert_parity(1, 'fixture lib is 11 lines, above the 10-line target')
 
     def test_unbuilt_integration_targets_still_fail(self):
         with (self.root / 'Cargo.toml').open('a') as manifest:

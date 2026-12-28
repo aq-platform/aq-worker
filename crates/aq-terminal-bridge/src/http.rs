@@ -38,6 +38,16 @@ pub struct RelayHttp {
     control: Arc<Semaphore>,
     output: Arc<Semaphore>,
 }
+/// Public status only; response bodies and credentials are never retained.
+#[derive(Debug)]
+pub struct RelayRefusal(pub u16);
+impl std::fmt::Display for RelayRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "terminal relay request refused (HTTP {})", self.0)
+    }
+}
+impl std::error::Error for RelayRefusal {}
+
 struct ResponseBounds {
     limit: usize,
     timeout: Duration,
@@ -307,10 +317,9 @@ impl RelayHttp {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("terminal relay response unknown"))?;
-        ensure!(
-            response.status() == reqwest::StatusCode::OK,
-            "terminal relay request refused"
-        );
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(RelayRefusal(response.status().as_u16()).into());
+        }
         ensure!(
             response.content_length().is_none_or(|v| v <= limit as u64)
                 && response

@@ -1,0 +1,2 @@
+   1711    1706    1711          \_ <agy> -p STUB_TOOL --output-format stream-json --mode accept-edits
+   1731    1711    1731          |   \_ sleep 300

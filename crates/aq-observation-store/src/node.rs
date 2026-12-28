@@ -47,10 +47,17 @@ pub trait NodePeer: AuthenticatedOwnerPeer {
     /// The receipt covers the whole batch; `refused_sources` lists the sources
     /// whose records the server dropped.
     fn batch(&mut self, packet: &Packet) -> Result<BatchReply>;
+    /// Report a server-behind cursor. Success records evidence on the server.
+    fn report_cursor_gap(&mut self, _gap: &CursorGap) -> Result<()> {
+        anyhow::bail!("cursor gap reporting unavailable")
+    }
 }
 impl NodePeer for HttpOwnerPeer {
     fn batch(&mut self, packet: &Packet) -> Result<BatchReply> {
         HttpOwnerPeer::batch(self, packet)
+    }
+    fn report_cursor_gap(&mut self, gap: &CursorGap) -> Result<()> {
+        HttpOwnerPeer::report_cursor_gap(self, gap)
     }
 }
 
@@ -80,6 +87,8 @@ pub struct NodeLimits {
     /// First pause after a failed server call; doubles up to `retry_max`.
     pub retry_start: Duration,
     pub retry_max: Duration,
+    /// Maximum continuous transport outage before attempts stop running blind.
+    pub refusal_window: Duration,
     /// How long a finished source may keep draining its transcript.
     pub finish_drain: Duration,
 }
@@ -96,6 +105,7 @@ impl Default for NodeLimits {
             poll: Duration::from_millis(250),
             retry_start: Duration::from_secs(1),
             retry_max: Duration::from_secs(30),
+            refusal_window: Duration::from_secs(60),
             finish_drain: Duration::from_secs(5),
         }
     }
@@ -109,7 +119,7 @@ pub struct SourceSpec {
     pub binding: Binding,
     /// `aq_admission::observation_source::entry(&manifest.modules)`.
     pub catalog_entry: ArtifactRef,
-    /// `ClaudeV1Jsonl9a9b8e8` or `CodexRollout67f0994`.
+    /// The format of the harness transcript admitted by the node.
     pub format: engine::Format,
     /// Absolute path on the node of the transcript file, or of the directory
     /// that will hold it (the file is then found by `native_session_key`).
@@ -117,8 +127,8 @@ pub struct SourceSpec {
     /// Directory the transcript must stay inside (the attempt's transcript mount).
     pub authorized_root: PathBuf,
     /// The harness's own session ID (Claude `sessionId`, Codex rollout ID). Empty
-    /// for Codex, which chooses its rollout ID itself: `transcript` is then its
-    /// `sessions` directory and the ID is read from the first rollout's file name.
+    /// for Codex and Antigravity. Codex's key comes from its first rollout
+    /// filename. Antigravity's key comes from the init record in captured stdout.
     pub native_session_key: String,
     /// Provider and account reference of the launch's credential lease.
     pub provider: String,
@@ -148,6 +158,7 @@ impl SourceSpec {
                 binding.attempt_id.to_string(),
             ),
             "codex" => (engine::Format::CodexRollout67f0994, String::new()),
+            "antigravity" => (engine::Format::AntigravityStreamJson1525, String::new()),
             other => anyhow::bail!("no transcript format for harness {other:?}"),
         };
         Ok(Some(Self {
@@ -168,7 +179,9 @@ impl SourceSpec {
         ensure!(
             matches!(
                 self.format,
-                engine::Format::ClaudeV1Jsonl9a9b8e8 | engine::Format::CodexRollout67f0994
+                engine::Format::ClaudeV1Jsonl9a9b8e8
+                    | engine::Format::CodexRollout67f0994
+                    | engine::Format::AntigravityStreamJson1525
             ),
             "unsupported transcript format"
         );
@@ -189,9 +202,15 @@ impl SourceSpec {
         );
         let attempt = self.binding.attempt_id;
         let registered = observation_source::session_key(attempt, GENERATION)?;
-        // Until the rollout is found (`codex_rollout`) the registered key stands in.
+        // The registered key stands in while the driver discovers the native key.
         let native_session_key = match self.native_session_key.as_str() {
-            "" if self.format == engine::Format::CodexRollout67f0994 => registered.clone(),
+            "" if matches!(
+                self.format,
+                engine::Format::CodexRollout67f0994 | engine::Format::AntigravityStreamJson1525
+            ) =>
+            {
+                registered.clone()
+            }
             key => Text::new(key)?,
         };
         let source = engine::Source {
@@ -224,11 +243,28 @@ enum Command {
     Finish(Uuid),
 }
 
+/// Shared deadline lets an attempt detect expiry even while the synchronous
+/// peer is waiting for its (separately bounded) HTTP response.
+#[derive(Default)]
+struct UploadHealth {
+    deadline: Mutex<Option<Instant>>,
+    announced: AtomicBool,
+}
+impl UploadHealth {
+    fn expired(&self) -> bool {
+        self.deadline
+            .lock()
+            .unwrap()
+            .is_some_and(|at| Instant::now() >= at)
+    }
+}
+
 /// Registers sources with a running node service. Cheap to clone.
 #[derive(Clone)]
 pub struct Observations {
     commands: mpsc::Sender<Command>,
     statuses: Statuses,
+    upload_refused: Arc<UploadHealth>,
 }
 impl Observations {
     /// Starts observing one attempt's transcript and returns at once; collection
@@ -264,6 +300,10 @@ pub struct SourceHandle {
     observations: Observations,
 }
 impl SourceHandle {
+    /// Node transport loss is independent of transcript collection/activity.
+    pub fn upload_refused(&self) -> bool {
+        self.observations.upload_refused.expired()
+    }
     pub fn source_id(&self) -> Uuid {
         self.id
     }
@@ -310,7 +350,8 @@ impl Node {
                 && (1..=4096).contains(&limits.discovery_entries)
                 && !limits.poll.is_zero()
                 && !limits.retry_start.is_zero()
-                && limits.retry_start <= limits.retry_max,
+                && limits.retry_start <= limits.retry_max
+                && !limits.refusal_window.is_zero(),
             "observation limits out of range"
         );
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -322,6 +363,7 @@ impl Node {
         let root = std::fs::canonicalize(directory)?.join(node_id.to_string());
         let (commands, inbox) = mpsc::channel();
         let statuses = Statuses::default();
+        let upload_refused = Arc::new(UploadHealth::default());
         let stop = Arc::new(AtomicBool::new(false));
         let mut service = Service {
             root,
@@ -337,12 +379,14 @@ impl Node {
             peer,
             log: Box::new(log),
             statuses: statuses.clone(),
+            upload_refused: upload_refused.clone(),
             sources: BTreeMap::new(),
             orphans: BTreeMap::new(),
             released: BTreeSet::new(),
             turn: 0,
             transport: Retry::default(),
             delivery: Retry::default(),
+            cursor_gap: None,
             note: String::new(),
         };
         let stopped = stop.clone();
@@ -350,7 +394,11 @@ impl Node {
             .name("aq-node-observations".into())
             .spawn(move || service.run(&inbox, &stopped))?;
         Ok(Self {
-            observations: Observations { commands, statuses },
+            observations: Observations {
+                commands,
+                statuses,
+                upload_refused,
+            },
             stop,
             thread: Some(thread),
         })
@@ -358,7 +406,7 @@ impl Node {
     pub fn observations(&self) -> Observations {
         self.observations.clone()
     }
-    /// Stops and waits for the thread (at most one server call).
+    /// Stops and waits for the thread to finish its current round.
     pub fn shutdown(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
@@ -384,6 +432,7 @@ struct Orphan {
 struct Retry {
     at: Option<Instant>,
     pause: Duration,
+    first_failure: Option<Instant>,
 }
 impl Retry {
     fn due(&self) -> bool {
@@ -391,7 +440,11 @@ impl Retry {
     }
     fn failed(&mut self, limits: &NodeLimits) {
         self.pause = (self.pause * 2).clamp(limits.retry_start, limits.retry_max);
-        self.at = Some(Instant::now() + self.pause);
+        self.first_failure.get_or_insert_with(Instant::now);
+        // UUID entropy avoids synchronizing every node after load shedding.
+        let jitter = u64::from(Uuid::new_v4().as_bytes()[0]);
+        let delay = self.pause.mul_f64(0.75 + jitter as f64 / 1020.0);
+        self.at = Some(Instant::now() + delay);
     }
 }
 
@@ -417,6 +470,7 @@ struct Service<P> {
     peer: P,
     log: Box<dyn Fn(String) + Send>,
     statuses: Statuses,
+    upload_refused: Arc<UploadHealth>,
     sources: BTreeMap<Uuid, Tracked>,
     /// Store rows no handle owns: sources of earlier boots, waiting to be
     /// registered again (resumed) or, after `resume_grace`, fenced and released.
@@ -427,6 +481,7 @@ struct Service<P> {
     turn: usize,
     transport: Retry,
     delivery: Retry,
+    cursor_gap: Option<CursorGap>,
     note: String,
 }
 
@@ -443,7 +498,9 @@ impl<P: NodePeer> Service<P> {
             while let Ok(command) = inbox.try_recv() {
                 self.command(command);
             }
-            if self.round(&mut intent) {
+            let busy = self.round(&mut intent);
+            self.check_upload_health();
+            if busy {
                 continue;
             }
             match inbox.recv_timeout(self.node.poll) {
@@ -452,6 +509,25 @@ impl<P: NodePeer> Service<P> {
                 // Every registrar and handle is gone: nothing can be observed.
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
+        }
+    }
+    fn check_upload_health(&mut self) {
+        *self.upload_refused.deadline.lock().unwrap() =
+            [self.transport.first_failure, self.delivery.first_failure]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|at| at + self.node.refusal_window);
+        let refused = self.upload_refused.expired();
+        if self
+            .upload_refused
+            .announced
+            .swap(refused, Ordering::SeqCst)
+            != refused
+        {
+            self.note(if refused {
+                "observation_refusal: observation upload recovery window exhausted; attempts must stop".into()
+            } else { "observation upload recovered".into() });
         }
     }
     fn command(&mut self, command: Command) {
@@ -552,31 +628,67 @@ impl<P: NodePeer> Service<P> {
         intent.resume_sources_after_boot();
         loop {
             let peer = &mut self.peer;
-            match intent.stage() {
-                LocalStage::PreparePending => intent.prepare(peer)?,
-                LocalStage::Prepared | LocalStage::CreationStarted => intent.create_store(peer)?,
-                LocalStage::StoreCreated => intent.activate(peer, Uuid::new_v4())?,
+            let step = match intent.stage() {
+                LocalStage::PreparePending => intent.prepare(peer),
+                LocalStage::Prepared | LocalStage::CreationStarted => intent.create_store(peer),
+                LocalStage::StoreCreated => intent.activate(peer, Uuid::new_v4()),
                 LocalStage::ActivationPending => {
                     let operation = intent.pending_activation().context("activation absent")?;
-                    if intent.activate(peer, operation).is_err() {
-                        intent.resume(peer)?;
-                    }
+                    intent
+                        .activate(peer, operation)
+                        .or_else(|_| intent.resume(peer))
                 }
                 LocalStage::Active if intent.owner_boot() == Some(boot) => {
-                    intent.resume(peer)?;
-                    self.resume_orphans(&intent)?;
-                    return Ok(intent);
+                    match intent.resume_cursor(peer) {
+                        Ok(server_cursor) => {
+                            self.resume_orphans(&intent)?;
+                            if let Some(gap) = self.cursor_gap.take() {
+                                (self.log)(format!(
+                                    "node observations: transport cursor recovered (operation=resume previous_server_cursor={} {})",
+                                    gap.server_through,
+                                    gap.evidence(server_cursor)
+                                ));
+                            }
+                            return Ok(intent);
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
-                LocalStage::Active => intent.advance_boot(peer, Uuid::new_v4(), boot, now)?,
+                LocalStage::Active => intent.advance_boot(peer, Uuid::new_v4(), boot, now),
                 LocalStage::BootPending => {
                     if intent.pending_boot() != Some(boot) {
                         // Refused when the server applied the old request; the
                         // replay below then adopts it and the loop advances again.
                         let _ = intent.retarget_boot(peer, Uuid::new_v4());
                     }
-                    intent.recover_boot(peer, now)?;
+                    intent.recover_boot(peer, now)
                 }
+            };
+            if let Err(error) = step {
+                return Err(self.report_cursor_gap(&intent, error));
             }
+        }
+    }
+    fn report_cursor_gap(&mut self, intent: &LocalIntent, refusal: anyhow::Error) -> anyhow::Error {
+        // Sample fresh status for every report attempt, including after HTTP
+        // 409. A report never changes the checks on the next status or replay.
+        let gap = match intent.cursor_gap(&mut self.peer) {
+            Ok(Some(gap)) => gap,
+            Ok(None) => return refusal,
+            Err(error) => {
+                return anyhow::anyhow!("{refusal:#}; cursor gap status failed: {error:#}");
+            }
+        };
+        let report = self.peer.report_cursor_gap(&gap);
+        let evidence = gap.evidence(gap.server_through);
+        self.cursor_gap = Some(gap);
+        match report {
+            Ok(()) => {
+                anyhow::anyhow!("{refusal:#} (operation=cursor_gap {evidence}, report accepted)")
+            }
+            Err(error) => anyhow::anyhow!(
+                "{refusal:#} (operation=cursor_gap {evidence}, report failed: {error:#})"
+            ),
         }
     }
     fn resume_orphans(&mut self, intent: &LocalIntent) -> Result<()> {
@@ -710,11 +822,13 @@ impl<P: NodePeer> Service<P> {
                     }
                 }
                 self.delivery = Retry::default();
+                self.check_upload_health();
                 self.note("transport owner active".into());
                 Ok(true)
             }
             Err(error) => {
                 self.delivery.failed(&self.node);
+                self.check_upload_health();
                 self.note(format!("delivery failing, batch kept: {error:#}"));
                 Ok(false)
             }

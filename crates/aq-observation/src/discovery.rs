@@ -53,6 +53,13 @@ impl Discovery {
         if self.format == Format::OpenCodeSessionDto6c24ec9 {
             return Ok(Resolution::Unsupported);
         }
+        // Antigravity's source is the attempt's captured stdout, named exactly
+        // by the runner. Its native transcript (`brain/`) is never searched.
+        if self.format == Format::AntigravityStreamJson1525
+            && (self.exact_member.is_none() || self.root.iter().any(|c| c == "brain"))
+        {
+            return Ok(Resolution::Unsupported);
+        }
         if let Some(member) = self.direct_member(key) {
             return self.probe(&member, owner_uid);
         }
@@ -209,6 +216,14 @@ impl Discovery {
             Format::GeminiRecording6814e00 => value["sessionId"]
                 .as_str()
                 .or_else(|| value["$set"]["sessionId"].as_str()),
+            Format::AntigravityStreamJson1525 => match value["event"].as_str()? {
+                "init" => value["conversation_id"].as_str(),
+                "step_update" => value["step_update"]["conversation_id"].as_str(),
+                "result" => value["result"]["conversation_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty()),
+                _ => None,
+            },
             _ => None,
         }
     }

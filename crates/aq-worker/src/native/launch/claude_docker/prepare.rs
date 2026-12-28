@@ -5,8 +5,15 @@ use aq_session_host::observed::{ObservedStartup, ReleasedObservedSession};
 use aq_session_host::terminal_output::OutputObserver;
 use aq_worker_protocol::git_author::GitAuthor;
 
+/// Spec 0022 §3: the installed harness bundle the attempt launches from, held for its life.
+#[cfg(feature = "provider_records")]
+type Bundle = Option<aq_node_service::harness_bundles::BundleMount>;
+#[cfg(not(feature = "provider_records"))]
+type Bundle = ();
 struct Launch<'a> {
     entry: &'a Arc<Entry>,
+    #[cfg_attr(not(feature = "provider_records"), allow(dead_code))]
+    bundle: Bundle,
     scope: &'a LaunchExecutionScope,
     offer: &'a NativeOffer,
     intent: &'a NativeLaunchIntent,
@@ -37,7 +44,7 @@ pub(in super::super) fn bootstrap(
     profile: &Arc<ClaudeDockerHostProfile>,
 ) -> Result<()> {
     let scope = entry.scope.as_ref().context("native launch scope absent")?;
-    let (offer, git_author, allocation) = profile.record_intent(owner, entry, scope)?;
+    let (offer, git_author, allocation, bundle) = profile.record_intent(owner, entry, scope)?;
     profile.verify_installation()?;
     let h = lock(&entry.history)?
         .clone()
@@ -45,6 +52,7 @@ pub(in super::super) fn bootstrap(
     let i = &h.intent;
     let launch = Launch {
         entry,
+        bundle,
         scope,
         offer: &offer,
         intent: i,
@@ -60,7 +68,12 @@ impl ClaudeDockerHostProfile {
         owner: &Mutex<Owned>,
         entry: &Entry,
         scope: &LaunchExecutionScope,
-    ) -> Result<(NativeOffer, Option<GitAuthor>, Option<serde_json::Value>)> {
+    ) -> Result<(
+        NativeOffer,
+        Option<GitAuthor>,
+        Option<serde_json::Value>,
+        Bundle,
+    )> {
         let mut owner = lock(owner)?;
         entry.current(&owner)?;
         let state = owner.journal.state();
@@ -74,23 +87,59 @@ impl ClaudeDockerHostProfile {
             .as_ref()
             .and_then(|source| source.operations.get("create")?.result.clone());
         let c = &self.config;
+        #[cfg(feature = "provider_records")]
+        let (bundle, profile_digest) = {
+            let h = &offer.offered.offer.manifest.harness;
+            let at = (h.harness.as_str(), h.cli_version.as_str());
+            let bundle = c.docker_local.harness_bundles.launch(entry.id, at.0, at.1);
+            // The per-launch host profile digest covers the bundle the launch binds.
+            let digest = crate::native::journal::canonical_digest(&(&self.digest, &bundle))?;
+            (bundle.clone(), bundle.map(|_| digest))
+        };
+        #[cfg(not(feature = "provider_records"))]
+        let (bundle, profile_digest) = ((), None);
         let [executable, helper, tmux] =
             [&self.driver, &c.helper, &c.tmux].map(|p| p.artifact.clone());
         let pins = HostPins {
+            backend: services::Backend::DockerLocal,
             pid_context: "PID namespace text",
             root: (c.root.clone(), self.root.identity()),
-            profile_digest: self.digest.clone(),
+            profile_digest: profile_digest.unwrap_or_else(|| self.digest.clone()),
             programs: [executable, helper, tmux, c.renderer.clone()],
             size: (c.columns, c.rows),
         };
         let intent = launch_intent(scope, state.revision, a, pins)?;
         owner.journal.begin_native_launch(entry.id, intent)?;
         entry.snapshot(&owner.journal)?;
+        entry.require_services()?;
         entry.current(&owner)?;
-        Ok((offer, git_author, allocation))
+        Ok((offer, git_author, allocation, bundle))
     }
 }
 impl Launch<'_> {
+    fn antigravity_launch(&self, m: &aq_session_protocol::LaunchManifest) -> Result<HarnessLaunch> {
+        use crate::native::runner::sandbox::confinement::ConfinementMode;
+        use aq_antigravity_mapper::docker_local;
+        let channel = self
+            .entry
+            .result_channel
+            .as_ref()
+            .context("Antigravity result pins absent")?;
+        let materials = provider_material(self.scope, m, "google");
+        let material = docker_local::material(&materials)?;
+        let token = docker_local::read_credential(material.read_private()?)?;
+        let login_lease = docker_local::credential_lease(&token, || login_lease(material, &token))?;
+        let container = ConfinementMode::declared(m)? == ConfinementMode::Container;
+        Ok(HarnessLaunch {
+            token,
+            executable: aq_antigravity_mapper::EXECUTABLE.into(),
+            arguments: docker_local::launch_arguments(channel.recipe(), m, container)?,
+            environment: [("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into())].into(),
+            harness: crate::sandbox_driver::DriverHarness::Antigravity,
+            login_lease,
+            ..Default::default()
+        })
+    }
     fn prepare_driver(&self, git_author: Option<GitAuthor>) -> Result<DriverFiles> {
         let Self {
             scope,
@@ -100,10 +149,23 @@ impl Launch<'_> {
             ..
         } = *self;
         let m = &offer.offered.offer.manifest;
-        let launch = match select_harness(m.harness.harness.as_str(), profile.codex.is_some())? {
+        let (codex, opencode) = (profile.codex.is_some(), profile.opencode.is_some());
+        #[cfg_attr(not(feature = "provider_records"), allow(unused_mut))]
+        let mut launch = match select_harness(
+            m.harness.harness.as_str(),
+            codex,
+            opencode,
+            profile.antigravity.is_some(),
+        )? {
             DockerHarness::Claude => claude_launch(scope, m, profile)?,
             DockerHarness::Codex => codex_launch(scope, m, profile)?,
+            DockerHarness::OpenCode => opencode_launch(scope, m, profile)?,
+            DockerHarness::Antigravity => self.antigravity_launch(m)?,
         };
+        #[cfg(feature = "provider_records")]
+        if let Some(bundle) = &self.bundle {
+            launch.executable = bundle.launch_path(launch.codex_runtime_bundle.is_some());
+        }
         let (node_id, boot_id) = match &i.binding.session {
             aq_session_protocol::SessionIdentity::Remote {
                 node_id, boot_id, ..
@@ -139,6 +201,7 @@ impl Launch<'_> {
         let mut docker_local = admission.docker_local;
         let m = &self.offer.offered.offer.manifest;
         let (private, transcript) = self.transcript_directory(&mut docker_local, &launch)?;
+<<<<<<< HEAD
         let suspension_dir = admission.agent_channel.then(|| {
             self.profile.suspension_root.as_ref().map_or_else(
                 || private.join("suspension"),
@@ -157,6 +220,19 @@ impl Launch<'_> {
                 logins,
             )?);
             let mut physical = lock(&self.entry.physical)?;
+=======
+        let workspace = self.scope.inputs.workspace().workspace().path.clone();
+        if admission.agent_channel {
+            let logins = launch.harness.login_secrets(&launch.token)?;
+            let binding = self.offer.offered.lifecycle_binding.clone();
+            let directory =
+                crate::hibernation::suspend::checkpoint_directory(&workspace, binding.attempt_id);
+            let checkpoint =
+                crate::hibernation::HarnessCheckpoint::open(&directory, binding, logins)?;
+            std::fs::File::open(directory.parent().context("checkpoint parent")?)?.sync_all()?;
+            let mut physical = lock(&self.entry.physical)?;
+            let checkpoint = Arc::new(checkpoint);
+>>>>>>> refs/remotes/central/main
             physical
                 .channel
                 .as_ref()
@@ -178,10 +254,11 @@ impl Launch<'_> {
             .as_ref()
             .map(|channel| channel.root().to_owned());
         let template = admission.template;
-        let workspace = self.scope.inputs.workspace().workspace().path.clone();
-        let postgres = aq_node_git::workspaces::load(&workspace)?
-            .services
-            .contains(&aq_node_git::workspaces::Service::Postgres);
+        let provisioning = self
+            .intent
+            .provisioning
+            .as_ref()
+            .context("service decision absent")?;
         #[cfg_attr(not(feature = "project_environments"), allow(unused_mut))]
         let mut driver = crate::sandbox_driver::DriverConfig {
             docker_local,
@@ -207,14 +284,25 @@ impl Launch<'_> {
             result_dir,
             max_workspace_bytes: self.profile.config.max_workspace_bytes,
             agent_channel: admission.agent_channel,
+<<<<<<< HEAD
             suspension_dir,
             postgres,
+=======
+            postgres: provisioning.postgres_gate,
+            read_only_git: provisioning.read_only_git,
+>>>>>>> refs/remotes/central/main
             conversation_outbox: self.profile.conversation_outbox.clone(),
             transcript_bound: self.profile.transcript_bound,
             harness: launch.harness,
             codex_runtime_bundle: launch.codex_runtime_bundle,
+            ollama: launch.ollama,
             build_cache: (self.profile.config.build_cache.as_ref())
                 .and_then(|c| c.slot(m.bindings.project_id, m.bindings.task_id, template.as_str())),
+            checkpoint_worker: (admission.agent_channel
+                && launch.harness != crate::sandbox_driver::DriverHarness::OpenCode)
+                .then(|| self.profile.driver.checkpoint_worker()),
+            #[cfg(feature = "provider_records")]
+            harness_bundle: self.bundle.clone(),
         };
         #[cfg(feature = "project_environments")]
         if let (Some(cache), Some(held)) = (
@@ -243,7 +331,7 @@ impl Launch<'_> {
             .join(format!("driver-{}", self.intent.launch_id));
         std::fs::DirBuilder::new().mode(0o700).create(&private)?;
         // Of the harness's private home, the node sees its transcript directory only.
-        let transcript = private.join("transcript");
+        let transcript = crate::native::launch::driver_transcript_dir(&private);
         std::fs::DirBuilder::new().mode(0o700).create(&transcript)?;
         let target = launch.harness.transcript_dir().to_owned();
         docker_local.transcript = Some((transcript.clone(), target));
@@ -265,18 +353,19 @@ impl Launch<'_> {
             scope,
             offer,
             ref allocation,
+            ..
         } = *self;
         let mut docker_local = profile.config.docker_local.clone();
         docker_local.workspace_bind_paths = docker_local.project_bind_paths();
-        let template = profile.config.template.clone();
-        #[cfg(feature = "project_environments")]
-        let template = docker_local
-            .offered_template(&offer.offered.offer.manifest.harness.environment, &template)?;
+        let template = docker_local.offered_template(
+            &offer.offered.offer.manifest.harness.environment,
+            &profile.config.template,
+        )?;
         let agent_channel = profile.config.agent_channel.is_required();
         if agent_channel {
             let channel = profile.open_channel(&i.binding.session, deadline_ms)?;
             #[cfg(feature = "project_environments")]
-            if let Some((source, record_only)) =
+            if let Some(source) =
                 SnapshotSource::select(scope.inputs.workspace(), allocation.clone(), entry, launch)?
             {
                 let owner = Ownership {
@@ -284,17 +373,15 @@ impl Launch<'_> {
                     boot_id,
                     attempt_id: i.binding.attempt_id,
                 };
-                let checkpoint = try_checkpoint(
-                    profile,
-                    source,
-                    owner,
-                    scope.inputs.workspace().workspace().path.clone(),
-                    git_author.clone(),
-                );
-                if record_only {
-                    channel.set_recorder(checkpoint);
-                } else {
-                    channel.set_checkpoint(checkpoint);
+                let docker = &profile.config.docker_local;
+                let workspace = scope.inputs.workspace().workspace().path.clone();
+                let author = git_author.clone();
+                match source {
+                    SnapshotSource::Worktree(node) => {
+                        serve_worktree(&channel, docker, node, (owner, workspace), author);
+                    }
+                    source => channel
+                        .set_recorder(try_checkpoint(docker, source, owner, workspace, author)),
                 }
             }
             let mut physical = lock(&entry.physical)?;
@@ -331,14 +418,14 @@ impl Launch<'_> {
             NativeExecObservationProfile::new(i.renderer.clone(), i.columns, i.rows)?,
             scope.hard / 1_000_000,
         )?;
+        let now_ms = boot_ns()? / 1_000_000;
         let permit = ExecutionPermit {
             session: i.binding.session.clone(),
             manifest_digest: i.binding.launch_manifest_digest.clone(),
             sequence: 1,
-            issued_boot_ms: boot_ns()? / 1_000_000,
-            // Non-interactive local permits are capped; the executor renews them.
-            expires_boot_ms: (hard / 1_000_000)
-                .min(boot_ns()? / 1_000_000 + aq_session_host::MAX_PERMIT_MS - 5_000),
+            issued_boot_ms: now_ms,
+            // The worker's absence tolerance; the executor renews it while it runs.
+            expires_boot_ms: m.resources.permit_until(now_ms, hard / 1_000_000),
         };
         let local = aq_session_host::LocalEnvironment {
             resource_policy: aq_session_host::ResourcePolicy::CallerAdmission(

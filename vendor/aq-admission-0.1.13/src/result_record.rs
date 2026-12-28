@@ -15,6 +15,13 @@ pub fn validate_report(report: &ResultReport) -> Result<()> {
         "recording requires post-Started stopped owner",
     )?;
     require(
+        report.started_head.as_deref().is_none_or(|head| {
+            matches!(head.len(), 40 | 64)
+                && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }),
+        "started head is a commit id",
+    )?;
+    require(
         canonical(report)?.len() <= MAX_BYTES,
         "result report byte bound",
     )

@@ -3,7 +3,7 @@
 use aq_handoff_note::Secrets;
 use aq_worker::backend::docker_local::{DockerLocalConfig, tar::TreeEntry};
 use aq_worker::sandbox_driver::{
-    CHANNEL_NOTE, DriverConfig, channel_ready, input_entries, run, token_leak,
+    CHANNEL_NOTE, DriverConfig, RUNNER_NOTE, channel_ready, input_entries, run, token_leak,
 };
 use std::io::Write;
 
@@ -67,7 +67,46 @@ fn channel_is_required_named_in_env_and_its_credential_guarded() {
     let env = "PATH=/opt/aq/bin:/usr/bin:/bin\nAQ_CHANNEL=unix:/aq/channel/aq.sock\n";
     assert_eq!(text("env"), env);
 
-    assert!(text("prompt").ends_with(CHANNEL_NOTE));
+    // Every docker-local harness gets only the node-owned result protocol.
+    let task = "Keep this task text.\n";
+    // Renderers may omit the module's final newline.
+    let startup = format!("{task}{}", aq_agent_result_local::STARTUP_TEXT.trim_end());
+    for harness in [
+        aq_worker::sandbox_driver::DriverHarness::OpenCode,
+        aq_worker::sandbox_driver::DriverHarness::Codex,
+        aq_worker::sandbox_driver::DriverHarness::Claude,
+        aq_worker::sandbox_driver::DriverHarness::Antigravity,
+    ] {
+        let mut candidate = config.clone();
+        candidate.harness = harness;
+        let inputs = input_entries(&candidate, startup.as_bytes()).unwrap();
+        let file = |name: &str| match inputs.iter().find(|e| e.path() == name).unwrap() {
+            TreeEntry::File { data, .. } => std::str::from_utf8(data).unwrap(),
+            _ => panic!("not a file"),
+        };
+        assert!(file("prompt").starts_with(task));
+        assert!(!file("prompt").contains("$AQ_AGENT_RESULT_DIR/submissions/request.json"));
+        assert!(!file("prompt").contains("result submit --request-file"));
+        assert!(file("prompt").contains(RUNNER_NOTE));
+        assert!(!file("env").contains("AQ_AGENT_RESULT_"));
+        for name in ["AQ_AGENT_RESULT_DIR", "AQ_AGENT_RESULT_COMMAND"] {
+            candidate
+                .environment
+                .insert(name.into(), "/aq/work/result".into());
+            assert!(input_entries(&candidate, startup.as_bytes()).is_err());
+            candidate.environment.remove(name);
+        }
+    }
+
+    let prompt = text("prompt");
+    let channel_notes = [CHANNEL_NOTE, aq_handoff_note::harness::SUSPENSION_NOTE].concat();
+    assert!(prompt.ends_with(&channel_notes));
+    // The capture method follows the runner note; the closing-line rule is unchanged.
+    let runner_capture = [RUNNER_NOTE, aq_handoff_note::harness::CAPTURE_NOTE].concat();
+    assert_eq!(prompt.matches(&runner_capture).count(), 1);
+    assert!(
+        RUNNER_NOTE.contains("End with exactly one line: Changes: ...; Checks: exact commands")
+    );
     let credential = format!("aqa_{}", "Q".repeat(43));
     let file = |data: &str| TreeEntry::File {
         path: "f".into(),
@@ -104,11 +143,16 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
             task_ref: "refs/heads/aq/t".into(),
             lease: Some("b".repeat(40)),
             update_from_main: true,
+            allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
         },
         start: "b".repeat(40),
         synced: aq_node_git::Synced::Fetched,
         conflicts: vec!["src/a.rs".into()],
+        prepared: None,
         main: None,
+        fetched: Default::default(),
     };
     let record = path.with_extension("grant.json");
     std::fs::write(&record, serde_json::to_vec(&worktree).unwrap()).unwrap();
@@ -187,9 +231,9 @@ fn workspace_startup_names_checkout_provenance_and_resources_for_both_harnesses(
 }
 
 /// The view of main the node checked out goes to `/aq/main`, read-only and
-/// named in the prompt; it is left out when it does not fit the copy bound.
+/// named in the prompt even when it exceeds the legacy copy bound.
 #[test]
-fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
+fn the_main_view_is_uploaded_read_only_at_aq_main_beyond_the_legacy_copy_bound() {
     use aq_sandbox_archive::projects::upload_trees;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worktree");
@@ -207,11 +251,16 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
             task_ref: "refs/heads/aq/t".into(),
             lease: None,
             update_from_main: false,
+            allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
         },
         start: "a".repeat(40),
         synced: aq_node_git::Synced::Fetched,
         conflicts: vec![],
+        prepared: None,
         main: Some(main.clone()),
+        fetched: Default::default(),
     };
     let record = path.with_extension("grant.json");
     std::fs::write(&record, serde_json::to_vec(&worktree).unwrap()).unwrap();
@@ -228,7 +277,13 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
     assert!(tree.project.is_nil());
     let files: Vec<_> = (tree.entries.iter())
         .filter_map(|entry| match entry {
-            TreeEntry::File { path, mode, data } => Some((path.as_str(), *mode, data.as_slice())),
+            TreeEntry::File { path, mode, data } => Some((path.as_str(), *mode, data.clone())),
+            TreeEntry::SpoolFile { path, mode, data } => {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                data.reader().unwrap().read_to_end(&mut bytes).unwrap();
+                Some((path.as_str(), *mode, bytes))
+            }
             _ => None,
         })
         .collect();
@@ -237,8 +292,8 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
     assert_eq!(files[0].1 & 0o222, 0, "read-only");
     assert_eq!(files[0].2, b"main\n");
     assert!(
-        upload_trees(&path, 2).unwrap().is_empty(),
-        "too large: left out"
+        !upload_trees(&path, 2).unwrap().is_empty(),
+        "legacy bound does not omit the view"
     );
 
     let mut config: DriverConfig = serde_json::from_value(serde_json::json!({
@@ -251,6 +306,10 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
         "settings_json": "{}", "result_dir": null, "max_workspace_bytes": 1,
     }))
     .unwrap();
+    assert!(
+        !config.read_only_git,
+        "old driver configurations keep Git disabled"
+    );
     config.workspace = path.clone();
     let prompt = match input_entries(&config, b"p")
         .unwrap()
@@ -262,4 +321,5 @@ fn the_main_view_is_uploaded_read_only_at_aq_main_within_the_copy_bound() {
     };
     assert!(prompt.contains(&format!("commit {main}")) && prompt.contains("/aq/main"));
     assert!(!prompt.contains(dir.path().to_str().unwrap()));
+    assert!(!prompt.contains(aq_sandbox_archive::git_source::NOTE));
 }

@@ -252,6 +252,53 @@ fn remote_boot_commit_loss_replays_exact_request_and_fences_old_sources_once() {
     assert_eq!(requests[0], requests[1]);
 }
 #[test]
+fn reopen_after_drop_succeeds_while_fork_child_holds_inherited_cloexec_fds() {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("owner");
+    let mut peer = Peer::new();
+    let l = active(&p, &mut peer);
+    l.with_active(|s| {
+        s.attach(support::source(8))?;
+        support::append(s, 1);
+        Ok(())
+    })
+    .unwrap();
+    let (parent, child) = UnixStream::pair().unwrap();
+    let (parent_fd, child_fd) = (parent.as_raw_fd(), child.as_raw_fd());
+    // Hold inherited O_CLOEXEC descriptors open across drop+reopen, as in the
+    // interval between fork and exec in a parallel subprocess launch.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        // Only async-signal-safe operations are allowed in this forked child.
+        unsafe {
+            libc::close(parent_fd);
+            let mut byte = 0u8;
+            let count = libc::read(child_fd, (&raw mut byte).cast(), 1);
+            libc::_exit(i32::from(count != 0));
+        }
+    }
+    drop(child);
+    drop(l);
+    peer.boot = 66;
+    let reopened = LocalIntent::open(&p, Uuid::from_u128(66));
+    parent.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut status = 0;
+    loop {
+        if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+            break;
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+    }
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    let mut l = reopened.unwrap();
+    assert!(l.resume(&mut peer).is_err());
+}
+#[test]
 fn owner_lock_replacement_refuses_original_owner_mutation_and_second_open() {
     use std::os::unix::fs::PermissionsExt;
     let t = tempfile::tempdir().unwrap();

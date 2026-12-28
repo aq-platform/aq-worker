@@ -32,6 +32,8 @@ mod source;
 #[cfg(test)]
 pub(crate) use result::salvage_history;
 pub(crate) use result::terminal_stop as result_terminal_stop;
+#[cfg(test)]
+pub(crate) use result::validate_terminal_records;
 mod storage;
 use super::http::{boot_ns, control::Preparation};
 use anyhow::{Context, Result, ensure};
@@ -190,6 +192,7 @@ pub(crate) fn hold_unless(ok: bool, reason: &'static str, why: &'static str) -> 
 }
 pub struct Journal {
     storage: Storage,
+    state_dir: std::path::PathBuf,
     state: State,
     limits: Limits,
     invocation: Uuid,
@@ -200,12 +203,15 @@ pub struct Journal {
     #[cfg(any(test, feature = "test-support"))]
     pause: Option<std::sync::Arc<pause::Gate>>,
 }
+#[cfg(test)]
+#[path = "../../tests/support/synthetic_journal.rs"]
+mod synthetic;
 fn canonical_bytes(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut value = serde_json::to_value(value)?;
     value.sort_all_objects();
     Ok(serde_json::to_vec(&value)?)
 }
-pub(crate) fn canonical_digest(value: &impl Serialize) -> Result<Digest> {
+pub fn canonical_digest(value: &impl Serialize) -> Result<Digest> {
     Ok(Digest::of(&canonical_bytes(value)?))
 }
 fn kernel_boot_id() -> Result<Uuid> {
@@ -280,6 +286,13 @@ impl Reservation {
     }
 }
 impl Attempt {
+    pub(crate) fn reserved_disk_bytes(&self) -> Result<u64> {
+        self.reservation
+            .disk_bytes
+            .checked_add(self.source.as_ref().map_or(0, |s| s.lfs_disk_bytes))
+            .context("LFS disk reservation overflow")
+    }
+
     fn validate_acceptance(&self, state: &State) -> Result<()> {
         let r = &self.reservation;
         if let Some(request) = &self.acceptance {
@@ -365,6 +378,10 @@ impl State {
     }
     fn validate(&self, limits: &Limits) -> Result<()> {
         limits.validate()?;
+        #[cfg(test)]
+        if let Some(validated) = synthetic::validate(self) {
+            return validated;
+        }
         self.identity.validate()?;
         self.validate_header()?;
         let mut used = (0u32, 0u64, 0u64, 0u64);
@@ -384,7 +401,10 @@ impl State {
                 .2
                 .checked_add(resource.cpu_millis)
                 .context("cpu overflow")?;
-            used.3 = used.3.checked_add(r.disk_bytes).context("disk overflow")?;
+            used.3 = used
+                .3
+                .checked_add(attempt.reserved_disk_bytes()?)
+                .context("disk overflow")?;
             self.validate_history(attempt, &mut identities)?;
             download_records += attempt.downloads.len() + attempt.material_downloads.len();
             download_requests += attempt
@@ -510,8 +530,13 @@ impl Journal {
             attempts: BTreeMap::new(),
         };
         let storage = Storage::open(root, true)?;
+        let state_dir = root
+            .parent()
+            .context("journal root has no parent state directory")?
+            .to_path_buf();
         let mut result = Self {
             storage,
+            state_dir,
             state,
             limits,
             invocation: identity.boot_id,
@@ -525,46 +550,22 @@ impl Journal {
         result.persist(result.state.clone())?;
         Ok(result)
     }
-    /// Restart is inspection/stop-and-preserve only. Stored boot IDs and local
-    /// clock values are history, never renewable authority in this invocation.
+    /// Open historical state for stop-and-preserve recovery.
     pub fn open(root: &Path, node_id: Uuid, limits: Limits) -> Result<Self> {
-        limits.validate()?;
-        let storage = Storage::open(root, false)?;
-        let names = storage.members()?;
-        ensure!(
-            names.iter().any(|n| n == "journal.json"),
-            "native journal missing; capacity unknown"
-        );
-        let raw = storage.read(c"journal.json", MAX_BYTES)?;
-        // R1: none of these can change on retry, so recovery holds the slot with the reason.
-        let format = |e: serde_json::Error| RecoveryHold("journal_unreadable: format", e.into());
-        let header: serde_json::Value = serde_json::from_slice(&raw).map_err(format)?;
-        let known = header["state"]["format"].as_u64() == Some(FORMAT as u64);
-        let why = "unsupported native journal format; preserve original evidence";
-        hold_unless(known, "journal_unreadable: format", why)?;
-        // R4: decoding the ~35 KiB attempts takes 1.7 MiB of stack in a dev build (0.45 optimized).
-        let snapshot = off_stack(|| {
-            let snapshot: Snapshot = serde_json::from_slice(&raw).map_err(format)?;
-            let sealed = snapshot.digest == canonical_digest(&snapshot.state)?;
-            let why = "native journal checksum";
-            hold_unless(sealed, "journal_unreadable: checksum", why)?;
-            let valid = snapshot.state.validate(&limits);
-            valid.map_err(|e| RecoveryHold("journal_inconsistent", e))?;
-            Ok(snapshot)
-        })?;
-        let ours = snapshot.state.identity.node_id == node_id;
-        let why = "native journal belongs to another node";
-        hold_unless(ours, "journal_unreadable: node", why)?;
-        if names.iter().any(|n| n == "journal.pending") {
+        let (storage, state, pending) = Self::load(root, node_id, &limits)?;
+        if pending {
             // An unacknowledged pre-rename temp cannot precede a physical effect.
-            // Validate the file safety, then keep the last published state. A
-            // post-rename interruption already has the newer published state.
             storage.read(c"journal.pending", MAX_BYTES)?;
             storage.remove_pending()?;
         }
+        let state_dir = root
+            .parent()
+            .context("journal root has no parent state directory")?
+            .to_path_buf();
         Ok(Self {
             storage,
-            state: snapshot.state,
+            state_dir,
+            state,
             limits,
             invocation: Uuid::new_v4(),
             kernel_boot_id: kernel_boot_id()?,
@@ -575,14 +576,51 @@ impl Journal {
             pause: None,
         })
     }
+    /// Validate the published snapshot without changing the journal or its pending file.
+    pub fn inspect(root: &Path, node_id: Uuid, limits: Limits) -> Result<State> {
+        Ok(Self::load(root, node_id, &limits)?.1)
+    }
+    fn load(root: &Path, node_id: Uuid, limits: &Limits) -> Result<(Storage, State, bool)> {
+        limits.validate()?;
+        let storage = Storage::open(root, false)?;
+        let names = storage.members()?;
+        let published = names.iter().any(|n| n == "journal.json");
+        ensure!(published, "native journal missing; capacity unknown");
+        let raw = storage.read(c"journal.json", MAX_BYTES)?;
+        let state = Self::inspect_snapshot(&raw, limits)?;
+        let ours = state.identity.node_id == node_id;
+        let why = "native journal belongs to another node";
+        hold_unless(ours, "journal_unreadable: node", why)?;
+        Ok((storage, state, names.iter().any(|n| n == "journal.pending")))
+    }
+    /// Validate snapshot bytes only. The caller must verify ownership and node identity.
+    pub fn inspect_snapshot(raw: &[u8], limits: &Limits) -> Result<State> {
+        ensure!(raw.len() <= MAX_BYTES, "journal byte limit");
+        let format = |e: serde_json::Error| RecoveryHold("journal_unreadable: format", e.into());
+        let header: serde_json::Value = serde_json::from_slice(raw).map_err(format)?;
+        let known = header["state"]["format"].as_u64() == Some(FORMAT as u64);
+        let why = "unsupported native journal format; preserve original evidence";
+        hold_unless(known, "journal_unreadable: format", why)?;
+        // R4: decoding the ~35 KiB attempts takes 1.7 MiB of stack in a dev build (0.45 optimized).
+        off_stack(|| {
+            let Snapshot { state, digest } = serde_json::from_slice(raw).map_err(format)?;
+            let sealed = digest == canonical_digest(&state)?;
+            let why = "native journal checksum";
+            hold_unless(sealed, "journal_unreadable: checksum", why)?;
+            let valid = state.validate(limits);
+            valid.map_err(|e| RecoveryHold("journal_inconsistent", e))?;
+            Ok(state)
+        })
+    }
     fn attempt(&self, id: Uuid) -> Result<&Attempt> {
-        self.state
-            .attempts
-            .get(&id)
-            .context("unknown native attempt")
+        let attempts = &self.state.attempts;
+        attempts.get(&id).context("unknown native attempt")
     }
     pub fn state(&self) -> &State {
         &self.state
+    }
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
     /// Capacity for new polling is available only to this original live owner.
     /// Every retained record holds resources, including expired/unknown requests.
@@ -594,7 +632,7 @@ impl Journal {
             free.slots -= 1;
             free.memory_bytes -= resource.memory_bytes;
             free.cpu_millis -= resource.cpu_millis;
-            free.disk_bytes -= attempt.reservation.disk_bytes;
+            free.disk_bytes -= attempt.reserved_disk_bytes()?;
         }
         Ok(free)
     }
@@ -723,6 +761,24 @@ impl Journal {
         state.attempts.insert(id, Attempt::new(reservation));
         self.persist(state)?;
         Ok(id)
+    }
+    /// Only a definite admission refusal permits forgetting a reservation without a stop.
+    pub(crate) fn release_admission_race(&mut self, id: Uuid) -> Result<()> {
+        self.live()?;
+        if let Some(a) = self.state.attempts.get(&id) {
+            ensure!(
+                a.initial_grant.is_none()
+                    && a.phase_execution.is_none()
+                    && a.refresh_execution.is_none()
+                    && a.native_host.is_none()
+                    && a.result.is_none(),
+                "admission race cannot release execution history"
+            );
+            let mut state = self.next()?;
+            state.attempts.remove(&id);
+            self.persist(state)?;
+        }
+        Ok(())
     }
     /// The Accept of reservation `r` (its original ids) with `remaining_ns` left on it.
     pub(crate) fn accept_for(

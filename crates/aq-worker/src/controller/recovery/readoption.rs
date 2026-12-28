@@ -71,7 +71,7 @@ impl<B: PlacementBackend, P: PermitProvider> Controller<B, P> {
         self.validate_readoption(req, &response, now)?;
         for result in response.results {
             match result {
-                ReadoptionResult::Rebound { permit } => self.observe_grant(&permit, now)?,
+                ReadoptionResult::Rebound { permit, .. } => self.observe_grant(&permit, now)?,
                 ReadoptionResult::Refused { sandbox_id, code } => {
                     tracing::warn!(%sandbox_id,?code,"re-adoption refused; runner must stop by renewal deadline");
                     if matches!(
@@ -106,7 +106,7 @@ impl<B: PlacementBackend, P: PermitProvider> Controller<B, P> {
         );
         for result in &reply.results {
             match result {
-                ReadoptionResult::Rebound { permit } => {
+                ReadoptionResult::Rebound { permit, .. } => {
                     let listed = listed_sandbox(req, permit.binding.sandbox_id)?;
                     self.attempt(listed.attempt_id)?
                         .validate_rebound(permit, listed, now)?;

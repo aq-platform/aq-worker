@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use aq_sandbox_archive::docker_engine::{CheckpointWorker, CheckpointWorkerError};
 use aq_sandbox_archive::docker_engine::{
     DaemonCache, PlacementRefusal, container_path_ok, exposes_daemon_socket, parent, under,
     validate_socket,
@@ -51,6 +52,12 @@ pub struct DockerLocalConfig {
     /// The runner gets a terminal (the node driver attaches its pane to it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner_tty: bool,
+    /// Only loopback is available in the container.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loopback_only: bool,
+    /// Runtime-only fixed loopback aliases for Antigravity login.
+    #[serde(skip)]
+    pub(crate) antigravity_login_egress: bool,
     #[serde(default = "default_material_path")]
     pub material_path: String,
     #[serde(default)]
@@ -94,12 +101,22 @@ pub struct DockerLocalConfig {
     /// The attempt's build-cache binds; set by the driver, never read from a file.
     #[serde(skip)]
     pub cache_binds: Vec<String>,
+    #[serde(skip)]
+    pub(crate) checkpoint_worker: Option<CheckpointWorker>,
+    /// Spec 0022 §3: the node's harness bundles (set by the service), and the one a launch
+    /// binds read-only at `/opt/aq/harnesses/<name>` (set per attempt).
+    #[cfg(feature = "provider_records")]
+    #[serde(skip)]
+    pub harness_bundles: aq_node_service::harness_bundles::NodeBundles,
+    #[cfg(feature = "provider_records")]
+    #[serde(skip)]
+    pub harness_bundle: Option<aq_node_service::harness_bundles::BundleMount>,
     /// Operator-owned mapping for projects mounted from a containerized worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_bind_paths: Option<WorkspaceBindPaths>,
-    /// Runtime-only, source-only snapshots of approved read-only projects.
+    /// Runtime-only snapshots staged by the driver for this attempt.
     #[serde(skip)]
-    pub(crate) readonly_projects: BTreeMap<uuid::Uuid, PathBuf>,
+    pub(crate) readonly_sources: aq_sandbox_archive::projects::ReadOnlySources,
     /// Spec 0017: the admitted environments this node pulled; set by the service.
     #[cfg(feature = "project_environments")]
     #[serde(skip)]
@@ -135,6 +152,8 @@ impl DockerLocalConfig {
             mount_aliases: BTreeMap::new(),
             runner_command: None,
             runner_tty: false,
+            loopback_only: false,
+            antigravity_login_egress: false,
             material_path: default_material_path(),
             material_uid: 0,
             material_gid: 0,
@@ -150,8 +169,13 @@ impl DockerLocalConfig {
             channel_root: None,
             transcript: None,
             cache_binds: Vec::new(),
+            checkpoint_worker: None,
+            #[cfg(feature = "provider_records")]
+            harness_bundles: Default::default(),
+            #[cfg(feature = "provider_records")]
+            harness_bundle: None,
             workspace_bind_paths: None,
-            readonly_projects: BTreeMap::new(),
+            readonly_sources: Default::default(),
             #[cfg(feature = "project_environments")]
             environments: Default::default(),
         }
@@ -185,10 +209,12 @@ impl DockerLocalConfig {
             self.check_channel_root(root)?;
         }
         if let Some((host, target)) = &self.transcript {
-            use aq_handoff_note::harness::DriverHarness::{Claude, Codex};
+            use aq_handoff_note::harness::DriverHarness::{Antigravity, Claude, Codex, OpenCode};
             let clear = |path: &str| !under(path, target) && !under(target, path);
             if self.check_channel_root(host).is_err()
-                || ![Claude, Codex].iter().any(|h| h.transcript_dir() == target)
+                || ![Claude, Codex, OpenCode, Antigravity]
+                    .iter()
+                    .any(|h| h.transcript_dir() == target)
                 || !self.mount_aliases.values().all(|a| clear(&a.target))
                 || !clear(&self.material_path)
             {
@@ -354,22 +380,24 @@ impl DockerLocalConfig {
         let held = self.environments.get(environment)?;
         (self.templates.iter()).find(|t| t.digest.as_str() == held.digest)
     }
+}
 
+impl DockerLocalConfig {
     /// The template an offer in `environment` runs in: a held environment's,
     /// admitted into this copy, else `boot`. Only the boot environment reaches the
     /// fallback: the executor's `Held::select` refuses an unheld one before launch.
     pub fn offered_template(
         &mut self,
-        environment: &aq_session_protocol::ArtifactRef,
+        _environment: &aq_session_protocol::ArtifactRef,
         boot: &TemplateDigest,
     ) -> Result<TemplateDigest, BackendError> {
-        let Some(held) = self.environments.get(environment) else {
-            return Ok(boot.clone());
-        };
-        self.admit(&[held])?;
-        Ok(self
-            .template_for(environment)
-            .map_or(boot, |t| &t.digest)
-            .clone())
+        #[cfg(feature = "project_environments")]
+        if let Some(held) = self.environments.get(_environment) {
+            self.admit(&[held])?;
+            if let Some(template) = self.template_for(_environment) {
+                return Ok(template.digest.clone());
+            }
+        }
+        Ok(boot.clone())
     }
 }

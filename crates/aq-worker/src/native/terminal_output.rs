@@ -143,6 +143,17 @@ impl TerminalOutput {
             renderer_gap: None,
         })
     }
+    /// P18: a re-adopted terminal's tail, continuing above `through`, the highest sequence
+    /// the server holds. Without the earlier screen it carries no renderer or snapshot.
+    pub(crate) fn resumed(
+        terminal: TerminalIdentity,
+        policy: &TerminalPolicy,
+        through: u64,
+    ) -> Result<Self> {
+        let mut output = Self::tail_only(terminal.clone(), policy)?;
+        output.tail = OutputTail::resume_after(terminal, policy, through)?;
+        Ok(output)
+    }
     pub fn tail(&self) -> &Self {
         self
     }

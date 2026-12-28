@@ -1,0 +1,34 @@
+[
+  {
+    "adapter": {
+      "id": "aq.claude-result-local-adapter",
+      "version": "27",
+      "digest": "b02bb1c8773256f234d5abc1e805f419b9aa78156e8a710b1f6b2790f59d4d2e"
+    },
+    "recipe": {
+      "id": "aq.claude-docker-local-result-local-recipe",
+      "version": "1",
+      "digest": "16f60ca10678169804096f15c0c98f0e935f6ba53784d3086fc7bcf55f633524"
+    },
+    "runtime": {
+      "id": "aq.ms1-runtime",
+      "version": "25",
+      "digest": "23b0c676384d8f423a84b59f39dd2d8d940164062d942dce52338f5bc2e1b7a8"
+    },
+    "environment": {
+      "id": "aq-ms1-docker-local-claude",
+      "version": "27",
+      "digest": "8e3f9ec631c21e1a915942ac9997845c72c31f648b7992516af7295326f4a679"
+    },
+    "client_manifest": {
+      "id": "aq.agent-result-client-installation",
+      "version": "27",
+      "digest": "aa516842d0db4184a4df4b9430bbbe0b271797a25832cbdf98f4c18c71584678"
+    },
+    "client_executable": {
+      "id": "aq.ms1-host/aq-agent",
+      "version": "1",
+      "digest": "82379105e7f6f17fef3032c38681ac4ea02019bd5ff4c401e376340726e5f2fb"
+    }
+  }
+]

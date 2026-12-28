@@ -44,6 +44,8 @@ pub fn inventory() -> InventoryV2 {
         sequence: 2,
         ttl_ms: 30_000,
         qualifications: vec![artifact("fixture-harness")],
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         provisionable_only: vec![CredentialReference {
             profile: lease().credential_profile,
             revision: 1,

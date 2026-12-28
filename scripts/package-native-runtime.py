@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create a new, credential-free Docker context from a committed worker tree."""
 import argparse
+import runpy
 import hashlib
 import json
 import os
@@ -38,6 +39,25 @@ def checked_copy(source, destination, pin):
         raise ValueError(f'input size mismatch: {source.name}')
 
 
+AQ_GIT_PIN = 'aq-git-source.tar.gz'
+
+
+def aq_git_source(archive, pin):
+    """Bind the pinned aq-git archive to its source commit (git archive's pax comment)."""
+    with tarfile.open(archive) as source:
+        commit = source.pax_headers.get('comment')
+    if commit != pin['source_revision']:
+        raise ValueError(f'aq-git source archive is commit {commit!r}, not pinned {pin["source_revision"]!r}')
+    return {'source_revision': pin['source_revision'], 'source_archive_sha256': pin['sha256'],
+            'version': pin['version']}
+
+
+def patch_paths(revision):
+    """Committed patch files the revision's pins.json names (none before patches were pinned)."""
+    pins = json.loads(subprocess.check_output(['git', 'show', f'{revision}:{PACKAGE}/pins.json'], cwd=ROOT))
+    return [pin['path'] for pin in pins.get('patches', {}).values()]
+
+
 def package(revision, inputs, destination):
     revision = subprocess.check_output(
         ['git', 'rev-parse', '--verify', revision + '^{commit}'], cwd=ROOT, text=True).strip()
@@ -55,27 +75,37 @@ def package(revision, inputs, destination):
         subprocess.run(['git', 'archive', '--format=tar', '--output', str(archive), revision,
                         'Cargo.toml', 'Cargo.lock', 'crates', 'vendor', 'protocol/aq-admission',
                         'packaging/sandbox/template_tool.py', 'packaging/sandbox/credential_scan.py',
-                        str(PACKAGE), *helpers],
+                        str(PACKAGE), 'packaging/sandbox/catalog_pins.py', *patch_paths(revision), *helpers],
                        cwd=ROOT, check=True)
         with tarfile.open(archive) as source:
             source.extractall(context / 'source', filter='data')
         source = context / 'source'
         packaging = source / PACKAGE
-        pins = json.loads((packaging / 'pins.json').read_text())
+        resolver = runpy.run_path(str(source / 'packaging/sandbox/catalog_pins.py'))['resolve']
+        catalog = json.loads((source / 'crates/aq-harness-catalog/harness-catalog.json').read_text())
+        pins = resolver(json.loads((packaging / 'pins.json').read_text()), catalog)
         for name, pin in pins['inputs'].items():
             (context / name).parent.mkdir(parents=True, exist_ok=True)
             checked_copy(inputs / name, context / name, pin)
-        for name in ('Dockerfile', 'smoke.py', 'pins.json'):
+        for name in ('Dockerfile', 'smoke.py'):
             shutil.copyfile(packaging / name, context / name)
+        (context / 'pins.json').write_text(json.dumps(pins, indent=2) + '\n')
+        # Source patches are committed files, pinned by digest like the public inputs.
+        for name, pin in pins.get('patches', {}).items():
+            checked_copy(source / pin['path'], context / name, pin)
         versions = {}
         for binary, crate in [('aq-worker', 'aq-worker'), ('aq-agent', 'aq-agent-client'),
                               ('aq-session-host', 'aq-session-host')]:
             versions[binary] = tomllib.loads((source / 'crates' / crate / 'Cargo.toml').read_text())['package']['version']
         metadata = {'schema_version': 1, 'source_revision': revision,
                     'worker_archive_sha256': digest(archive), 'versions': versions}
+        if AQ_GIT_PIN in pins['inputs']:
+            # The worker manifest names the verified aq-git source the image compiles.
+            metadata['aq_git'] = aq_git_source(context / AQ_GIT_PIN, pins['inputs'][AQ_GIT_PIN])
         (context / 'build.json').write_text(json.dumps(metadata, indent=2) + '\n')
         checks = [f'{digest(context / name)}  {name}\n' for name in
-                  ['worker-source.tar', 'build.json', 'pins.json', 'smoke.py', *pins['inputs']]]
+                  ['worker-source.tar', 'build.json', 'pins.json', 'smoke.py', *pins['inputs'],
+                   *pins.get('patches', {})]]
         (context / 'SHA256SUMS').write_text(''.join(checks))
         # The extracted copy is only used for metadata; send the archive alone.
         shutil.rmtree(source)

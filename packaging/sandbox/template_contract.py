@@ -205,7 +205,7 @@ def validate_provenance(entry):
     provenance = entry['provenance']
     expected = {'image_digest', 'recipe_digest', 'base_digest', 'runtime_bundle_digest', 'harness_versions',
                 'built_at', 'builder_identity', 'finalize_policy', 'credential_scan_policy'}
-    require_fields(provenance, expected, 'invalid allowlist provenance')
+    require_fields(provenance, expected if 'harness_versions' in provenance else expected - {'harness_versions'}, 'invalid allowlist provenance')
     require(provenance['image_digest'] == entry['image_digest'], 'provenance image digest mismatch')
     validate_provenance_digests(provenance)
     text(provenance['builder_identity'], 128, r'[A-Za-z0-9][A-Za-z0-9_.-]*')
@@ -216,10 +216,12 @@ def validate_provenance(entry):
 
 def validate_harness_versions(entry):
     provenance = entry['provenance']
-    versions = entry['harness_versions']
-    if not isinstance(versions, dict) or not 1 <= len(versions) <= 32:
+    require(('harness_versions' in entry) == ('harness_versions' in provenance),
+            'inconsistent advertised harness versions')
+    versions = entry.get('harness_versions', {})
+    if not isinstance(versions, dict) or not (1 if 'harness_versions' in entry else 0) <= len(versions) <= 32:
         raise ValueError('inconsistent advertised harness versions')
-    require(versions == provenance['harness_versions'], 'inconsistent advertised harness versions')
+    require(versions == provenance.get('harness_versions', {}), 'inconsistent advertised harness versions')
     for name, version in versions.items():
         text(name, 128, r'[A-Za-z0-9_.+-]+')
         text(version, 128, r'[A-Za-z0-9_.+-]+')
@@ -247,7 +249,7 @@ def validate_boat(boat, image_digest):
 def validate_entry(entry):
     fields = {'name', 'version', 'image_digest', 'image_reference', 'provenance',
               'harness_versions', 'materializations'}
-    require_fields(entry, fields, 'invalid allowlist entry fields')
+    require_fields(entry, fields if 'harness_versions' in entry else fields - {'harness_versions'}, 'invalid allowlist entry fields')
     text(entry['name'], 64, r'[a-z][a-z0-9-]*')
     text(entry['version'], 64, r'[A-Za-z0-9_.+-]+')
     pinned(entry['image_reference'])

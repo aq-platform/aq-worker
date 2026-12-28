@@ -1,0 +1,1 @@
+{"service_provisioning":{"workspace_required":true,"backend":"docker_local","services":[{"service":"postgres","status":"unavailable","reason":"required_service_unavailable","detail":"required PostgreSQL service was unavailable"}]}}

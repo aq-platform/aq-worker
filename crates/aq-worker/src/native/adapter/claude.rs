@@ -18,6 +18,7 @@
 use super::recipe;
 use crate::native::runner::sandbox::confinement::ConfinementMode;
 use anyhow::{Context, Result, ensure};
+use aq_handoff_note::harness::runs_claude_recipe;
 use aq_session_protocol::{
     CONTAINER_CONFINEMENT_CAPABILITY, HarnessSettings, ModelSettings, NATIVE_CONFINEMENT_CAPABILITY,
 };
@@ -27,7 +28,7 @@ use std::{
 };
 
 /// The Claude Code CLI version this recipe was written against (operator spike).
-pub const CLAUDE_CLI_VERSION: &str = "2.1.318";
+pub const CLAUDE_CLI_VERSION: &str = aq_harness_catalog::CLAUDE_CLI_VERSION;
 /// Name of the settings file inside the private home.
 pub const SETTINGS_FILE: &str = "settings.json";
 /// Variables that would replace the subscription login with another credential.
@@ -88,7 +89,7 @@ pub(crate) fn map(
     mode: ConfinementMode,
 ) -> Result<ClaudeRecipe> {
     ensure!(
-        harness.harness.as_str() == "claude"
+        runs_claude_recipe(harness.harness.as_str())
             && harness.cli_version.as_str() == CLAUDE_CLI_VERSION
             && model.provider.as_str() == "anthropic"
             && model.spending_budget.is_none(),
@@ -201,7 +202,7 @@ pub fn docker_local_recipe_body() -> String {
     );
     let mut value = serde_json::json!({
         "schema_version": 1,
-        "profile": "claude-2.1.318-docker-local-result-local-v1",
+        "profile": "claude-docker-local-result-local-v1",
         "cli_version": CLAUDE_CLI_VERSION,
         "confinement": "container",
         "runner_sha256": runner,
@@ -210,6 +211,8 @@ pub fn docker_local_recipe_body() -> String {
         "terminal": "interactive_tty_v1",
         "workspace": "copy_in_copy_out_v1",
     });
+    #[cfg(feature = "provider_records")]
+    aq_harness_catalog::bundle_recipe_body(&mut value);
     value.sort_all_objects();
     value.to_string()
 }
@@ -217,16 +220,17 @@ pub fn docker_local_recipe_artifact() -> aq_session_protocol::ArtifactRef {
     aq_session_protocol::ArtifactRef {
         id: aq_session_protocol::Text::new("aq.claude-docker-local-result-local-recipe")
             .expect("static id"),
-        version: aq_session_protocol::Text::new("1").expect("static version"),
+        version: aq_session_protocol::Text::new(aq_codex_mapper::docker_local::RECIPE_VERSION)
+            .expect("static version"),
         digest: aq_session_protocol::Digest::of(docker_local_recipe_body().as_bytes()),
     }
 }
-/// Manifest settings this recipe accepts: Claude 2.1.318 on an Anthropic
+/// Manifest settings this recipe accepts: Claude on an Anthropic
 /// subscription model, container confinement, no terminal input, known reasoning.
 pub fn validate_docker_local_manifest(m: &aq_session_protocol::LaunchManifest) -> Result<()> {
     let declares = |id| recipe::declares(&m.harness, id);
     ensure!(
-        m.harness.harness.as_str() == "claude"
+        runs_claude_recipe(m.harness.harness.as_str())
             && m.harness.cli_version.as_str() == CLAUDE_CLI_VERSION
             && m.model.provider.as_str() == "anthropic"
             && m.model.spending_budget.is_none()

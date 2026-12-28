@@ -1,5 +1,11 @@
 # Sandbox template builds (schema 1)
 
+For the opt-in [slim runtime](../../docs/operations/slim-sandbox.md), the bundle
+manifest has an empty harness list and `runtime_variant: slim`. Finalized
+allowlist entries and provenance omit `harness_versions`; a provider-records
+node advertises installed bundle versions. Existing default templates retain
+the version fields and legacy opt-in requirements below.
+
 `aq-worker template build <recipe.json> --build-config <vault/builder.json>
 --output <new-directory>` assembles a template with Docker BuildKit, runs the
 fixed finalize check, scans its exported OCI archive, then atomically adds its
@@ -78,8 +84,10 @@ Parents are either the exact configured `os_image`, a previously admitted
 `name@version`, or `codex-universal`/the exact configured `universal_image`.
 The optional universal image must also be digest-pinned. Its finalize
 bootstrap installs OS prerequisites using apt, creates runner/agent when
-absent, and copies the pinned sandbox OS's `/opt/git` before copying the
-runtime bundle. It requires an apt-compatible Linux amd64 image and compatible
+absent, and copies the pinned sandbox OS's `/opt/git` and its patched
+`/usr/local/bin/tmux` (not the distribution's tmux, so every pane has one VS16 width
+model) before copying the runtime bundle. The configured `os_image` must therefore
+be a sandbox OS image that has that tmux; an older one fails the `COPY`. It requires an apt-compatible Linux amd64 image and compatible
 runtime libraries; unsupported bases fail their build. Existing users are
 retained. This optional bootstrap is not a qualification of every upstream
 universal image.
@@ -162,6 +170,14 @@ writer. The allowlist is operator-controlled configuration, not an
 adversary-proof or cryptographically signed database. Launch enforcement
 belongs to C2/C7. The file is bounded to 1 MiB/1024 entries; backend metadata
 is bounded to 64 KiB per entry. A version already admitted must be bumped.
+
+## Headless browsers for UI workspaces
+
+The opt-in [Playwright environment](../../docs/operations/task-browser.md)
+preinstalls pinned Node, Playwright, Chromium and its system libraries. Recipes
+declaring `playwright` in `provides` must pass a mandatory headless Chromium
+test and screenshot check with BuildKit networking disabled. See that guide
+for paths, routing, version compatibility and the dashboard evidence boundary.
 
 ## PostgreSQL for task workspaces
 
@@ -274,3 +290,18 @@ must be unique in the allowlist, matching aq-server's reading of the file
 `InstalledHarness.environment.digest` C4 pins, and `harnesses` lists the
 entry's exact `harness_versions`. Each resolved digest must also be a
 `docker_local.templates` entry or the configuration is refused.
+An allowlisted `opencode` version is advertised only when the block also sets
+`"opencode": true`, and then only as the pinned 1.19.6; see
+[enabling OpenCode on a node](../../docs/operations/opencode-node.md).
+
+An allowlisted `antigravity` version is advertised when the block sets
+`"antigravity": true` and the version is 1.5.25. Configure the docker-local
+executor's `antigravity` settings with `executable` set to
+`/opt/aq/harnesses/antigravity/agy` and its `adapter`, `environment` and
+`composite_definition` pins for the `antigravity-docker-local-result-local-v1`
+profile. Each attempt needs one leased Google API key. The node driver reads
+the key from its private 0600 file and serves the Gemini API proxy over the
+attempt's Unix socket. The container runs with loopback networking and the CLI
+gets an attempt-local capability in its environment. The CLI home starts empty.
+The API key lease requires no login write-back. See the
+[Antigravity qualification](../../docs/implementation/antigravity-cli-qualification.md).

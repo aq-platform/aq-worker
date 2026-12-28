@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 
 IMAGE = os.environ.get('C3A_COMPOSED_IMAGE', 'aq-sandbox-c3a:after')
@@ -18,7 +19,9 @@ def run_image(*command, user='10002:10002'):
 
 
 def test_installed_manifest_and_executables():
-    pins = json.loads((ROOT / 'packaging/sandbox/pins.json').read_text())
+    resolve = runpy.run_path(str(ROOT / 'packaging/sandbox/catalog_pins.py'))['resolve']
+    pins = resolve(json.loads((ROOT / 'packaging/sandbox/pins.json').read_text()),
+                   json.loads((ROOT / 'crates/aq-harness-catalog/harness-catalog.json').read_text()))
     manifest = json.loads(run_image('/bin/cat', '/opt/aq/manifest.json'))
     assert manifest['schema_version'] == 1
     expected_source = json.loads((Path(__file__).parent / 'context-comparison.json').read_text())['source']

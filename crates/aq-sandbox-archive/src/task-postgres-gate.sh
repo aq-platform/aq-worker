@@ -24,7 +24,11 @@ for ((i=0; i<60; i++)); do
   sleep 1
 done
 case "$status" in
-  0) printf 'aq-runner: task PostgreSQL ready on a private Unix socket\n' ;;
+  0)
+    printf '0\n' >/run/aq-postgres/gate-status.tmp &&
+      mv /run/aq-postgres/gate-status.tmp /run/aq-postgres/gate-status
+    printf 'aq-runner: task PostgreSQL ready on a private Unix socket\n'
+    ;;
   95) printf 'aq-runner: postgres_capability_missing\n' >&2; exit 95 ;;
   *) printf 'aq-runner: postgres_startup_failed\n' >&2; exit 96 ;;
 esac

@@ -1,5 +1,5 @@
 //! A service-lifetime node boot and the coordination shared by its agent slots.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use aq_protocol::{ControlResponse, NODE_SLOTS_SCHEMA_VERSION};
 use std::{
     future::Future,
@@ -21,6 +21,8 @@ pub struct InventoryState {
     deadline: AtomicU64,
     /// Slots between receiving an offer and holding their execution grant.
     in_flight: AtomicU32,
+    /// Boot-clock timestamp of the most recent profiled poll; zero before the first.
+    last_poll_ns: AtomicU64,
 }
 /// While a slot is in flight a report is renewed only this close to its expiry.
 const REFRESH_FLOOR_NS: u64 = 5_000_000_000;
@@ -54,6 +56,16 @@ impl InventoryState {
         self.acknowledged.store(sequence, Ordering::SeqCst);
         self.deadline.store(deadline_ns, Ordering::SeqCst);
     }
+    /// Records a profiled poll timestamp (boot-clock nanoseconds) so node-level keepalive
+    /// knows when `docker_local_bind_paths` freshness needs a capacity-zero refresh.
+    pub fn record_poll(&self, now_ns: u64) {
+        self.last_poll_ns.fetch_max(now_ns, Ordering::SeqCst);
+    }
+    /// True before the first poll or once `now_ns` is at least `max_age_ns` past the last poll.
+    pub fn poll_stale(&self, now_ns: u64, max_age_ns: u64) -> bool {
+        let last = self.last_poll_ns.load(Ordering::SeqCst);
+        last == 0 || now_ns.saturating_sub(last) >= max_age_ns
+    }
     pub fn flight(self: &Arc<Self>) -> InFlight {
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         InFlight(self.clone())
@@ -86,7 +98,14 @@ pub struct NodeSession {
     /// The node's limits from the last control reply (the server's Settings); every slot's
     /// sandbox configuration shares this cell.
     pub limits: Arc<std::sync::RwLock<Option<aq_protocol::NodeLimits>>>,
+    /// `observed_at_ms` of the last slot availability report the server accepted (0: none yet).
+    slot_reported: tokio::sync::watch::Sender<u64>,
 }
+/// The server's freshness window for a slot report (worker-machine/v1): after it, a report
+/// sent before a slot was listed no longer counts.
+const SLOT_REPORT_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(60);
+/// The code a slot carries from its attempt's stop until the attempt is settled.
+pub const FINISHING_ATTEMPT: &str = "finishing_attempt";
 /// The Register being sent (its operation id and count are kept across retries).
 #[derive(Default)]
 struct Registration {
@@ -119,6 +138,7 @@ impl Default for NodeSession {
             freed: tokio::sync::Notify::new(),
             retired: AtomicBool::new(false),
             limits: Arc::default(),
+            slot_reported: tokio::sync::watch::channel(0).0,
         }
     }
 }
@@ -131,14 +151,13 @@ impl NodeSession {
     }
     pub fn update(&self, reply: &ControlResponse) -> Result<()> {
         crate::link::validate_control(reply)?;
+        // The harness schema (3) carries the slot count too; only schema 1 is slot-unaware.
+        let slot_aware = reply.schema_version >= NODE_SLOTS_SCHEMA_VERSION;
         ensure!(
-            !self.aware() || reply.schema_version == NODE_SLOTS_SCHEMA_VERSION,
+            !self.aware() || slot_aware,
             "node slot protocol downgraded during a boot"
         );
-        self.aware.store(
-            reply.schema_version == NODE_SLOTS_SCHEMA_VERSION,
-            Ordering::SeqCst,
-        );
+        self.aware.store(slot_aware, Ordering::SeqCst);
         self.slots.store(reply.node_slots(), Ordering::SeqCst);
         *self
             .limits
@@ -157,6 +176,21 @@ impl NodeSession {
     pub fn aware(&self) -> bool {
         self.aware.load(Ordering::SeqCst)
     }
+    pub fn registered(&self) -> bool {
+        self.aware() && !self.retired() && self.advertised.load(Ordering::SeqCst) > 0
+    }
+    /// A caller checking journals for a lost attempt holds the inventory gate
+    /// through its final check and release. No slot can poll under that fence,
+    /// and even an offer between poll and journal reservation must defer it.
+    pub fn can_check_loss(&self, slot: u32) -> bool {
+        self.registered()
+            && (1..=self.slots().min(self.registered_slots())).contains(&slot)
+            && self.inventory.in_flight.load(Ordering::SeqCst) == 0
+            && self
+                .recovery_slots
+                .lock()
+                .is_ok_and(|s| s.observed_available(slot))
+    }
     pub fn slots(&self) -> u32 {
         self.slots.load(Ordering::SeqCst)
     }
@@ -166,6 +200,38 @@ impl NodeSession {
         match self.advertised.load(Ordering::SeqCst) {
             0 => self.slots().max(1),
             n => n,
+        }
+    }
+    /// Records that the server accepted a slot report observed at `observed_at_ms`.
+    pub fn slot_report_accepted(&self, observed_at_ms: u64) {
+        self.slot_reported
+            .send_if_modified(|at| std::mem::replace(at, observed_at_ms.max(*at)) != *at);
+    }
+    /// Lists `slot` as finishing its attempt before the attempt's stop reaches the server, so
+    /// the server never reads the slot as freed while the worker still owes the attempt's
+    /// source and result. The supervisor clears it when the slot settles. Returns once a
+    /// report listing it was accepted or, if none is, once any earlier report has expired;
+    /// at once when this boot reports no slot availability.
+    pub async fn finishing(&self, slot: u32) {
+        let now = aq_machine_load::now_ms();
+        self.recovery_slots
+            .lock()
+            .unwrap()
+            .observe(slot, Some(FINISHING_ATTEMPT), now);
+        let mut reported = self.slot_reported.subscribe();
+        if *reported.borrow() == 0 {
+            return;
+        }
+        // Strictly newer: a report observed in the same millisecond may predate the listing.
+        let listed = reported.wait_for(|at| *at > now);
+        if tokio::time::timeout(SLOT_REPORT_FRESHNESS, listed)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                slot,
+                "no slot report listing the finishing attempt was accepted"
+            );
         }
     }
     pub fn slot_availability(
@@ -255,6 +321,141 @@ impl NodeSession {
     }
 }
 
+/// How often, and how long in total, an owner retries while only brief read-only
+/// inspections (shared locks) hold the state root.
+const INSPECTION_RETRY: std::time::Duration = std::time::Duration::from_millis(5);
+const INSPECTION_RETRIES: u32 = 400;
+
+fn open_state_root(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Lock an existing slot state root without opening or changing its journal.
+///
+/// The lock is exclusive and a competing owner is refused at once. A read-only inspection
+/// ([`inspect_state_root`], e.g. a machine report reading a held slot) holds only a shared
+/// lock for a moment; the owner waits for it to end instead of failing on its cadence.
+pub fn lock_state_root(path: &std::path::Path) -> Result<std::fs::File> {
+    lock_state_root_waiting(path, INSPECTION_RETRIES, || {
+        std::thread::sleep(INSPECTION_RETRY)
+    })
+}
+
+fn lock_state_root_waiting(
+    path: &std::path::Path,
+    retries: u32,
+    mut wait: impl FnMut(),
+) -> Result<std::fs::File> {
+    let held = open_state_root(path)?;
+    let mut left = retries;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&held) {
+            Ok(()) => break,
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock || left == 0 => {
+                return Err(e).context("native state scope already owned");
+            }
+            Err(e) => {
+                // Only shared holders let this probe in; an exclusive owner refuses it.
+                if fs2::FileExt::try_lock_shared(&held).is_err() {
+                    return Err(e).context("native state scope already owned");
+                }
+                fs2::FileExt::unlock(&held).context("release the inspection probe")?;
+            }
+        }
+        left -= 1;
+        wait();
+    }
+    check_state_root(path, &held)?;
+    Ok(held)
+}
+
+/// Lock an existing slot state root for a brief read-only inspection. The shared lock
+/// yields to an owner: it fails (`WouldBlock`) while recovery or an attempt holds the root,
+/// and an owner waits for it to be released (see [`lock_state_root`]).
+pub fn inspect_state_root(path: &std::path::Path) -> Result<std::fs::File> {
+    let held = open_state_root(path)?;
+    fs2::FileExt::try_lock_shared(&held).context("native state scope already owned")?;
+    check_state_root(path, &held)?;
+    Ok(held)
+}
+
+/// Explicitly release the directory lock on orderly owner shutdown, even if an
+/// unrelated subprocess still holds an inherited copy of the file description.
+pub fn own_state_root(path: &std::path::Path) -> Result<crate::owner_lock::OwnerLock> {
+    lock_state_root(path).map(crate::owner_lock::OwnerLock::from_locked)
+}
+
+#[cfg(test)]
+#[test]
+fn orderly_scope_release_allows_recovery_while_an_inherited_descriptor_is_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let owner = own_state_root(dir.path()).unwrap();
+    let inherited = owner.try_clone().unwrap();
+    assert!(own_state_root(dir.path()).is_err());
+    drop(owner);
+    let successor = own_state_root(dir.path()).unwrap();
+    drop(inherited);
+    assert!(own_state_root(dir.path()).is_err());
+    drop(successor);
+    own_state_root(dir.path()).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_obtains_the_slot_after_a_brief_inspection_releases_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let would_block = |e: &anyhow::Error| {
+        e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)
+            == Some(std::io::ErrorKind::WouldBlock)
+    };
+    // A machine report inspects the held slot while recovery tries to take it.
+    let mut inspection = Some(inspect_state_root(dir.path()).unwrap());
+    let mut waits = 0;
+    let owner = lock_state_root_waiting(dir.path(), 3, || {
+        waits += 1;
+        // The inspection is still running on the first retry, then ends.
+        if waits == 2 {
+            drop(inspection.take());
+        }
+    })
+    .unwrap();
+    assert_eq!(waits, 2);
+    // The owner is exclusive: a report yields, and a competing owner is refused at once.
+    assert!(would_block(&inspect_state_root(dir.path()).unwrap_err()));
+    let mut competing_waits = 0;
+    let competing = lock_state_root_waiting(dir.path(), 3, || competing_waits += 1);
+    assert!(would_block(&competing.unwrap_err()));
+    assert_eq!(competing_waits, 0);
+    drop(owner);
+    // An inspection that outlasts the bounded wait still refuses the owner.
+    let inspection = inspect_state_root(dir.path()).unwrap();
+    let concurrent = inspect_state_root(dir.path()).unwrap();
+    let mut bounded = 0;
+    let refused = lock_state_root_waiting(dir.path(), 2, || bounded += 1);
+    assert!(would_block(&refused.unwrap_err()));
+    assert_eq!(bounded, 2);
+    drop((inspection, concurrent));
+    // The state-root checks still apply to both lock kinds.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(inspect_state_root(dir.path()).is_err());
+    assert!(lock_state_root(dir.path()).is_err());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().with_extension("link");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    assert!(inspect_state_root(&link).is_err());
+    assert!(lock_state_root(&link).is_err());
+    std::fs::remove_file(link).unwrap();
+    lock_state_root(dir.path()).unwrap();
+}
+
 /// Verify a held directory descriptor still names the same private state root.
 pub fn check_state_root(path: &std::path::Path, held: &std::fs::File) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -274,6 +475,56 @@ pub fn check_state_root(path: &std::path::Path, held: &std::fs::File) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn loss_requires_registered_observed_idle_slot_without_a_racing_offer() {
+        let node = NodeSession::default();
+        node.aware.store(true, Ordering::SeqCst);
+        assert!(!node.registered());
+        node.register_current(|_, _| async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!node.can_check_loss(1));
+        let observe = |reason| node.recovery_slots.lock().unwrap().observe(1, reason, 1);
+        observe(Some("held"));
+        assert!(!node.can_check_loss(1));
+        observe(None);
+        assert!(node.can_check_loss(1));
+        let flight = node.inventory.flight();
+        assert!(!node.can_check_loss(1));
+        drop(flight);
+        assert!(node.can_check_loss(1));
+        node.slots.store(0, Ordering::SeqCst);
+        assert!(!node.can_check_loss(1));
+        node.slots.store(1, Ordering::SeqCst);
+        node.retire();
+        assert!(!node.can_check_loss(1));
+    }
+    #[test]
+    fn every_schema_that_names_slots_makes_the_boot_slot_aware() {
+        for (schema, aware) in [
+            (1, false),
+            (NODE_SLOTS_SCHEMA_VERSION, true),
+            (aq_protocol::NODE_HARNESSES_SCHEMA_VERSION, true),
+        ] {
+            let node = NodeSession::default();
+            let reply = ControlResponse {
+                schema_version: schema,
+                machine_key: "desk".into(),
+                desired: aq_protocol::DesiredState::Running,
+                generation: 1,
+                handoff: vec![],
+                qualification: None,
+                slots: aware.then_some(8),
+                limits: None,
+                harnesses: None,
+            };
+            node.update(&reply).unwrap();
+            assert_eq!(
+                (node.aware(), node.slots()),
+                (aware, if aware { 8 } else { 1 })
+            );
+        }
+    }
     #[tokio::test]
     async fn one_boot_registers_once_per_count_and_again_only_when_the_count_grows() {
         let node = Arc::new(NodeSession::default());
@@ -413,5 +664,43 @@ mod tests {
         assert_eq!(state.next(0).unwrap(), 2);
         assert_eq!(state.next(5).unwrap(), 6);
         assert!(state.next(i64::MAX as u64).is_err());
+    }
+
+    /// A finishing slot's stop waits until the server has a report listing it: until then the
+    /// server's latest fresh report may predate the listing and read the slot as free.
+    #[tokio::test(start_paused = true)]
+    async fn finishing_waits_for_an_accepted_report_that_lists_the_slot() {
+        let node = Arc::new(NodeSession::default());
+        // No slot report accepted yet in this boot: nothing to wait for.
+        tokio::time::timeout(std::time::Duration::from_millis(1), node.finishing(1))
+            .await
+            .expect("no wait without slot reports");
+        assert!(!node.recovery_slots.lock().unwrap().observed_available(1));
+
+        node.slot_report_accepted(1);
+        // No listing report accepted: the earlier report expires after the freshness window.
+        let expiring = tokio::spawn({
+            let node = node.clone();
+            async move { node.finishing(2).await }
+        });
+        tokio::time::sleep(SLOT_REPORT_FRESHNESS - std::time::Duration::from_secs(1)).await;
+        assert!(
+            !expiring.is_finished(),
+            "an earlier report does not list it"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(expiring.is_finished());
+
+        let waiting = tokio::spawn({
+            let node = node.clone();
+            async move { node.finishing(3).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(!waiting.is_finished());
+        node.slot_report_accepted(aq_machine_load::now_ms() + 1);
+        tokio::time::timeout(std::time::Duration::from_millis(1), waiting)
+            .await
+            .expect("a report listing it ends the wait")
+            .unwrap();
     }
 }

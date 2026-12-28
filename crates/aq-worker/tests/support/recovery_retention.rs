@@ -280,7 +280,7 @@ fn recovery_profile(
     };
     let host = json!({"artifact":reference("host"),"path":"/unused-host"});
     let digest = format!("sha256:{}", "1".repeat(64));
-    let executor = json!({"kind":"claude-2.1.318-docker-local-result-local-v1","composite_definition":"/unused-definition",
+    let executor = json!({"kind":"claude-docker-local-result-local-v1","composite_definition":"/unused-definition",
     "settings":{"environment":reference("environment"),"host":{
         "root":root.join("host"),"claude_executable":"/unused-claude","columns":120,"rows":40,
         "helper":host,"tmux":host,"renderer":c.renderer,"template":digest,"max_workspace_bytes":268435456,

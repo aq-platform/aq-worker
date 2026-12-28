@@ -169,11 +169,16 @@ async fn container_calls_whoami_through_the_agent_channel() {
         agent_channel: true,
         suspension_dir: None,
         postgres: false,
+        read_only_git: false,
         conversation_outbox: None,
         transcript_bound: None,
         harness: Default::default(),
         codex_runtime_bundle: None,
         build_cache: None,
+        checkpoint_worker: None,
+        #[cfg(feature = "provider_records")]
+        harness_bundle: None,
+        ollama: None,
     };
     let config_file = root.join("private/driver.json");
     std::fs::OpenOptions::new()
