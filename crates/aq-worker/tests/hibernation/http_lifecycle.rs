@@ -299,8 +299,34 @@ async fn lifecycle_transport_matches_server_fixtures_and_receipt_ranges() {
     let receipt_id = receipt.receipt_id;
     let reader_id = reader.attempt_id;
     let expected = bytes.clone();
+    // The first read is before the agent's acknowledgment: null.
+    let acknowledged = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let app =
         Router::new()
+            .route(
+                "/v1/worker/lifecycle/continuation/acknowledgment",
+                post(
+                    move |State(fixture): State<Arc<Value>>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        assert!(authenticated(&headers));
+                        let query = &fixture["acknowledgment_query"];
+                        if body["successor"] != query["successor"] {
+                            return Err(StatusCode::FORBIDDEN);
+                        }
+                        if body != *query {
+                            return Err(StatusCode::CONFLICT);
+                        }
+                        Ok(Json(
+                            if acknowledged.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                fixture["continuation_acknowledgment"].clone()
+                            } else {
+                                fixture["continuation_acknowledgment_pending"].clone()
+                            },
+                        ))
+                    },
+                ),
+            )
             .route(
                 "/v1/worker/lifecycle/effects",
                 post(
@@ -372,7 +398,7 @@ async fn lifecycle_transport_matches_server_fixtures_and_receipt_ranges() {
                     },
                 ),
             )
-            .with_state(fixtures);
+            .with_state(fixtures.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -412,6 +438,41 @@ async fn lifecycle_transport_matches_server_fixtures_and_receipt_ranges() {
         .attach(continuation_id, &reader, &Digest::of(b"changed offer"))
         .await
         .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<LifecycleStatus>().unwrap().0,
+        StatusCode::CONFLICT
+    );
+    // "Read the agent acknowledgment receipt": the exact attachment
+    // continuation and successor; null until the agent acknowledged, then
+    // AQ's recorded receipt, which the BootstrapAck carries unchanged.
+    let continuation = &attachment.continuation;
+    assert_eq!(
+        serde_json::json!({ "continuation": continuation, "successor": reader }),
+        fixtures["acknowledgment_query"]
+    );
+    assert_eq!(
+        client.acknowledgment(continuation, &reader).await.unwrap(),
+        None
+    );
+    let recorded: ArtifactRef = serde_json::from_value(
+        fixtures["continuation_acknowledgment"]["acknowledgment_receipt"].clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        client.acknowledgment(continuation, &reader).await.unwrap(),
+        Some(recorded)
+    );
+    let refused = client
+        .acknowledgment(continuation, &attachment.predecessor)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<LifecycleStatus>().unwrap().0,
+        StatusCode::FORBIDDEN
+    );
+    let mut stale = continuation.clone();
+    stale.generation += 1;
+    let refused = client.acknowledgment(&stale, &reader).await.unwrap_err();
     assert_eq!(
         refused.downcast_ref::<LifecycleStatus>().unwrap().0,
         StatusCode::CONFLICT

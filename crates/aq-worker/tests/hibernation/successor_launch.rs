@@ -1,6 +1,8 @@
 // Native successor launch boundary (`hibernation::successor`, used by
 // `ClaudeDockerExecutor::execute`): worker-lifecycle/v1 lookup, attachment,
-// receipt-addressed retained fetch and the BootstrapAck, all over HTTP.
+// receipt-addressed retained fetch and the BootstrapAck, all over HTTP. After
+// the launch, the worker reads AQ's agent acknowledgment receipt and forwards
+// it as the BootstrapAck (`successor::forward_acknowledgment`).
 use aq_worker::hibernation::http::HttpRetention;
 use aq_worker::hibernation::successor;
 
@@ -17,6 +19,19 @@ struct SuccessorAq {
     lookups: usize,
     attaches: usize,
     fetches: usize,
+    /// AQ's view of the handed-off continuation (a later generation is stale).
+    continuation: ContinuationRef,
+    /// The receipt AQ recorded for the agent's `/v1/agent/waits/ack`, if any.
+    agent_ack: Option<ArtifactRef>,
+    /// A receipt the read answers instead of the recorded one.
+    served_ack: Option<ArtifactRef>,
+    /// Reads of the acknowledgment receipt, and how many still answer 503.
+    ack_reads: usize,
+    failing_reads: usize,
+    /// Every BootstrapAck posted on /packets, recorded or not.
+    bootstrap_acks: Vec<(Uuid, Digest, BootstrapAck)>,
+    /// Refuse the next BootstrapAck without recording it.
+    refuse_next_ack: bool,
 }
 type SuccessorShared = std::sync::Arc<std::sync::Mutex<SuccessorAq>>;
 
@@ -120,12 +135,69 @@ fn successor_router(shared: SuccessorShared) -> axum::Router {
         }
         let packet = decode(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
         let mut aq = shared.lock().unwrap();
+        if let Message::BootstrapAck(ack) = &packet.body.message {
+            let posted = (
+                packet.body.message_id,
+                packet.body_digest.clone(),
+                ack.clone(),
+            );
+            aq.bootstrap_acks.push(posted);
+            if std::mem::take(&mut aq.refuse_next_ack) {
+                return Err(StatusCode::CONFLICT);
+            }
+            // AQ records only an ack carrying the receipt it recorded.
+            if aq.agent_ack.as_ref() != Some(&ack.acknowledgment_receipt) {
+                return Err(StatusCode::CONFLICT);
+            }
+        }
         aq.peer
             .receive(&packet)
             .map(Json)
             .map_err(|_| StatusCode::CONFLICT)
     }
+    // worker-lifecycle/v1 "Read the agent acknowledgment receipt".
+    async fn acknowledgment(
+        State(shared): State<SuccessorShared>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        if !successor_authenticated(&headers) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let mut aq = shared.lock().unwrap();
+        aq.ack_reads += 1;
+        if aq.failing_reads > 0 {
+            aq.failing_reads -= 1;
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if body.as_object().map(|o| o.len()) != Some(2) {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let successor: Binding = serde_json::from_value(body["successor"].clone())
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let continuation: ContinuationRef = serde_json::from_value(body["continuation"].clone())
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        if successor != aq.successor {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if aq.handoff != Some(continuation.continuation_id) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if continuation != aq.continuation {
+            return Err(StatusCode::CONFLICT);
+        }
+        let receipt = match (&aq.served_ack, aq.issued) {
+            (Some(served), true) => Some(served.clone()),
+            (None, true) => aq.agent_ack.clone(),
+            (_, false) => None,
+        };
+        Ok(Json(serde_json::json!({ "acknowledgment_receipt": receipt })))
+    }
     Router::new()
+        .route(
+            "/v1/worker/lifecycle/continuation/acknowledgment",
+            post(acknowledgment),
+        )
         .route("/v1/worker/lifecycle/continuation/lookup", post(lookup))
         .route("/v1/worker/lifecycle/continuation", post(attach))
         .route("/v1/execution/artifacts/retained/{receipt_id}", get(retained))
@@ -166,6 +238,13 @@ impl SuccessorFixture {
             lookups: 0,
             attaches: 0,
             fetches: 0,
+            continuation: attachment.continuation.clone(),
+            agent_ack: None,
+            served_ack: None,
+            ack_reads: 0,
+            failing_reads: 0,
+            bootstrap_acks: Vec::new(),
+            refuse_next_ack: false,
         }));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let listener = rt
@@ -216,6 +295,37 @@ impl SuccessorFixture {
         ))
     }
 
+    fn client(&self) -> aq_worker::hibernation::http::LifecycleClient {
+        aq_worker::hibernation::http::LifecycleClient::new(&self.base, SUCCESSOR_NODE, None)
+            .unwrap()
+    }
+
+    /// What the executor runs beside the launched session, polling quickly.
+    fn forward(&self, grant: &Binding) -> Result<Option<OperationsGate>> {
+        self.rt.block_on(successor::forward_acknowledgment_every(
+            &self.client(),
+            grant,
+            self.dir(),
+            std::time::Duration::from_millis(5),
+        ))
+    }
+
+    fn gate(&self) -> OperationsGate {
+        ContinuationBootstrap::new(self.dir(), successor(), successor::layout(&self.dir()))
+            .gate()
+            .unwrap()
+    }
+
+    /// Reads and posted BootstrapAcks so far.
+    fn acks(&self) -> (usize, Vec<(Uuid, Digest)>) {
+        let aq = self.shared.lock().unwrap();
+        let posted = aq.bootstrap_acks.iter();
+        (
+            aq.ack_reads,
+            posted.map(|(id, digest, _)| (*id, digest.clone())).collect(),
+        )
+    }
+
     fn counts(&self) -> (usize, usize, usize) {
         let aq = self.shared.lock().unwrap();
         (aq.lookups, aq.attaches, aq.fetches)
@@ -257,8 +367,10 @@ fn successor_launch_discovers_attaches_hydrates_then_acknowledges() {
     let mut boot =
         ContinuationBootstrap::new(fixture.dir(), successor(), successor::layout(&fixture.dir()));
     assert_eq!(boot.gate().unwrap(), OperationsGate::AwaitingBootstrapAck);
+    let ack = ack_for(&woken, &fixture.attachment);
+    fixture.shared.lock().unwrap().agent_ack = Some(ack.acknowledgment_receipt.clone());
     let gate = boot
-        .acknowledge(&ack_for(&woken, &fixture.attachment), &mut aq)
+        .acknowledge(&ack, &mut aq)
         .unwrap();
     assert_eq!(gate, OperationsGate::Open);
     assert!(fixture.shared.lock().unwrap().peer.bootstrap_acknowledged());
@@ -271,6 +383,10 @@ fn ordinary_admitted_launch_has_no_continuation() {
     assert!(fixture.before_launch(&offer).unwrap().is_none());
     assert_eq!(fixture.counts(), (1, 0, 0));
     assert!(!fixture.dir().exists(), "no continuation state is created");
+    // Nothing to forward: no receipt read, no BootstrapAck, still no state.
+    assert_eq!(fixture.forward(&successor()).unwrap(), None);
+    assert_eq!(fixture.acks(), (0, vec![]));
+    assert!(!fixture.dir().exists());
 }
 
 #[test]
@@ -489,4 +605,179 @@ fn successor_launch_refuses_an_installed_tree_that_differs_from_the_hydrated_one
         "{err:#}"
     );
     assert!(!successor::bootstrap_input(&checkout, attempt).exists());
+}
+
+/// The receipt AQ answers in aq-server's worker-lifecycle/v1 fixtures
+/// (`continuation_acknowledgment`, copied from c4076798).
+fn recorded_agent_ack() -> ArtifactRef {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("server_lifecycle_fixtures.json")).unwrap();
+    serde_json::from_value(fixtures["continuation_acknowledgment"]["acknowledgment_receipt"].clone())
+        .unwrap()
+}
+
+fn refusal(error: &anyhow::Error) -> Option<u16> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<LifecycleStatus>())
+        .map(|status| status.0.as_u16())
+}
+
+#[test]
+fn successor_launch_forwards_the_agent_acknowledgment_receipt_and_opens_the_gate() {
+    let fixture = SuccessorFixture::new(true);
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    let woken = fixture.before_launch(&offer).unwrap().unwrap();
+    assert_eq!(fixture.gate(), OperationsGate::AwaitingBootstrapAck);
+    fixture.shared.lock().unwrap().failing_reads = 1;
+
+    // Beside the running session: the read answers 503, then null until the
+    // agent acknowledges AQ directly; nothing is sent meanwhile.
+    let (client, dir) = (fixture.client(), fixture.dir());
+    let forwarding = fixture.rt.spawn(async move {
+        successor::forward_acknowledgment_every(
+            &client,
+            &successor(),
+            dir,
+            std::time::Duration::from_millis(5),
+        )
+        .await
+    });
+    while fixture.acks().0 < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(fixture.acks().1.is_empty());
+    assert_eq!(fixture.gate(), OperationsGate::AwaitingBootstrapAck);
+    // The agent's /v1/agent/waits/ack: AQ records its receipt.
+    fixture.shared.lock().unwrap().agent_ack = Some(recorded_agent_ack());
+    let gate = fixture.rt.block_on(forwarding).unwrap().unwrap();
+    assert_eq!(gate, Some(OperationsGate::Open));
+
+    // Exactly one BootstrapAck, under the journaled message id, carrying the
+    // receipt unchanged for exactly the journaled attachment.
+    let (reads, posted) = fixture.acks();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].0, woken.ack_message_id);
+    let mut expected = ack_for(&woken, &fixture.attachment);
+    expected.acknowledgment_receipt = recorded_agent_ack();
+    assert_eq!(fixture.shared.lock().unwrap().bootstrap_acks[0].2, expected);
+    assert!(fixture.shared.lock().unwrap().peer.bootstrap_acknowledged());
+    assert_eq!(fixture.gate(), OperationsGate::Open);
+
+    // Forwarding again (a later start) is open from the journal alone.
+    assert_eq!(
+        fixture.forward(&successor()).unwrap(),
+        Some(OperationsGate::Open)
+    );
+    assert_eq!(fixture.acks(), (reads, posted));
+}
+
+#[test]
+fn successor_gate_stays_closed_for_a_stale_or_foreign_receipt() {
+    type Change = fn(&mut SuccessorAq, &ContinuationAttachment);
+    let cases: [(&str, Change, Option<u16>, usize); 4] = [
+        // AQ moved the continuation to a later generation: 409, no receipt.
+        (
+            "stale continuation",
+            |aq, _| aq.continuation.generation += 1,
+            Some(409),
+            0,
+        ),
+        // AQ's authority binding is another one than the journaled grant: 403.
+        (
+            "foreign successor binding",
+            |aq, _| aq.successor.attempt_generation += 1,
+            Some(403),
+            0,
+        ),
+        // AQ attached another attachment: the ack's attachment digest is stale.
+        (
+            "wrong attachment digest",
+            |aq, attachment| {
+                let mut other = attachment.clone();
+                other.fresh_offer_digest = Digest::of(b"another attachment");
+                let other = Packet::seal(
+                    Uuid::from_u128(0x77),
+                    Message::Continuation(Box::new(other)),
+                )
+                .unwrap();
+                aq.peer.receive(&other).unwrap();
+                aq.issued = true;
+            },
+            Some(409),
+            1,
+        ),
+        // The read answers a receipt AQ never recorded for this attachment.
+        (
+            "foreign receipt",
+            |aq, _| aq.served_ack = Some(artifact("foreign-agent-ack")),
+            Some(409),
+            1,
+        ),
+    ];
+    for (case, change, status, sent) in cases {
+        let fixture = SuccessorFixture::new(true);
+        let offer = fixture.attachment.fresh_offer_digest.clone();
+        {
+            let mut aq = fixture.shared.lock().unwrap();
+            aq.agent_ack = Some(recorded_agent_ack());
+            if case == "wrong attachment digest" {
+                change(&mut aq, &fixture.attachment);
+            }
+        }
+        fixture.before_launch(&offer).unwrap().unwrap();
+        if case != "wrong attachment digest" {
+            change(&mut fixture.shared.lock().unwrap(), &fixture.attachment);
+        }
+        let err = fixture.forward(&successor()).unwrap_err();
+        assert_eq!(refusal(&err), status, "{case}: {err:#}");
+        assert!(format!("{err:#}").contains("operations stay closed"), "{case}: {err:#}");
+        assert_eq!(fixture.acks().1.len(), sent, "{case}");
+        assert_eq!(fixture.gate(), OperationsGate::AwaitingBootstrapAck, "{case}");
+        assert!(
+            !fixture.shared.lock().unwrap().peer.bootstrap_acknowledged(),
+            "{case}"
+        );
+    }
+
+    // A grant other than the journaled successor reads and sends nothing.
+    let fixture = SuccessorFixture::new(true);
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    fixture.shared.lock().unwrap().agent_ack = Some(recorded_agent_ack());
+    fixture.before_launch(&offer).unwrap().unwrap();
+    let err = fixture.forward(&predecessor()).unwrap_err();
+    assert!(format!("{err:#}").contains("another grant"), "{err:#}");
+    assert_eq!(fixture.acks(), (0, vec![]));
+    assert_eq!(fixture.gate(), OperationsGate::AwaitingBootstrapAck);
+}
+
+#[test]
+fn successor_restart_after_the_journaled_ack_sends_no_different_ack() {
+    let fixture = SuccessorFixture::new(true);
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    let woken = fixture.before_launch(&offer).unwrap().unwrap();
+    {
+        let mut aq = fixture.shared.lock().unwrap();
+        aq.agent_ack = Some(recorded_agent_ack());
+        aq.refuse_next_ack = true;
+    }
+    // The ack is journaled and posted, but not recorded: the worker stops here.
+    fixture.forward(&successor()).unwrap_err();
+    let (reads, posted) = fixture.acks();
+    assert_eq!((reads, posted.len()), (1, 1));
+    assert_eq!(fixture.gate(), OperationsGate::AwaitingBootstrapAck);
+
+    // After the restart a read would answer another receipt; the worker resends
+    // the journaled ack instead, without reading again.
+    fixture.shared.lock().unwrap().served_ack = Some(artifact("later-agent-ack"));
+    assert_eq!(
+        fixture.forward(&successor()).unwrap(),
+        Some(OperationsGate::Open)
+    );
+    let (after, resent) = fixture.acks();
+    assert_eq!(after, reads, "no new receipt read after the restart");
+    assert_eq!(resent, vec![posted[0].clone(), posted[0].clone()]);
+    assert_eq!(resent[0].0, woken.ack_message_id);
+    assert!(fixture.shared.lock().unwrap().peer.bootstrap_acknowledged());
+    assert_eq!(fixture.gate(), OperationsGate::Open);
 }

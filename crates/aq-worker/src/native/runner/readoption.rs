@@ -46,6 +46,8 @@ pub(super) struct LiveHost {
     scope: Option<ScopeRecord>,
     #[cfg(feature = "project_environments")]
     managed_source: bool,
+    /// A continued successor's lifecycle Binding and continuation journal.
+    continuation: Option<(aq_lifecycle_protocol::Binding, std::path::PathBuf)>,
 }
 impl LiveHost {
     fn deadline_ns(&self) -> u64 {
@@ -76,6 +78,14 @@ pub async fn readopt_running(
         return Ok(None);
     };
     tracing::warn!(%attempt, "re-adopted a running agent after the service started again");
+    // A continued successor resumes forwarding its BootstrapAck from the
+    // continuation journal: a journaled ack is resent exactly, never re-read.
+    let _forwarding = live.continuation.as_ref().and_then(|(binding, dir)| {
+        super::parking::Transport::new(worker)
+            .inspect_err(|error| tracing::warn!(%attempt, "successor acknowledgment forwarding unavailable: {error:#}"))
+            .ok()
+            .map(|transport| transport.forward_acknowledgment(binding.clone(), dir.clone()))
+    });
     let relay = relay_output(worker, &handle, &live, through);
     let relaying = async {
         match relay {
@@ -450,6 +460,12 @@ pub(super) fn live_host(
         scope: a.result.as_ref().map(|r| r.scope.clone()),
         #[cfg(feature = "project_environments")]
         managed_source: (a.source.as_ref()).is_some_and(|s| s.worktree.is_none()),
+        continuation: Some(super::parking::continuation_directory(
+            &config.state_dir,
+            attempt,
+        ))
+        .filter(|dir| dir.is_dir())
+        .map(|dir| (a.reservation.offer.offered.lifecycle_binding.clone(), dir)),
     }))
 }
 

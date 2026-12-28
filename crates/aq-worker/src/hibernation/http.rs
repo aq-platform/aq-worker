@@ -4,7 +4,8 @@ use anyhow::{Context, Result, ensure};
 use aq_lifecycle_protocol::{ArtifactRef, ArtifactRole, RetentionReceipt};
 use aq_lifecycle_protocol::{Binding, Message, Packet, Receipt};
 pub use aq_node_service::lifecycle::{
-    DIRECTIVES_PATH, Directives, LifecycleClient, LifecycleStatus, PACKETS_PATH,
+    CONTINUATION_ACKNOWLEDGMENT_PATH, DIRECTIVES_PATH, Directives, LifecycleClient,
+    LifecycleStatus, LifecycleUnconfirmed, PACKETS_PATH,
 };
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;

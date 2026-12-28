@@ -9,9 +9,9 @@ use super::journal::{Bound, Journal};
 use super::{Boundaries, CentralRetention, LifecycleApi, require, send_exact};
 use anyhow::{Context, Result, bail};
 use aq_lifecycle_protocol::{
-    ArtifactRole, Binding, BootstrapAck, Checkpoint, CheckpointClaim, ContinuationAttachment,
-    Digest, Message, Packet, Receipt, ReceiptDisposition, RetentionReceipt, Validate,
-    canonical_digest,
+    ArtifactRef, ArtifactRole, Binding, BootstrapAck, Checkpoint, CheckpointClaim,
+    ContinuationAttachment, ContinuationRef, Digest, Message, Packet, Receipt, ReceiptDisposition,
+    RetentionReceipt, Validate, canonical_digest,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,9 @@ pub const CONTINUATION_BOUNDARIES: &[&str] = &[
     "ack_journaled",
     "ack_recorded",
 ];
+
+/// The continuation journal's record name in its directory.
+const JOURNAL: &str = "continuation";
 
 /// Bootstrap instructions placed in the fresh sandbox for the new session.
 pub const BOOTSTRAP_FILE: &str = "aq-continuation/bootstrap.json";
@@ -54,6 +57,20 @@ pub struct Woken {
     pub gate: OperationsGate,
 }
 
+/// Where the journaled continuation stands on its way to an open gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AckProgress {
+    /// No continuation is journaled: an ordinary launch.
+    Absent,
+    /// AQ recorded the BootstrapAck: operations are open.
+    Open,
+    /// A BootstrapAck is journaled but not recorded: resend exactly it.
+    Journaled(Box<BootstrapAck>),
+    /// The session runs; AQ's agent acknowledgment receipt for this
+    /// continuation is still to be read.
+    AwaitingReceipt(ContinuationRef),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -76,7 +93,7 @@ struct Instructions<'a> {
     instruction: &'static str,
     admission_id: Uuid,
     attachment_digest: &'a Digest,
-    continuation: &'a aq_lifecycle_protocol::ContinuationRef,
+    continuation: &'a ContinuationRef,
     outcome: &'a aq_lifecycle_protocol::OutcomeRef,
     summary: &'a CheckpointClaim,
     pending_operation_ids: &'a [Uuid],
@@ -105,7 +122,7 @@ impl ContinuationBootstrap {
         self
     }
     fn journal(&self) -> Result<Journal> {
-        Journal::new(&self.dir, "continuation")
+        Journal::new(&self.dir, JOURNAL)
     }
     fn save(&mut self, journal: &Journal, state: &State, boundary: &str) -> Result<()> {
         journal.store(state)?;
@@ -214,6 +231,48 @@ impl ContinuationBootstrap {
             .journal()?
             .load::<State>()?
             .map_or(OperationsGate::AwaitingBootstrapAck, |s| gate(&s)))
+    }
+
+    /// The journaled continuation's progress, read without creating any state.
+    pub fn progress(&self) -> Result<AckProgress> {
+        if !self.dir.join(format!("{JOURNAL}.json")).try_exists()? {
+            return Ok(AckProgress::Absent);
+        }
+        let state: State = self
+            .journal()?
+            .load()?
+            .context("continuation journal unreadable")?;
+        require(
+            state.attachment.successor == self.grant,
+            "journaled continuation is bound to another grant",
+        )?;
+        Ok(if state.ack_receipt.is_some() {
+            AckProgress::Open
+        } else if let Some(ack) = state.ack {
+            AckProgress::Journaled(Box::new(ack))
+        } else if state.launched {
+            AckProgress::AwaitingReceipt(state.attachment.continuation)
+        } else {
+            bail!("bootstrap session has not started")
+        })
+    }
+
+    /// The exact BootstrapAck for the journaled attachment that carries AQ's
+    /// agent acknowledgment `receipt` unchanged.
+    pub fn bootstrap_ack(&self, receipt: ArtifactRef) -> Result<BootstrapAck> {
+        let state: State = self
+            .journal()?
+            .load()?
+            .context("no continuation to acknowledge")?;
+        let attachment = state.attachment;
+        Ok(BootstrapAck {
+            admission_id: attachment.admission_id,
+            continuation: attachment.continuation,
+            successor: self.grant.clone(),
+            attachment_digest: state.attachment_digest,
+            outcome: attachment.outcome,
+            acknowledgment_receipt: receipt,
+        })
     }
 
     /// Forward the new session's acknowledgment and open operations only on

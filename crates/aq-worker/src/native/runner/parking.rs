@@ -144,6 +144,42 @@ impl Transport {
         )
         .await
     }
+
+    /// After a successor launch, in the background: read AQ's agent
+    /// acknowledgment receipt and forward it as the BootstrapAck that opens
+    /// the continuation gate (`hibernation::successor::forward_acknowledgment`),
+    /// resuming from the continuation journal in `dir`. A refusal is logged and
+    /// leaves the gate closed; nothing here stops the running session.
+    pub(super) fn forward_acknowledgment(&self, successor: Binding, dir: PathBuf) -> Forwarding {
+        let client = self.client.clone();
+        let task = tokio::spawn(async move {
+            let attempt_id = successor.attempt_id;
+            match crate::hibernation::successor::forward_acknowledgment(&client, &successor, dir)
+                .await
+            {
+                Ok(Some(gate)) => tracing::info!(
+                    %attempt_id,
+                    ?gate,
+                    "native successor bootstrap acknowledgment recorded"
+                ),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    %attempt_id,
+                    "native successor continuation gate stays closed: {error:#}"
+                ),
+            }
+        });
+        Forwarding(task.abort_handle())
+    }
+}
+
+/// The background forwarding of a successor's agent acknowledgment receipt;
+/// dropping it (the attempt ended, or this executor stopped) aborts it.
+pub(super) struct Forwarding(tokio::task::AbortHandle);
+impl Drop for Forwarding {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Clone)]
