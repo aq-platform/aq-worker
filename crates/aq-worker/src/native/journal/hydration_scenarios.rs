@@ -35,6 +35,9 @@ mod phase_execution_scenarios;
 #[path = "native_host_scenarios.rs"]
 mod native_host_scenarios;
 
+#[path = "codex_successor_scenarios.rs"]
+mod codex_successor_scenarios;
+
 async fn checkout_fixture() -> (Inputs, GitPeer) {
     let export = synthetic();
     let manifest = export.manifest.clone();

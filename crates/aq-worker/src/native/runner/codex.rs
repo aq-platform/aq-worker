@@ -155,6 +155,8 @@ pub struct CodexExecutor {
     result_transfer: Option<crate::transfer_client::TransferClient>,
     /// Sandbox-issued proof for container confinement; absent means native only.
     confinement: Option<AuthorizedConfinement>,
+    /// worker-lifecycle/v1 connection for successor discovery before launch.
+    lifecycle: Option<super::parking::Transport>,
     #[cfg(feature = "test-support")]
     development_provider: Option<String>,
 }
@@ -182,6 +184,7 @@ impl CodexExecutor {
                 worker, 1,
             )?),
             confinement: None,
+            lifecycle: None,
             #[cfg(feature = "test-support")]
             development_provider: None,
         })
@@ -201,9 +204,16 @@ impl CodexExecutor {
                 worker, 1,
             )?),
             confinement: None,
+            lifecycle: None,
             #[cfg(feature = "test-support")]
             development_provider: None,
         })
+    }
+    /// Look up an admitted successor's continuation before every launch
+    /// (`hibernation::successor`). Without this connection launches are unchanged.
+    pub fn with_lifecycle(mut self, worker: &WorkerConfig) -> Result<Self> {
+        self.lifecycle = Some(super::parking::Transport::new(worker)?);
+        Ok(self)
     }
     /// Attach the sandbox's confinement authorization before preflight. A
     /// container-confined harness preflights only with a `Container` proof.
@@ -278,6 +288,7 @@ impl CodexExecutor {
             installation_reserved_bytes: None,
             result_transfer: None,
             confinement: None,
+            lifecycle: None,
             #[cfg(feature = "test-support")]
             development_provider: None,
         })
@@ -298,12 +309,27 @@ impl NativeExecutor for CodexExecutor {
                 !*shutdown.borrow(),
                 "shutdown requested before native launch"
             );
+            let id = grant.history().attempt_id();
+            // worker-lifecycle/v1 successor discovery, as in the docker-local
+            // executor. This host executor cannot install a hydrated continuation,
+            // so a successor AQ handed a parked predecessor's claim is refused
+            // before attachment instead of launching as a fresh session. A null
+            // lookup launches unchanged.
+            if let Some(transport) = &self.lifecycle {
+                let (binding, offer_digest) = {
+                    let state = pipeline.snapshot().await?;
+                    let attempt = state.attempts.get(&id).context("native attempt absent")?;
+                    super::parking::offered_successor(attempt)?
+                };
+                transport
+                    .refuse_successor(&binding, &offer_digest, "host Codex")
+                    .await?;
+            }
             let profile = self
                 .profile
                 .as_ref()
                 .context("Codex executor not preflighted")?
                 .clone();
-            let id = grant.history().attempt_id();
             let terminal_clock = profile.terminal_clock();
             let result_pins = profile.result_installation_pins();
             let result_enabled = result_pins.is_some();

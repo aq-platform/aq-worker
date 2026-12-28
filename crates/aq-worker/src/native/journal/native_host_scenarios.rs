@@ -63,8 +63,8 @@ fn profile(h: &Inputs, mode: SyntheticMode) -> SyntheticHostProfile {
     .unwrap()
 }
 // The ordinary lifecycle scenarios need time for hashing, fsync and real tmux startup.
-const HOST_OBSERVATION_WINDOW_MS: u64 = 15_000;
-async fn ready(window: u64) -> (Inputs, GitPeer, DurablePhaseExecution) {
+pub(super) const HOST_OBSERVATION_WINDOW_MS: u64 = 15_000;
+pub(super) async fn ready(window: u64) -> (Inputs, GitPeer, DurablePhaseExecution) {
     let export = synthetic();
     let manifest = export.manifest.clone();
     let h = {
