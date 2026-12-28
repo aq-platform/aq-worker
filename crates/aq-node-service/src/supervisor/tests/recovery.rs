@@ -816,6 +816,37 @@ async fn an_unchanged_hold_is_archived_even_when_the_runtime_stays_unavailable()
     stop(handle, tx).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn owner_wait_parking_hold_keeps_current_until_recovery_confirms_retention() {
+    let mut rig = rig(1);
+    rig.config.retry.recovery_hold_max_ms = 15_000;
+    journal(&rig, 1);
+    let backend = Arc::new(FakeBackend::default());
+    let attempt = Uuid::from_u128(7);
+    let reason = format!("owner_wait_parking: attempt {attempt}: parking receipt binding changed");
+    backend.recovery.lock().unwrap().insert(
+        1,
+        [Ok(RecoverOutcome::OwnerWaitHeld(reason.clone()))].into(),
+    );
+    script(&backend, 1, vec![Step::Hang]);
+    let (handle, tx) = start(&rig, &backend, &control(vec![reply(vec![], None)]));
+    sleep(Duration::from_secs(16)).await;
+    assert_eq!(rig.layout.held_reason(1).as_deref(), Some(reason.as_str()));
+    assert!(rig.layout.current(1).join("journal").exists());
+    assert!(!backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+
+    backend
+        .recovery
+        .lock()
+        .unwrap()
+        .insert(1, [Ok(RecoverOutcome::Reported)].into());
+    write_private(&rig.layout.recovery_recorded(1), b"retry").unwrap();
+    sleep(Duration::from_secs(16)).await;
+    assert_eq!(rig.layout.held_reason(1), None);
+    assert!(backend.calls.lock().unwrap().contains(&"run:1".to_owned()));
+    stop(handle, tx).await;
+}
+
 /// The bounded hold names its attempt (`<code>: attempt <id>`, which `service status` and
 /// `recover-checkout` read) and keeps its cause to one bounded, printable line.
 #[test]

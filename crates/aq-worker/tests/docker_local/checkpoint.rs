@@ -6,6 +6,7 @@ const CHECKPOINT_AGENT: &[&str] = &[
     "aq-worker --version > worker-version",
     "aq-worker harness-checkpoint --help > checkpoint-help",
     "aq-worker harness-checkpoint --wait-id \"$AQ_FIXTURE_WAIT\" </dev/null > checkpoint-idle",
+    "while [ \"${AQ_FIXTURE_AWAIT_CHECKPOINT:-}\" = 1 ] && [ ! -f checkpoint-requested ]; do sleep .05; done",
     r#"printf '%s\n' '{"text":"checkpoint fixture","context_references":[],"pending_operation_ids":[]}' > summary.json"#,
     "aq-worker harness-checkpoint --wait-id \"$AQ_FIXTURE_WAIT\" < summary.json > checkpoint-pending & child=$!",
     "for i in {1..100}; do grep -q '^Checkpoint accepted by the worker.' checkpoint-pending && break; sleep .05; done",
@@ -113,6 +114,80 @@ fn checkpoint_host_worker() -> CheckpointWorker {
     CheckpointWorker { source, digest }
 }
 
+struct CheckpointRetention(aq_lifecycle_protocol::Binding);
+impl aq_node_service::artifacts::ArtifactRoutes for CheckpointRetention {
+    async fn begin(
+        &self,
+        request: &aq_node_service::artifacts::BeginArtifact,
+    ) -> anyhow::Result<aq_node_service::artifacts::ArtifactTransferStatus> {
+        use aq_lifecycle_protocol::{ArtifactRole, Digest, RetentionReceipt, SummaryClaim, Text};
+        assert_eq!(request.attempt_id, self.0.attempt_id);
+        assert_eq!(request.role, ArtifactRole::Checkpoint);
+        let summary: SummaryClaim = serde_json::from_value(json!({
+            "text": "checkpoint fixture", "context_references": [], "pending_operation_ids": []
+        }))
+        .unwrap();
+        let bytes = serde_json::to_vec(&summary).unwrap();
+        assert_eq!(request.bytes, bytes.len() as u64);
+        assert_eq!(request.artifact.digest, Digest::of(&bytes));
+        Ok(aq_node_service::artifacts::ArtifactTransferStatus {
+            transfer_id: Uuid::new_v4(),
+            offset: request.bytes,
+            bytes: request.bytes,
+            state: "retained".into(),
+            receipt: Some(RetentionReceipt {
+                receipt_id: Uuid::new_v4(),
+                owner: Text::new("fixture archive").unwrap(),
+                binding_digest: aq_lifecycle_protocol::canonical_digest(&self.0).unwrap(),
+                artifact: request.artifact.clone(),
+                role: request.role.clone(),
+                bytes: request.bytes,
+                retained_at_ms: 1,
+                retained_until_ms: 2,
+            }),
+        })
+    }
+
+    async fn chunk(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: u64,
+        _: &[u8],
+    ) -> anyhow::Result<aq_node_service::artifacts::ArtifactTransferStatus> {
+        panic!("the captured summary already has a retention receipt")
+    }
+
+    async fn commit(
+        &self,
+        _: Uuid,
+        _: &aq_node_service::artifacts::CommitArtifact,
+    ) -> anyhow::Result<aq_node_service::artifacts::ArtifactTransferStatus> {
+        panic!("the captured summary already has a retention receipt")
+    }
+}
+impl aq_node_service::agent_checkpoint::CheckpointRoutes for CheckpointRetention {
+    async fn effects(
+        &self,
+        _: &aq_node_service::agent_checkpoint::EffectsRequest,
+    ) -> anyhow::Result<aq_node_service::agent_checkpoint::EffectsResponse> {
+        panic!("this server fixture serves the harness checkpoint")
+    }
+}
+
+struct FixtureIssuer;
+impl aq_agent_channel::CredentialIssuer for FixtureIssuer {
+    fn issue(&self, previous: u64) -> aq_agent_channel::IssueFuture<'_> {
+        Box::pin(async move {
+            Ok(aq_agent_channel::Issued {
+                token: format!("{}{}", aq_agent_channel::CREDENTIAL_PREFIX, "t".repeat(43)).into(),
+                version: previous + 1,
+                expires_at_ms: aq_handoff_note::now_ms() + 60_000,
+            })
+        })
+    }
+}
+
 fn assert_checkpoint_exchange(work: &std::path::Path, worker: &CheckpointWorker, path: &str) {
     let read = |name| std::fs::read_to_string(work.join(name)).unwrap();
     let host_version = std::process::Command::new(&worker.source)
@@ -137,20 +212,65 @@ fn assert_checkpoint_exchange(work: &std::path::Path, worker: &CheckpointWorker,
 
 #[tokio::test]
 async fn checkpoint_worker_uses_both_production_driver_commands_and_channel() {
+    use aq_agent_channel::{AgentChannel, ChannelConfig};
+    use aq_lifecycle_protocol::{Message, Packet, SessionIdentity};
+    use aq_node_service::agent_checkpoint::HarnessLifecycle;
+    use aq_worker::hibernation::{AgentLifecycle, CheckpointRequest, HarnessCheckpoint, InputGate};
     use aq_worker::sandbox_driver::DriverHarness;
+    use std::sync::Arc;
+
     let worker = checkpoint_host_worker();
     for harness in [DriverHarness::Claude, DriverHarness::Codex] {
         let dir = tempfile::tempdir().unwrap();
         let channels = dir.path().join("channels");
-        let attempt = owner(1, 2, 3).attempt_id;
+        std::fs::create_dir(&channels).unwrap();
+        let owner = owner(1, 2, 3);
+        let attempt = owner.attempt_id;
         let wait = Uuid::new_v4();
-        let exchange = checkpoint_channel(&channels, attempt, wait);
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../aq-lifecycle-protocol/artifacts/fixtures.json"
+        ))
+        .unwrap();
+        let packet: Packet = serde_json::from_value(fixture["valid_packets"][2].clone()).unwrap();
+        let Message::Suspend(mut intent) = packet.body.message else {
+            unreachable!()
+        };
+        intent.binding.attempt_id = attempt;
+        if let SessionIdentity::Remote {
+            node_id,
+            boot_id,
+            attempt_id,
+            ..
+        } = &mut intent.binding.session
+        {
+            (*node_id, *boot_id, *attempt_id) = (owner.node_id, owner.boot_id, attempt);
+        }
+        intent.continuation.wait.wait_id = wait;
+        let journal = dir.path().join("input");
+        let endpoint =
+            Arc::new(HarnessCheckpoint::open(&journal, intent.binding.clone(), vec![]).unwrap());
+        let channel = AgentChannel::open(
+            ChannelConfig {
+                attempt_id: attempt,
+                directory: channels.join(attempt.to_string()),
+                origin: "http://127.0.0.1:9".into(),
+                access: None,
+                not_after_ms: aq_handoff_note::now_ms() + 60_000,
+            },
+            Arc::new(FixtureIssuer),
+        )
+        .await
+        .unwrap();
+        channel.set_suspension(endpoint.clone()).unwrap();
         let launch = run_driver(DONE, &[], (b"", b""), |config| {
             checkpoint_fixture(config, harness, channels.clone(), &worker, wait);
+            config
+                .environment
+                .insert("AQ_FIXTURE_AWAIT_CHECKPOINT".into(), "1".into());
         })
         .await;
         assert_eq!(launch.code, 0);
-        let name = owner(1, 2, 3).deterministic_name();
+        let name = owner.deterministic_name();
         let container = launch.docker.container(&name).unwrap();
         let mounts = container.body["HostConfig"]["Mounts"].as_array().unwrap();
         assert!(mounts.contains(&json!({
@@ -187,19 +307,58 @@ async fn checkpoint_worker_uses_both_production_driver_commands_and_channel() {
         };
         std::fs::write(local.join("private/material"), login).unwrap();
         let command = container.body["Cmd"][2].as_str().unwrap();
-        let output = tokio::process::Command::new("/bin/bash")
+        let child = tokio::process::Command::new("/bin/bash")
             .arg("-c")
             .arg(rebase(command))
-            .output()
-            .await
+            .kill_on_drop(true)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        let idle = local.join("work/checkpoint-idle");
+        bounded(async {
+            while std::fs::read_to_string(&idle).as_deref().ok()
+                != Some("No checkpoint requested for this wait.\n")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let now = aq_handoff_note::now_ms();
+        intent.issued_at_ms = now;
+        intent.deadline_ms = now + 10_000;
+        let request = CheckpointRequest::for_intent(&intent).unwrap();
+        let gate = InputGate::new(&journal).unwrap();
+        let operation = Uuid::new_v4();
+        gate.admit(operation).unwrap();
+        let checkpoint = tokio::task::spawn_blocking(move || {
+            let mut lifecycle =
+                HarnessLifecycle::new(endpoint, CheckpointRetention(intent.binding)).unwrap();
+            let receipt = lifecycle.request_checkpoint(&request).unwrap().unwrap();
+            assert_eq!(receipt.artifact.id, request.artifact_id);
+            lifecycle.close_input().unwrap()
+        });
+        bounded(async {
+            while !gate.quiescing().unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        std::fs::write(local.join("work/checkpoint-requested"), "").unwrap();
+        let output = bounded(child.wait_with_output()).await.unwrap();
         assert!(
             output.status.success(),
             "runner stderr: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert_checkpoint_exchange(&local.join("work"), &worker, mounted.to_str().unwrap());
-        exchange.abort();
+        assert_eq!(
+            bounded(checkpoint)
+                .await
+                .unwrap()
+                .last_accepted_operation_id,
+            Some(operation)
+        );
+        assert!(gate.admit(Uuid::new_v4()).is_err());
     }
 }
 

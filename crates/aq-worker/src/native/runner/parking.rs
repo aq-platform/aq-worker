@@ -28,6 +28,34 @@ pub(super) fn directory(root: &Path, attempt: Uuid) -> PathBuf {
     root.join("owner-wait").join(attempt.to_string())
 }
 
+pub(super) fn retained_parking(
+    dir: &Path,
+    attempt: &crate::native::journal::Attempt,
+) -> Result<Option<Suspended>> {
+    if !dir.join("suspension.json").try_exists()? {
+        return Ok(None);
+    }
+    let binding = &attempt.reservation.offer.offered.lifecycle_binding;
+    let Some(parked) = Suspender::retained_parking(dir, binding)? else {
+        return Ok(None);
+    };
+    let stopped = attempt
+        .native_host
+        .as_ref()
+        .and_then(|h| h.stopped.as_ref())
+        .context("parking receipt lacks a journaled native host stop")?;
+    ensure!(
+        matches!(&parked.report.stop, StopObservation::ReportedStopped { guardian_instance_id, .. }
+            if *guardian_instance_id == stopped.observation.guardian.intent.launch_id),
+        "parking receipt names a different native host guardian"
+    );
+    ensure!(
+        attempt.result.as_ref().is_some_and(|h| h.claim.is_none()),
+        "parking receipt conflicts with result custody"
+    );
+    Ok(Some(parked))
+}
+
 #[derive(Clone)]
 pub(crate) struct Transport {
     pub client: LifecycleClient,
@@ -345,10 +373,10 @@ pub async fn resume_owner_wait(
     id: Uuid,
 ) -> Result<bool> {
     let dir = directory(&config.state_dir, id);
-    if !dir.join("suspension.json").try_exists()? {
+    if !dir.try_exists()? {
         return Ok(false);
     }
-    let held = lock_recovery_scope(config)?;
+    let held = aq_node_service::session::own_state_root(&config.state_dir)?;
     let root = config.state_dir.join("journal");
     let limits = config.capacity.clone();
     let docker = match &config.executor {
@@ -379,27 +407,30 @@ fn resume(
         .get(&id)
         .context("parking recovery attempt absent")?;
     let binding = attempt.reservation.offer.offered.lifecycle_binding.clone();
-    if Suspender::verified_receipt(&dir, &binding)? {
+    if retained_parking(&dir, attempt)?.is_some() {
         return Ok(true);
+    }
+    let journal_exists = dir.join("suspension.json").try_exists()?;
+    let Some(scope) = attempt.result.as_ref().map(|result| &result.scope) else {
+        ensure!(!journal_exists, "parking recovery source absent");
+        return Ok(false);
+    };
+    let path = crate::hibernation::suspend::checkpoint_directory(&scope.workspace.path, id);
+    let fenced = path.try_exists()?
+        && crate::hibernation::InputGate::new(&path)?
+            .fence()?
+            .is_some();
+    if !journal_exists {
+        ensure!(!fenced, "parking journal missing after the input fence");
+        return Ok(false);
+    }
+    if !fenced && !Suspender::input_closed(&dir)? {
+        return Ok(false);
     }
     let host = attempt
         .native_host
         .as_ref()
         .context("parking host absent")?;
-    let scope = &attempt
-        .result
-        .as_ref()
-        .context("parking recovery source absent")?
-        .scope;
-    let path = crate::hibernation::suspend::checkpoint_directory(&scope.workspace.path, id);
-    let fenced = (path.is_dir()
-        && crate::hibernation::InputGate::new(&path)?
-            .fence()?
-            .is_some())
-        || Suspender::input_closed(&dir)?;
-    if !fenced {
-        return Ok(false);
-    }
     let harness = Arc::new(HarnessCheckpoint::open(&path, binding.clone(), vec![])?);
     let docker = docker.context("parking recovery requires the original Docker-local executor")?;
     let parking = Parking {

@@ -192,6 +192,8 @@ pub enum RecoverOutcome {
         managed: Option<crate::ManagedCheckout>,
     },
     Held(String),
+    /// A fenced owner wait still needs authoritative parking evidence.
+    OwnerWaitHeld(String),
     /// The configured recovery budget was exhausted. Keep the checkout for reconciliation.
     Exhausted(String),
     /// Source retention is held while a transient error is retried with fault backoff.
@@ -203,6 +205,7 @@ pub enum RecoverOutcome {
 enum Settlement {
     Ready,
     Held,
+    OwnerWaitHeld,
     RetryHeld,
     Archived,
     /// Recovery ended, but its source retention is not confirmed yet: retried like `RetryHeld`,
@@ -958,6 +961,7 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
         let recovered = match recovered {
             Ok(
                 RecoverOutcome::Held(why)
+                | RecoverOutcome::OwnerWaitHeld(why)
                 | RecoverOutcome::RetryHeld(why)
                 | RecoverOutcome::Exhausted(why),
             ) if released => {
@@ -997,6 +1001,10 @@ impl<B: SlotBackend, C: ControlSource> Shared<B, C> {
             RecoverOutcome::Held(why) => {
                 self.mark_held(slot, why);
                 return Ok(Settlement::Held);
+            }
+            RecoverOutcome::OwnerWaitHeld(why) => {
+                self.mark_held(slot, why);
+                return Ok(Settlement::OwnerWaitHeld);
             }
             RecoverOutcome::RetryHeld(why) => {
                 self.mark_held(slot, why);
