@@ -600,3 +600,35 @@ def test_slot_release_is_ok_only_once_the_slot_is_archived(tmp_path, monkeypatch
         third, {'ok': True, 'phase': 'slot_release', 'details': {'slot': 3}})
     poll()
     assert len(receipts) == 3
+
+
+def test_capabilities_refresh_leaves_the_order_and_reports_the_worker_outcome(tmp_path, monkeypatch):
+    helper = login_helper(); package, config = login_profile(tmp_path)
+    state = tmp_path / 'state'
+    monkeypatch.setattr(helper, 'profile_state_root', lambda _: state)
+    stopped = []
+    monkeypatch.setattr(helper, 'worker_stopped', lambda _: bool(stopped))
+    order = '3f1c0a52-6d8e-4b1f-9a70-2c4b5d6e7f80'
+    job = {'kind': 'capabilities_refresh_v1', 'operation_id': order}
+    first, other = state / 'slots/2/current', state / 'nodes/2/slots/3/current'
+    for current in (first, other):
+        current.mkdir(parents=True)
+    # Every polling slot of the node gets the order; nothing is answered before the worker acts.
+    assert helper.run_diagnostic(config, job, 2) is None
+    assert (first / 'capabilities-refresh').read_text() == order
+    assert (other / 'capabilities-refresh').read_text() == order
+    # A slot that acted on an older order does not answer this one.
+    (first / 'capabilities-refreshed').write_text('00000000-0000-4000-8000-000000000001\n')
+    assert helper.run_diagnostic(config, job, 2) is None
+    # The worker reprobed and still defers: ok, with the typed deferral code.
+    code = 'environment_container_runtime_missing_usr_bin_podman'
+    (other / 'capabilities-refreshed').write_text(order + '\n' + code)
+    assert helper.run_diagnostic(config, job, 2) == {
+        'ok': True, 'phase': 'capabilities_refresh', 'details': {'admission_deferral': code}}
+    (other / 'capabilities-refreshed').write_text(order + '\n')
+    assert helper.run_diagnostic(config, job, 2)['details'] == {'admission_deferral': None}
+    # A stopped worker cannot act on a new order.
+    stopped.append(True)
+    report = helper.run_diagnostic(config, {**job, 'operation_id': '3f1c0a52-6d8e-4b1f-9a70-2c4b5d6e7f81'}, 2)
+    assert not report['ok'] and report['phase'] == 'capabilities_refresh'
+    assert helper.run_diagnostic(config, {**job, 'operation_id': 'op'}, 2)['phase'] == 'receiver'

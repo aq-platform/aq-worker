@@ -27,7 +27,8 @@ RECEIVER_VERSION = "2"
 HELD_SLOT_DIAGNOSIS = "held_slot_diagnosis_v1"
 SLOT_RELEASE = "slot_release_v1"
 SLOT_RECOVER = "slot_recover_archive_v1"
-LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE, SLOT_RECOVER)
+CAPABILITIES_REFRESH = "capabilities_refresh_v1"
+LOCAL_RECEIVER_KINDS = (HELD_SLOT_DIAGNOSIS, SLOT_RELEASE, SLOT_RECOVER, CAPABILITIES_REFRESH)
 HOSTED_RECEIVER_KINDS = (*LOCAL_RECEIVER_KINDS, "sandbox_startup_v1", "receiver_update_v1", "service_restart_v1")
 MAX_NODE_SLOTS = 1024
 MAX_U64 = (1 << 64) - 1
@@ -1369,6 +1370,42 @@ def slot_release(config, node, slot, operation, left=False):
     return {"ok": True, "phase": "slot_release", "details": {"slot": slot}}
 
 
+def capabilities_refresh(config, node, operation):
+    """worker.capabilities.refresh reached this node: leave the order (its operation id) in the
+    `current` of each of the node's slots (`CAPABILITIES_REFRESH` in aq-worker). A polling slot
+    then reprobes the environment requirements and sends a fresh inventory at once, and writes
+    `capabilities-refreshed` (`<order>\n<admission deferral code>`). Answers nothing (None) until
+    a slot has; then ok with the code (None when the node admits)."""
+    if not diagnostic_uuid(operation):
+        raise ValueError("A capabilities refresh names its operation ID.")
+    state = profile_state_root(config)
+    if state is None:
+        raise ValueError("The profile's state root is not usable.")
+    order = str(operation)
+    slots = [state / "slots" / str(node)]
+    slots += sorted((state / "nodes" / str(node) / "slots").glob("*"))
+    polling = [directory / "current" for directory in slots if (directory / "current").is_dir()]
+    for current in polling:
+        try:
+            answered, _, code = (current / "capabilities-refreshed").read_text(errors="replace").partition("\n")
+        except OSError:
+            continue
+        if answered == order:
+            return {"ok": True, "phase": "capabilities_refresh",
+                    "details": {"admission_deferral": code.strip()[:64] or None}}
+    if worker_stopped(config):
+        return {"ok": False, "phase": "capabilities_refresh",
+                "error": "The worker service is not running; it reports fresh capabilities when it starts."}
+    for current in polling:
+        marker = current / "capabilities-refresh"
+        try:
+            if not marker.is_file() or marker.read_text() != order:
+                atomic_text(marker, order)
+        except OSError:
+            continue  # The worker may archive `current` at any moment.
+    return None
+
+
 def worker_stopped(config):
     try:
         state = subprocess.run(
@@ -1411,6 +1448,8 @@ def run_diagnostic(config, job, slot=1):
             report = service_restart(config, job.get("force", False), slot)
         elif job.get("kind") == SLOT_RELEASE:
             report = slot_release(config, slot, job.get("slot"), job.get("operation_id"), job.get("left", False))
+        elif job.get("kind") == CAPABILITIES_REFRESH:
+            report = capabilities_refresh(config, slot, job.get("operation_id"))
         elif job.get("kind") == SLOT_RECOVER:
             report = recover_archive(config, slot, job.get("slot"), job.get("archive_id"))
         else:
@@ -1769,7 +1808,10 @@ def sync_diagnostic(config, slot, request, worker_fd=None):
         else:
             report = run_diagnostic(config, job, slot)
             if report is None:
-                atomic_text(waiting, json.dumps({"kind": SLOT_RELEASE, "operation_id": operation, "slot": job.get("slot"), "left": True}))
+                pending = {"kind": job.get("kind"), "operation_id": operation, "slot": job.get("slot")}
+                if job.get("kind") == SLOT_RELEASE:
+                    pending["left"] = True
+                atomic_text(waiting, json.dumps(pending))
                 return
         record = {"operation_id": operation, "report": report}
         if held_slot:

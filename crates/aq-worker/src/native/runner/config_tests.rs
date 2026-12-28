@@ -185,3 +185,117 @@ async fn a_node_whose_environment_copy_lacks_a_requirement_defers_admission_unti
     assert_eq!(config.check_environment_requirements(hour).await, Ok(()));
     assert_eq!(probes.load(Ordering::SeqCst), 3);
 }
+
+/// `worker.capabilities.refresh` (the receiver's `capabilities_refresh_v1` order in the slot's
+/// `current`): the next admission check reprobes at once instead of waiting for the recheck
+/// interval, and a requirement still missing keeps its typed deferral.
+#[tokio::test]
+async fn a_capabilities_refresh_order_reprobes_environment_requirements_at_once() {
+    use super::config::{CAPABILITIES_REFRESH, CAPABILITIES_REFRESHED};
+    use std::sync::{Arc, Mutex, atomic::Ordering};
+    use std::time::Duration;
+    let (dir, mut config) = super::tests::config();
+    let root = dir.path();
+    std::fs::create_dir_all(&config.state_dir).unwrap();
+    let socket = root.join("sandbox.sock");
+    let (present, probes) = (Arc::new(Mutex::new(Default::default())), Arc::default());
+    requirements_daemon(socket.clone(), Arc::clone(&present), Arc::clone(&probes));
+    let template = format!("sha256:{}", "6".repeat(64));
+    let pin = serde_json::json!({"artifact": config.adapter, "path": root.join("pin")});
+    config.executor = Some(
+        serde_json::from_value(serde_json::json!({
+            "kind": "claude-docker-local-result-local-v1",
+            "composite_definition": root.join("definition"),
+            "settings": {
+                "environment": config.renderer,
+                "host": {
+                    "root": root, "helper": pin, "tmux": pin, "renderer": config.renderer,
+                    "columns": 120, "rows": 40,
+                    "docker_local": {
+                        "socket": socket,
+                        "templates": [{"image": format!("registry.example/aq@{template}"), "digest": template}],
+                        "environment_requirements": {config.renderer.id.as_str(): [
+                            {"requirement": "toolchain", "path": "/opt/aq-rust"},
+                            {"requirement": "container_runtime", "path": "/usr/bin/podman"},
+                        ]},
+                    },
+                    "template": template,
+                    "claude_executable": "/opt/aq/bin/claude",
+                    "max_workspace_bytes": 268435456
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    // Without an order the recheck interval applies (half the inventory TTL); with one, none.
+    assert!(config.requirements_max_age(false) > Duration::ZERO);
+    assert_eq!(config.requirements_max_age(true), Duration::ZERO);
+    let code =
+        |checked: Result<(), aq_machine_load::AdmissionDeferral>| checked.err().map(|d| d.code);
+    let toolchain = Some("environment_toolchain_missing_opt_aq_rust".to_owned());
+    // No order: an ordinary admission check probes once, then reuses that result.
+    assert_eq!(config.capabilities_refresh_order(), None);
+    assert_eq!(
+        code(
+            config
+                .check_environment_requirements(config.requirements_max_age(false))
+                .await
+        ),
+        toolchain
+    );
+    present.lock().unwrap().insert("/opt/aq-rust".to_owned());
+    assert_eq!(
+        code(
+            config
+                .check_environment_requirements(config.requirements_max_age(false))
+                .await
+        ),
+        toolchain
+    );
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+    // The host gets its toolchain; a refresh reprobes now. Podman is still missing, so the
+    // typed deferral for that requirement stands and is what the slot acknowledges.
+    let order = uuid::Uuid::new_v4().to_string();
+    std::fs::write(config.state_dir.join(CAPABILITIES_REFRESH), &order).unwrap();
+    assert_eq!(
+        config.capabilities_refresh_order().as_deref(),
+        Some(order.as_str())
+    );
+    let refreshed = config
+        .check_environment_requirements(config.requirements_max_age(true))
+        .await;
+    let podman = "environment_container_runtime_missing_usr_bin_podman";
+    assert_eq!(refreshed.as_ref().unwrap_err().code, podman);
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+    config.acknowledge_capabilities_refresh(&order, refreshed.as_ref().err());
+    let acknowledged = std::fs::read_to_string(config.state_dir.join(CAPABILITIES_REFRESHED));
+    assert_eq!(acknowledged.unwrap(), format!("{order}\n{podman}"));
+    // An acknowledged order is not acted on again.
+    assert_eq!(config.capabilities_refresh_order(), None);
+
+    // Podman installed and a second refresh: the deferral clears without waiting for the TTL.
+    present.lock().unwrap().insert("/usr/bin/podman".to_owned());
+    assert_eq!(
+        code(
+            config
+                .check_environment_requirements(config.requirements_max_age(false))
+                .await
+        ),
+        Some(podman.to_owned())
+    );
+    let order = uuid::Uuid::new_v4().to_string();
+    std::fs::write(config.state_dir.join(CAPABILITIES_REFRESH), &order).unwrap();
+    assert!(config.capabilities_refresh_order().is_some());
+    let refreshed = config
+        .check_environment_requirements(config.requirements_max_age(true))
+        .await;
+    assert_eq!(refreshed, Ok(()));
+    config.acknowledge_capabilities_refresh(&order, None);
+    let acknowledged = std::fs::read_to_string(config.state_dir.join(CAPABILITIES_REFRESHED));
+    assert_eq!(acknowledged.unwrap(), format!("{order}\n"));
+    assert_eq!(probes.load(Ordering::SeqCst), 3);
+    // A malformed order is ignored.
+    std::fs::write(config.state_dir.join(CAPABILITIES_REFRESH), "not an id").unwrap();
+    assert_eq!(config.capabilities_refresh_order(), None);
+}
