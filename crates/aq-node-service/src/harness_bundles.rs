@@ -188,6 +188,7 @@ pub struct HarnessBundles {
     reconcile: Arc<tokio::sync::Mutex<()>>,
     /// `None` until the first reconcile.
     report: Mutex<Option<Vec<HarnessBundleStatus>>>,
+    fetching: Mutex<Option<HarnessBundleStatus>>,
     templates: crate::template_allowlist::NodeAdvertisements,
 }
 
@@ -223,6 +224,7 @@ impl HarnessBundles {
             catalog,
             http,
             report: Mutex::default(),
+            fetching: Mutex::default(),
             templates: Default::default(),
         };
         if let Err(error) = bundles.check_permissions_on_startup()
@@ -302,10 +304,19 @@ impl HarnessBundles {
         }
         Ok(())
     }
-    /// The node's harness advertisement: the state of each desired harness after the last
-    /// reconcile; before the first, the bundles installed here (a restarted node advertises what
-    /// it holds, not what its template lists).
+    /// Advertise a real download on the next control poll without claiming an
+    /// installed digest or runnable models. Keep unrelated inventory intact.
     pub fn report(&self) -> Vec<HarnessBundleStatus> {
+        let mut report = self.settled_report();
+        if let Some(active) = self.fetching.lock().unwrap().clone() {
+            report.retain(|item| item.name != active.name);
+            report.push(active);
+        }
+        report
+    }
+
+    /// Before the first reconcile, report only verified local bundles.
+    fn settled_report(&self) -> Vec<HarnessBundleStatus> {
         if let Some(report) = self.report.lock().unwrap().clone() {
             return report;
         }
@@ -489,7 +500,27 @@ impl HarnessBundles {
         stage: &Path,
     ) -> Result<()> {
         let archive = stage.join("archive");
-        self.download(harness, limits, &archive).await?;
+        {
+            // Reconciliation is serialized. Cancellation must also clear the
+            // in-flight status, even when download never returns.
+            struct Fetch<'a>(&'a Mutex<Option<HarnessBundleStatus>>);
+            impl Drop for Fetch<'_> {
+                fn drop(&mut self) {
+                    *self.0.lock().unwrap() = None;
+                }
+            }
+            let _fetch = Fetch(&self.fetching);
+            *self.fetching.lock().unwrap() = Some(HarnessBundleStatus {
+                name: harness.name.clone(),
+                version: harness.cli_version.clone(),
+                installed: false,
+                waiting: None,
+                runnable_models: None,
+                unsupported_models: None,
+                bundle_digest: None,
+            });
+            self.download(harness, limits, &archive).await?;
+        }
         let bundle = stage.join("bundle");
         let manifest = Manifest::of(harness);
         let (member, max) = (harness.bundle.member.clone(), limits.max_bundle_bytes);
