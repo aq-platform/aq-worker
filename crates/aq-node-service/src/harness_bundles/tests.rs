@@ -19,6 +19,12 @@ impl Drop for Fixture {
 }
 /// Serves `body` at one path and counts the requests.
 async fn serve(body: Vec<u8>) -> Fixture {
+    serve_controlled(body, None).await
+}
+
+type Gate = Arc<tokio::sync::Notify>;
+
+async fn serve_controlled(body: Vec<u8>, gate: Option<(Gate, Gate)>) -> Fixture {
     let requests = Arc::new(AtomicUsize::new(0));
     let counter = requests.clone();
     let app = Router::new().route(
@@ -26,7 +32,14 @@ async fn serve(body: Vec<u8>) -> Fixture {
         get(move || {
             counter.fetch_add(1, Ordering::SeqCst);
             let body = body.clone();
-            async move { body }
+            let gate = gate.clone();
+            async move {
+                if let Some((started, release)) = gate {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                body
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -965,4 +978,48 @@ fn writable_bundle_entry_is_reported() {
     let error = verify_read_only(dir.path()).unwrap_err().to_string();
     assert!(error.contains("permission violation") && error.contains("bundle.json"));
     unseal(dir.path()).unwrap();
+}
+
+#[tokio::test]
+async fn a_fetch_is_pending_only_during_the_transfer() {
+    let bytes = archive("antigravity", EXECUTABLE);
+    let digest = sha(&bytes);
+    let (started, release) = (Gate::default(), Gate::default());
+    let fixture = serve_controlled(bytes, Some((started.clone(), release.clone()))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let bundles = HarnessBundles::new(
+        dir.path().join("harnesses"),
+        catalog(&fixture.url, &digest, &sha(EXECUTABLE)),
+    )
+    .unwrap();
+    let set = want(&[("antigravity", "1.5.25", &digest)], 1 << 20);
+    for cancel in [true, false] {
+        let mut transfer = Box::pin(bundles.apply(&set));
+        tokio::select! {
+            result = &mut transfer => panic!("transfer ended before release: {result:?}"),
+            _ = started.notified() => {}
+        }
+        let report = bundles.report();
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].name, "antigravity");
+        assert_eq!(report[0].version, "1.5.25");
+        assert!(!report[0].installed);
+        assert!(report[0].waiting.is_none());
+        assert!(report[0].bundle_digest.is_none());
+        assert!(report[0].runnable_models.is_none());
+        if cancel {
+            drop(transfer);
+            assert!(bundles.report().is_empty());
+        } else {
+            release.notify_waiters();
+            assert_eq!(
+                transfer.await,
+                [installed("antigravity", "1.5.25", &digest)]
+            );
+            assert_eq!(
+                bundles.report(),
+                [installed("antigravity", "1.5.25", &digest)]
+            );
+        }
+    }
 }
