@@ -174,6 +174,7 @@ async fn container_calls_whoami_through_the_agent_channel() {
         harness: Default::default(),
         codex_runtime_bundle: None,
         build_cache: None,
+        play: None,
         checkpoint_worker: None,
         #[cfg(feature = "provider_records")]
         harness_bundle: None,

@@ -230,6 +230,8 @@ async fn run_configured(
     args: RunNativeArgs,
 ) -> anyhow::Result<RunDisposition> {
     let RunNativeArgs {
+        #[cfg(all(feature = "test-support", feature = "provider_records"))]
+        local_play_trial,
         native_config,
         #[cfg(feature = "test-support")]
         development_loopback,
@@ -256,8 +258,86 @@ async fn run_configured(
             tracing::info!(stage = "native_config_load", "native execution refused");
         })?;
 
+    #[cfg(all(feature = "test-support", feature = "provider_records"))]
+    anyhow::ensure!(
+        !local_play_trial || claude_docker(&config),
+        "play trial requires Docker"
+    );
     if claude_docker(&config) {
         let mut executor = runner::ClaudeDockerExecutor::configured(worker)?;
+        #[cfg(all(feature = "test-support", feature = "provider_records"))]
+        if local_play_trial {
+            let url = reqwest::Url::parse(&worker.server_url)?;
+            anyhow::ensure!(
+                url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.port().is_some()
+            );
+            let mut config = config;
+            let Some(runner::ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) =
+                &mut config.executor
+            else {
+                anyhow::bail!("Docker profile required")
+            };
+            let bundles = aq_node_service::harness_bundles::NodeBundles::open(&config.state_dir);
+            let link =
+                aq_node_service::ServerLink::new(&worker.server_url, &worker.credential, None)?;
+            let report = bundles
+                .0
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no installed bundles"))?
+                .report();
+            anyhow::ensure!(!report.is_empty(), "empty bundle inventory");
+            link.set_harness_report(report);
+            link.slots(&aq_protocol::SlotsRequest {
+                schema_version: 1,
+                machine_key: format!("trial-{}", worker.node_id.simple()),
+                slots: 1,
+            })
+            .await?;
+            let control = link.control().await?;
+            anyhow::ensure!(
+                control.desired == aq_protocol::DesiredState::Running && control.slots == Some(1),
+                "single running service slot required"
+            );
+            let limits = aq_sandbox_archive::LiveLimits(std::sync::Arc::new(
+                std::sync::RwLock::new(control.limits),
+            ));
+            settings.host.docker_local.node_limits = limits.clone();
+            settings.host.docker_local.harness_bundles = bundles;
+            let (tx, pause) = tokio::sync::watch::channel(false);
+            let reporter = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    match link.control().await {
+                        Ok(c)
+                            if c.desired == aq_protocol::DesiredState::Running
+                                && c.slots == Some(1)
+                                && c.limits.is_some() =>
+                        {
+                            *limits.0.write().unwrap() = c.limits
+                        }
+                        _ => {
+                            let _ = tx.send(true);
+                            break;
+                        }
+                    }
+                }
+            });
+            let (watcher, shutdown) = shutdown_watch();
+            let result = runner::run_until_attempt(
+                worker,
+                config,
+                &mut executor,
+                shutdown,
+                pause,
+                std::time::Duration::ZERO,
+            )
+            .await;
+            watcher.abort();
+            reporter.abort();
+            return result;
+        }
         return run_until_shutdown(worker, config, &mut executor).await;
     }
     #[cfg(feature = "test-support")]

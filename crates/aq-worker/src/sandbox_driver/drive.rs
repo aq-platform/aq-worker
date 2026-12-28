@@ -27,6 +27,7 @@ impl<T: DockerTransport> Drive<'_, T> {
         prompt: &[u8],
         terminal: A,
         signals: &mut Signals,
+        play: Option<&mut crate::play::Broker>,
     ) -> Result<Drove>
     where
         A: FnOnce(PathBuf, String) -> AF,
@@ -58,6 +59,9 @@ impl<T: DockerTransport> Drive<'_, T> {
         // Errors (including a missing notify) must close the attach too. Dropping
         // JoinHandles would detach the relay and leave its pane writer alive.
         let pane_leak = relay.finish().await;
+        if let Some(broker) = play {
+            broker.drain().await?;
+        }
         let ended = ended?;
         self.ended_stream = Some(ended.stream.clone());
         self.config.wait_for_parking().await?;

@@ -94,6 +94,7 @@ pub fn driver_config(
         harness,
         codex_runtime_bundle: None,
         build_cache,
+        play: None,
         checkpoint_worker: None,
         #[cfg(feature = "provider_records")]
         harness_bundle: None,

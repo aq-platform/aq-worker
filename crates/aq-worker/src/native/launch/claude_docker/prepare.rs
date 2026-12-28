@@ -240,6 +240,12 @@ impl Launch<'_> {
             .context("service decision absent")?;
         #[cfg_attr(not(feature = "project_environments"), allow(unused_mut))]
         let mut driver = crate::sandbox_driver::DriverConfig {
+            play: crate::play::grant(
+                &self.profile.config.root,
+                m,
+                template.as_str(),
+                admission.agent_channel,
+            )?,
             docker_local,
             template: template.clone(),
             owner: Ownership {
@@ -429,6 +435,16 @@ impl Launch<'_> {
                 "AQ_AGENT_RESULT_DIR".to_string(),
                 dir.to_str().context("result dir UTF-8")?.to_string(),
             );
+        }
+        // The private driver is launched with a clean environment in tmux.
+        // Only the game broker needs WSL interop. Do not put these in the
+        // harness environment or the agent's container.
+        if driver.play.is_some() {
+            for key in ["WSL_INTEROP", "WSL_DISTRO_NAME"] {
+                if let Ok(value) = std::env::var(key) {
+                    environment.insert(key.to_owned(), value);
+                }
+            }
         }
         environment.insert("RUST_LOG".to_string(), "warn".to_string());
         Ok(Adapter {

@@ -8,6 +8,7 @@ mod native_commands;
 mod native_diagnostics;
 #[cfg(feature = "test-support")]
 mod native_fixture;
+mod play;
 mod service;
 mod service_commands;
 mod worker_commands;
@@ -33,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Live game tools on a qualified workstation.
+    Play(play::Args),
     /// Serve owner host shells without restarting the agent worker.
     HostTerminalRelay {
         #[arg(long)]
@@ -209,6 +212,10 @@ struct RunExecutionArgs {
 
 #[derive(clap::Args)]
 struct RunNativeArgs {
+    /// Disposable loopback only. Load the slot's installed CLI bundles and wait for one offer.
+    #[cfg(all(feature = "test-support", feature = "provider_records"))]
+    #[arg(long, conflicts_with = "development_loopback")]
+    local_play_trial: bool,
     #[arg(long)]
     native_config: PathBuf,
     /// Explicit local qualification transport; requires a confined fixture and provider.
@@ -500,6 +507,10 @@ async fn run(cli: Cli, sandbox_agent: Option<aq_session_host::users::AgentIdenti
         .init();
     let path = cli.config.unwrap_or_else(default_path);
     match cli.command {
+        Cmd::Play(args) => match play::execute(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => usage_err(format!("{e:#}")),
+        },
         Cmd::Template { command } => worker_commands::template(command),
         #[cfg(feature = "synthetic-runtime")]
         Cmd::RunExecution(args) => worker_commands::execution(args, path).await,

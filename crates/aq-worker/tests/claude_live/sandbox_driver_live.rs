@@ -125,6 +125,7 @@ async fn driver_runs_claude_in_docker_local_and_copies_the_edit_back() {
         harness: Default::default(),
         codex_runtime_bundle: None,
         build_cache: None,
+        play:None,
         checkpoint_worker: None,
         #[cfg(feature = "provider_records")]
         harness_bundle: None,
