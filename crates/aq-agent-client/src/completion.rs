@@ -188,7 +188,7 @@ impl ResultClient {
     pub fn submit(&self, input: SubmissionInput) -> Result<Outcome> {
         self.check_binding()?;
         let candidate = Submission::new(self.binding.clone(), input)?;
-        let _writer = self.submissions.lock_named(wire::WRITER_LOCK_FILE)?;
+        let _writer = WriterLock(self.submissions.lock_named(wire::WRITER_LOCK_FILE)?);
         if let Some(existing) = self.existing_submission()? {
             return self.replay_submission(Some(&existing), &candidate);
         }
@@ -288,6 +288,15 @@ impl ResultClient {
             value: json!({"contract":wire::CONTRACT,"operation_id":self.binding.operation_id,"report_id":self.binding.report_id,"submission_digest":submission.digest()?,"code":"local_submission_unknown","effect":"possible","retryable":false}),
             exit_code: 13,
         })
+    }
+}
+/// The held `writer.lock`, released explicitly when the claim ends. Closing the file alone does
+/// not release it while a concurrent fork still holds an inherited copy of the open file
+/// description before its exec, and the next claim would then see the writer as busy.
+struct WriterLock(File);
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
     }
 }
 /// Read only the fixed outbox entry beneath an already verified directory.
