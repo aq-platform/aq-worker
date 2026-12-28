@@ -882,7 +882,10 @@ The worker receiver protocol keeps the legacy `{}` poll body and version `2`.
 On job polls and receipt submissions, `X-AQ-Receiver-ID` distinguishes `local_diagnosis` from `hosted` for
 the same enrolled node. `X-AQ-Receiver-Features` is a comma-separated list of
 supported job kinds. Both receivers announce `held_slot_diagnosis_v1`,
-`slot_recover_archive_v1` (queue a reconciliation archive for recovery) and
+`slot_recover_archive_v1` (queue a reconciliation archive for recovery),
+`capabilities_refresh_v1` (`worker.capabilities.refresh`: polling slots reprobe
+environment requirements and report a fresh inventory, see
+[environment requirements](environment-requirements.md)) and
 `slot_release_v1`, the server's order to free one held slot: the receiver writes
 `server-released` into the slot's `current` and the worker's next pass archives it.
 The receiver answers the order only once the worker acted on it: `ok` when that
