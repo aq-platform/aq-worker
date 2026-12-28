@@ -661,11 +661,24 @@ fn create_request(run: &CodexDriverRun) -> Value {
     body
 }
 
+/// The `/aq/in` launch inputs the driver uploaded, by path.
+fn launch_inputs(run: &CodexDriverRun) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let name = run.docker.container_names().remove(0);
+    let container = run.docker.container(&name).unwrap();
+    (container.layer.iter())
+        .filter(|(path, _)| path.starts_with("/aq/in/"))
+        .map(|(path, file)| (path.clone(), file.data.clone()))
+        .collect()
+}
+
 /// A woken successor (`hibernation::successor::install`, run by
 /// `ClaudeDockerExecutor::execute` before its launch boundary): the sandbox's
 /// `/aq/work` holds the hydrated retained source (retained HEAD's tree plus its
-/// uncommitted changes) and the bootstrap instructions, not the fresh checkout.
-/// An ordinary launch uploads the fresh checkout, with the same create request.
+/// uncommitted changes), not the fresh checkout, and the session reads its
+/// bootstrap instructions at `/aq/in/continuation/bootstrap.json`, outside the
+/// workspace: the copied-back work and a whole-tree commit of it never carry
+/// them. An ordinary launch uploads the fresh checkout and the same inputs,
+/// with the same create request.
 #[tokio::test]
 async fn successor_sandbox_workspace_is_the_hydrated_retained_source() {
     use aq_worker::hibernation::continuation::BOOTSTRAP_FILE;
@@ -673,7 +686,9 @@ async fn successor_sandbox_workspace_is_the_hydrated_retained_source() {
     let bootstrap = br#"{"instruction":"Read this continuation"}"#.to_vec();
     let mut granted = String::new();
     let hydrated = tempfile::tempdir().unwrap();
-    let run = run_driver(DONE, &[], (b"", b""), |config| {
+    // The session edits the workspace during its turn.
+    let session_edit = [("/aq/work/notes/session.txt", b"session edit\n".to_vec())];
+    let run = run_driver(DONE, &session_edit, (b"", b""), |config| {
         granted = fresh_granted_checkout(&config.workspace);
         // What hydration left in the worker-owned continuation directory.
         let layout = successor::layout(hydrated.path());
@@ -694,7 +709,8 @@ async fn successor_sandbox_workspace_is_the_hydrated_retained_source() {
         std::fs::create_dir_all(instructions.parent().unwrap()).unwrap();
         std::fs::write(instructions, &bootstrap).unwrap();
         let before = serde_json::to_vec(&*config).unwrap();
-        successor::install(hydrated.path(), &config.workspace, std::path::Path::new("git"))
+        let attempt = config.owner.attempt_id;
+        successor::install(hydrated.path(), &config.workspace, attempt, std::path::Path::new("git"))
             .unwrap();
         assert_eq!(serde_json::to_vec(&*config).unwrap(), before, "same driver config");
     })
@@ -703,16 +719,35 @@ async fn successor_sandbox_workspace_is_the_hydrated_retained_source() {
     let work = uploaded_work(&run);
     assert_eq!(work["/README.md"], b"# scratch\nretained edit\n");
     assert_eq!(work["/notes/progress.txt"], b"half done\n");
-    assert_eq!(work[&format!("/{BOOTSTRAP_FILE}")], bootstrap);
     assert!(!work.contains_key("/fresh-only.txt"), "{:?}", work.keys());
-    assert!(!work.keys().any(|path| path.contains(".git")));
-    // The node checkout keeps the granted head, with the retained work uncommitted.
+    assert!(!work.keys().any(|path| path.contains(".git") || path.contains("aq-continuation")));
+    // The session reads the instructions at the documented path under `/aq/in`.
+    let inputs = launch_inputs(&run);
+    assert_eq!(successor::SANDBOX_BOOTSTRAP_FILE, "/aq/in/continuation/bootstrap.json");
+    assert_eq!(inputs[successor::SANDBOX_BOOTSTRAP_FILE], bootstrap);
+    // The node checkout keeps the granted head, with the retained work and the
+    // session's edit uncommitted, and nothing of the bootstrap instructions.
     let checkout = run.dir.path().join("work");
     assert_eq!(checkout_git(&checkout, &["rev-parse", "HEAD"]).trim(), granted);
+    assert_eq!(std::fs::read(checkout.join("notes/session.txt")).unwrap(), b"session edit\n");
+    assert!(!checkout.join("aq-continuation").exists());
     let status = checkout_git(&checkout, &["status", "--porcelain", "--untracked-files=all"]);
-    for change in [" M README.md", " D fresh-only.txt", "?? notes/progress.txt"] {
-        assert!(status.lines().any(|line| line == change), "{status}");
-    }
+    let status: std::collections::BTreeSet<_> = status.lines().collect();
+    assert_eq!(
+        status,
+        // `fixture-output`: the scripted runner's own write to `/aq/work`.
+        [" M README.md", " D fresh-only.txt", "?? fixture-output", "?? notes/progress.txt", "?? notes/session.txt"]
+            .into_iter()
+            .collect(),
+    );
+    // A whole-tree add and commit of the captured work never contains them.
+    checkout_git(&checkout, &["add", "-A"]);
+    checkout_git(&checkout, &["commit", "-q", "-m", "whole tree"]);
+    let committed = checkout_git(&checkout, &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert_eq!(
+        committed.lines().collect::<Vec<_>>(),
+        ["README.md", "fixture-output", "notes/progress.txt", "notes/session.txt"]
+    );
 
     // An ordinary launch: no install, the fresh checkout is uploaded as it is.
     let ordinary = run_driver(DONE, &[], (b"", b""), |config| {
@@ -724,5 +759,9 @@ async fn successor_sandbox_workspace_is_the_hydrated_retained_source() {
     assert_eq!(fresh["/README.md"], b"# scratch\n");
     assert_eq!(fresh["/fresh-only.txt"], b"only in the fresh checkout\n");
     assert!(!fresh.keys().any(|path| path.contains("aq-continuation") || path.contains("notes")));
+    // The same launch inputs, without the successor's instructions.
+    let mut successor_inputs = inputs;
+    successor_inputs.remove(successor::SANDBOX_BOOTSTRAP_FILE);
+    assert_eq!(launch_inputs(&ordinary), successor_inputs);
     assert_eq!(create_request(&ordinary), create_request(&run));
 }

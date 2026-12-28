@@ -16,6 +16,7 @@ use aq_sandbox_archive::workspace::{collect_streamed, sync_tree};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use uuid::Uuid;
 
 /// The node-owned continuation layout under one successor's state directory.
 pub fn layout(dir: &Path) -> CredentialLayout {
@@ -96,24 +97,64 @@ where
     Ok(Some(woken))
 }
 
-/// The bootstrap instructions' directory in the installed workspace. Inside
-/// the docker-local sandbox the workspace is `/aq/work`, so the session finds
-/// them at `/aq/work/aq-continuation/bootstrap.json`: [`BOOTSTRAP_FILE`]
-/// relative to the work root, as in the hydrated layout.
+/// The bootstrap instructions' directory in the hydrated layout, relative to
+/// its work root ([`BOOTSTRAP_FILE`]). Never written into the installed
+/// workspace: a retained source's own earlier copy is dropped on install.
 const BOOTSTRAP_DIR: &str = "aq-continuation";
+
+/// Where a docker-local successor session reads its bootstrap instructions:
+/// under the launch inputs (`/aq/in`), outside the `/aq/work` tree that the
+/// copy-back, the commits endpoint and the final result capture take, so the
+/// worker-to-session control data never reaches the task branch.
+pub const SANDBOX_BOOTSTRAP_FILE: &str = "/aq/in/continuation/bootstrap.json";
+/// [`SANDBOX_BOOTSTRAP_FILE`]'s directory and file relative to `/aq/in`.
+const INPUT_BOOTSTRAP_DIR: &str = "continuation";
+const INPUT_BOOTSTRAP_FILE: &str = "continuation/bootstrap.json";
+
+/// The node-side bootstrap instructions of `attempt` when it launches as an
+/// installed successor: a worker-owned sibling of the prepared checkout (like
+/// its checkpoint directory), never inside the Git worktree. The pane driver
+/// uploads it to [`SANDBOX_BOOTSTRAP_FILE`].
+pub fn bootstrap_input(workspace: &Path, attempt: Uuid) -> PathBuf {
+    workspace
+        .with_extension(format!("aq-continuation-{attempt}"))
+        .join("bootstrap.json")
+}
+
+/// The `/aq/in` entries for `attempt`'s bootstrap instructions, when
+/// [`install`] placed them; none for an ordinary launch.
+pub fn bootstrap_input_entries(workspace: &Path, attempt: Uuid) -> Result<Vec<TreeEntry>> {
+    let data = match std::fs::read(bootstrap_input(workspace, attempt)) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("successor bootstrap instructions unreadable"),
+    };
+    Ok(vec![
+        TreeEntry::Dir {
+            path: INPUT_BOOTSTRAP_DIR.into(),
+            mode: 0o700,
+        },
+        TreeEntry::File {
+            path: INPUT_BOOTSTRAP_FILE.into(),
+            mode: 0o600,
+            data,
+        },
+    ])
+}
 
 /// Install a woken successor's hydrated retained source (`layout(dir)`) into
 /// the attempt's prepared worktree, the one the launch uploads to its sandbox,
 /// before the launch boundary. The tree is changed in place (its directory
 /// identity and Git metadata stay), through the same tree application the
-/// copy-back uses: retained files replace the fresh checkout's, files the
-/// retained source lacks are removed, and the bootstrap instructions land at
-/// [`BOOTSTRAP_FILE`] in the workspace. HEAD and the checkout's branch are not
-/// moved: retained Git metadata, when the source holds any, must name exactly
-/// the checkout's HEAD, so the retained work stays uncommitted on the granted
+/// copy-back uses: retained files replace the fresh checkout's and files the
+/// retained source lacks are removed. The bootstrap instructions go to
+/// [`bootstrap_input`] beside the worktree, never into it, so no commit of
+/// the workspace can carry them. HEAD and the checkout's branch are not moved:
+/// retained Git metadata, when the source holds any, must name exactly the
+/// checkout's HEAD, so the retained work stays uncommitted on the granted
 /// head. Any refusal comes before the first write; any mismatch afterwards
 /// refuses too. A refusal refuses the launch, never a fresh-source launch.
-pub fn install(dir: &Path, worktree: &Path, git: &Path) -> Result<()> {
+pub fn install(dir: &Path, worktree: &Path, attempt: Uuid, git: &Path) -> Result<()> {
     let layout = layout(dir);
     let hydrated = layout.workspace();
     ensure!(
@@ -135,21 +176,25 @@ pub fn install(dir: &Path, worktree: &Path, git: &Path) -> Result<()> {
         .collect();
     // The copy-back's path checks refuse before its first write.
     sync_tree(worktree, &entries).context("retained source not installed; launch refused")?;
-    let target = worktree.join(BOOTSTRAP_FILE);
-    std::fs::create_dir_all(target.parent().context("bootstrap directory")?)?;
-    crate::guardian::durable_replace(&target, &bootstrap)?;
     ensure!(
         checkout_head(git, worktree)? == head,
         "checkout HEAD moved while installing retained source; launch refused"
     );
+    // Apart from the bootstrap instructions (outside it), the installed tree
+    // is exactly the hydrated one: no bootstrap directory in the worktree.
     ensure!(
-        tree(&hydrated)? == tree(worktree)?,
+        tree(&hydrated, true)? == tree(worktree, false)?,
         "installed workspace differs from the hydrated retained source; launch refused"
     );
+    // Last, so a refused install leaves no instructions for the driver.
+    let target = bootstrap_input(worktree, attempt);
+    std::fs::create_dir_all(target.parent().context("bootstrap directory")?)?;
+    crate::guardian::durable_replace(&target, &bootstrap)?;
     Ok(())
 }
 
-/// The worker-owned bootstrap path and the retained source's own earlier one.
+/// The hydrated layout's bootstrap directory, which a retained source may
+/// also hold from an earlier install inside the workspace: never installed.
 fn reserved(path: &str) -> bool {
     path.strip_prefix(BOOTSTRAP_DIR)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -162,12 +207,13 @@ enum Node {
     Link(String),
 }
 
-/// A workspace without its root `.git` and the bootstrap directory, as the
-/// copy-back installs it (files at least owner read-write).
-fn tree(root: &Path) -> Result<BTreeMap<String, Node>> {
+/// A workspace without its root `.git` (and, with `skip_reserved`, without
+/// the bootstrap directory), as the copy-back installs it (files at least
+/// owner read-write).
+fn tree(root: &Path, skip_reserved: bool) -> Result<BTreeMap<String, Node>> {
     Ok(collect_streamed(root)?
         .into_iter()
-        .filter(|entry| !reserved(entry.path()))
+        .filter(|entry| !(skip_reserved && reserved(entry.path())))
         .map(|entry| {
             let node = match &entry {
                 TreeEntry::Dir { .. } => Node::Dir,
