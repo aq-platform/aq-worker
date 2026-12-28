@@ -1,9 +1,10 @@
-//! Self-repair P47: a qualification job's commands (the project's
-//! `sandbox_check`) in a sandbox set up as an attempt's is: the same
+//! Self-repair P47, R16: a qualification job's commands (the project's
+//! `node_check`) in a sandbox set up as an attempt's is: the same
 //! [`DriverConfig`] gives its template, network mode, resources, PostgreSQL
 //! and build cache (`sandbox_base`, `create_request`). Only the runner
 //! differs: no harness, no login and no agent channel; it runs the commands in
-//! `/aq/work` one after another and stops at the first that fails.
+//! `/aq/work` one after another and stops at the first that fails, or when
+//! the job's time limit passes.
 use super::*;
 use crate::backend::DestroyAuthorization;
 
@@ -11,6 +12,8 @@ use crate::backend::DestroyAuthorization;
 pub const OUTPUT_BYTES: usize = 4096;
 /// Where the runner leaves the tail of the commands' output.
 const LOG: &str = "/aq/out/qualify.log";
+/// All of the commands' output so far: read when they are stopped at the limit.
+const OUT: &str = "/aq/out/qualify.out";
 
 /// Each uploaded command file runs in `/aq/work` with bash, in name order,
 /// under the variables an attempt's tools get for the build cache and
@@ -21,8 +24,8 @@ fn script(environment: &[(String, String)]) -> String {
         script.push_str(&format!("export {name}={}\n", shell_quote(value)));
     }
     script.push_str(&format!(
-        "( for f in /aq/in/qualify/*.sh; do printf '$ %s\\n' \"$(cat \"$f\")\"; bash \"$f\" || exit $?; done ) > /aq/out/qualify.out 2>&1\n\
-         rc=$?\ntail -c {OUTPUT_BYTES} /aq/out/qualify.out > {LOG}\nexit \"$rc\"\n"
+        "( for f in /aq/in/qualify/*.sh; do printf '$ %s\\n' \"$(cat \"$f\")\"; bash \"$f\" || exit $?; done ) > {OUT} 2>&1\n\
+         rc=$?\ntail -c {OUTPUT_BYTES} {OUT} > {LOG}\nexit \"$rc\"\n"
     ));
     script
 }
@@ -39,8 +42,8 @@ pub fn harness(name: &str) -> Option<DriverHarness> {
 /// node's docker-local settings, as `prepare` builds an attempt's: the offered
 /// environment's template, the job's resources, the network mode of its
 /// harness, PostgreSQL and the project's build cache. `Err`: the job cannot
-/// run here yet (an environment the node does not hold); the lease keeps a
-/// held one while the job runs.
+/// run here (an environment the node does not hold), which the caller reports
+/// as its failure; the lease keeps a held one while the job runs.
 pub fn driver_config(
     settings: &crate::native::runner::ClaudeDockerSettings,
     owner: Ownership,
@@ -100,11 +103,13 @@ pub fn driver_config(
 }
 
 /// Runs `commands` in a sandbox of `config` and answers whether they passed
-/// and the tail of their output. An error means the sandbox could not be set
-/// up or read here: the caller reports nothing, so the job runs again.
+/// and the tail of their output. Commands still running after `limit` are
+/// stopped and answered as a failure that says so. An error means the sandbox
+/// could not be set up or read here, or the node is stopping.
 pub async fn run<T, C, F>(
     config: &DriverConfig,
     commands: &[String],
+    limit: Option<Duration>,
     connect: C,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(bool, String)>
@@ -183,14 +188,36 @@ where
         if config.postgres {
             (backend.start_task_postgres(&sandbox).await).context("start task PostgreSQL")?;
         }
+        let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
         let exit = loop {
             if let Ok(exit) = backend.runner_exit(&sandbox).await {
-                break exit;
+                break Some(exit);
             }
+            let limit_passed = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = limit_passed => break None,
                 _ = stop.wait_for(|v| *v) => bail!("the node is stopping"),
             }
+        };
+        let Some(exit) = exit else {
+            // Stopped at the limit: what the commands wrote so far, then why.
+            let out = backend.read_file(&sandbox, OUT).await.unwrap_or_default();
+            let out = &out[out.len().saturating_sub(OUTPUT_BYTES)..];
+            let mut log = String::from_utf8_lossy(out).into_owned();
+            if !log.is_empty() && !log.ends_with('\n') {
+                log.push('\n');
+            }
+            log.push_str(&format!(
+                "aq-worker: the check was stopped after {} s (node_check_limit_secs)\n",
+                limit.unwrap_or_default().as_secs()
+            ));
+            return Ok((false, log));
         };
         let log = backend.read_file(&sandbox, LOG).await.unwrap_or_default();
         let log = String::from_utf8_lossy(&log).into_owned();

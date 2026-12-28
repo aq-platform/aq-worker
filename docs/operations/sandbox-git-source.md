@@ -196,3 +196,43 @@ Against the runner's read-only `/aq/main` at
 `554d4b92f9c4748c717248100d038cc75d995fe5`,
 `python3 scripts/build-budget.py --base-dir /aq/main` exited 0 with
 65,290 of 65,292 worker library lines and 105 of 105 integration binaries.
+
+## Agent-channel access
+
+Worker-injected guidance supports attempts without an installed aq CLI. The
+agent channel is a Unix socket, with `AQ_CHANNEL` in `unix:/path/to/socket`
+form. Discover the commands granted to this attempt without credentials:
+
+```sh
+curl --fail-with-body --silent --show-error \
+  --unix-socket "${AQ_CHANNEL#unix:}" http://aq/api/v1/commands
+```
+
+Invoke a discovered command by POSTing its JSON parameters to
+`http://aq/api/v1/commands/<command>` over the same socket, with
+`Content-Type: application/json`. The channel supplies the attempt identity
+and enforces its grants. If the aq CLI is installed, `aq commands` uses this
+same channel.
+
+The Docker runtime bundle installs the source-pinned aqv2 input as
+`/opt/aq/bin/aq`; the standalone native runtime does not yet package it.
+`packaging/sandbox/pins.json` records a static build from aq-server source,
+not a published release asset. This change uses the task's instruction fallback
+for native installations rather than asserting that a release is shipped.
+Node rollout remains the owner's responsibility.
+
+On 2026-12-25, the runner started attempt
+`fe584616-a2e5-58d8-9b4c-b1c6496648e5` for the CLI packaging task with profile
+`native/84f10cfe36573bc7a943d62192d705699bd0c0fecfe99eec735c66310efbe112`.
+The following checks ran inside that sandbox:
+
+- `/opt/aq/bin/aq whoami --json`: exit 0; reported the attempt and native profile above.
+- `/opt/aq/bin/aq commands`: exit 0; reported `principal: agent` and the granted commands.
+- The curl discovery command above: exit 0; returned JSON with `principal`,
+  `commands` and `api_version`.
+- POST `{}` to `/api/v1/commands/whoami` through the same socket: exit 0;
+  returned that attempt's identity.
+
+This is evidence for the current native attempt's CLI and channel access.
+Building and qualifying a new native installation remains separate. No node
+drain, restart or rollout was performed.

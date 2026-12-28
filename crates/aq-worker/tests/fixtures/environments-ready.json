@@ -1,0 +1,31 @@
+{
+  "ready": [
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ],
+  "checks": [
+    {
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "state": "pulled",
+      "error_category": null,
+      "first_seen_ms": 1,
+      "last_seen_ms": 1,
+      "repeat_count": 1
+    },
+    {
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "state": "absent",
+      "error_category": null,
+      "first_seen_ms": 1,
+      "last_seen_ms": 1,
+      "repeat_count": 1
+    },
+    {
+      "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "state": "uncertain",
+      "error_category": "backend_failure",
+      "first_seen_ms": 1,
+      "last_seen_ms": 1,
+      "repeat_count": 1
+    }
+  ]
+}

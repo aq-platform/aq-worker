@@ -1,11 +1,13 @@
 //! Read only the current slot's bounded hold marker and sealed native journal.
 mod available;
+mod identity;
+pub(in crate::service) use identity::held_identity;
 
 use super::super::recovery::SourceFailure;
 use super::*;
 use aq_admission::Digest;
 use aq_machine_load::{now_ms, slot_availability::public_code};
-use aq_node_service::session::{check_state_root, lock_state_root};
+use aq_node_service::session::{check_state_root, inspect_state_root};
 use aq_worker::native::{
     journal::{Limits, State},
     result::{StoppedWorkspaceEvidence, StoppedWorkspaceState, observe_stopped_workspace},
@@ -93,6 +95,7 @@ impl DiagnoseHold {
             hold_attempt_id: None,
             recovery_failures: None,
             journal_attempt: None,
+            completion_waits: Vec::new(),
             available_slot: None,
             source_workspace: None,
             missing_evidence: Some(reason),
@@ -182,28 +185,76 @@ impl DiagnoseHold {
         {
             diagnosis.recovery_failures = recovery_failures(&current, attempt)?;
         }
-        let held = lock_state_root(&current).map_err(|e| {
-            match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
-                Some(std::io::ErrorKind::NotFound) => "current_state_missing",
-                Some(std::io::ErrorKind::WouldBlock) => "recovery_in_progress",
-                _ => "current_state_unavailable",
-            }
-        })?;
         let root = current.join("journal");
-        let journal = Journal::inspect(&root, self.node_id, limits);
-        let source_workspace = journal
-            .as_ref()
-            .ok()
-            .filter(|_| diagnosis.hold_attempt_id == Some(self.expected_attempt_id))
-            .and_then(|state| self.observe_workspace(state));
-        let unchanged = check_state_root(&current, &held).is_ok()
-            && matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes);
-        // A concurrent fork can retain this file description after the inspection returns.
-        fs2::FileExt::unlock(&held).map_err(|_| "current_state_unavailable")?;
-        if !unchanged {
-            return Err("slot_state_changed");
+        let (journal, source_workspace, busy) = match inspect_state_root(&current) {
+            Ok(held) => {
+                let journal = Journal::inspect(&root, self.node_id, limits);
+                let source_workspace = journal
+                    .as_ref()
+                    .ok()
+                    .filter(|_| diagnosis.hold_attempt_id == Some(self.expected_attempt_id))
+                    .and_then(|state| self.observe_workspace(state));
+                let unchanged = check_state_root(&current, &held).is_ok()
+                    && matches!(terminal_retention::read(&marker), Ok(Some(after)) if after == bytes);
+                // A concurrent fork can retain this file description after the inspection returns.
+                fs2::FileExt::unlock(&held).map_err(|_| "current_state_unavailable")?;
+                if !unchanged {
+                    return Err("slot_state_changed");
+                }
+                (
+                    journal.map_err(|e| journal_gap(&root, &e))?,
+                    source_workspace,
+                    false,
+                )
+            }
+            // A recovery pass owns the slot. Answer from its sealed, published binding
+            // without waiting: identity and assignment checks, then a typed busy gap.
+            // The workspace that pass may be changing is not observed.
+            Err(e) if owned(&e) => {
+                let journal = match sealed_journal(&current, &marker, &bytes, self.node_id, &limits)
+                {
+                    Ok(journal) if journal.attempts.is_empty() => {
+                        return Err("recovery_in_progress");
+                    }
+                    Err("journal_missing") => return Err("recovery_in_progress"),
+                    other => other?,
+                };
+                (journal, None, true)
+            }
+            Err(e) => {
+                return Err(
+                    match e.downcast_ref::<std::io::Error>().map(std::io::Error::kind) {
+                        Some(std::io::ErrorKind::NotFound) => "current_state_missing",
+                        _ => "current_state_unavailable",
+                    },
+                );
+            }
+        };
+        // The sealed journal binds the launch directory even while recovery owns
+        // the writer. Read only fixed, bounded completion stage receipts.
+        if let Some(found) = journal.attempts.get(&self.expected_attempt_id)
+            && self.expected_boot_id == Some(journal.identity.boot_id)
+            && self.expected_generation
+                == Some(
+                    found
+                        .reservation
+                        .offer
+                        .offered
+                        .offer
+                        .binding
+                        .assignment_generation,
+                )
+            && let Some(host) = &found.native_host
+        {
+            let directory = aq_worker::native::launch::claude_driver_dir(
+                &host.intent.host_root,
+                host.intent.launch_id,
+            );
+            diagnosis.completion_waits = aq_worker::sandbox_driver::completion_evidence(
+                &directory,
+                self.expected_attempt_id,
+            );
         }
-        let journal = journal.map_err(|e| journal_gap(&root, &e))?;
         // The validated one-slot journal has at most one attempt. Report it for
         // comparison even when the hold does not name that attempt.
         let found = journal
@@ -227,6 +278,8 @@ impl DiagnoseHold {
                 .map_err(|_| "stopped_receipt_invalid")?,
             result_scope_recorded: found.result.is_some(),
             result_receipt_recorded: found.result.as_ref().is_some_and(|h| h.receipt.is_some()),
+            report_intent_recorded: found.result.as_ref().is_some_and(|h| h.report.is_some()),
+            result_failure: found.result.as_ref().and_then(|h| h.failure.clone()),
             output_transfer: found.result.as_ref().and_then(|h| {
                 let export = h.source.export.as_ref()?;
                 let upload = h.source.upload.as_ref();
@@ -261,6 +314,8 @@ impl DiagnoseHold {
             .is_some_and(|g| g != evidence.generation)
         {
             Err("expected_generation_mismatch")
+        } else if busy {
+            Err("recovery_in_progress")
         } else if !evidence.physical_stop_recorded {
             Err("physical_stop_missing")
         } else if evidence.stopped_receipt_digest.is_none() {
@@ -306,6 +361,47 @@ fn diagnostic_code(reason: &str) -> &'static str {
         "terminal_retention_pending" => "terminal_retention_pending",
         code => public_code(code),
     }
+}
+
+/// Whether a read-only inspection found the slot owned, by recovery or an attempt.
+fn owned(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+        == Some(std::io::ErrorKind::WouldBlock)
+}
+
+/// The held slot's last published journal, read while a recovery pass owns its state
+/// root, without any lock and without waiting for that pass.
+///
+/// A published snapshot is immutable: the writer only renames a complete, sealed
+/// snapshot over it, and an assignment binding (attempt, generation, boot) never changes
+/// once reserved. The state root and the hold marker must be unchanged around the read,
+/// so the snapshot is the held slot's own, as with the locked inspection.
+fn sealed_journal(
+    current: &Path,
+    marker: &Path,
+    hold: &[u8],
+    node_id: Uuid,
+    limits: &Limits,
+) -> std::result::Result<State, &'static str> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(current)
+        .map_err(|_| "current_state_unavailable")?;
+    check_state_root(current, &held).map_err(|_| "current_state_unavailable")?;
+    let root = current.join("journal");
+    let journal = crate::service::journal_snapshot::published(&root, node_id)
+        .and_then(|raw| Journal::inspect_snapshot(&raw, limits))
+        .map_err(|e| journal_gap(&root, &e));
+    let unchanged = check_state_root(current, &held).is_ok()
+        && matches!(terminal_retention::read(marker), Ok(Some(after)) if after == hold);
+    if !unchanged {
+        return Err("slot_state_changed");
+    }
+    journal
 }
 
 fn journal_gap(root: &Path, error: &anyhow::Error) -> &'static str {
@@ -375,6 +471,8 @@ struct Diagnosis {
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery_failures: Option<RecoveryFailures>,
     journal_attempt: Option<AttemptEvidence>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    completion_waits: Vec<aq_worker::sandbox_driver::CompletionEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     available_slot: Option<available::Evidence>,
     // The enrolled receiver projects the fixed v1 fields. This observation is
@@ -429,6 +527,8 @@ struct AttemptEvidence {
     stopped_receipt_digest: Option<Digest>,
     result_scope_recorded: bool,
     result_receipt_recorded: bool,
+    report_intent_recorded: bool,
+    result_failure: Option<aq_agent_result_local::RecoveryCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_transfer: Option<OutputEvidence>,
 }

@@ -118,6 +118,30 @@ fn index(
     Ok((state, raw))
 }
 
+/// The bytes of the journal snapshot most recently published in `path`, read without
+/// any lock, so a recovery pass that owns the slot and its journal is never contended.
+///
+/// The writer publishes only by renaming a complete, fsynced and sealed snapshot over
+/// `journal.json` (an unpublished `journal.pending` may sit beside it). [`index`] checks
+/// the seal and node, then rereads the bytes, so the result is exactly one published
+/// revision. A publish racing the read is retried a few times and otherwise refused.
+pub(in crate::service) fn published(path: &Path, node: Uuid) -> Result<Vec<u8>> {
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let mut last = None;
+    for _ in 0..3 {
+        for member in [Member::Only, Member::Published] {
+            match index(path, &dir, MAX_BYTES, node, member) {
+                Ok((_, raw)) => return Ok(raw),
+                Err(e) => last = Some(e),
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("journal unreadable")))
+}
+
 // On Linux a flock belongs to an open file description. Checking the
 // daemon's existing descriptor leaves the live writer's lock untouched.
 fn own_writer(dir: &fs::File) -> Result<bool> {

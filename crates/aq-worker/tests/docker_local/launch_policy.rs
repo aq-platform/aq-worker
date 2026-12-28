@@ -351,3 +351,289 @@ async fn advertises_no_vm_nested_or_snapshot() {
         vec![Capability::PersistentDiskDuringAttempt]
     );
 }
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_already_launchable_needs_no_registry_call() {
+    let mut h = harness().await;
+    h.backend.pull_template(&digest()).await.unwrap();
+    h.docker.script(Rule {
+        method: DockerMethod::Post,
+        path_prefix: "/v1.44/images/create".into(),
+        effect: Effect::DropReplyAfterApply,
+    });
+    assert_eq!(
+        h.backend.pull_template(&digest()).await,
+        Err(BackendError::Uncertain(UnconfirmedReason::BackendFailure)),
+        "the old readiness path fails on a lost pull reply despite local presence"
+    );
+    h.docker.clear_requests();
+    h.backend.ensure_template(&digest()).await.unwrap();
+    assert_eq!(
+        h.docker.requests(),
+        [(DockerMethod::Get, format!("/v1.44/images/{}/json", image()))]
+    );
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_reference_succeeds_when_bare_digest_inspect_is_404() {
+    let mut h = harness().await;
+    h.backend.pull_template(&digest()).await.unwrap();
+    let response = h
+        .docker
+        .send(DockerRequest {
+            method: DockerMethod::Get,
+            path: format!("/v1.44/images/{}/json", digest().as_str()),
+            content_type: None,
+            body: Vec::new().into(),
+            max_response_bytes: 4096,
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.status, 404);
+    h.docker.clear_requests();
+    h.backend.ensure_template(&digest()).await.unwrap();
+    assert_eq!(
+        h.docker.requests(),
+        [(DockerMethod::Get, format!("/v1.44/images/{}/json", image()))]
+    );
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_absence_pulls_and_inspects_before_reporting_ready() {
+    let mut h = harness().await;
+    h.backend.ensure_template(&digest()).await.unwrap();
+    assert_eq!(
+        h.docker.requests(),
+        [
+            (DockerMethod::Get, format!("/v1.44/images/{}/json", image())),
+            (
+                DockerMethod::Post,
+                format!(
+                    "/v1.44/images/create?fromImage=docker.io%2Flibrary%2Fbusybox%40sha256%3A{HEX}"
+                )
+            ),
+            (DockerMethod::Get, format!("/v1.44/images/{}/json", image())),
+        ]
+    );
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_errors_preserve_the_backend_call_and_status() {
+    use aq_environment_builder::node::PullError;
+    let mut h = harness().await;
+    h.docker.script(Rule {
+        method: DockerMethod::Get,
+        path_prefix: "/v1.44/images/".into(),
+        effect: Effect::FailBefore(500),
+    });
+    let error = h.backend.ensure_template(&digest()).await.unwrap_err();
+    assert_eq!(
+        error,
+        PullError::Uncertain(format!("GET /v1.44/images/{}/json: HTTP 500", image()))
+    );
+    assert!(posts(&h.docker).is_empty(), "uncertainty is not absence");
+    for (status, absent) in [(201, true), (403, false), (500, false)] {
+        let mut h = harness().await;
+        h.docker.script(Rule {
+            method: DockerMethod::Post,
+            path_prefix: "/v1.44/images/create".into(),
+            effect: if absent {
+                Effect::LieOkWithoutApply
+            } else {
+                Effect::FailBefore(status)
+            },
+        });
+        let error = h.backend.ensure_template(&digest()).await.unwrap_err();
+        assert!(error.to_string().contains(&format!("POST /v1.44/images/create?fromImage=docker.io%2Flibrary%2Fbusybox%40sha256%3A{HEX}: HTTP {status}; image inspect returned HTTP 404")));
+        match status {
+            201 => assert!(matches!(error, PullError::Absent(_))),
+            403 => assert!(matches!(error, PullError::Failed(_))),
+            500 => assert!(matches!(error, PullError::Uncertain(_))),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_lost_pull_reply_is_resolved_by_local_inspect() {
+    let mut h = harness().await;
+    h.docker.script(Rule {
+        method: DockerMethod::Post,
+        path_prefix: "/v1.44/images/create".into(),
+        effect: Effect::DropReplyAfterApply,
+    });
+    h.backend.ensure_template(&digest()).await.unwrap();
+    assert!(h.docker.has_image(&image()));
+}
+
+#[cfg(feature = "project_environments")]
+#[tokio::test(start_paused = true)]
+async fn admitted_template_timeouts_leave_logging_to_the_poll_backoff() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+    struct Warnings(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Warnings(count.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let h = harness().await;
+    let mut checker =
+        DockerLocalBackend::connect_template_checker(h.backend.config().clone(), h.docker.clone())
+            .await
+            .unwrap();
+    h.docker.script(Rule {
+        method: DockerMethod::Get,
+        path_prefix: "/v1.44/images/".into(),
+        effect: Effect::StallBeforeApply,
+    });
+    let error = checker.ensure_template(&digest()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        aq_environment_builder::node::PullError::Uncertain(_)
+    ));
+    assert!(error.to_string().ends_with(": Timeout"));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    h.docker.script(Rule {
+        method: DockerMethod::Get,
+        path_prefix: "/v1.44/info".into(),
+        effect: Effect::StallBeforeApply,
+    });
+    assert!(
+        DockerLocalBackend::connect_template_checker(h.backend.config().clone(), h.docker.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "connection warnings also use the poll backoff"
+    );
+    h.docker.script(Rule {
+        method: DockerMethod::Get,
+        path_prefix: "/v1.44/info".into(),
+        effect: Effect::StallBeforeApply,
+    });
+    assert!(
+        DockerLocalBackend::connect(h.backend.config().clone(), h.docker.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "launch timeout logging is unchanged"
+    );
+}
+
+/// Mirrors aq-server 62546762 worker.rs::a_report_with_checks_parses_them_typed
+/// and valid_checks; the shared fixture is also checked with that exact source
+/// by scripts/check-ready-server-contract.py.
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn admitted_template_ready_request_matches_server_contract_fixture() {
+    use aq_environment_builder::node::{
+        self, AdmittedEnvironment, Held, PullError, Removal, Templates,
+    };
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+
+    struct Checks;
+    impl Templates for Checks {
+        async fn pull(&mut self, environment: &AdmittedEnvironment) -> anyhow::Result<()> {
+            match environment.id.as_str() {
+                "present" => Ok(()),
+                "absent" => Err(PullError::Absent("local inspect: HTTP 404".into()).into()),
+                _ => Err(PullError::Uncertain("local inspect: HTTP 500".into()).into()),
+            }
+        }
+        async fn remove(&mut self, _: &AdmittedEnvironment) -> anyhow::Result<Removal> {
+            unreachable!()
+        }
+    }
+    let environments: Vec<_> = [('a', "present"), ('b', "absent"), ('c', "backend-error")]
+        .into_iter()
+        .map(|(c, id)| {
+            json!({
+                "id": id, "version": "1", "digest": format!("sha256:{}", c.to_string().repeat(64)),
+                "image": format!("registry.example/{id}"), "harnesses": [], "warm": [],
+                "definition": {"id": id, "version": "1", "digest": c.to_string().repeat(64)}
+            })
+        })
+        .collect();
+    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/v1/worker/environments",
+            get(move || async move { Json(json!({"environments": environments})) }),
+        )
+        .route(
+            "/v1/worker/environments/ready",
+            post(move |Json(body): Json<Value>| {
+                let send = send.clone();
+                async move {
+                    send.send(body).unwrap();
+                    Json(json!({"ready": []}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = aq_environment_builder::Server {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        credential: "node-secret".into(),
+        cf_access: None,
+        max_reply_bytes: 1 << 20,
+    };
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let held = Held::default();
+    let snapshot = held.clone();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let polling = tokio::spawn(async move {
+        node::hold(
+            &server,
+            held,
+            node::Poll {
+                interval: Duration::from_secs(60),
+                max_list_bytes: 1 << 20,
+            },
+            shutdown,
+            Checks,
+        )
+        .await
+    });
+    let mut body = bounded(received.recv()).await.unwrap();
+    stop.send_replace(true);
+    bounded(polling).await.unwrap().unwrap();
+    serving.abort();
+    assert_eq!(snapshot.report().len(), 3);
+    // Epoch values are runtime data. Validate them before canonicalizing them
+    // to the fixture's epoch; every other byte of JSON structure is compared.
+    for check in body["checks"].as_array_mut().unwrap() {
+        assert!(check["first_seen_ms"].as_i64().unwrap() > 0);
+        assert_eq!(check["last_seen_ms"], check["first_seen_ms"]);
+        check["first_seen_ms"] = json!(1);
+        check["last_seen_ms"] = json!(1);
+    }
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/environments-ready.json")).unwrap();
+    assert_eq!(body, fixture);
+}

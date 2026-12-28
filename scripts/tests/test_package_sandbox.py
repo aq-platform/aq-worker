@@ -117,7 +117,8 @@ class SandboxPackaging(unittest.TestCase):
         root = self.root / 'installed'
         (root / 'bin').mkdir(parents=True)
         for name in ('aq-worker', 'aq-session-host', 'aq', 'aq-agent', 'aq-git'):
-            (root / 'bin' / name).write_bytes(b'executable')
+            (root / 'bin' / name).write_bytes(b'aqv2' if name == 'aq' else name.encode())
+            (root / 'bin' / name).chmod(0o755)
         pins = {**self.pins, 'runtime_variant': 'slim'}
         pins['inputs'] = {key: value for key, value in pins['inputs'].items()
                           if key in self.module.SLIM_INPUTS + self.module.OS_INPUTS}
@@ -131,6 +132,48 @@ class SandboxPackaging(unittest.TestCase):
         manifest.pop('runtime_variant')
         with self.assertRaisesRegex(ValueError, 'invalid bundle harnesses'):
             scan['validate_bundle'](manifest)
+
+    def test_bundle_build_refuses_missing_aqv2(self):
+        (self.inputs / 'aqv2').unlink()
+        for variant in ('default', 'slim'):
+            output = self.root / variant
+            with self.assertRaisesRegex(FileNotFoundError, 'aqv2'):
+                self.module.package(self.revision, self.inputs, output,
+                                    pins=self.pins, variant=variant)
+            self.assertFalse(output.exists())
+
+    def test_manifest_refuses_missing_or_invalid_aq(self):
+        root = self.root / 'installed'
+        (root / 'bin').mkdir(parents=True)
+        for name in ('aq-worker', 'aq-session-host', 'aq-agent', 'aq-git'):
+            (root / 'bin' / name).write_bytes(name.encode())
+        pins = {**self.pins, 'runtime_variant': 'slim'}
+        (root / 'pins.json').write_text(json.dumps(pins))
+        (root / 'source.json').write_text(json.dumps({'runner_version': '1', 'session_host_version': '1'}))
+        generate = runpy.run_path(str(ROOT / 'packaging/sandbox/bundle_manifest.py'))['manifest']
+        with self.assertRaisesRegex(FileNotFoundError, 'bin/aq'):
+            generate(root)
+        aq = root / 'bin/aq'
+        aq.write_bytes(b'aqv2')
+        aq.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, '0755'):
+            generate(root)
+        aq.chmod(0o755)
+        entry = generate(root)['agent_client']
+        self.assertEqual(entry['path'], '/opt/aq/bin/aq')
+        self.assertEqual(entry['mode'], '0755')
+        self.assertEqual(entry['version'], pins['inputs']['aqv2']['version'])
+        self.assertEqual(entry['sha256'], pins['inputs']['aqv2']['sha256'])
+        aq.write_bytes(b'wrong release')
+        with self.assertRaisesRegex(ValueError, 'aqv2 pin mismatch'):
+            generate(root)
+        aq.unlink()
+        target = root / 'cli'
+        target.write_bytes(b'aqv2')
+        target.chmod(0o755)
+        aq.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, 'regular executable'):
+            generate(root)
 
     def test_corrupt_input_refuses(self):
         (self.inputs / 'codex').write_bytes(b'corrupt')
@@ -195,6 +238,8 @@ class SandboxPackaging(unittest.TestCase):
         self.assertIn('patch -d /tmux -p1 --forward --fuzz=0 < ' + patch, dockerfile)
         self.assertIn('COPY --from=tmux-build /opt/tmux/bin/tmux /usr/local/bin/tmux', dockerfile)
         self.assertNotIn(' tmux bubblewrap', dockerfile)
+        self.assertIn('ca-certificates curl bubblewrap', dockerfile)
+        self.assertIn('&& curl --version', dockerfile)
 
     def test_changed_tmux_patch_refuses(self):
         self.pins['patches']['tmux-3.4-vs16-padding.patch']['sha256'] = '0' * 64

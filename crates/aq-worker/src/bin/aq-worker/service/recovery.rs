@@ -1,3 +1,5 @@
+pub(super) mod terminal_retention;
+
 use super::*;
 use aq_admission::{
     control::{CurrentPhase, ReconcileEntry},
@@ -7,7 +9,8 @@ use aq_worker::native::{
     http::NativeClient,
     journal::canonical_digest,
     runner::{
-        claimed_worktree_needs_retention, source_retention_unknown, unconfirmed_worktree_claim,
+        Readopted, claimed_worktree_needs_retention, push_lost_work, source_retention_unknown,
+        unconfirmed_worktree_claim,
     },
 };
 use recover_checkout::detach;
@@ -32,14 +35,24 @@ impl NativeSlotBackend {
                 && enrollment.server_url == worker.server_url,
             "enrollment scope changed during recovery"
         );
+        if terminal_retention::released(&cfg.state_dir)?.is_some() {
+            terminal_retention::clear(&cfg.state_dir)?;
+            return Ok(RecoverOutcome::Released);
+        }
         // An operator `--terminal-retention` confirmation without a detach intent retains
         // its original hold. A normal pushed worktree attempt that crashed while obtaining
         // its terminal-retention receipt or reporting its result must continue recovery.
         if pending.is_none()
-            && !claimed_worktree_resuming(&cfg, worker.node_id)
             && let Some(why) = terminal_retention_hold(&ctx.state_dir)?
         {
-            return Ok(RecoverOutcome::Held(why));
+            let resuming = claimed_worktree_resuming(&cfg, worker.node_id);
+            let outcome = Box::pin(terminal_retention::recover(
+                &cfg, &worker, &ctx, why, resuming,
+            ))
+            .await?;
+            if !resuming || !matches!(outcome, RecoverOutcome::Held(_)) {
+                return Ok(outcome);
+            }
         }
         let link = ServerLink::from_enrollment(&enrollment)?;
         if let Some(binding) = pending
@@ -101,6 +114,7 @@ impl Default for SlotRecovery {
 impl SlotRecovery {
     pub(super) fn add(&mut self, recovered: Result<RecoverOutcome>) {
         match recovered {
+            Ok(exhausted @ RecoverOutcome::Exhausted(_)) => self.held = Some(exhausted),
             Ok(held @ (RecoverOutcome::Held(_) | RecoverOutcome::RetryHeld(_))) => {
                 self.held.get_or_insert(held);
             }
@@ -127,7 +141,7 @@ pub(super) enum SourceFailure {
     Other,
 }
 impl SourceFailure {
-    fn classify(cause: &str) -> Self {
+    pub(super) fn classify(cause: &str) -> Self {
         // Also recognize the untagged causes saved by earlier workers. Git errors arrive
         // as redacted command diagnostics, and source transport errors omit request URLs.
         let status = [
@@ -233,7 +247,7 @@ pub(super) async fn source_retries(
         std::fs::File::open(state)?.sync_all()?;
         Ok(())
     };
-    let (passes, kind, cause, error) = if passes >= limit && kind != SourceFailure::Transient {
+    let (passes, kind, cause, error) = if passes >= limit {
         let cause = if cause.is_empty() {
             "last pass interrupted"
         } else {
@@ -283,13 +297,12 @@ pub(super) async fn source_retries(
         return Err(e);
     }
     let code = held_attempt("result_source_retention_failed", attempt);
-    Ok(match kind {
-        SourceFailure::Transient => RecoverOutcome::RetryHeld(format!("{code}: {cause}")),
-        _ => RecoverOutcome::Held(format!("{code}: {limit} recovery passes used: {cause}")),
-    })
+    Ok(RecoverOutcome::Exhausted(format!(
+        "{code}: {limit} recovery passes used: {cause}"
+    )))
 }
 
-fn bounded_cause(cause: &str) -> String {
+pub(super) fn bounded_cause(cause: &str) -> String {
     cause
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -306,10 +319,10 @@ pub(super) fn terminal_retention_hold(current: &Path) -> Result<Option<String>> 
     let Some(attempt) = recover_checkout::terminal_retention::journaled_attempt(current)? else {
         return Ok(None);
     };
-    // Layout places the hold beside current. Preserve its reason and operator command.
+    // Keep the operator's reason only if it identifies this journaled attempt.
     let why = std::fs::read_to_string(current.with_file_name("held"))
         .ok()
-        .filter(|why| !why.trim().is_empty())
+        .filter(|why| hold_attempt(why) == Some(attempt))
         .unwrap_or_else(|| held_attempt("terminal_retention_journaled", attempt));
     Ok(Some(why))
 }
@@ -336,9 +349,9 @@ fn claimed_worktree_resuming(cfg: &NativeConfig, node_id: Uuid) -> bool {
     })
 }
 impl Recovery<'_> {
-    async fn readopt(&self, attempt: Uuid) -> Result<bool> {
+    async fn readopt(&self, attempt: Uuid) -> Result<Option<Readopted>> {
         let Some(session) = self.backend.sessions.get(&self.ctx.node_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         Box::pin(readopt_running(
             &self.worker,
@@ -391,7 +404,8 @@ impl Recovery<'_> {
             }
         }
         // Resume retained parking before re-adoption or salvage can touch the predecessor.
-        if !self.readopt(attempt).await? {
+        let _readopted = self.readopt(attempt).await?;
+        if _readopted.is_none() {
             self.notify(attempt).await;
             forget_agent_channel(&self.cfg, attempt);
         }
@@ -449,7 +463,7 @@ impl Recovery<'_> {
             source_retries(
                 &self.cfg.state_dir,
                 attempt,
-                self.backend.source_recovery_pass_limit,
+                self.backend.source_pass_limit(self.ctx.node_id),
                 recover,
                 // R4: keep the native control exchange off the slot's stack.
                 Box::pin(self.source_attempt_released(attempt)),
@@ -461,47 +475,7 @@ impl Recovery<'_> {
     }
 
     async fn source_attempt_released(&self, attempt: Uuid) -> Result<bool> {
-        let request = {
-            let _held = lock_recovery_scope(&self.cfg)?;
-            let journal = Journal::open(
-                &self.cfg.state_dir.join("journal"),
-                self.worker.node_id,
-                self.cfg.capacity.clone(),
-            )?;
-            let state = journal.state();
-            let a = state
-                .attempts
-                .get(&attempt)
-                .context("native recovery attempt absent")?;
-            ensure!(
-                source_retention_unknown(a)
-                    || a.native_host.as_ref().is_some_and(|h| h.stopped.is_some()),
-                "expected a stopped attempt"
-            );
-            let host = a
-                .native_host
-                .as_ref()
-                .context("native recovery host absent")?;
-            let reservation = &a.reservation;
-            Reconcile {
-                schema_version: 1,
-                operation_id: Uuid::new_v4(),
-                identity: state.identity.clone(),
-                after_attempt: None,
-                limit: 1,
-                attempts: vec![ReconcileAttempt {
-                    binding: reservation.offer.offered.offer.binding.clone(),
-                    guardian_id: reservation.guardian_id,
-                    launch_id: reservation.launch_id,
-                    last_grant_id: Some(host.intent.grant_id),
-                    journal: JournalEvidence::Recorded {
-                        revision: state.revision,
-                        digest: canonical_digest(state)?,
-                    },
-                }],
-            }
-        };
-        confirmed_release(&NativeClient::from_config(&self.worker)?, &request).await
+        stopped_attempt_released(&self.cfg, &self.worker, attempt).await
     }
 
     async fn recover(
@@ -550,6 +524,9 @@ impl Recovery<'_> {
         proof: Option<aq_protocol::StopProof>,
         why: String,
     ) -> Result<RecoverOutcome> {
+        // R15: a held slot is rechecked, and the proof asked for again. It holds once nothing of
+        // the dead guardian is left in the unit, whoever else still runs there. Not a failed
+        // pass: what is left may be the agent, which no pass count may give up.
         let Some(proof) = proof else {
             return Ok(RecoverOutcome::Held(why));
         };
@@ -564,11 +541,14 @@ impl Recovery<'_> {
                 aq_worker::backend::docker_local::DockerLocalBackend::connect_unix(docker).await?;
             stop_attempt_sandboxes(&mut backend, self.worker.node_id, attempt).await
         };
+        // R4: boxed, the copy-back and the push are large futures.
+        let save = async || Box::pin(push_lost_work(&self.worker, &self.cfg, attempt)).await;
         let post = async |r| self.link.lost_attempt(&r).await;
         let claimed = claimed_attempts(&self.cfg, self.worker.node_id)?.contains(&attempt);
 
         Ok(release_lost(
             stop,
+            save,
             post,
             &self.ctx.state_dir,
             LostAttempt {
@@ -576,10 +556,57 @@ impl Recovery<'_> {
                 proof,
                 claim_unreported: claimed,
                 why: &why,
+                push_limit: self.backend.source_pass_limit(self.ctx.node_id),
             },
         )
         .await)
     }
+}
+
+/// Whether the server confirms it released the slot journal's ended `attempt` (a reconcile
+/// under its original IDs answers `Released`). The answer is the proof: no local stop record is
+/// needed, so an attempt whose guardian was lost can be confirmed too.
+pub(super) async fn stopped_attempt_released(
+    cfg: &NativeConfig,
+    worker: &WorkerConfig,
+    attempt: Uuid,
+) -> Result<bool> {
+    let request = {
+        let _held = lock_recovery_scope(cfg)?;
+        let journal = Journal::open(
+            &cfg.state_dir.join("journal"),
+            worker.node_id,
+            cfg.capacity.clone(),
+        )?;
+        let state = journal.state();
+        let a = state
+            .attempts
+            .get(&attempt)
+            .context("native recovery attempt absent")?;
+        let host = a
+            .native_host
+            .as_ref()
+            .context("native recovery host absent")?;
+        let reservation = &a.reservation;
+        Reconcile {
+            schema_version: 1,
+            operation_id: Uuid::new_v4(),
+            identity: state.identity.clone(),
+            after_attempt: None,
+            limit: 1,
+            attempts: vec![ReconcileAttempt {
+                binding: reservation.offer.offered.offer.binding.clone(),
+                guardian_id: reservation.guardian_id,
+                launch_id: reservation.launch_id,
+                last_grant_id: Some(host.intent.grant_id),
+                journal: JournalEvidence::Recorded {
+                    revision: state.revision,
+                    digest: canonical_digest(state)?,
+                },
+            }],
+        }
+    };
+    confirmed_release(&NativeClient::from_config(worker)?, &request).await
 }
 
 pub(super) async fn confirmed_release(client: &NativeClient, request: &Reconcile) -> Result<bool> {

@@ -73,6 +73,44 @@ fn verify_claim(text: &str, changed: &[String]) -> std::result::Result<(), &'sta
     Ok(())
 }
 
+/// The provider's rate or quota limit as a conclusion's final message
+/// ([`conclusion_of`]), in the two forms a harness types it: Claude's stop error
+/// code `rate_limit` as the whole message, and Antigravity's failed idle stop with
+/// `(ResourceExhausted, HTTP 429)`. `Some(wait)` is the limit; `wait` is the time
+/// to its reset when the provider named one (`Resets in 31h41m34s`).
+pub fn provider_limit(conclusion: &str) -> Option<Option<std::time::Duration>> {
+    let message = conclusion.split_once("; Result: ")?.1.trim();
+    if message == "rate_limit" {
+        return Some(None);
+    }
+    if !message.starts_with("Antigravity idle Stop failed:")
+        || !message.contains("(ResourceExhausted, HTTP 429)")
+    {
+        return None;
+    }
+    let Some((_, reset)) = message.split_once("Resets in ") else {
+        return Some(None);
+    };
+    // `31h41m34s`: each part optional, in this order, nothing else between them.
+    let (mut seconds, mut digits, mut parts) = (0u64, String::new(), 0);
+    for c in reset.chars() {
+        let unit = match c {
+            '0'..='9' => {
+                digits.push(c);
+                continue;
+            }
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            _ => break,
+        };
+        let Ok(n) = digits.parse::<u64>() else { break };
+        seconds = seconds.saturating_add(n.saturating_mul(unit));
+        (digits, parts) = (String::new(), parts + 1);
+    }
+    Some((parts > 0).then(|| std::time::Duration::from_secs(seconds)))
+}
+
 /// Bound of the conclusion line (the result report's label holds 512 bytes).
 const CONCLUSION_BYTES: usize = 500;
 const CLIPPED: &str = " [clipped]";
@@ -194,6 +232,43 @@ fn bounded_line(line: &str, in_comment: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provider_limit_is_read_from_the_typed_stop_only() {
+        use std::time::Duration;
+        let line = |message: &str| {
+            let stream = format!(
+                "{}\n",
+                serde_json::json!({"type":"result","subtype":"error","is_error":true,"result":message})
+            );
+            conclusion_of("Claude", stream.as_bytes(), Some(1), &[], false)
+        };
+        assert_eq!(provider_limit(&line("rate_limit")), Some(None));
+        let quota = "Antigravity idle Stop failed: termination_reason=ERROR; error=generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits.";
+        assert_eq!(
+            provider_limit(&line(&format!("{quota} Resets in 31h41m34s.: RESOURCE"))),
+            Some(Some(Duration::from_secs(31 * 3600 + 41 * 60 + 34)))
+        );
+        assert_eq!(
+            provider_limit(&line(&format!("{quota} Resets in 45s."))),
+            Some(Some(Duration::from_secs(45)))
+        );
+        assert_eq!(provider_limit(&line(quota)), Some(None));
+        assert_eq!(
+            provider_limit(&line(&format!("{quota} Resets in a while"))),
+            Some(None)
+        );
+        // Text about a limit is not the typed stop.
+        for other in [
+            "authentication_failed",
+            "I hit a rate_limit while calling the API",
+            "The server answered (ResourceExhausted, HTTP 429); I retried and finished.",
+            "Antigravity idle Stop failed: termination_reason=ERROR; error=model not found",
+        ] {
+            assert_eq!(provider_limit(&line(other)), None, "{other}");
+        }
+        assert_eq!(provider_limit("no result field"), None);
+    }
 
     #[test]
     fn dirty_no_change_claim_is_incomplete_and_observed_changes_lead_the_report() {

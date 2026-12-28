@@ -447,7 +447,7 @@ pub(crate) type PreStop = Box<
 /// an expired grant is never turned into a claim-recording error. A durably
 /// recorded in-session result claim then ends the session at once instead of
 /// holding it open until the wall deadline and reporting Expired (I0 run 13c).
-async fn loop_stop_cause<P>(
+pub(super) async fn loop_stop_cause<P>(
     cancelled: bool,
     expired: impl FnOnce() -> Result<bool>,
     running: impl FnOnce() -> Result<bool>,

@@ -131,6 +131,13 @@ impl HydratedWorkspace {
         &self.manifest
     }
 }
+/// The commit the attempt's checkout starts from: the task branch head its
+/// grant leases, or the grant's base when the branch does not exist yet. The
+/// source plan recorded at `begin_source` carries no grant on a first
+/// hydration, so it cannot name a leased head.
+fn checkout_head(grant: &aq_node_git::Grant) -> &str {
+    grant.lease.as_deref().unwrap_or(&grant.base)
+}
 impl InputPipeline {
     #[cfg(test)]
     pub(crate) async fn test_reserve_lfs_bytes(&self, id: Uuid, bytes: u64) -> Result<()> {
@@ -241,12 +248,13 @@ impl SourceHydration<'_> {
         self.storage(move |journal| journal.source_manifest(id, copy, maximum_range))
             .await?;
         if let (Some(node), Some(grant)) = (&self.git.node, grant) {
+            let head = checkout_head(&grant).to_owned();
             let workspace = self.checkout((node, grant), &plan, &manifest).await?;
             let lfs = self
                 .prepare_lfs(
                     node,
                     &workspace,
-                    &plan,
+                    (&plan, &head),
                     &manifest,
                     deadline,
                     workspace_required,
@@ -330,7 +338,7 @@ impl SourceHydration<'_> {
         &self,
         node: &aq_node_git::Node,
         workspace: &Workspace,
-        plan: &SourceDownload,
+        (plan, checkout_head): (&SourceDownload, &str),
         manifest: &TransferManifest,
         deadline: u64,
         required: bool,
@@ -343,12 +351,7 @@ impl SourceHydration<'_> {
                 source: aq_node_git::workspaces::SourceIdentity {
                     repository_id: manifest.source.repository_id,
                     binding_generation: manifest.source.binding_generation,
-                    checkout_head: plan
-                        .git_grant
-                        .as_ref()
-                        .map(|g| g.lease.as_ref().unwrap_or(&g.base))
-                        .unwrap_or(&manifest.source.base.hex)
-                        .clone(),
+                    checkout_head: checkout_head.to_owned(),
                 },
                 remaining: std::time::Duration::from_nanos(
                     deadline
@@ -428,4 +431,25 @@ async fn start_bundle_siblings(
         "sibling workspace preparation expired"
     );
     Ok(lfs)
+}
+
+#[cfg(test)]
+mod checkout_head_tests {
+    #[test]
+    fn a_leased_task_branch_is_the_lfs_checkout_head() {
+        let mut grant = aq_node_git::Grant {
+            endpoint: "/v1/git/r".into(),
+            repository_id: uuid::Uuid::from_u128(1),
+            base: "b".repeat(40),
+            task_ref: "refs/heads/aq/t".into(),
+            lease: None,
+            update_from_main: false,
+            allow_merge: false,
+            optional_history: false,
+            branches: Default::default(),
+        };
+        assert_eq!(super::checkout_head(&grant), "b".repeat(40));
+        grant.lease = Some("c".repeat(40));
+        assert_eq!(super::checkout_head(&grant), "c".repeat(40));
+    }
 }

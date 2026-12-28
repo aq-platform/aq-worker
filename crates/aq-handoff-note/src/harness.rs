@@ -222,8 +222,11 @@ There, serve the page from /aq/work on 127.0.0.1 and run: PLAYWRIGHT_BROWSERS_PA
 (a PNG). A video needs a Playwright script with recordVideo, which writes WebM, not MP4. Keep captures under /tmp \
 unless the task asks you to commit them.\n";
 /// Appended when the attempt has an agent channel.
-pub const CHANNEL_NOTE: &str = "The aq CLI (/opt/aq/bin/aq, where installed) reaches AQ from this \
-sandbox through AQ_CHANNEL; no credential is needed or accepted. `aq commands` lists what you may run.\n";
+pub const CHANNEL_NOTE: &str = "Reach AQ through the Unix socket in AQ_CHANNEL; no credential is needed or accepted. \
+List permitted commands with `curl --fail-with-body --silent --show-error --unix-socket \
+\"${AQ_CHANNEL#unix:}\" http://aq/api/v1/commands`. To call a listed command, POST its JSON parameters \
+to `http://aq/api/v1/commands/<command>` through the same socket with Content-Type: application/json. \
+If the aq CLI is installed, `aq commands` lists the same permitted commands.\n";
 
 /// Instructions for the Claude and Codex harnesses that share the agent channel.
 pub const SUSPENSION_NOTE: &str = "\nWhile waiting for an AQ owner question, keep the original question open. \
@@ -364,6 +367,15 @@ fn stop_marker_stream(hook: &serde_json::Value) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::{final_text, proven_success};
+    #[test]
+    fn channel_note_works_without_an_installed_cli() {
+        assert!(!CHANNEL_NOTE.contains("/opt/aq/bin/aq"));
+        assert!(CHANNEL_NOTE.contains("${AQ_CHANNEL#unix:}"));
+        assert!(CHANNEL_NOTE.contains("--unix-socket"));
+        assert!(CHANNEL_NOTE.contains("http://aq/api/v1/commands"));
+        assert!(CHANNEL_NOTE.contains("Content-Type: application/json"));
+    }
+
     #[test]
     fn rejects_a_self_matching_background_monitor_without_interfering_with_other_waits() {
         use std::{

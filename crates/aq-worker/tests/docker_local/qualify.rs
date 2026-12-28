@@ -12,10 +12,18 @@ mod qualification {
         code: i32,
         log: &[u8],
     ) -> (anyhow::Result<(bool, String)>, ScriptedDocker, Value) {
-        let socket = owned_socket();
-        let (cache, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let docker = ScriptedDocker::new().runner(Runner::ExitsWith(code));
         docker.on_any_start_write("/aq/out/qualify.log", log.to_vec());
+        run_in(docker, harness, None).await
+    }
+
+    async fn run_in(
+        docker: ScriptedDocker,
+        harness: DriverHarness,
+        limit: Option<Duration>,
+    ) -> (anyhow::Result<(bool, String)>, ScriptedDocker, Value) {
+        let socket = owned_socket();
+        let (cache, scratch) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         docker.script(Rule {
             method: DockerMethod::Delete,
             path_prefix: "/v1.44/containers/".into(),
@@ -33,7 +41,7 @@ mod qualification {
         let (_stop, stop) = tokio::sync::watch::channel(false);
         let commands = ["cargo check".to_owned(), "pg_isready".to_owned()];
         let connect = |c| DockerLocalBackend::connect(c, docker.clone());
-        let result = bounded(qualify::run(&config, &commands, connect, stop)).await;
+        let result = bounded(qualify::run(&config, &commands, limit, connect, stop)).await;
         let name = config.owner.deterministic_name();
         let body = docker.container(&name).expect("the container is kept").body;
         (result, docker, body)
@@ -59,5 +67,25 @@ mod qualification {
         assert_eq!(result.unwrap(), (false, "$ pg_isready\nno\n".to_owned()));
         // Antigravity attempts run on loopback only; so does their qualification.
         assert_eq!(body["HostConfig"]["NetworkMode"], "none", "{body}");
+    }
+
+    /// R16: commands that never end are stopped at the job's limit, and the
+    /// answer is a failure with what they wrote and why they were stopped.
+    #[tokio::test]
+    async fn a_check_still_running_at_its_limit_is_stopped_and_reported_as_a_failure() {
+        let docker = ScriptedDocker::new().runner(Runner::StaysRunning);
+        docker.on_any_start_write("/aq/out/qualify.out", b"$ sleep infinity\n".to_vec());
+        let limit = Some(Duration::from_millis(1));
+        let (result, docker, _) = run_in(docker, DriverHarness::Codex, limit).await;
+        let (passed, output) = result.unwrap();
+        assert!(!passed);
+        assert_eq!(
+            output,
+            "$ sleep infinity\naq-worker: the check was stopped after 0 s (node_check_limit_secs)\n"
+        );
+        let stops = docker.requests().into_iter().filter(|(m, path)| {
+            *m == DockerMethod::Post && (path.contains("/stop") || path.contains("/kill"))
+        });
+        assert!(stops.count() >= 1, "the sandbox is stopped");
     }
 }

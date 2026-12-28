@@ -148,6 +148,7 @@ struct PeerState {
     mode: AtomicU8,
     registrations: Mutex<Vec<Vec<u8>>>,
     uploads: Mutex<Vec<Vec<u8>>>,
+    accepted: Mutex<Vec<PeerUpload>>,
     polls: Mutex<Vec<Vec<u8>>>,
     poll_mode: AtomicU8,
     upload_started: tokio::sync::Notify,
@@ -185,6 +186,15 @@ async fn register_peer(
     })
     .into_response()
 }
+fn accept_peer_upload(peer: &PeerState, upload: PeerUpload) {
+    let mut accepted = peer.accepted.lock().unwrap();
+    if !accepted
+        .iter()
+        .any(|old| old.exchange_id == upload.exchange_id)
+    {
+        accepted.push(upload);
+    }
+}
 async fn upload_peer(State(s): State<Arc<PeerState>>, body: axum::body::Bytes) -> Response {
     let q: PeerUpload = serde_json::from_slice(&body).unwrap();
     q.validate().unwrap();
@@ -200,7 +210,36 @@ async fn upload_peer(State(s): State<Arc<PeerState>>, body: axum::body::Bytes) -
         s.upload_started.notify_one();
         s.release_upload.notified().await;
     }
-    match s.mode.load(Ordering::SeqCst) {
+    let mode = s.mode.load(Ordering::SeqCst);
+    if (4..=7).contains(&mode) {
+        let reason = [
+            "deadline",
+            "handler_deadline",
+            "database_busy",
+            "queue_timeout",
+        ][(mode - 4) as usize];
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"reason": reason})),
+        )
+            .into_response();
+    }
+    if mode == 8 {
+        // The peer commits the upload, then resets the response stream. The
+        // retry must keep the exchange ID, so the peer applies it only once.
+        accept_peer_upload(&s, q);
+        let stream = futures_util::stream::once(async {
+            Err::<axum::body::Bytes, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+        });
+        return Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap();
+    }
+    if mode == 1 || mode == 3 {
+        accept_peer_upload(&s, q.clone());
+    }
+    match mode {
         0 => (StatusCode::CONFLICT, "no current watch").into_response(),
         2 => ([("content-type", "application/json")], "{").into_response(),
         _ => Json(UploadAck {
@@ -580,5 +619,143 @@ async fn watch_metadata_is_bounded_expiring_and_never_advances_on_unsupported_ef
     })];
     assert!(state.accept(&envelope, &terminal(), 100).is_err());
     assert_eq!(state.cursor, 3);
+    server.abort();
+}
+
+async fn wait_for_uploads(peer: &PeerState, count: usize) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while peer.uploads.lock().unwrap().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn publisher_recovers_each_load_shed_reason_and_reset_from_acknowledged_sequence() {
+    use crate::native::runner::publish_output::OutputPublisher;
+    for refusal in 4..=8 {
+        let (relay, outputs, peer, server) = transport_fixture_policy(policy(4, 1024)).await;
+        peer.mode.store(1, Ordering::SeqCst);
+        relay.upload_once().await.unwrap().unwrap();
+        assert_eq!(cursors(&relay).await.0, 2);
+        let append = |bytes: &[u8]| {
+            outputs
+                .lock()
+                .unwrap()
+                .tails
+                .tail_mut(&terminal())
+                .unwrap()
+                .accept(&ControlEvent::Bytes(bytes.to_vec()))
+                .unwrap()
+        };
+        append(b"ijklmnop");
+        peer.mode.store(refusal, Ordering::SeqCst);
+        let publisher = OutputPublisher::start(relay.clone());
+        wait_for_uploads(&peer, 2).await;
+        append(b"qrstuvwx");
+        peer.mode.store(1, Ordering::SeqCst);
+        wait_for_uploads(&peer, 4).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while cursors(&relay).await.0 != 6 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        publisher.check().unwrap();
+        let uploads = peer.uploads.lock().unwrap();
+        assert_eq!(uploads[1], uploads[2], "exact retry for refusal {refusal}");
+        let accepted: Vec<_> = peer
+            .accepted
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|q| {
+                assert!(q.gaps.is_empty());
+                q.frames.iter().map(|f| f.sequence).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            accepted,
+            vec![1, 2, 3, 4, 5, 6],
+            "gapless, duplicate-free delivery for refusal {refusal}"
+        );
+        drop(uploads);
+        drop(publisher);
+        server.abort();
+    }
+}
+
+#[derive(Clone)]
+struct AlarmLog(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for AlarmLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn refused_upload_alarms_and_reports_reason_while_terminal_keeps_flowing() {
+    use crate::native::runner::publish_output::OutputPublisher;
+    let (relay, outputs, peer, server) = transport_fixture_policy(policy(4, 65536)).await;
+    peer.mode.store(5, Ordering::SeqCst);
+    let log = AlarmLog(Arc::default());
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let publisher = tracing::subscriber::with_default(subscriber, || {
+        OutputPublisher::start_with_window(relay.clone(), Duration::from_millis(100))
+    });
+    wait_for_uploads(&peer, 1).await;
+    let initial = relay.status().unwrap().next_sequence;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while publisher.check().is_ok() {
+            outputs
+                .lock()
+                .unwrap()
+                .tails
+                .tail_mut(&terminal())
+                .unwrap()
+                .accept(&ControlEvent::Bytes(b"flow".to_vec()))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(relay.status().unwrap().next_sequence > initial);
+    assert!(
+        publisher
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("observation_refusal")
+    );
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("output_upload_stalled"), "{logged}");
+    assert!(logged.contains("observation_refusal"), "{logged}");
+    assert_eq!(cursors(&relay).await.0, 0);
+    drop(publisher);
+    server.abort();
+}
+
+#[tokio::test]
+async fn publisher_does_not_treat_absent_human_watch_as_observation_loss() {
+    use crate::native::runner::publish_output::OutputPublisher;
+    let (relay, _outputs, peer, server) = transport_fixture().await;
+    let publisher = OutputPublisher::start_with_window(relay, Duration::from_millis(20));
+    wait_for_uploads(&peer, 1).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    publisher.check().unwrap();
+    drop(publisher);
     server.abort();
 }

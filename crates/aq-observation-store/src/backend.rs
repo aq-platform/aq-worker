@@ -458,6 +458,19 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     #[test]
+    fn current_catalog_is_recorded() {
+        const RECORDED: &str = "6e799aa47cb792972b577029f93fc36bc13bc605859871c446cc7abb4913a60a";
+        let current = crate::budget::catalog_digest();
+        assert_eq!(
+            current.as_str(),
+            RECORDED,
+            "the store catalog changed, so nodes with a store from the previous release cannot \
+             open it. If the disk format is compatible, append {RECORDED} to \
+             src/retained_catalogs.json, follow \"Compatible format-5 releases\" in \
+             RETAINED-RECOVERY.md, then set RECORDED to {current:?}"
+        );
+    }
+    #[test]
     fn forked_owner_lock_drop_cannot_unlock_original_owner() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("owner.lock");

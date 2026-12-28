@@ -22,7 +22,7 @@ pub mod lfs;
 pub mod managed;
 mod owed_push;
 pub use fetch_ref::{FetchRefused, fetched_alias};
-pub use owed_push::OWED_PUSHED;
+pub use owed_push::{KeptOwed, OWED_KEPT, OWED_PUSHED, kept_ref};
 #[cfg(feature = "environment-try")]
 mod record_merge;
 #[cfg(feature = "environment-try")]
@@ -788,6 +788,20 @@ impl Node {
         .await
     }
 
+    /// The head the attempt's agent started from when the node's own start-up update
+    /// from main moved it ([`Worktree::prepared`]); None: it started at its lease.
+    pub async fn started_head(&self, path: PathBuf, attempt: Uuid) -> Result<Option<String>> {
+        blocking(move || {
+            let tree = NodeGit::open(&path)?;
+            ensure!(
+                tree.attempt == attempt,
+                "worktree belongs to another attempt"
+            );
+            Ok(tree.prepared)
+        })
+        .await
+    }
+
     /// Compare the published result's tree with the base from its original grant.
     pub async fn result_tree_changed(
         &self,
@@ -1088,6 +1102,27 @@ impl NodeGit {
         if !repo.join("HEAD").exists() {
             return Ok(false);
         }
+        // Git's current partial-clone format uses per-remote settings. Do not
+        // mistake it for a full repository and omit the filter on later fetches.
+        let promisor = self.run(
+            repo,
+            &["config", "--bool", "--get", "remote.central.promisor"],
+            None,
+        )?;
+        let filter = self.run(
+            repo,
+            &["config", "--get", "remote.central.partialclonefilter"],
+            None,
+        )?;
+        if promisor.ok
+            && promisor.stdout.trim() == "true"
+            && filter.ok
+            && filter.stdout.trim() == "blob:none"
+        {
+            return Ok(true);
+        }
+        // Older worker seeds used only the legacy extension. Keep them partial;
+        // seed() persists the per-remote settings on their next refresh.
         let out = self.run(repo, &["config", "--get", "extensions.partialclone"], None)?;
         Ok(out.ok && out.stdout.trim() == PROMISOR)
     }
@@ -1828,7 +1863,7 @@ impl NodeGit {
         self.discard(worktree.grant.repository_id, &main_view(&worktree.path))?;
         self.discard(worktree.grant.repository_id, &worktree.path)?;
         std::fs::remove_file(record(&worktree.path))?;
-        for kept in [PUSH_FAILED, PUSH_LFS, OWED_PUSHED] {
+        for kept in [PUSH_FAILED, PUSH_LFS, OWED_PUSHED, OWED_KEPT] {
             let kept = worktree.path.with_extension(kept);
             if kept.exists() {
                 std::fs::remove_file(kept)?;

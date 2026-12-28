@@ -89,6 +89,7 @@ known marker still fails. Leave both files untouched during upgrades.
 | `18e5ac20`, `83fe9287`, `71fc9a76` | `51ca720f` |
 | `0d08e774`, `61d4371b` | `1b89982d` |
 | `16ac98e9` | `f98cfac5` |
+| `c124a2c0`, `ec7e8e42` | `a1c031f3` |
 
 For each release, reproduce the full digest with its seven source inputs in
 `budget::catalog_digest` order. Review changes to codecs and control parsers
@@ -108,6 +109,10 @@ release leaves the identity of newly created stores unchanged. The validation
 code remains part of the policy hash. Verify a new entry by replaying its
 retained packet across a boot, checking the marker bytes and reopening the
 store. Use synthetic history only.
+
+Any edit to a hashed input, even one that leaves the disk format alone, changes
+the current catalog. `backend::tests::current_catalog_is_recorded` then fails
+until the previous digest is retained here and the new one is recorded.
 
 ## Sandbox evidence
 

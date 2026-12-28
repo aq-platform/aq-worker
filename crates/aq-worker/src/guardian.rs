@@ -188,10 +188,11 @@ pub fn control(
         identity: identity.clone(),
         operation,
     })?;
-    write_bounded(&mut stream, &bytes, Duration::from_millis(100))?;
+    write_bounded(&mut stream, &bytes, Duration::from_millis(500))?;
     stream.shutdown(std::net::Shutdown::Write)?;
     after_send()?;
-    let bytes = read_bounded(&mut stream, Duration::from_millis(250))?;
+    // Start runs two durable_replace syncs and spawns a child, which can exceed 250 ms under load.
+    let bytes = read_bounded(&mut stream, Duration::from_secs(2))?;
     let reply: Reply = serde_json::from_slice(&bytes)?;
     ensure!(
         reply.state.identity == *identity,

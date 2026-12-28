@@ -27,6 +27,7 @@ async fn observation_nodes_stop_inside_a_runtime_without_panicking() {
             poll: ms(10),
             retry_start: ms(10),
             retry_max: ms(20),
+            refusal_window: ms(60_000),
             finish_drain: ms(10),
         };
         ObservationNode::start(&directory, id, Uuid::from_u128(8), limits, peer, |_| {})

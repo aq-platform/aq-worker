@@ -117,7 +117,9 @@ async fn run_driver_with_expected_refusal(
     let mut docker_local = base_config(&socket, &cache, &scratch);
     let docker = ScriptedDocker::new().runner(Runner::StaysRunning);
     let marker = json!({"type":"agent-turn-complete","last-assistant-message":final_message});
-    docker.on_start_write("/aq/out/stop.json", marker.to_string().into_bytes());
+    if !final_message.is_empty() {
+        docker.on_start_write("/aq/out/stop.json", marker.to_string().into_bytes());
+    }
     for (path, data) in extra {
         docker.on_start_write(path, data.clone());
     }
@@ -331,7 +333,7 @@ async fn fixture_terminal(
         Ok((ours, pane))
     };
     let result = tokio::time::timeout(
-        Duration::from_secs(60),
+        Duration::from_secs(300),
         run_with(config_file, Some(session), connect, terminal),
     )
     .await

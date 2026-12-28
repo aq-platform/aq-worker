@@ -233,6 +233,7 @@ fn exact_observation_and_unstarted_recovery_never_launch_or_inject() {
     let (case, mut host, io, lease) = io_setup();
     let started = std::fs::read(case.temp.path().join("caller-started.json")).unwrap();
     let observed = SessionHost::observe_existing(case.temp.path(), host.identity()).unwrap();
+    assert!(SessionHost::any_running(case.temp.path()));
     assert_eq!(observed.identity(), host.identity());
     assert_eq!(
         std::fs::read(case.temp.path().join("caller-started.json")).unwrap(),
@@ -272,6 +273,7 @@ fn exact_observation_and_unstarted_recovery_never_launch_or_inject() {
     host.stop().unwrap();
     host.wait_stopped(Duration::from_secs(5)).unwrap();
     assert!(SessionHost::observe_existing(case.temp.path(), host.identity()).is_err());
+    assert!(!SessionHost::any_running(case.temp.path()));
 }
 
 #[test]

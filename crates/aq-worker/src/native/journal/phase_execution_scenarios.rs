@@ -54,6 +54,7 @@ async fn snapshot(h: &Inputs) -> State {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase_execution_is_durable_before_usable_and_preserves_original_bundle_and_caps() {
+    let _clock = crate::native::http::test_clock::TestClock::new();
     let export = synthetic();
     let manifest = export.manifest.clone();
     let h = Inputs::new_phase(export).await;
@@ -82,6 +83,7 @@ async fn phase_execution_is_durable_before_usable_and_preserves_original_bundle_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase_execution_replay_never_replaces_first_history_or_extends_caps() {
+    let _clock = crate::native::http::test_clock::TestClock::new();
     let export = synthetic();
     let manifest = export.manifest.clone();
     let h = Inputs::new_phase(export).await;
@@ -227,6 +229,7 @@ async fn phase_execution_expiry_during_fsync_is_history_only_and_keeps_resources
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase_execution_unpolled_and_cancelled_futures_preserve_exclusive_bundle_and_commit() {
+    let _clock = crate::native::http::test_clock::TestClock::new();
     let export = synthetic();
     let manifest = export.manifest.clone();
     let h = Inputs::new_phase(export).await;
@@ -320,6 +323,7 @@ async fn phase_execution_write_cuts_reopen_history_only_and_preserve_all_holds()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase_execution_current_private_record_and_git_changes_refuse_without_erasing_history() {
+    let _clock = crate::native::http::test_clock::TestClock::new();
     for kind in 0..3 {
         let export = synthetic();
         let manifest = export.manifest.clone();

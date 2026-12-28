@@ -260,3 +260,29 @@ async fn a_decline_the_server_did_not_get_is_sent_when_it_is_back() {
     assert_eq!(count(rig.layout.slot_declines(1)), 0);
     stop(handle, tx).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_admission_race_is_declined_without_a_preparation_launch_failure() {
+    let rig = rig(1);
+    let backend = Arc::new(FakeBackend::default());
+    let attempt = Uuid::from_u128(7);
+    script(&backend, 1, vec![Step::AdmissionRace(attempt), Step::Hang]);
+    let ctl = control(vec![reply(vec![], None)]);
+    let (handle, tx) = start(&rig, &backend, &ctl);
+    while backend.run_times.lock().unwrap().len() < 2 {
+        sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        ctl.declines.lock().unwrap().as_slice(),
+        &[(
+            1,
+            WorkerDecline::new(
+                attempt,
+                "admission_race_exhausted",
+                "admission_race_exhausted: capability snapshot changed"
+            )
+        )]
+    );
+    assert_eq!(count(rig.layout.slot_declines(1)), 0);
+    stop(handle, tx).await;
+}

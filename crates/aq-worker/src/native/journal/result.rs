@@ -257,9 +257,9 @@ impl Journal {
         expected: &Digest,
         update: impl FnOnce(&mut ResultHistory, u64) -> Result<()>,
     ) -> Result<ResultHistory> {
-        // After a restart only a salvaged history (salvage_result) may continue, or a
-        // physically stopped history without a claim may retain its worktree push and
-        // terminal-retention receipt (nothing else).
+        // After a restart only a salvaged history (salvage_result) may continue, a physically
+        // stopped history without a claim may retain its worktree push and terminal-retention
+        // receipt (nothing else), and a re-adopted running host may hand in its claim.
         let recorded = self.state.attempts.get(&id);
         let salvaged = recorded.and_then(|a| a.result.as_ref());
         let unclaimed = recorded.is_some_and(|a| {
@@ -269,7 +269,15 @@ impl Journal {
                     .is_some_and(|h| h.claim.is_none() && h.salvaged.is_none())
         });
         let restarted = self.recovery_required();
-        if (salvaged.is_some_and(|h| h.salvaged.is_some()) || unclaimed) && restarted {
+        let readopted = recorded.is_some_and(|a| {
+            a.native_host
+                .as_ref()
+                .is_some_and(launch::NativeHostHistory::may_run)
+                && a.result
+                    .as_ref()
+                    .is_some_and(|h| h.claim.is_none() && !h.intake_closed)
+        });
+        if (salvaged.is_some_and(|h| h.salvaged.is_some()) || unclaimed || readopted) && restarted {
             self.storage.check_owner()?;
         } else {
             self.live()?;
@@ -289,6 +297,15 @@ impl Journal {
             ensure!(
                 only_retention.digest()? == result.digest()?,
                 "an unclaimed stopped result may only retain its worktree push after a restart"
+            );
+        }
+        if readopted && restarted {
+            let mut only_claim = old.clone();
+            only_claim.claim = result.claim.clone();
+            only_claim.intake_closed = true;
+            ensure!(
+                result.claim.is_some() && only_claim.digest()? == result.digest()?,
+                "a re-adopted running result may only record its claim after a restart"
             );
         }
         self.persist(next)?;

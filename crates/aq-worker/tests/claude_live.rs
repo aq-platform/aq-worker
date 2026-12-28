@@ -7,7 +7,7 @@
 //! - `AQ_CLAUDE_LIVE_IMAGE`: `repo@sha256:...` of the derived claude-rust image,
 //!   already present in that daemon (pulled by digest).
 //! - `AQ_CLAUDE_LIVE_TOKEN_FILE`: the owner's 0600 `claude setup-token` file.
-//! - `AQ_CLAUDE_LIVE_CLI_VERSION` (default 2.1.318), `AQ_DOCKER_LOCAL_SHARED_ROOT_FS`,
+//! - `AQ_CLAUDE_LIVE_CLI_VERSION` (default from the harness catalog), `AQ_DOCKER_LOCAL_SHARED_ROOT_FS`,
 //!   `AQ_CLAUDE_LIVE_EVIDENCE_DIR` (copies the read-back outputs there).
 //!
 //! The token reaches the sandbox only as controller-delivered private
@@ -37,7 +37,7 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-const DEFAULT_CLI_VERSION: &str = "2.1.318";
+const DEFAULT_CLI_VERSION: &str = aq_harness_catalog::CLAUDE_CLI_VERSION;
 const HARNESS: &str = "claude-code";
 const MATERIAL: &str = "/aq/private/material";
 const OUT: &str = "/aq/work/out";

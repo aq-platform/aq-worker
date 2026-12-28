@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod reconciliation;
 mod terminal;
 pub use terminal::ManagedCheckout;
 
@@ -316,12 +317,16 @@ impl Layout {
         self.slot_state(slot)
             .join(format!("terminal-{attempt}-{generation}"))
     }
-    /// Present only while the slot's recovery is held for the owner: the reason, which
-    /// `service status` reports for the slot.
     /// Declines of attempts that failed before launch, kept until the server answers.
     pub fn slot_declines(&self, slot: u32) -> PathBuf {
         self.slot_state(slot).join("declines")
     }
+    /// Reports of commits kept on this node instead of pushed, kept until the server answers.
+    pub fn slot_kept(&self, slot: u32) -> PathBuf {
+        self.slot_state(slot).join("kept")
+    }
+    /// Present only while the slot's recovery is held for the owner: the reason, which
+    /// `service status` reports for the slot.
     pub fn slot_held(&self, slot: u32) -> PathBuf {
         self.slot_state(slot).join("held")
     }
@@ -410,14 +415,17 @@ impl Layout {
         let mut removed = 0;
         for entry in entries.flatten() {
             if entry.path().join("EMPTY").exists() {
+                let bytes = crate::disk::bytes(&entry.path());
                 std::fs::remove_dir_all(entry.path())?;
+                tracing::info!(category="slot_archives", path=%entry.path().display(), bytes,
+                    retention_receipt="no_attempt:empty_archive", "reclaimed empty slot archive");
                 removed += 1;
             }
         }
         Ok(removed)
     }
-    /// Deletes archives of every slot under the state root: those older than `max_age_days`,
-    /// then the oldest until all together take at most `max_mb` MiB.
+    /// Deletes retention-confirmed archives older than `max_age_days`, then the oldest
+    /// eligible archives toward `max_mb` MiB. Unknown custody is kept even past either limit.
     pub fn prune_kept(&self, max_age_days: u32, max_mb: u64) -> Result<u32> {
         let mut slots = dirs(&self.state_root.join("slots"));
         for node in dirs(&self.state_root.join("nodes")) {
@@ -440,9 +448,10 @@ impl Layout {
             if *name >= cutoff && total <= max_mb.saturating_mul(1 << 20) {
                 break;
             }
-            std::fs::remove_dir_all(path).with_context(|| format!("delete {}", path.display()))?;
-            total -= bytes;
-            removed += 1;
+            if crate::disk::reclaim_archive(path)? {
+                total -= bytes;
+                removed += 1;
+            }
         }
         Ok(removed)
     }
@@ -747,6 +756,16 @@ mod tests {
             let dir = d.path().join("state").join(slot).join("archive").join(name);
             std::fs::create_dir_all(dir.join("git")).unwrap();
             std::fs::write(dir.join("git/pack"), vec![0u8; 1 << 20]).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::disk::seal_archive(
+                &dir,
+                &[crate::disk::RetainedSource {
+                    attempt: uuid::Uuid::new_v4(),
+                    receipt: serde_json::json!({"receipt_id":uuid::Uuid::new_v4()}),
+                }],
+            )
+            .unwrap();
             dir
         };
         let old = archive("slots/1", "20200101T000000Z-aaaa");
@@ -756,10 +775,10 @@ mod tests {
         // Within the size limit only the one past the age limit goes.
         assert_eq!(l.prune_kept(14, 100).unwrap(), 1);
         assert!(!old.exists() && a.exists() && b.exists() && c.exists());
-        // Three of 1 MiB against 2 MiB: the oldest goes, whichever slot holds it.
-        assert_eq!(l.prune_kept(14, 2).unwrap(), 1);
+        // Three of 1 MiB plus receipt markers exceed 3 MiB: the oldest goes.
+        assert_eq!(l.prune_kept(14, 3).unwrap(), 1);
         assert!(!a.exists() && b.exists() && c.exists());
-        assert_eq!(l.prune_kept(14, 2).unwrap(), 0);
+        assert_eq!(l.prune_kept(14, 3).unwrap(), 0);
     }
     #[test]
     fn prune_deletes_only_empty_archives() {

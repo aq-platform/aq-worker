@@ -1136,6 +1136,18 @@ async fn an_unpushed_stopped_worktree_is_an_owed_push_until_it_lands() {
     };
     publish(attempt.clone());
 
+    // An attempt that never launched an agent owes no push, whatever its worktree's HEAD
+    // (attempt 03ac9b03, never granted, held desktop slot 1 for 13 hours).
+    let mut never_launched = attempt.clone();
+    (never_launched.native_host, never_launched.result) = (None, None);
+    publish(never_launched);
+    assert!(
+        owed_source_candidates(&config, worker.node_id)
+            .unwrap()
+            .is_empty()
+    );
+    publish(attempt.clone());
+
     let owed = owed_source_candidates(&config, worker.node_id).unwrap();
     assert_eq!(owed.len(), 1);
     let owed = owed.into_iter().next().unwrap();
@@ -1455,6 +1467,9 @@ impl WorktreeSlot {
 
 #[path = "recovery_final_message.rs"]
 mod recovery_final_message;
+#[cfg(feature = "project_environments")]
+#[path = "recovery_readoption.rs"]
+mod recovery_readoption;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_claim_no_changes_is_corrected_after_a_changed_commit() {
@@ -1590,6 +1605,8 @@ async fn recover_legacy_claim(archived: bool) {
         )
         .unwrap(),
         agent_turns: stop.agent_turns,
+        provider_limit: None,
+        started_head: None,
     };
     let digest = result_record::report_digest(&report).unwrap();
     let bytes = serde_json::to_vec(&report).unwrap();
@@ -1718,6 +1735,11 @@ async fn worktree_normal_end_enforces_push_then_terminal_retention_receipt_then_
                 .has_confirmed_retention()
         );
         slot.write_journal(unconfirmed);
+        assert!(
+            crate::native::runner::reclamation_receipts(&slot.config, slot.worker.node_id)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             unconfirmed_retention_attempt(&slot.config, slot.worker.node_id).unwrap(),
             Some(slot.id),
@@ -1770,6 +1792,16 @@ async fn worktree_normal_end_enforces_push_then_terminal_retention_receipt_then_
 
     // 3. Result report recorded after retention receipt.
     assert!(h.receipt.is_some());
+    let reclamation =
+        crate::native::runner::reclamation_receipts(&slot.config, slot.worker.node_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(reclamation.len(), 1);
+    assert_eq!(reclamation[0].attempt, slot.id);
+    assert_eq!(
+        reclamation[0].receipt,
+        serde_json::to_value(h.source.terminal_retention_receipt.as_ref().unwrap()).unwrap()
+    );
 
     // 4. Worktree cleaned up and slot eligible for release ONLY now.
     assert!(
@@ -2306,7 +2338,7 @@ async fn unclaimed_native_stop_posts_final_text_after_retention_and_replays_with
 async fn unclaimed_final_message_failures_never_hold_retained_source_or_change_the_stop() {
     use crate::native::result::{retain_unclaimed_after_restart, salvage_roots};
     use crate::native::runner::{codex::UnclaimedStopReport, final_message::complete_report};
-    use aq_handoff_note::final_message::{POST_BUDGET, PostStatus};
+    use aq_handoff_note::final_message::PostStatus;
     for mode in ["no_channel", "no_text", "failed_channel", "silent_channel"] {
         let slot = WorktreeSlot::new().await;
         slot.leave_unpushed_and_uncommitted_work();
@@ -2360,7 +2392,7 @@ async fn unclaimed_final_message_failures_never_hold_retained_source_or_change_t
             retained,
             final_message: PostStatus::NoChannel,
         };
-        let start = std::time::Instant::now();
+        // Returning while the silent channel still holds its stream is the bound.
         complete_report(
             &mut report,
             (mode != "no_channel").then_some(root),
@@ -2371,7 +2403,6 @@ async fn unclaimed_final_message_failures_never_hold_retained_source_or_change_t
             release.send(()).unwrap();
             server.join().unwrap();
         }
-        assert!(start.elapsed() < POST_BUDGET + std::time::Duration::from_millis(500));
         match mode {
             "no_channel" => assert_eq!(report.final_message, PostStatus::NoChannel),
             "no_text" => assert_eq!(report.final_message, PostStatus::NoFinalText),

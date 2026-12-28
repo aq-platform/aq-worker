@@ -579,6 +579,7 @@ impl SessionHost {
         );
         let identity: GuardianIdentity = read_json(&directory.join("identity.json"))?;
         ensure!(identity.intent == *expected, "recovery guardian mismatch");
+        lost_guardian::know(&identity);
         let handle = SessionHandle {
             directory,
             identity,
@@ -621,7 +622,25 @@ impl SessionHost {
                 "observed host process no longer live"
             );
         }
+        lost_guardian::know(&handle.identity);
         Ok(handle)
+    }
+    /// Whether any host below `root` still runs, by the hosts' own records: this needs no
+    /// journal, so an unreadable journal cannot hide a running agent. An agent that outlived
+    /// its killed guardian runs too.
+    pub fn any_running(root: &Path) -> bool {
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                read_json::<GuardianIdentity>(&entry.path().join("identity.json")).is_ok_and(
+                    |identity| {
+                        Self::observe_existing(root, &identity).is_ok()
+                            || lost_guardian::left_running(&entry.path(), &identity)
+                    },
+                )
+            })
     }
 }
 impl SessionHandle {

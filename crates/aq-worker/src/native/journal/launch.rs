@@ -77,6 +77,15 @@ pub struct NativeHostHistory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure: Option<NativeClosure>,
 }
+impl NativeHostHistory {
+    /// It reached Running and nothing recorded says that it ended.
+    pub fn may_run(&self) -> bool {
+        self.running.is_some()
+            && self.stopped.is_none()
+            && self.closure.is_none()
+            && self.uncertain.is_none()
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeClosure {

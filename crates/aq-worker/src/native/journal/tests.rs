@@ -486,6 +486,7 @@ fn salvage_and_restarted_update_gates() {
     for salvaged in [None, Some(3)] {
         let mut h = crate::native::result::tests::history();
         h.salvaged = salvaged;
+        h.intake_closed = true;
         a.result = Some(h);
         restarted.state.attempts.insert(id, a.clone());
         let e = restarted
@@ -498,4 +499,17 @@ fn salvage_and_restarted_update_gates() {
         };
         assert!(e.to_string().contains(expected), "{salvaged:?}: {e:#}");
     }
+    // R13: a re-adopted host that still runs may hand in its claim, and change nothing else.
+    let h = crate::native::result::tests::history();
+    assert!(!h.intake_closed && h.claim.is_none());
+    let digest = h.digest().unwrap();
+    a.result = Some(h);
+    restarted.state.attempts.insert(id, a);
+    let close_only = |h: &mut crate::native::result::history::ResultHistory, _| {
+        h.intake_closed = true;
+        Ok(())
+    };
+    let e = restarted.update_result(id, &digest, close_only).err();
+    let e = e.unwrap().to_string();
+    assert!(e.contains("may only record its claim"), "{e}");
 }

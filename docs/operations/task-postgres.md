@@ -26,15 +26,18 @@ built with the `project_environments` feature. The lifecycle:
    (`crates/aq-environment-builder/src/node.rs`). A node never advertises an
    environment by name. Do not add `postgres17-canary@2` to `node.json`
    `templates` or `template_allowlist` to make it appear.
-3. When the project sets `project.<id>.sandbox_check`, the server places
-   its tasks only on a node that passed those commands at its current boot
-   and worker build. The node lists its open jobs at
+3. When the project sets `project.<id>.node_check`, the server places
+   its tasks only on a node that passed those commands in the attempt's
+   sandbox setup. A new boot or worker build runs them again while the
+   earlier pass stands. The node lists its open jobs at
    `GET /v1/worker/environments/qualify`, runs them in a sandbox set up as
    the attempt's (same template, resources, network mode, PostgreSQL and
    build cache; `crates/aq-worker/src/sandbox_driver/qualify.rs`) and posts
    pass or fail with the last 4 KiB of output to
-   `POST /v1/worker/environments/qualify/complete`. No operator list of
-   node boots is kept.
+   `POST /v1/worker/environments/qualify/complete`. A job it cannot run, or
+   one still running after the job's `limit_secs`
+   (`project.<id>.node_check_limit_secs`), is posted as a failure with the
+   reason. No operator list of node boots is kept.
 4. The server places the task on a node that holds that digest. The worker
    creates the sandbox with a private tmpfs at `/run/aq-postgres`. Its 2 GiB
    limit accommodates concurrent test database clones and write-ahead logs.

@@ -38,6 +38,8 @@ pub enum ReconcileDisposition {
 
 mod closure;
 use closure::closure_request;
+mod lost;
+pub use lost::{LostWork, push_lost_work};
 mod replay;
 #[cfg(test)]
 use replay::Receipt;
@@ -165,8 +167,14 @@ pub struct OwedSource {
     pub claimed: bool,
     pub author: Option<aq_worker_protocol::git_author::GitAuthor>,
 }
+/// Whether `a`'s agent may have run: its host's start was journaled, or it left a result claim.
+/// Without either nothing but AQ itself wrote its worktree, so there is no work to push.
+fn agent_launched(a: &Attempt) -> bool {
+    a.native_host.as_ref().is_some_and(|h| h.start_intended)
+        || a.result.as_ref().is_some_and(|h| h.claim.is_some())
+}
 /// The candidates for an owed source push in `config.state_dir`'s journal (none without a
-/// journal). Whether one is owed is the worktree's to say (`aq_node_git::Node::owes_push`).
+/// journal, none for an attempt that never launched an agent). Whether one is owed is the worktree's to say (`aq_node_git::Node::owes_push`).
 pub fn owed_source_candidates(config: &NativeConfig, node: Uuid) -> Result<Vec<OwedSource>> {
     let root = config.state_dir.join("journal");
     if std::fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
@@ -182,7 +190,7 @@ pub fn owed_source_candidates(config: &NativeConfig, node: Uuid) -> Result<Vec<O
         });
         let claimed = (a.result.as_ref().and_then(|h| h.claim.as_ref()))
             .is_some_and(|c| !preserved(&c.bytes));
-        (!retained).then(|| OwedSource {
+        (!retained && agent_launched(a)).then(|| OwedSource {
             attempt: *id,
             worktree,
             claimed,
@@ -191,6 +199,50 @@ pub fn owed_source_candidates(config: &NativeConfig, node: Uuid) -> Result<Vec<O
     });
     Ok(owed.collect())
 }
+/// Produce archive reclamation evidence from the validated journal while holding its owner lock.
+pub fn reclamation_receipts(
+    config: &NativeConfig,
+    node: Uuid,
+) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+    reclamation_receipts_at(&config.state_dir, node, config.capacity.clone())
+}
+
+/// Validate legacy archived journals too; an unreadable journal never authorizes deletion.
+pub fn reclamation_receipts_at(
+    state_dir: &std::path::Path,
+    node: Uuid,
+    limits: Limits,
+) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+    let root = state_dir.join("journal");
+    if !root.exists() {
+        return Ok(None);
+    }
+    let _held = aq_node_service::session::own_state_root(state_dir)?;
+    let journal = Journal::open(&root, node, limits)?;
+    let mut receipts = Vec::new();
+    for (attempt, a) in &journal.state().attempts {
+        let Some(h) = &a.result else {
+            return Ok(None);
+        };
+        if a.native_host.as_ref().is_none_or(|h| h.stopped.is_none())
+            || !h.source.has_confirmed_retention()
+            || (h.claim.is_some() && h.receipt.is_none())
+        {
+            return Ok(None);
+        }
+        let receipt = if let Some(receipt) = &h.source.terminal_retention_receipt {
+            serde_json::to_value(receipt)?
+        } else {
+            serde_json::to_value(&h.source.receipt)?
+        };
+        receipts.push(aq_node_service::disk::RetainedSource {
+            attempt: *attempt,
+            receipt,
+        });
+    }
+    Ok((!receipts.is_empty()).then_some(receipts))
+}
+
 fn attempts_where(
     config: &NativeConfig,
     node: Uuid,
@@ -214,6 +266,40 @@ fn attempts_where(
 /// and outboxes. Repeated calls are safe after partial delivery/response loss.
 /// A successful call does not authorize new execution or release local holds.
 pub async fn reconcile_native(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    attempt: Uuid,
+) -> Result<ReconcileDisposition> {
+    let directory = completion_directory(worker, config, attempt);
+    let (worker, config) = (worker.clone(), config.clone());
+    crate::sandbox_driver::completion::bounded_owned(
+        directory,
+        attempt,
+        crate::sandbox_driver::completion::Wait::ReconcileNative,
+        async move { Box::pin(reconcile_inner(&worker, &config, attempt)).await },
+    )
+    .await
+}
+
+fn completion_directory(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    attempt: Uuid,
+) -> Option<std::path::PathBuf> {
+    let state = Journal::inspect(
+        &config.state_dir.join("journal"),
+        worker.node_id,
+        config.capacity.clone(),
+    )
+    .ok()?;
+    let host = state.attempts.get(&attempt)?.native_host.as_ref()?;
+    Some(crate::native::launch::claude_driver_dir(
+        &host.intent.host_root,
+        host.intent.launch_id,
+    ))
+}
+
+async fn reconcile_inner(
     worker: &WorkerConfig,
     config: &NativeConfig,
     attempt_id: Uuid,
@@ -479,7 +565,23 @@ pub async fn salvage_interrupted(
     config: &NativeConfig,
     attempt: Uuid,
 ) -> Result<SalvageDisposition> {
-    if let Some(done) = settled(Box::pin(reconcile_native(worker, config, attempt)).await?) {
+    let directory = completion_directory(worker, config, attempt);
+    let (worker, config) = (worker.clone(), config.clone());
+    crate::sandbox_driver::completion::bounded_owned(
+        directory,
+        attempt,
+        crate::sandbox_driver::completion::Wait::ReconcileNative,
+        async move { Box::pin(salvage_inner(&worker, &config, attempt)).await },
+    )
+    .await
+}
+
+async fn salvage_inner(
+    worker: &WorkerConfig,
+    config: &NativeConfig,
+    attempt: Uuid,
+) -> Result<SalvageDisposition> {
+    if let Some(done) = settled(Box::pin(reconcile_inner(worker, config, attempt)).await?) {
         return Ok(done);
     }
     let Some(ExecutorConfig::ClaudeDockerLocalResultLocal { settings, .. }) = &config.executor

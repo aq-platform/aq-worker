@@ -172,6 +172,46 @@ fn missing_owner_original_execution_expiry_and_changed_boot_refuse_new_publicati
     assert_eq!(f.client().submit(f.input()).unwrap().exit_code, 13);
     assert!(!f.path().exists());
 }
+/// A claim made while no worker owns the intake (the seconds of a worker restart) waits and is
+/// published once an owner is back. The wait ends at the original execution deadline, with
+/// nothing published.
+#[test]
+fn a_claim_waits_for_an_absent_owner_until_it_returns_or_the_execution_deadline_passes() {
+    let mut f = Fixture::new();
+    f.release_owner();
+    let next_worker = File::open(f.dir.path().join(wire::OWNER_LOCK_FILE)).unwrap();
+    let mut waits = 0;
+    let taken = f
+        .client()
+        .submit_when_owned(f.input(), || {
+            waits += 1;
+            fs2::FileExt::try_lock_exclusive(&next_worker).unwrap();
+        })
+        .unwrap();
+    assert_eq!((waits, taken.exit_code), (1, 10), "{}", taken.value);
+    assert!(f.path().exists());
+
+    let mut f = Fixture::new();
+    f.release_owner();
+    let stamp = aq_agent_client::journal::Stamp::now().unwrap();
+    let mut waits = 0;
+    let expired = f
+        .client()
+        .submit_when_owned(f.input(), || {
+            waits += 1;
+            f.presence(Presence {
+                schema_version: 1,
+                binding_digest: f.binding.digest().unwrap(),
+                kernel_boot_id: stamp.boot_id,
+                original_execution_deadline_boot_ns: 1,
+                original_hard_deadline_boot_ns: (stamp.boottime_ms + 20_000) * 1_000_000,
+            });
+        })
+        .unwrap();
+    assert_eq!((waits, expired.exit_code), (1, 13), "{}", expired.value);
+    assert_eq!(expired.value["phase"]["code"], "owner_unavailable");
+    assert!(!f.path().exists());
+}
 #[test]
 fn acknowledgment_pins_foreign_bytes_and_owner_loss_cannot_become_live_acceptance() {
     let mut f = Fixture::new();

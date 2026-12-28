@@ -3,7 +3,7 @@
 For the separately tagged, opt-in slim runtime, see [staged slim validation](slim-sandbox.md). The default and its legacy compatibility path remain unchanged.
 
 This runbook ships a new docker-local template in the hosted worker bundle.
-The template is built from a runtime bundle that pins OpenCode 1.18.35 and
+The template is built from a runtime bundle that pins OpenCode 1.19.6 and
 Antigravity 1.5.25 (`packaging/sandbox/pins.json`). The owner or an operator
 runs every step on the build node and the gateway host. Nothing here runs in a
 sandbox or in CI.
@@ -60,7 +60,7 @@ pins:
 ```sh
 jq '.entries[] | select(.name == "aq-tools" and .version == "2")
     | {image_digest, harness_versions}' vault/templates/allowlist.json
-# harness_versions: "opencode": "1.18.35", "antigravity": "1.5.25", plus codex and claude
+# harness_versions: "opencode": "1.19.6", "antigravity": "1.5.25", plus codex and claude
 ```
 
 To rescan the archive without changing the allowlist, run
@@ -93,7 +93,7 @@ TEMPLATE_IMAGE="127.0.0.1:5000/aq/template@$TEMPLATE_DIGEST"
 
 ```sh
 docker run --rm --network none -e HOME=/tmp -e OPENCODE_DISABLE_AUTOUPDATE=1 \
-  --entrypoint /opt/aq/bin/opencode "$TEMPLATE_IMAGE" --version    # 1.18.35
+  --entrypoint /opt/aq/bin/opencode "$TEMPLATE_IMAGE" --version    # 1.19.6
 docker run --rm --network none -e HOME=/tmp -e AGY_CLI_DISABLE_AUTO_UPDATE=true \
   --entrypoint /opt/aq/bin/agy "$TEMPLATE_IMAGE" --version    # 1.5.25
 ```
@@ -119,7 +119,7 @@ python3 -I packaging/service/prepare-worker-install.py \
 The restage refuses, and publishes nothing, when any of these holds:
 
 - the allowlist has no single entry `aq-tools@2`;
-- that entry's `harness_versions` lack `opencode` 1.18.35 or `antigravity` 1.5.25
+- that entry's `harness_versions` lack `opencode` 1.19.6 or `antigravity` 1.5.25
   (the versions in `pins.json`);
 - `--template-image` does not end in the entry's `image_digest`, or its registry
   is not a numeric loopback address;
@@ -240,7 +240,7 @@ Require a report from each enrolled node observed after `ROLLOUT_STARTED` and
 showing the expected worker revision. In its `sandbox_templates`, look for the
 exact `TEMPLATE_DIGEST` (hex with or without the `sha256:` prefix) and record
 its advertised `harness_versions`. For both opt-ins the version evidence must
-contain OpenCode `1.18.35` and Antigravity `1.5.25` for that same template.
+contain OpenCode `1.19.6` and Antigravity `1.5.25` for that same template.
 An empty template list or missing version evidence leaves scheduler placement
 unverified, even if the receiver reports a successful pull.
 

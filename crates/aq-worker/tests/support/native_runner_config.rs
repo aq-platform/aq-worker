@@ -78,6 +78,7 @@ pub(crate) fn config() -> (tempfile::TempDir, NativeConfig) {
         harness_qualifications: vec![artifact("harness-qualification")],
         template_allowlist: None,
         template_harness_qualifications: Default::default(),
+        admission_race_limit: 3,
         inventory_ttl_ms: 1000,
         executor: None,
         node_git: None,

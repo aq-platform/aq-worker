@@ -104,6 +104,8 @@ struct Shared {
     access: Option<AccessHeaders>,
     credential: RwLock<Credential>,
     closed: watch::Sender<bool>,
+    /// Closed by the drop of a channel that keeps its directory: the serving task leaves it.
+    detached: std::sync::atomic::AtomicBool,
     /// An upstream 401 for a credential version: re-issue now if that is
     /// still the held version (bounded).
     stale: StaleSignal,
@@ -205,7 +207,7 @@ pub struct AgentChannel {
     serve: Option<JoinHandle<()>>,
     rotate: Option<JoinHandle<()>>,
     _lock: std::fs::File,
-    /// Set by [`AgentChannel::detach`]: the directory outlives this channel.
+    /// Set by [`AgentChannel::keep_directory`]: the directory outlives this channel.
     keep: bool,
 }
 
@@ -401,6 +403,7 @@ impl AgentChannel {
                 expires_at_ms: issued.expires_at_ms,
             }),
             closed: watch::channel(false).0,
+            detached: false.into(),
             stale: StaleSignal::default(),
             not_after_ms: config.not_after_ms,
             suspension: Default::default(),
@@ -412,7 +415,7 @@ impl AgentChannel {
             #[cfg(feature = "environment-try")]
             checkpointing: Arc::default(),
         });
-        let serving = shared.clone();
+        let (serving, ended) = (shared.clone(), shared.clone());
         let directory = config.directory.clone();
         let serve = tokio::spawn(async move {
             let closed = serving.closed.subscribe();
@@ -427,7 +430,9 @@ impl AgentChannel {
             )
             .await;
             // However the channel closed, later calls fail at connect.
-            let _ = remove(&directory);
+            if !ended.detached.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = remove(&directory);
+            }
         });
         let rotate = tokio::spawn(rotate(shared.clone(), issuer));
         tracing::info!(target: "aq_agent_channel", attempt_id = %config.attempt_id, "agent channel open");
@@ -497,13 +502,21 @@ impl AgentChannel {
     /// later node process to open again in place (re-adoption of a running agent). Until
     /// then the agent's calls fail at connect.
     pub fn detach(mut self) {
-        // Aborted before the close in Drop, so the serving task never reaches its removal.
-        for task in [self.rotate.take(), self.serve.take()]
-            .into_iter()
-            .flatten()
-        {
-            task.abort();
+        self.keep_directory();
+    }
+    /// Resolves once the serving task has ended, aborted or not.
+    #[cfg(test)]
+    pub(crate) fn serving(&self) -> impl std::future::Future<Output = ()> + use<> {
+        let serve = self.serve.as_ref().unwrap().abort_handle();
+        async move {
+            while !serve.is_finished() {
+                tokio::task::yield_now().await;
+            }
         }
+    }
+    /// From now on dropping the channel detaches it; only [`AgentChannel::stop`] and its own
+    /// closure remove the directory.
+    pub fn keep_directory(&mut self) {
         self.keep = true;
     }
     /// Close, wait for the serving tasks and remove the socket directory.
@@ -520,13 +533,16 @@ impl AgentChannel {
 }
 impl Drop for AgentChannel {
     fn drop(&mut self) {
-        self.shared.close("dropped");
+        // Said before the close: an abort does not interrupt a serving task that is running,
+        // and that task may still reach its removal.
+        (self.shared.detached).store(self.keep, std::sync::atomic::Ordering::SeqCst);
         for task in [self.rotate.take(), self.serve.take()]
             .into_iter()
             .flatten()
         {
             task.abort();
         }
+        self.shared.close("dropped");
         if !self.keep {
             let _ = remove(&self.directory);
         }

@@ -89,6 +89,19 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
     else {
         anyhow::bail!("result worker identity absent")
     };
+    // The harness's typed provider-limit stop, never a successful turn that mentions one.
+    let failed = !matches!(
+        stop.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    );
+    let provider_limit = aq_handoff_note::provider_limit(claim.conclusion.as_str())
+        .filter(|_| failed)
+        .map(|wait| aq_admission::transport::ProviderLimit {
+            reset_at_ms: wait.map(|wait| {
+                let wait = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                aq_handoff_note::now_ms().saturating_add(wait)
+            }),
+        });
     let report = ResultReport {
         schema_version: 1,
         operation_id: c.operation_id,
@@ -104,6 +117,8 @@ fn build_report(a: &crate::native::journal::Attempt, h: &ResultHistory) -> Resul
         pending_effect_ids: vec![],
         conclusion: Label::new(h.source.result_conclusion(claim.conclusion.as_str()))?,
         agent_turns: stopped.agent_turns,
+        provider_limit,
+        started_head: h.source.started_head.clone(),
     };
     result_record::validate_report(&report)?;
     Ok(report)
@@ -138,7 +153,10 @@ async fn replay_report<J: ResultJournal>(
 /// journaled before the first send and is resent on recovery), else `ReportUnknown`.
 pub(crate) fn report_failure_code(error: &anyhow::Error) -> wire::RecoveryCode {
     use aq_node_service::native_transport::{ResendsExhausted, server_failure};
-    if error.downcast_ref::<ResendsExhausted>().is_some() || server_failure(error) {
+    if error.is::<ReportUploadWaitExceeded>()
+        || error.downcast_ref::<ResendsExhausted>().is_some()
+        || server_failure(error)
+    {
         wire::RecoveryCode::ReportUploadPending
     } else {
         wire::RecoveryCode::ReportUnknown
@@ -187,8 +205,8 @@ pub(in crate::native) async fn send_report(
         intent.bytes == serde_json::to_vec(&intent.request)?,
         "result request bytes changed"
     );
-    let receipt = client
-        .report(
+    let receipt = bounded_upload(
+        client.report(
             &intent.request,
             &history.scope.binding.expected_outcome,
             &history
@@ -197,7 +215,40 @@ pub(in crate::native) async fn send_report(
                 .context("result actual stop absent")?
                 .stopped_receipt,
             history.source.pushed_headers(),
-        )
-        .await?;
+        ),
+    )
+    .await?;
     Ok((intent.digest.clone(), receipt))
+}
+
+/// Bound the whole upload (including retries), retaining the original report
+/// intent on expiry. A response may have been lost; recovery replays its ID.
+#[derive(Debug)]
+struct ReportUploadWaitExceeded;
+impl std::fmt::Display for ReportUploadWaitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("report_upload_wait_exceeded")
+    }
+}
+impl std::error::Error for ReportUploadWaitExceeded {}
+async fn bounded_upload<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(120), future)
+        .await
+        .map_err(|_| anyhow::Error::new(ReportUploadWaitExceeded))?
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn stalled_upload_has_a_retryable_typed_failure() {
+        let error = bounded_upload(std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        assert!(error.is::<ReportUploadWaitExceeded>());
+        assert_eq!(
+            report_failure_code(&error),
+            wire::RecoveryCode::ReportUploadPending
+        );
+    }
 }

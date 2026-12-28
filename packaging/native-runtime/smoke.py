@@ -476,6 +476,7 @@ def smoke():
         command([str(IMAGE / 'codex-code-mode-host'), '--help'], env, '--listen')
         command([str(IMAGE / 'codex-path/rg'), '--version'], env, 'ripgrep')
         command([str(IMAGE / 'codex-resources/bwrap'), '--version'], env, 'bubblewrap')
+        command(['/usr/bin/curl', '--version'], env, 'curl')
         command(['/usr/bin/bwrap', '--version'], env, 'bubblewrap')
         command(['/usr/bin/rg', '--version'], env, 'ripgrep')
         command(['/usr/bin/tini', '--version'], env, 'tini')

@@ -1,0 +1,14 @@
+OpenCode archive members: ['package/package.json', 'package/bin/opencode']
+opencode --version: exit 0
+opencode --help: exit 0
+opencode run --help: exit 0
+Mapper flags: run --format json --pure --model verified
+codex-code-mode-host: 58960408 bytes, sha256=9bfdaf2e6b076332cef23bc463e7546688400a5cb2ea9ccce45d31c0be907012, matches Codex 0.180.0
+codex-path/rg: 5220648 bytes, sha256=a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613, matches Codex 0.180.0
+codex-resources/bwrap: 492984 bytes, sha256=91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74, matches Codex 0.180.0
+All historical publications byte-identical to supplied main
+aq-harness-catalog-0.1.6.tar.gz: 10027 bytes, sha256=167fe28dad6536414dbdea9a98a69b42cf01e710e68b2684f5491588b716f270
+aq-harness-catalog-0.1.6.json: 712 bytes, sha256=d98fb57a48ef7326da17a67d2969e705d782ebca9e529ec12172c3e9ce798a40
+aq-admission-0.3.11.tar.gz: 241537 bytes, sha256=c0741bbb388a11f288e7c5d6b0d93d1722088be78ac7d34d22d969389e9a0f2e
+aq-admission-0.3.11.json: 12843 bytes, sha256=9d29c6c2804c16a17eb33b1d35fc90e0698c10199ebcdf2f6bfc345c9b8b7f2f
+Catalog metadata, verified installer, packaging materialization, helpers, manifests and standalone vendor: PASS

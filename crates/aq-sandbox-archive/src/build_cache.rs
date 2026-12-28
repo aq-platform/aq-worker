@@ -198,6 +198,11 @@ impl BuildCacheConfig {
         })
     }
 
+    /// The node-owned cache root, for disk accounting.
+    pub fn root(&self) -> &Path {
+        &self.0.root
+    }
+
     /// Applies the node's Settings, as the last control reply carried them.
     pub fn with_node_limits(&mut self, node: LiveLimits) {
         self.0.node = node;
@@ -331,6 +336,8 @@ fn disk_bytes(path: &Path) -> u64 {
 }
 /// A build writes read-only directories (the cargo registry) that plain removal refuses.
 fn remove(path: &Path) {
+    let bytes = disk_bytes(path);
+    let existed = path.exists();
     fn writable(path: &Path) {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.is_dir()
@@ -344,6 +351,10 @@ fn remove(path: &Path) {
     if fs::remove_dir_all(path).is_err() {
         writable(path);
         let _ = fs::remove_dir_all(path);
+    }
+    if existed && !path.exists() {
+        tracing::info!(category="sandbox_images_caches", path=%path.display(), bytes,
+            retention_receipt="no_attempt:idle_cache_lease", "reclaimed build cache");
     }
 }
 fn name(path: &Path) -> &str {
@@ -1046,6 +1057,7 @@ mod tests {
         let limits = aq_protocol::NodeLimits {
             sandbox_headroom_bytes: 1,
             build_cache_keys_kept: 2,
+            recovery_pass_limit: None,
         };
         config.with_node_limits(LiveLimits(std::sync::Arc::new(std::sync::RwLock::new(
             Some(limits),

@@ -54,6 +54,15 @@ impl RetainedOwners {
         self.admitted.insert(id);
         Ok(())
     }
+    pub(super) fn drop_refused_inputs(&mut self, id: Uuid) {
+        self.bundles.remove(&id);
+        self.phase_bundles.remove(&id);
+        self.refresh_bundles.remove(&id);
+    }
+    pub(super) fn release_admission_race(&mut self, id: Uuid) {
+        self.drop_refused_inputs(id);
+        self.admitted.remove(&id);
+    }
     pub(super) fn new(state: &State) -> Self {
         Self {
             admitted: state.attempts.keys().copied().collect(),

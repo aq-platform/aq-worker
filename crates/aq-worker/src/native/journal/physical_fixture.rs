@@ -28,7 +28,8 @@ async fn native_result_actual_retained_owner_refuses_json_launch_and_dies_with_p
     assert!(h.pipeline().snapshot().await.unwrap().attempts[&h.id].result.as_ref().unwrap().claim.is_none());
     let lock=fs::File::open(channel.root().join("owner.lock")).unwrap();assert!(fs2::FileExt::try_lock_shared(&lock).is_err());
     drop(h.pipeline.take());
-    fs2::FileExt::try_lock_shared(&lock).unwrap();
+    // Blocking: a child another test is forking briefly holds an inherited copy; a real leak never returns.
+    fs2::FileExt::lock_shared(&lock).unwrap();
     assert!(channel.verify_for(&channel.binding().launch,grant.history().record_digest(),&channel.binding().expected_outcome,&history.scope.workspace.path,&history.scope.installation).is_err(),"historical owners never reconstruct live intake");
 }
 #[tokio::test]

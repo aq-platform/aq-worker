@@ -1,5 +1,6 @@
 //! `aq-worker run --service-config` and `aq-worker service ...` (spec 0007 phase 1):
 //! the glue between `aq-node-service` and the native pipeline.
+mod disk;
 mod enrollment;
 mod journal_snapshot;
 mod lost_attempt;
@@ -73,6 +74,17 @@ pub enum ServiceCmd {
     },
     /// Recover a retained checkout for an absent or quarantined sandbox.
     RecoverCheckout(recover_checkout::Checkout),
+    /// Queue a retained reconciliation archive after its recovery failure is fixed.
+    RecoverArchive {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        node: u32,
+        #[arg(long)]
+        slot: u32,
+        #[arg(long)]
+        archive_id: Uuid,
+    },
     /// Verify this worker's digest and checkpoint command in a pinned sandbox image.
     #[cfg(feature = "provider_records")]
     CheckSandboxWorker {
@@ -122,6 +134,22 @@ pub async fn dispatch(cmd: ServiceCmd) -> Result<()> {
         ServiceCmd::Uninstall { profile, purge } => uninstall(&profile, purge),
         ServiceCmd::Status { profile } => status(&profile),
         ServiceCmd::RecoverCheckout(checkout) => checkout.run().await,
+        ServiceCmd::RecoverArchive {
+            profile,
+            node,
+            slot,
+            archive_id,
+        } => {
+            let (machine, _) = loaded(&profile)?;
+            ensure!(
+                machine.enrolled_nodes().contains(&node)
+                    && (1..=aq_protocol::MAX_NODE_SLOTS).contains(&slot),
+                "unknown node or slot"
+            );
+            machine
+                .for_node(node)
+                .request_archived_recovery(slot, archive_id)
+        }
         #[cfg(feature = "provider_records")]
         ServiceCmd::CheckSandboxWorker { socket, image } => {
             use aq_sandbox_archive::docker_engine::{Api, UnixSocketTransport, validate_socket};
@@ -209,6 +237,7 @@ fn start_observations(
             poll: ms(o.poll_ms),
             retry_start: ms(o.retry_start_ms),
             retry_max: ms(o.retry_max_ms),
+            refusal_window: std::time::Duration::from_secs(60),
             finish_drain: ms(o.finish_drain_ms),
         };
         let directory = config.state_root.join("observations");
@@ -430,6 +459,17 @@ fn restart_reason(ctx: &SlotContext, attempt: Uuid) -> HandoffReason {
     recorded_handoff(&ctx.host_root, attempt).unwrap_or(HandoffReason::Restart)
 }
 
+impl NativeSlotBackend {
+    /// Failed source recovery passes before its hold: one pass before the supervisor's own
+    /// limit, which follows the server's Setting once a control reply carried it.
+    fn source_pass_limit(&self, node: Uuid) -> u32 {
+        let limits = self.sessions.get(&node).and_then(|session| {
+            *(session.limits.read()).unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let configured = self.source_recovery_pass_limit + 1;
+        aq_protocol::NodeLimits::recovery_pass_limit(limits.as_ref(), configured) - 1
+    }
+}
 #[async_trait::async_trait]
 impl SlotBackend for NativeSlotBackend {
     async fn node_control(
@@ -523,6 +563,15 @@ impl SlotBackend for NativeSlotBackend {
         let root = &settings.host.root;
         destroy_claimed_sandboxes(&mut backend, root, ctx.node_id, &claimed).await
     }
+    fn reclamation_receipts(
+        &self,
+        ctx: &SlotContext,
+    ) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
+        aq_worker::native::runner::reclamation_receipts(&self.native_config(ctx)?, ctx.node_id)
+    }
+    fn host_alive(&self, ctx: &SlotContext) -> bool {
+        aq_session_host::SessionHost::any_running(&ctx.host_root)
+    }
     fn retained_attempts(&self, ctx: &SlotContext) -> Result<Vec<Uuid>> {
         retained_attempts(&self.native_config(ctx)?, ctx.node_id)
     }
@@ -530,16 +579,36 @@ impl SlotBackend for NativeSlotBackend {
         unconfirmed_retention_attempt(&self.native_config(ctx)?, ctx.node_id)
     }
     fn unconfirmed_worktree_claim(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
-        aq_worker::native::runner::unconfirmed_worktree_claim(
+        let pending = aq_worker::native::runner::unconfirmed_worktree_claim(
             &self.native_config(ctx)?,
             ctx.node_id,
-        )
+        )?;
+        let kept = recovery::terminal_retention::released(&ctx.state_dir)?;
+        Ok(pending.filter(|attempt| kept.as_ref().is_none_or(|k| k.attempt_id != *attempt)))
+    }
+    fn build(&self) -> &str {
+        env!("AQ_WORKER_VERSION")
     }
     async fn owed_push(&self, ctx: &SlotContext) -> Result<Option<Uuid>> {
         self.owed_source_push(ctx).await
     }
     async fn push_owed(&self, ctx: &SlotContext, attempt: Uuid) -> Result<()> {
         self.push_owed_source(ctx, attempt).await
+    }
+    async fn owed_push_final(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+        error: &anyhow::Error,
+    ) -> bool {
+        self.owed_push_refused_for_good(ctx, attempt, error).await
+    }
+    async fn keep_owed(
+        &self,
+        ctx: &SlotContext,
+        attempt: Uuid,
+    ) -> Result<aq_node_service::KeptPush> {
+        self.keep_owed_source(ctx, attempt).await
     }
 }
 
@@ -609,9 +678,25 @@ impl aq_environment_builder::node::Templates for NodeTemplates {
         let mut docker = self.0.clone();
         docker.admit(std::slice::from_ref(environment))?;
         let digest = aq_worker::backend::TemplateDigest::parse(environment.digest.clone())?;
+        let transport =
+            aq_worker::backend::docker_local::UnixSocketTransport::new(docker.socket.clone());
         let mut backend =
-            aq_worker::backend::docker_local::DockerLocalBackend::connect_unix(docker).await?;
-        Ok(backend.pull_template(&digest).await?)
+            aq_worker::backend::docker_local::DockerLocalBackend::connect_template_checker(
+                docker, transport,
+            )
+            .await
+            .map_err(|error| {
+                use aq_environment_builder::node::PullError;
+                use aq_worker::backend::BackendError;
+                let detail = format!("connect sandbox daemon: {error}");
+                match error {
+                    BackendError::Uncertain(_) | BackendError::Unavailable(_) => {
+                        PullError::Uncertain(detail)
+                    }
+                    _ => PullError::Failed(detail),
+                }
+            })?;
+        Ok(backend.ensure_template(&digest).await?)
     }
     async fn remove(
         &mut self,
@@ -659,7 +744,7 @@ async fn hold_environments(
         tracing::error!(%node, "admitted environments not held: {e:#}");
     }
 }
-/// Self-repair P47: runs the node's qualification jobs (the projects' `sandbox_check`) in
+/// Self-repair P47, R16: runs the node's qualification jobs (the projects' `node_check`) in
 /// sandboxes set up as its attempts' are, from the same live settings a slot admits with.
 #[cfg(feature = "project_environments")]
 async fn qualify_node(
@@ -717,10 +802,13 @@ async fn qualify_node(
                 boot_id: boot,
                 attempt_id: job.job_id,
             };
-            // An environment the node does not hold yet: the job stays open until it is pulled.
+            // An environment the node does not hold is the job's failure, with that reason.
+            let limit =
+                (job.limit_secs > 0).then(|| std::time::Duration::from_secs(job.limit_secs));
             let (driver, _lease) = driver_config(&settings, owner, &job, tree)?;
             let connect = DockerLocalBackend::connect_unix;
-            aq_worker::sandbox_driver::qualify::run(&driver, &job.commands, connect, stop).await
+            let commands = &job.commands;
+            aq_worker::sandbox_driver::qualify::run(&driver, commands, limit, connect, stop).await
         }
     };
     if let Err(e) = qualify::run(&server, git, work, interval, stop.clone(), sandbox).await {

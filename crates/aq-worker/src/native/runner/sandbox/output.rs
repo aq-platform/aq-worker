@@ -3,6 +3,7 @@ use super::{
     auth::{RunnerHttp, RunnerRoute, TerminalRoute},
     channels::TerminalDemand,
 };
+use crate::native::runner::upload_recovery::{REFUSAL, Recovery, WINDOW};
 use crate::native::terminal_output::{MAX_IMAGE_UPLOAD, OutputBatch, OutputRate, TerminalOutput};
 use anyhow::{Context, Result, ensure};
 use aq_session_host::terminal_output::{ControlEvent, OutputObserver};
@@ -132,19 +133,44 @@ impl SandboxOutput {
     }
     /// Upload runs independently from the observer and execution loop. Dropping
     /// a held HTTP future retains the exact pending exchange in this owner.
-    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-        let mut timer = tokio::time::interval(std::time::Duration::from_millis(50));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    pub async fn run(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
+        self.run_with_window(shutdown, WINDOW).await
+    }
+    pub(super) async fn run_with_window(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        window: std::time::Duration,
+    ) -> Result<()> {
+        let mut recovery = Recovery::new(window);
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
+            if recovery.expired() {
+                tracing::error!(
+                    reason = "observation_refusal",
+                    alarm = "output_upload_stalled",
+                    "upload recovery window exhausted; stopping blind attempt"
+                );
+                anyhow::bail!(REFUSAL);
+            }
             tokio::select! { biased;
                 changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { return Ok(()); } }
-                _ = timer.tick() => {
-                    tokio::select! { biased;
-                        changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { return Ok(()); } }
-                        result = self.upload_once() => { if self.http.authority_lost() { return result.map(|_| ()); } }
+                _ = tokio::time::sleep(recovery.delay()) => {}
+            }
+            tokio::select! { biased;
+                changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { return Ok(()); } }
+                result = tokio::time::timeout_at(recovery.deadline(), self.upload_once()) => {
+                    match result {
+                        Ok(result) if self.http.authority_lost() => return result.map(|_| ()),
+                        Ok(Ok(Some(_))) => recovery.succeeded(),
+                        Ok(Ok(None)) => {},
+                        Err(_) => {
+                            tracing::error!(reason = "observation_refusal", alarm = "output_upload_stalled",
+                                "upload recovery window exhausted; stopping blind attempt");
+                            anyhow::bail!(REFUSAL);
+                        }
+                        Ok(Err(_)) => recovery.failed(),
                     }
                 }
             }

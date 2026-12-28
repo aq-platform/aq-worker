@@ -99,12 +99,30 @@ impl DockerLocalBackend<UnixSocketTransport> {
 impl<T: DockerTransport> DockerLocalBackend<T> {
     /// Validates the configuration and proves the daemon is a rootless one.
     pub async fn connect(config: DockerLocalConfig, transport: T) -> Result<Self, BackendError> {
+        Self::connect_with_timeout_warnings(config, transport, true).await
+    }
+
+    /// The admitted poll owns failure logging and its backoff, including connection timeouts.
+    #[cfg(feature = "project_environments")]
+    pub async fn connect_template_checker(
+        config: DockerLocalConfig,
+        transport: T,
+    ) -> Result<Self, BackendError> {
+        Self::connect_with_timeout_warnings(config, transport, false).await
+    }
+
+    async fn connect_with_timeout_warnings(
+        config: DockerLocalConfig,
+        transport: T,
+        warn_on_timeout: bool,
+    ) -> Result<Self, BackendError> {
         config.validate()?;
         let api = Api::new(
             transport,
             API_VERSION,
             Duration::from_millis(config.api_timeout_ms),
-        );
+        )
+        .with_timeout_warnings(warn_on_timeout);
         let mut backend = Self {
             config,
             api,
@@ -335,6 +353,77 @@ impl<T: DockerTransport> DockerLocalBackend<T> {
         {
             Some(_) => Ok(()),
             None => Err(BackendError::Uncertain(UnconfirmedReason::BackendFailure)),
+        }
+    }
+
+    /// Admitted-template readiness uses the same pinned reference as launch. A local
+    /// image is sufficient; registry access is only necessary after a definitive 404.
+    /// Keep this separate from the launch path's explicit pull operation.
+    #[cfg(feature = "project_environments")]
+    pub async fn ensure_template(
+        &mut self,
+        digest: &TemplateDigest,
+    ) -> Result<(), aq_environment_builder::node::PullError> {
+        use aq_environment_builder::node::PullError;
+        let image = self
+            .config
+            .template_image(digest)
+            .ok_or_else(|| PullError::Failed("template digest not allowlisted".into()))?
+            .to_string();
+        if self.inspect_admitted_template(&image).await? {
+            return Ok(());
+        }
+        let path = format!("/images/create?fromImage={}", encode(&image));
+        let operation = format!("POST {API_VERSION}{path}");
+        let pull = self
+            .api
+            .send_with(DockerMethod::Post, &path, None, PULL_TIMEOUT)
+            .await;
+        // Docker can report a registry error in a 200 pull stream. Local inspect
+        // remains the proof, including when a concurrent pull made the image usable.
+        if self.inspect_admitted_template(&image).await? {
+            return Ok(());
+        }
+        let response = pull.map_err(|e| PullError::Uncertain(format!("{operation}: {e:?}")))?;
+        let error = format!(
+            "{operation}: HTTP {}; image inspect returned HTTP 404",
+            response.status
+        );
+        match response.status {
+            200..=299 => Err(PullError::Absent(error)),
+            400..=499 => Err(PullError::Failed(error)),
+            _ => Err(PullError::Uncertain(error)),
+        }
+    }
+
+    #[cfg(feature = "project_environments")]
+    async fn inspect_admitted_template(
+        &self,
+        image: &str,
+    ) -> Result<bool, aq_environment_builder::node::PullError> {
+        use aq_environment_builder::node::PullError;
+        let path = format!("{}/json", image_path(image));
+        let operation = format!("GET {API_VERSION}{path}");
+        let response = self
+            .api
+            .send(DockerMethod::Get, &path, None)
+            .await
+            .map_err(|e| PullError::Uncertain(format!("{operation}: {e:?}")))?;
+        match response.status {
+            200 => {
+                let image: Value = serde_json::from_slice(&response.body).map_err(|_| {
+                    PullError::Uncertain(format!("{operation}: invalid image JSON"))
+                })?;
+                if image["Id"].as_str().is_some_and(|id| !id.is_empty()) {
+                    Ok(true)
+                } else {
+                    Err(PullError::Uncertain(format!(
+                        "{operation}: image Id missing"
+                    )))
+                }
+            }
+            404 => Ok(false),
+            status => Err(PullError::Uncertain(format!("{operation}: HTTP {status}"))),
         }
     }
 

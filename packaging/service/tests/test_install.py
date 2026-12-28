@@ -21,6 +21,9 @@ from install_fixtures import BINARIES, CODE, ROOT, SCRIPT, downloadable_bundle, 
 # Keep the installer suite and its individual scenarios selectable from this module.
 from install_service_scenarios import (
     login_helper,
+    test_archive_recovery_queues_only_the_named_generation,
+    test_slot_release_leaves_the_order_for_the_worker,
+    test_slot_release_is_ok_only_once_the_slot_is_archived,
     test_server_login_enables_manual_sessions_and_remains_private,
     test_invalid_delivery_writes_no_secrets,
     test_receipt_retry_does_not_restart_twice,
@@ -149,6 +152,7 @@ print((root / "answer.json").read_text())
                 assert set(body) == {"operation_id", "report"}
                 for header in ("x-aq-receiver-id", "x-aq-receiver-version", "x-aq-receiver-features"):
                     assert headers[header] == server["polls"][-1][header]
+                server.setdefault("report_bytes", []).append(request.data)
                 server["reports"].append(body)
                 if server["lose_ack"]:
                     server["lose_ack"] = False
@@ -314,8 +318,8 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
         "--expected-boot-id", job["boot_id"],
     ]]]
     assert len(server["polls"]) == 4
-    features = ("held_slot_diagnosis_v1,slot_release_v1" if config.name == "ms1" else
-                                  "held_slot_diagnosis_v1,slot_release_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
+    features = ("held_slot_diagnosis_v1,slot_release_v1,slot_recover_archive_v1" if config.name == "ms1" else
+                                  "held_slot_diagnosis_v1,slot_release_v1,slot_recover_archive_v1,sandbox_startup_v1,receiver_update_v1,service_restart_v1")
     assert all(headers["x-aq-receiver-version"] == "2" and
                headers["x-aq-receiver-features"] == features and
                headers["x-aq-receiver-id"] == ("local_diagnosis" if config.name == "ms1" else "hosted")
@@ -331,9 +335,9 @@ def test_held_slot_diagnosis_replays_scoped_report(held_slot_receiver, tmp_path)
 
 @pytest.mark.parametrize(("case", "status", "invocations"), [
     ("node", "stale_node", 0),
-    ("boot", "stale_boot", 1),
-    ("attempt", "stale_attempt", 1),
-    ("generation", "wrong_generation", 1),
+    ("boot", "assignment_mismatch", 1),
+    ("attempt", "assignment_mismatch", 1),
+    ("generation", "assignment_mismatch", 1),
     ("journal_missing", "unavailable", 1),
     ("older_worker", "unsupported", 1),
     ("extra_command", "invalid_scope", 0),
@@ -370,6 +374,12 @@ def test_held_slot_diagnosis_reports_only_scoped_evidence(
     elif case == "bad_output":
         diagnosis["journal_attempt"]["stopped_receipt_digest"] = str(worker)
     expected = {"status": status}
+    if status == "assignment_mismatch":
+        journal = diagnosis["journal_attempt"]
+        expected["expected_identity"] = {
+            "status": "known", "attempt_id": journal["attempt_id"],
+            "assignment_generation": journal["generation"], "boot_id": journal["boot_id"],
+        }
     if status == "unavailable":
         expected["missing_evidence"] = {
             "journal_missing": "journal_missing",
@@ -412,6 +422,23 @@ def test_held_slot_projects_recovery_failures(held_slot_receiver):
     details = poll(diagnosis)["report"]["details"]
     assert details["missing_evidence"] == "recovery_in_progress"
     assert details["diagnosis"] == diagnosis
+
+
+def test_held_slot_diagnosis_while_recovery_owns_the_slot_answers_with_its_identity(held_slot_receiver):
+    # The worker answers from the published binding while a source-recovery pass holds
+    # the slot lock: the reported identity, with the typed busy gap and retry action.
+    server, job, diagnosis, worker, poll, calls = held_slot_receiver
+    diagnosis.update(hold_code="result_source_retention_failed",
+                     missing_evidence="recovery_in_progress", recovery_owner="aq_owner",
+                     recovery_failures={"count": 8, "last_cause": "source_transport_unconfirmed"})
+    journal = diagnosis["journal_attempt"]
+    assert (journal["attempt_id"], journal["generation"], journal["boot_id"]) == (
+        job["expected_attempt_id"], job["expected_generation"], job["boot_id"])
+    report = poll({**diagnosis, "next_action": "retry_inspection"})["report"]
+    assert report == {"ok": True, "phase": "held_slot_diagnosis",
+                      "details": {"status": "observed", "diagnosis": diagnosis}}
+    assert report["details"]["diagnosis"]["missing_evidence"] == "recovery_in_progress"
+    assert len(calls()) == 1
 
 
 def test_receiver_handles_v1_diagnostic_poll(held_slot_receiver):
@@ -961,7 +988,7 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
     (config / "service.toml").write_text(f'slots = 1\nnative_template = "{original_path}"\n')
     (config / "slots/1/worker.toml").write_text(f'server_url = "{origin}"\n')
     settings = {
-        "opencode": ("1.18.35", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
+        "opencode": ("1.19.6", "aq.opencode-result-local-adapter", "/opt/aq/bin/opencode"),
         "antigravity": ("1.5.25", "aq.antigravity-docker-result-local-adapter", "/opt/aq/harnesses/antigravity/agy"),
     }
     allowlist = {"schema_version": 1, "entries": [{"name": "aq-tools", "version": "2",
@@ -1088,6 +1115,18 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     target = config / "login-sync.py"
     target.write_text("old_receiver = True\n")
     monkeypatch.setattr(helper, "__file__", str(target))
+    # Two more hosted profiles on this machine run the same worker file; one is another server's.
+    siblings = {}
+    for name, sibling_origin in [("sibling", origin), ("elsewhere", "https://other.example")]:
+        sibling = tmp_path / name
+        sibling.mkdir()
+        (sibling / "hosted-install.json").write_text(json.dumps({"origin": sibling_origin, "bundle_sha256": "a" * 64}))
+        (sibling / "service.toml").write_text(f'profile = "{name}"\nnative_template = "{sibling / "native.json"}"\n')
+        (sibling / "native.json").write_text(json.dumps({"kept": name, "executor": {"settings": {"host": {
+            "root": "kept", "helper": {"path": "/old/aq-session-host", "artifact": {"digest": "0" * 64}}}}}}))
+        siblings[name] = (sibling / "native.json").read_text()
+    (tmp_path / "broken").mkdir()  # no service.toml: reported, and the update still completes
+    (tmp_path / "broken/hosted-install.json").write_text(json.dumps({"origin": origin}))
     # The newer bundle names another image, and the installer that pins it.
     newer = tmp_path / "newer"
     shutil.copytree(package, newer)
@@ -1149,6 +1188,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert (runtime / "aq-worker").read_text() == "old worker"
     assert "rust@sha256:" in native.read_text() and "rust-node" not in native.read_text()
     assert not any("restart" in c for c in commands)
+    assert all((tmp_path / name / "native.json").read_text() == text for name, text in siblings.items())
     # The worker service's UMask=0022 is installed regardless: its next restart takes it.
     dropin = tmp_path / "xdg-config/systemd/user/aq-node@config.service.d/60-worktree-umask.conf"
     assert "[Service]\nUMask=0022\n" in dropin.read_text()
@@ -1196,6 +1236,13 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     assert entry == {"image": pinned, "digest": "sha256:" + "1" * 64}
     unpacked = tmp_path / "data/agent-q/installer" / bundle_digest
     assert updated["executor"]["settings"]["host"]["helper"]["path"] == str(unpacked / "aq-session-host")
+    # The sibling takes the replaced worker at its next restart, so it gets that worker's session
+    # host now; the rest of its template, and another server's profile, are left alone.
+    assert worker["repinned_session_hosts"] == ["sibling"] and worker["session_host_repin_failed"] == ["broken"]
+    sibling = json.loads((tmp_path / "sibling/native.json").read_text())
+    assert sibling["executor"]["settings"]["host"] == {"root": "kept", "helper": updated["executor"]["settings"]["host"]["helper"]}
+    assert sibling["kept"] == "sibling"
+    assert (tmp_path / "elsewhere/native.json").read_text() == siblings["elsewhere"]
     assert updated["adapter_manifest"] == str(unpacked / "adapter.json")
     assert (unpacked / "adapter.json").stat().st_mode & 0o777 == 0o600
     assert updated["executor"]["settings"]["host"]["docker_local"]["socket"] == str(socket), "the profile's socket is kept"
@@ -1220,7 +1267,7 @@ def test_a_receiver_update_applies_the_bundle_template_and_pulls_its_image_first
     again = helper.run_diagnostic(config, job)["details"]["worker"]
     assert os.path.samestat(installed, (runtime / "aq-worker").stat())
     assert any(c[:3] == ["systemctl", "--user", "restart"] and c[-1] == "aq-node@config.service" for c in commands)
-    assert again["image_pulled"] is False
+    assert again["image_pulled"] is False and "repinned_session_hosts" not in again
     assert not again["umask_dropin_installed"] and again["tightened_worktree_dirs"] == 0
     assert not any("pull" in c for c in commands)
 
@@ -1400,7 +1447,7 @@ def test_the_remote_check_reports_what_the_worker_service_says_without_secrets(t
                   "helper": {"path": str(present)}, "tmux": {"path": str(present)}}}}}
     (config / "native.json").write_text(json.dumps(native))
     (config / "service.toml").write_text(f'slots = 1\nnative_template = "{config / "native.json"}"\n')
-    log = "attempt failed: No such file or directory\ntoken sk-ant-oat01-abcDEF_123 seen\n" + "x" * 500 + "\n"
+    log = "attempt failed: No such file or directory\ntoken " + "".join(("sk-", "ant-", "oat01-", "abcDEF_123")) + " seen\n" + "x" * 500 + "\n"
     def fake_run(argv, **_):
         out = {"systemctl": "active\n", "journalctl": log}.get(Path(argv[0]).name, "aq-worker 0.5.1+abc\n")
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
@@ -1588,6 +1635,24 @@ def test_restaged_bundle_keeps_host_pins_and_takes_worker_and_installer_files(ho
         base_bundle=base, worker=worker, output=output, manifest=manifest, max_workspace_bytes=None))
     with tarfile.open(output / "install" / (plain["bundle_sha256"] + ".tar.gz")) as archive:
         assert archive.extractfile("native.json").read() == (original / "native.json").read_bytes()
+
+    # R3 (2026-12-20): the session host built with the worker replaces the base's and is pinned.
+    session_host = host["tmp"] / "new-aq-session-host"
+    session_host.write_text("a session host built with the new worker")
+    rolled = prepare.restage(argparse.Namespace(
+        base_bundle=base, worker=worker, session_host=session_host, output=output, manifest=manifest))
+    with tarfile.open(output / "install" / (rolled["bundle_sha256"] + ".tar.gz")) as archive:
+        shipped = archive.extractfile("aq-session-host").read()
+        assert archive.getmember("aq-session-host").mode & 0o111
+        native = json.loads(archive.extractfile("native.json").read())
+    assert shipped == session_host.read_bytes() != (original / "aq-session-host").read_bytes()
+    helper_pin = native["executor"]["settings"]["host"]["helper"]
+    assert helper_pin["artifact"]["digest"].removeprefix("sha256:") == hashlib.sha256(shipped).hexdigest()
+    base_native = json.loads((original / "native.json").read_text())
+    base_pin = base_native["executor"]["settings"]["host"]["helper"]
+    assert helper_pin["path"] == base_pin["path"] and helper_pin["artifact"]["digest"] != base_pin["artifact"]["digest"]
+    helper_pin["artifact"]["digest"] = base_pin["artifact"]["digest"]
+    assert native == base_native, "nothing else of the template changes"
 
 
 
@@ -2143,3 +2208,174 @@ def test_lfs_hosted_update_selects_bundled_git_and_keeps_enrollment(tmp_path):
     once = service.read_bytes()
     helper.configure(package, config, 'https://worker.example', '/usr/bin/podman', 1, 'a' * 64)
     assert service.read_bytes() == once
+
+
+@pytest.mark.parametrize("mismatch", ["attempt", "generation", "boot", "unknown"])
+def test_held_slot_reported_identity_can_retry_assignment_mismatch(held_slot_receiver, mismatch):
+    _, job, diagnosis, _, poll, _ = held_slot_receiver
+    journal = diagnosis["journal_attempt"].copy()
+    identity = {"status": "known", "attempt_id": journal["attempt_id"],
+                "assignment_generation": journal["generation"], "boot_id": journal["boot_id"]}
+    if mismatch in ("attempt", "unknown"):
+        job["expected_attempt_id"] = diagnosis["expected_attempt_id"] = str(uuid.uuid4())
+    elif mismatch == "generation":
+        job["expected_generation"] = diagnosis["expected_generation"] = journal["generation"] + 1
+    else:
+        job["boot_id"] = str(uuid.uuid4())
+    if mismatch == "unknown":
+        diagnosis["journal_attempt"] = None
+        diagnosis["missing_evidence"] = "journal_missing"
+    details = poll(diagnosis)["report"]["details"]
+    assert details == {"status": "assignment_mismatch", "expected_identity": (
+        {"status": "unknown", "missing_evidence": "journal_missing"}
+        if mismatch == "unknown" else identity
+    )}
+    # A later observation of a previously unknown journal uses the same wire identity.
+    diagnosis["journal_attempt"] = journal
+    job["operation_id"] = str(uuid.uuid4())
+    job["expected_attempt_id"] = diagnosis["expected_attempt_id"] = identity["attempt_id"]
+    job["expected_generation"] = diagnosis["expected_generation"] = identity["assignment_generation"]
+    job["boot_id"] = identity["boot_id"]
+    diagnosis["missing_evidence"] = None
+    assert poll(diagnosis)["report"]["details"]["status"] == "observed"
+
+
+def test_hold_diagnosis_projects_only_scoped_completion_receipts():
+    helper = login_helper()
+    attempt, boot, node, task = (str(uuid.uuid4()) for _ in range(4))
+    scope = {"node_id": node, "boot_id": boot, "slot": 1,
+             "expected_attempt_id": attempt, "expected_generation": 1}
+    journal = dict(boot_id=boot, journal_revision=1, attempt_id=attempt,
+                   generation=1, task_id=task, physical_stop_recorded=True,
+                   stopped_receipt_digest=None, result_scope_recorded=True,
+                   result_receipt_recorded=False)
+    journal.update(report_intent_recorded=True, result_failure="report_upload_pending")
+    entry = dict(attempt_id=attempt, wait="source_retention", state="bound_exceeded",
+                 observed_at_ms=1, private_path="must not escape")
+    diagnosis = dict(schema_version=1, node_id=node, slot=1, observed_at_ms=1,
+                     expected_attempt_id=attempt, expected_generation=1,
+                     hold_code="result_source_retention_failed", hold_attempt_id=attempt,
+                     journal_attempt=journal, missing_evidence="recovery_in_progress",
+                     recovery_owner="aq_owner", completion_waits=[entry])
+    report = helper.report_hold_evidence(json.dumps(diagnosis), scope, ["post_stop_v1"])
+    assert report["ok"]
+    assert report["details"]["diagnosis"]["journal_attempt"]["report_intent_recorded"] is True
+    assert report["details"]["diagnosis"]["journal_attempt"]["result_failure"] == "report_upload_pending"
+    projected = report["details"]["diagnosis"]["completion_waits"]
+    assert projected == [{key: entry[key] for key in
+                          ("attempt_id", "wait", "state", "observed_at_ms")}]
+    for field, invalid in (("attempt_id", str(uuid.uuid4())), ("wait", "private text"),
+                           ("state", "private text"), ("observed_at_ms", -1),
+                           ("observed_at_ms", True), ("observed_at_ms", 2**64)):
+        diagnosis["completion_waits"] = [{**entry, field: invalid}]
+        assert not helper.report_hold_evidence(json.dumps(diagnosis), scope, ["post_stop_v1"])["ok"]
+    for waits in (None, {}, [entry] * 8):
+        diagnosis["completion_waits"] = waits
+        assert not helper.report_hold_evidence(json.dumps(diagnosis), scope, ["post_stop_v1"])["ok"]
+    for waits in ([], [{**entry, "observed_at_ms": 0}],
+                  [{**entry, "observed_at_ms": 2**64 - 1}]):
+        diagnosis["completion_waits"] = waits
+        assert helper.report_hold_evidence(json.dumps(diagnosis), scope, ["post_stop_v1"])["ok"]
+
+
+@pytest.mark.parametrize("sections", [None, [], ["future_section"], ["post_stop_v1"]])
+def test_held_slot_post_stop_sections_follow_server_acceptance(held_slot_receiver, sections):
+    server, job, diagnosis, _, poll, calls = held_slot_receiver
+    if sections is not None:
+        job["accepted_sections"] = sections
+    # Capture the legacy main projection before adding the locally recorded fields.
+    legacy = json.dumps({"operation_id": job["operation_id"], "report": {
+        "ok": True, "phase": "held_slot_diagnosis",
+        "details": {"status": "observed", "diagnosis": diagnosis},
+    }}).encode()
+    diagnosis["journal_attempt"].update(report_intent_recorded=True,
+                                        result_failure="report_upload_pending")
+    diagnosis["completion_waits"] = [{
+        "attempt_id": job["expected_attempt_id"], "wait": "native_upload",
+        "state": "bound_exceeded", "observed_at_ms": 123,
+    }]
+    report = poll(diagnosis)
+    if sections == ["post_stop_v1"]:
+        assert report["report"]["details"]["diagnosis"] == diagnosis
+    else:
+        assert server["report_bytes"][-1] == legacy
+    # Replays must use the same projection as a fresh observation.
+    assert poll({"not": "read on duplicate"}) == report
+    assert len(calls()) == 1
+    # An operation replay after the server changes its acceptance must reprobe.
+    job["accepted_sections"] = [] if sections == ["post_stop_v1"] else ["post_stop_v1"]
+    changed = poll(diagnosis)
+    if not job["accepted_sections"]:
+        assert server["report_bytes"][-1] == legacy
+    else:
+        assert changed["report"]["details"]["diagnosis"] == diagnosis
+    assert len(calls()) == 2
+
+
+def test_held_slot_legacy_cached_receipt_drops_unnegotiated_fields(held_slot_receiver):
+    server, job, diagnosis, _, poll, calls = held_slot_receiver
+    expected = poll(diagnosis)
+    legacy = server["report_bytes"][-1]
+    prefix = "hold-diagnostic" if server["config"].name == "ms1" else "diagnostic"
+    path = server["config"] / f"{prefix}-receipt-2.json"
+    cached = json.loads(path.read_text())
+    cached.pop("accepted_sections")
+    evidence = cached["report"]["details"]["diagnosis"]
+    evidence["completion_waits"] = []
+    evidence["journal_attempt"].update(report_intent_recorded=True, result_failure=None)
+    path.write_text(json.dumps(cached))
+    assert poll({"not": "read on duplicate"}) == expected
+    assert server["report_bytes"][-1] == legacy
+    assert len(calls()) == 1
+    # Acceptance cannot authorize reusing this operation under another identity.
+    job["accepted_sections"] = ["post_stop_v1"]
+    job["slot"] += 1
+    assert poll(diagnosis)["report"]["details"] == {"status": "invalid_scope"}
+    assert len(calls()) == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("report_intent_recorded", None), ("report_intent_recorded", 1),
+    ("result_failure", "unknown_failure"),
+])
+def test_hold_diagnosis_validates_only_accepted_post_stop_journal_fields(
+    held_slot_receiver, field, value,
+):
+    _, job, diagnosis, _, poll, _ = held_slot_receiver
+    diagnosis["journal_attempt"][field] = value
+    assert poll(diagnosis)["report"]["ok"]
+    job["accepted_sections"] = ["post_stop_v1"]
+    assert poll(diagnosis)["report"]["details"] == {
+        "status": "unavailable", "missing_evidence": "diagnosis_output_invalid",
+    }
+
+
+@pytest.mark.parametrize("sections", [None, "post_stop_v1", [1], True])
+def test_held_slot_refuses_malformed_acceptance(held_slot_receiver, sections):
+    _, job, diagnosis, _, poll, calls = held_slot_receiver
+    job["accepted_sections"] = sections
+    assert poll(diagnosis)["report"]["details"] == {"status": "invalid_scope"}
+    assert not calls()
+
+
+def test_hold_receiver_polls_nodes_independently(monkeypatch, tmp_path):
+    import threading
+    helper = login_helper()
+    monkeypatch.setattr(helper, "local_hold_profile", lambda _: ("local", [1, 2]))
+    monkeypatch.setattr(helper, "supported_service_worker",
+                        lambda *_: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setattr(helper, "read_toml", lambda _: {"server_url": "https://worker.example"})
+    both = threading.Barrier(2)
+    observed = set()
+    lock = threading.Lock()
+
+    def sync(config, node, request, worker_fd):
+        # Neither receiver can finish until both have begun. A serial receiver
+        # fails at the barrier; no elapsed-time performance assertion is used.
+        both.wait(5)
+        with lock:
+            observed.add(node)
+
+    monkeypatch.setattr(helper, "sync_diagnostic", sync)
+    helper.sync_hold_receiver(tmp_path)
+    assert observed == {1, 2}

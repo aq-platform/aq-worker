@@ -15,7 +15,7 @@ pub mod harness;
 mod stream;
 mod turns;
 pub use secret_file::{parse_token, read_private};
-pub use stream::{conclusion, conclusion_of, final_text, proven_success};
+pub use stream::{conclusion, conclusion_of, final_text, proven_success, provider_limit};
 pub use turns::agent_turns;
 
 /// `println!` for a driver line on the pane, without its panic. The pane may be what

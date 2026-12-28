@@ -122,6 +122,13 @@ impl InputGate {
             last_accepted_operation_id: state.last_accepted_operation_id,
         })
     }
+    /// Automated input must defer as soon as checkpointing starts, including
+    /// the period before the harness submits its summary and closes input.
+    pub fn quiescing(&self) -> Result<bool> {
+        let _guard = self.journal.lock()?;
+        let state = self.state()?;
+        Ok(state.closed || state.checkpoint.is_some())
+    }
     /// The recorded fence, if input has closed.
     pub fn fence(&self) -> Result<Option<InputFence>> {
         let _guard = self.journal.lock()?;

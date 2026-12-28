@@ -341,3 +341,33 @@ async fn a_detached_channel_keeps_its_directory_for_the_next_open() {
     assert_eq!(status, 200);
     again.stop().await.unwrap();
 }
+
+/// R13: a request that ends as the channel is dropped has its serving task running, which an
+/// abort does not interrupt: that task must not remove the kept directory either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_directory_outlives_a_drop_beside_an_ending_request() {
+    let (origin, _) = stub().await;
+    let root = tempfile::tempdir().unwrap();
+    for turn in 0..300 {
+        let mut channel = AgentChannel::open(
+            config(root.path(), &origin, now() + 60_000),
+            scripted(60_000, u64::MAX),
+        )
+        .await
+        .unwrap();
+        channel.keep_directory();
+        let directory = channel.directory().to_owned();
+        let (status, _) = call(
+            &channel.socket_path(),
+            "POST",
+            "/api/v1/commands/whoami",
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let serving = channel.serving();
+        drop(channel);
+        serving.await;
+        assert!(directory.is_dir(), "removed on turn {turn}");
+    }
+}

@@ -186,17 +186,9 @@ impl StagedCheckout {
     }
 }
 
-fn lock_state(path: &Path) -> Result<File> {
-    let held = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)?;
-    ensure!(
-        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "native state scope already owned"
-    );
-    crate::session::check_state_root(path, &held)?;
-    Ok(held)
+fn lock_state(path: &Path) -> Result<crate::owner_lock::OwnerLock> {
+    // Detachment mutates custody: wait for brief inspections, but refuse another owner.
+    crate::session::own_state_root(path)
 }
 
 fn lock_git(root: &Path) -> Result<File> {
@@ -281,6 +273,47 @@ fn sync_terminal_tree(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_obtains_the_slot_after_the_terminal_layout_owner_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            node: None,
+            config_dir: dir.path().join("cfg"),
+            state_root: dir.path().join("state"),
+            runtime_root: dir.path().join("run/runtime"),
+        };
+        // Both acquisition sites use this guard: current before detach, and the
+        // same directory inode under .terminal-moving when resuming after a crash.
+        let current = layout.fresh_current(9).unwrap();
+        let stage = layout.slot_state(9).join(STAGED);
+        for root in [&current, &stage] {
+            if root == &stage {
+                std::fs::rename(&current, &stage).unwrap();
+            }
+            let terminal = lock_state(root).unwrap();
+            let inherited = terminal.try_clone().unwrap();
+            let competing = crate::session::own_state_root(root);
+            assert_eq!(
+                competing
+                    .err()
+                    .unwrap()
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(crate::session::inspect_state_root(root).is_err());
+            drop(terminal);
+            // No sleeps or scheduler race: orderly release must unlock even while
+            // an unrelated fork's copy of the file description remains open.
+            let recovery = crate::session::own_state_root(root).unwrap();
+            drop(inherited);
+            assert!(lock_state(root).is_err());
+            drop(recovery);
+            lock_state(root).unwrap();
+        }
+    }
 
     #[test]
     fn terminal_detach_resumes_a_staged_managed_checkout() {

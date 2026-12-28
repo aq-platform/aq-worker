@@ -43,7 +43,7 @@ RUN ./configure --prefix=/opt/tmux && make -j"$CARGO_BUILD_JOBS" && make install
 
 FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS native-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libcurl4 libexpat1 libssl3 zlib1g \
+    ca-certificates curl libcurl4 libexpat1 libssl3 zlib1g \
     libevent-2.1-7 libevent-core-2.1-7 libncurses6 libtinfo6 ncurses-term \
     bash bubblewrap python3 procps ripgrep tini \
     && rm -rf /var/lib/apt/lists/* \

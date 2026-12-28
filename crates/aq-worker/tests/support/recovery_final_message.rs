@@ -12,7 +12,7 @@ struct Comments {
     stored: BTreeMap<String, Value>,
 }
 
-async fn issue(Json(request): Json<Value>) -> Json<Value> {
+pub(super) async fn issue(Json(request): Json<Value>) -> Json<Value> {
     Json(json!({
         "api_version": 1,
         "token": format!("{}{}", aq_agent_channel::CREDENTIAL_PREFIX, "Z".repeat(64)),
@@ -47,6 +47,32 @@ async fn empty_daemon(uri: Uri) -> Json<Value> {
         assert!(uri.path().ends_with("/containers/json"), "{uri}");
         Json(json!([]))
     }
+}
+
+/// A docker-local executor whose sandbox daemon listens on `socket`.
+pub(super) fn docker_executor(
+    config: &NativeConfig,
+    socket: &FsPath,
+    host_root: &FsPath,
+) -> ExecutorConfig {
+    let reference = serde_json::to_value(&config.renderer).unwrap();
+    let pinned = json!({"artifact":reference,"path":config.adapter_manifest});
+    let template = format!("sha256:{}", "5".repeat(64));
+    serde_json::from_value(json!({
+        "kind":"claude-docker-local-result-local-v1",
+        "composite_definition":config.adapter_manifest,
+        "settings":{
+            "environment":reference,
+            "host":{
+                "root":host_root,"helper":pinned,"tmux":pinned,"renderer":reference,
+                "columns":120,"rows":40,"claude_executable":"/opt/aq/bin/claude",
+                "max_workspace_bytes":268435456,"template":template,
+                "docker_local":{"socket":socket,"shared_root_fs":true,
+                    "templates":[{"digest":template,"image":format!("registry.invalid/template@{template}")}]},
+            },
+        },
+    }))
+    .unwrap()
 }
 
 async fn replay(harness: &str, trigger: &str) {
@@ -141,23 +167,7 @@ async fn replay(harness: &str, trigger: &str) {
             .await
             .unwrap();
     });
-    let reference = serde_json::to_value(&slot.config.renderer).unwrap();
-    let pinned = json!({"artifact":reference,"path":slot.config.adapter_manifest});
-    let template = format!("sha256:{}", "5".repeat(64));
-    slot.config.executor = Some(serde_json::from_value(json!({
-        "kind":"claude-docker-local-result-local-v1",
-        "composite_definition":slot.config.adapter_manifest,
-        "settings":{
-            "environment":reference,
-            "host":{
-                "root":host_root,"helper":pinned,"tmux":pinned,"renderer":reference,
-                "columns":120,"rows":40,"claude_executable":"/opt/aq/bin/claude",
-                "max_workspace_bytes":268435456,"template":template,
-                "docker_local":{"socket":socket,"shared_root_fs":true,
-                    "templates":[{"digest":template,"image":format!("registry.invalid/template@{template}")}]},
-            },
-        },
-    })).unwrap());
+    slot.config.executor = Some(docker_executor(&slot.config, &socket, &host_root));
     let root = slot.config.state_dir.join("journal");
     let mut journal =
         Journal::create(&root, slot.worker.node_id, slot.config.capacity.clone()).unwrap();

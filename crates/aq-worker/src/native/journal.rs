@@ -762,6 +762,24 @@ impl Journal {
         self.persist(state)?;
         Ok(id)
     }
+    /// Only a definite admission refusal permits forgetting a reservation without a stop.
+    pub(crate) fn release_admission_race(&mut self, id: Uuid) -> Result<()> {
+        self.live()?;
+        if let Some(a) = self.state.attempts.get(&id) {
+            ensure!(
+                a.initial_grant.is_none()
+                    && a.phase_execution.is_none()
+                    && a.refresh_execution.is_none()
+                    && a.native_host.is_none()
+                    && a.result.is_none(),
+                "admission race cannot release execution history"
+            );
+            let mut state = self.next()?;
+            state.attempts.remove(&id);
+            self.persist(state)?;
+        }
+        Ok(())
+    }
     /// The Accept of reservation `r` (its original ids) with `remaining_ns` left on it.
     pub(crate) fn accept_for(
         &self,

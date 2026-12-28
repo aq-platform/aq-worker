@@ -1,7 +1,9 @@
 //! Ruling B (D2), proof (b): the service runs under systemd and its unit's cgroup holds no
-//! process of the previous invocation. With `KillMode=process` a session host outlives the
-//! service in its cgroup, so the check holds only when none did: every process in the cgroup
-//! is this process or one of its descendants.
+//! process a lost guardian could have left. With `KillMode=process` session hosts outlive the
+//! service in its cgroup, so the check names who may be there: this process, the live
+//! guardians it knows, and their descendants. A guardian is a subreaper, so its processes stay
+//! below it while it lives; once it dies they are reparented outside the unit (to the user
+//! manager) and descend from none of those.
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -17,10 +19,16 @@ pub fn own_cgroup_procs(proc_self_cgroup: &str, cgroup_root: &Path) -> Option<Pa
             .join("cgroup.procs"),
     )
 }
-/// True when every pid in `procs` is `own` or descends from it (`parent` gives a pid's parent;
-/// None ends the walk: the process is gone or unreadable, so it is not ours).
-pub fn holds_only(procs: &str, own: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
-    // An empty or incomplete listing cannot attest our unit's teardown.
+/// True when every pid in `procs` is `own`, one of `live`, or descends from one of them
+/// (`parent` gives a pid's parent; None ends the walk: the process is gone or unreadable, so
+/// it is not accounted for).
+pub fn holds_only(
+    procs: &str,
+    own: u32,
+    live: &[u32],
+    parent: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    // An empty or incomplete listing cannot attest anything about our unit.
     if !procs.split_whitespace().any(|pid| pid.parse() == Ok(own)) {
         return false;
     }
@@ -29,7 +37,7 @@ pub fn holds_only(procs: &str, own: u32, parent: impl Fn(u32) -> Option<u32>) ->
             return false;
         };
         for _ in 0..4096 {
-            if pid == own {
+            if pid == own || live.contains(&pid) {
                 return true;
             }
             match parent(pid) {
@@ -54,17 +62,17 @@ pub fn unit_of(procs: &Path) -> Option<String> {
     let name = procs.parent()?.file_name()?.to_str()?;
     name.ends_with(".service").then(|| name.to_owned())
 }
-/// Proof (b): under systemd, the unit's cgroup holds only this process and its descendants.
-/// Some((`INVOCATION_ID`, unit name)) then; None when not under systemd or any other process
-/// is there.
+/// Proof (b): under systemd, the unit's cgroup holds only this process, the `live` guardians
+/// and their descendants. Some((`INVOCATION_ID`, unit name)) then; None when not under systemd
+/// or any other process is there.
 ///
 /// Scope (#51 review M1): `INVOCATION_ID` is read from this process's own environment. The
 /// children that matter here are started with a cleared environment (the session host and its
 /// driver, `env_clear`), so they neither see nor pass it on; the check relies only on systemd
 /// keeping every descendant in the unit's cgroup (no `Delegate=`, no scope escape), which is
-/// what makes a process outside our descendants a survivor of an earlier invocation. A child
-/// that moved itself to another cgroup would not be seen: no AQ child does.
-pub fn prior_invocation_gone() -> Result<Option<(String, String)>> {
+/// what makes a process outside those trees a leftover of a dead guardian. A child that moved
+/// itself to another cgroup would not be seen: no AQ child does.
+pub fn holds_only_service_and(live: &[u32]) -> Result<Option<(String, String)>> {
     let Some(invocation) = std::env::var("INVOCATION_ID")
         .ok()
         .filter(|v| !v.is_empty())
@@ -77,7 +85,7 @@ pub fn prior_invocation_gone() -> Result<Option<(String, String)>> {
     let unit = unit_of(&procs).context("the service's cgroup is not a .service unit")?;
     let listed =
         std::fs::read_to_string(&procs).with_context(|| format!("read {}", procs.display()))?;
-    Ok(holds_only(&listed, std::process::id(), parent_of).then_some((invocation, unit)))
+    Ok(holds_only(&listed, std::process::id(), live, parent_of).then_some((invocation, unit)))
 }
 
 #[cfg(test)]
@@ -104,8 +112,8 @@ mod tests {
             None
         );
     }
-    /// Only our own pid and our descendants: the previous invocation is gone. A foreign pid
-    /// (an old guardian reparented to the user manager) means it is not.
+    /// Only our own pid and our descendants: nothing of an earlier invocation is left. A
+    /// foreign pid (reparented to the user manager) means something is.
     #[test]
     fn only_this_process_and_its_descendants() {
         let parents = |pid| match pid {
@@ -114,6 +122,7 @@ mod tests {
             300 => Some(1),   // reparented survivor of the old invocation
             _ => None,
         };
+        let holds_only = |procs, own, parents| holds_only(procs, own, &[], parents);
         assert!(holds_only("100\n", 100, parents));
         assert!(!holds_only("", 100, parents));
         assert!(!holds_only("200\n201\n", 100, parents));
@@ -129,12 +138,31 @@ mod tests {
         std::fs::write(unit.join("cgroup.procs"), format!("{own}\n")).unwrap();
         let procs = own_cgroup_procs("0::/app.slice/aq-node@t.service\n", dir.path()).unwrap();
         let listed = std::fs::read_to_string(&procs).unwrap();
-        assert!(holds_only(&listed, own, parent_of));
+        assert!(super::holds_only(&listed, own, &[], parent_of));
         std::fs::write(&procs, format!("{own}\n1\n")).unwrap();
-        assert!(!holds_only(
-            &std::fs::read_to_string(&procs).unwrap(),
-            own,
-            parent_of
-        ));
+        let listed = std::fs::read_to_string(&procs).unwrap();
+        assert!(!super::holds_only(&listed, own, &[], parent_of));
+    }
+    /// R15: the unit is judged as it is when asked. A guardian that outlived a service restart
+    /// (re-adopted: live and known) accounts for itself and its processes, so it does not
+    /// keep a dead guardian's slot held; a process a dead guardian left behind does, until it
+    /// is gone.
+    #[test]
+    fn a_surviving_guardian_accounts_for_its_own_processes_only() {
+        let parents = |pid| match pid {
+            101 => Some(100), // the service's aq-git
+            300 => Some(1),   // a guardian that outlived the restart
+            301 => Some(300), // its tmux server
+            302 => Some(301), // its pane
+            401 => Some(1),   // what a dead guardian left: reparented, below no guardian
+            _ => None,
+        };
+        let unit = |procs, live: &[u32]| holds_only(procs, 100, live, parents);
+        let survivor = "100\n101\n300\n301\n302\n";
+        assert!(!unit(survivor, &[]), "not met again yet: unknown");
+        assert!(unit(survivor, &[300]), "re-adopted: accounted for");
+        let leftover = "100\n101\n300\n301\n302\n401\n";
+        assert!(!unit(leftover, &[300]), "a leftover process is running");
+        assert!(unit(survivor, &[300]), "the leftover is gone");
     }
 }

@@ -66,3 +66,6 @@ include!("hydration_scenarios/repository.rs");
 
 #[path = "../../../tests/support/recovery_retention.rs"]
 mod recovery_retention;
+
+#[path = "hydration_scenarios/admission_race.rs"]
+mod admission_race;

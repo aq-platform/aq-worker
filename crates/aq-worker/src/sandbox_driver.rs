@@ -165,6 +165,10 @@ impl DriverConfig {
     }
 }
 
+pub(crate) mod completion;
+pub use completion::{
+    CompletionEvidence, WaitExceeded as CompletionWaitExceeded, completion_evidence,
+};
 mod drive;
 mod outcome;
 #[cfg(feature = "project_environments")]
@@ -310,10 +314,19 @@ where
     drop(login);
     drove.write_transcript(config_path, &config);
     let stopped = backend.stop_or_kill(&sandbox).await;
-    // The node destroys the stopped sandbox once it sees the claim: the host stop may kill
-    // this driver right after the claim, and an unclaimed attempt keeps its sandbox for salvage.
+    // A claim lets the node destroy the stopped sandbox; without one it is kept for salvage.
+    let journal = completion::WaitJournal::new(&config);
+    journal.record(completion::Wait::OutcomeClaim, "started")?;
     config.wait_for_parking().await?;
     let code = drove.claim(config_path, &config, note);
+    journal.record(
+        completion::Wait::OutcomeClaim,
+        if code == CLAIM_REFUSED_EXIT {
+            "failed"
+        } else {
+            "completed"
+        },
+    )?;
     println!(
         "aq-sandbox-harness: sandbox {} stopped={}; changed: {}",
         sandbox.backend_id,
@@ -376,6 +389,40 @@ fn submit_claim(config: &DriverConfig, text: String) -> ClaimOutcome {
     outcome
 }
 fn submit_claim_to(dir: Option<&Path>, text: String) -> ClaimOutcome {
+    let mut said = false;
+    submit_claim_with(dir, text, || {
+        if !std::mem::replace(&mut said, true) {
+            say!("aq-sandbox-harness: no worker owns the result intake; waiting for it to return");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    })
+}
+/// `pause` runs between two tries while no worker process owns the result intake (the seconds
+/// of a worker restart, or a server outage at its start): the claim waits for the owner
+/// instead of being refused, until the attempt's original execution deadline.
+pub(crate) fn submit_claim_with(
+    dir: Option<&Path>,
+    text: String,
+    pause: impl FnMut(),
+) -> ClaimOutcome {
+    submit_claim_using(dir, text, |client, input| {
+        client.submit_when_owned(input, pause)
+    })
+}
+/// A completion bound has already expired. Do not wait for a dead worker's
+/// intake until the original execution deadline; the private platform-failure
+/// and preservation records let recovery act even when this claim is refused.
+pub(crate) fn submit_claim_now(dir: Option<&Path>, text: String) -> ClaimOutcome {
+    submit_claim_using(dir, text, |client, input| client.submit(input))
+}
+fn submit_claim_using(
+    dir: Option<&Path>,
+    text: String,
+    submit: impl FnOnce(
+        &aq_agent_client::completion::ResultClient,
+        aq_agent_result_local::SubmissionInput,
+    ) -> Result<aq_agent_client::client::Outcome>,
+) -> ClaimOutcome {
     let Some(dir) = dir else {
         say!("aq-sandbox-harness: result claim NOT submitted: no local result channel");
         return ClaimOutcome::NoResultChannel;
@@ -387,7 +434,7 @@ fn submit_claim_to(dir: Option<&Path>, text: String) -> ClaimOutcome {
             conclusion: aq_agent_result_local::Conclusion::new(text)?,
         };
         let client = aq_agent_client::completion::ResultClient::open(dir)?;
-        let outcome = client.submit(input)?;
+        let outcome = submit(&client, input)?;
         Ok((outcome.exit_code, outcome.value))
     })();
     match claim_disposition(result) {
