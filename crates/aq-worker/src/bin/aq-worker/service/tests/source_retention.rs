@@ -418,6 +418,23 @@ async fn a_held_or_failed_attempt_does_not_stop_the_others_in_its_slot() {
         slot.add(Ok(outcome));
     }
     assert_eq!(slot.finish().unwrap(), RecoverOutcome::Salvaged);
+    let parking = || RecoverOutcome::OwnerWaitHeld("owner-wait parking receipt is missing".into());
+    for outcomes in [
+        [
+            parking(),
+            RecoverOutcome::Exhausted("result recovery ended".into()),
+        ],
+        [
+            RecoverOutcome::Exhausted("result recovery ended".into()),
+            parking(),
+        ],
+    ] {
+        let mut slot = SlotRecovery::default();
+        for outcome in outcomes {
+            slot.add(Ok(outcome));
+        }
+        assert_eq!(slot.finish().unwrap(), parking());
+    }
 }
 
 #[tokio::test]

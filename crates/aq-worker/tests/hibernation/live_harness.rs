@@ -463,6 +463,7 @@ impl Scenario {
                     disk_release: None,
                 },
                 posts: 0,
+                polls: 0,
             },
         );
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -836,4 +837,130 @@ fn live_harness_uncertain_writer_stop_holds_even_with_retained_checkpoint() {
     );
     assert_eq!(s.central.lock().unwrap().effects_calls, 0);
     assert_eq!(s.central.lock().unwrap().commits, 1);
+}
+
+/// The production directive observer, against the authenticated directive route:
+/// it keeps polling without touching the running harness until AQ sends a
+/// suspension for this exact attempt, and the packet it returns drives parking.
+#[test]
+fn live_directive_poll_ignores_absent_duplicate_and_stale_directives_then_parks() {
+    use aq_worker::hibernation::http::{LifecycleClient, observe_suspension_every};
+    const PERIOD: Duration = Duration::from_millis(10);
+
+    let (s, backend) = Scenario::new(aq_handoff_note::now_ms() + 10_000);
+    let channel = s.channel(s.endpoint());
+    let guardian = Guardian::launch(
+        s.node._tmp.path().join("guardian"),
+        &channel.socket_path(),
+        &s.owner,
+    );
+    let client = LifecycleClient::new(&s.worker.server_url, &s.worker.credential, None).unwrap();
+    let set_directive = |directive: Option<Packet>| {
+        s.routes
+            .lock()
+            .unwrap()
+            .get_mut("node")
+            .unwrap()
+            .directives
+            .suspend = directive;
+    };
+    let polls = || s.routes.lock().unwrap()["node"].polls;
+    let observe = |last: Option<Packet>| {
+        let client = client.clone();
+        s.rt.spawn(async move {
+            observe_suspension_every(&client, &predecessor(), last.as_ref(), PERIOD).await
+        })
+    };
+    let valid = s.routes.lock().unwrap()["node"]
+        .directives
+        .suspend
+        .clone()
+        .unwrap();
+    let Message::Suspend(mut foreign) = valid.body.message.clone() else {
+        unreachable!()
+    };
+    foreign.binding = successor();
+    let stale = Packet::seal(Uuid::new_v4(), Message::Suspend(foreign)).unwrap();
+
+    // No directive, a directive for another attempt, and a repeat of the last one handled.
+    for (directive, last) in [
+        (None, None),
+        (Some(stale), None),
+        (Some(valid.clone()), Some(valid.clone())),
+    ] {
+        set_directive(directive);
+        let before = polls();
+        let poller = observe(last);
+        await_observation(|| (polls() >= before + 3).then_some(()));
+        assert!(!poller.is_finished());
+        poller.abort();
+    }
+    // Routine operation is untouched: no fence, no report, the agent keeps running.
+    assert!(
+        InputGate::new(&s.node.journal)
+            .unwrap()
+            .fence()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(s.routes.lock().unwrap()["node"].posts, 0);
+    assert_eq!(
+        guardian::read_state(&guardian.dir, &guardian.identity)
+            .unwrap()
+            .phase,
+        guardian::GuardianPhase::Running
+    );
+
+    set_directive(Some(valid.clone()));
+    let packet = s.rt.block_on(observe(None)).unwrap();
+    assert_eq!(packet, valid);
+
+    let original_question = s.central.lock().unwrap().question.clone().unwrap();
+    s.central.lock().unwrap().reconciled = true;
+    let (mut suspender, mut api, _, mut retention) = s.suspension();
+    let mut ports = s.ports(backend, Writers::Local(LocalGuardian::new(&guardian.dir)));
+    let parked = suspender
+        .suspend(&packet, &mut ports, &mut api, &mut retention)
+        .unwrap();
+    assert_eq!(
+        parked.report.disposition,
+        SuspensionDisposition::RetainedSuspended
+    );
+    let Message::Suspend(intent) = &packet.body.message else {
+        unreachable!()
+    };
+    // The directive, the wait and the parking report name the same live attempt.
+    assert_eq!(parked.report.binding, predecessor());
+    assert_eq!(intent.binding, predecessor());
+    assert_eq!(parked.report.continuation, intent.continuation);
+    assert!(parked.report.compute_released);
+    assert!(matches!(
+        parked.report.stop,
+        StopObservation::ReportedStopped { .. }
+    ));
+    assert_eq!(
+        s.sandbox_state(ports.backend_mut()),
+        be::SandboxState::Stopped
+    );
+    // The checkpoint record and the parking report, once each.
+    let posts = s.routes.lock().unwrap()["node"].posts;
+    assert_eq!(posts, 2);
+    // AQ keeps sending the directive until it drops it: the poll does not park twice.
+    let before = polls();
+    let poller = observe(Some(packet.clone()));
+    await_observation(|| (polls() >= before + 3).then_some(()));
+    assert!(!poller.is_finished());
+    poller.abort();
+    assert_eq!(s.routes.lock().unwrap()["node"].posts, posts);
+    let central = s.central.lock().unwrap();
+    assert_eq!(central.question.as_ref(), Some(&original_question));
+    assert_eq!(original_question["approval"], "pending");
+    eprintln!(
+        "attempt={} wait={} continuation={} directive={} parking={}",
+        predecessor().attempt_id,
+        intent.continuation.wait.wait_id,
+        parked.report.continuation.continuation_id,
+        packet.body.message_id,
+        parked.receipt.message_id
+    );
 }

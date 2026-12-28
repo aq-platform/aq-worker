@@ -140,21 +140,36 @@ pub fn settled_claimed_attempts(config: &NativeConfig, node: Uuid) -> Result<Vec
         })
     })
 }
-/// Returns the first stopped attempt in `config.state_dir`'s journal whose result scope
-/// lacks a confirmed server source-retention receipt or (with a result claim) a recorded
-/// result receipt. Returns
-/// `Ok(None)` when no journal exists, an attempt is still running (e.g. detached for
-/// re-adoption), or every stopped attempt with a result scope is durably retained and reported.
+/// Find a stopped attempt still awaiting terminal result settlement or retained parking.
 pub fn unconfirmed_retention_attempt(config: &NativeConfig, node: Uuid) -> Result<Option<Uuid>> {
-    Ok(attempts_where(config, node, |a| {
-        a.native_host.as_ref().is_some_and(|h| h.stopped.is_some())
-            && a.result.as_ref().is_some_and(|h| {
-                // A stop without a claim owes no report: its confirmed retention settles it.
+    let Some((_held, journal)) =
+        open_recovery_journal(&config.state_dir, node, config.capacity.clone())?
+    else {
+        return Ok(None);
+    };
+    for (id, attempt) in &journal.state().attempts {
+        if attempt
+            .native_host
+            .as_ref()
+            .is_some_and(|h| h.stopped.is_some())
+            && attempt.result.as_ref().is_some_and(|h| {
                 !h.source.has_confirmed_retention() || (h.receipt.is_none() && h.claim.is_some())
             })
-    })?
-    .into_iter()
-    .next())
+            && parked(&config.state_dir, *id, attempt)?.is_none()
+        {
+            return Ok(Some(*id));
+        }
+    }
+    Ok(None)
+}
+
+fn parked(
+    state_dir: &std::path::Path,
+    id: Uuid,
+    attempt: &Attempt,
+) -> Result<Option<crate::hibernation::Suspended>> {
+    super::parking::retained_parking(&super::parking::directory(state_dir, id), attempt)
+        .with_context(|| format!("verify owner-wait parking receipt for attempt {id}"))
 }
 /// A retained attempt's node-git worktree whose work may still owe its task ref a push
 /// (aq-server dd06277d): its result neither pushed it nor durably retained it.
@@ -176,28 +191,32 @@ fn agent_launched(a: &Attempt) -> bool {
 /// The candidates for an owed source push in `config.state_dir`'s journal (none without a
 /// journal, none for an attempt that never launched an agent). Whether one is owed is the worktree's to say (`aq_node_git::Node::owes_push`).
 pub fn owed_source_candidates(config: &NativeConfig, node: Uuid) -> Result<Vec<OwedSource>> {
-    let root = config.state_dir.join("journal");
-    if std::fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+    let Some((_held, journal)) =
+        open_recovery_journal(&config.state_dir, node, config.capacity.clone())?
+    else {
         return Ok(vec![]);
-    }
-    let _held = aq_node_service::session::own_state_root(&config.state_dir)?;
-    let journal = Journal::open(&root, node, config.capacity.clone())?;
-    let owed = journal.state().attempts.iter().filter_map(|(id, a)| {
-        let worktree = a.source.as_ref()?.worktree.clone()?;
+    };
+    let mut owed = Vec::new();
+    for (id, a) in &journal.state().attempts {
+        let Some(worktree) = a.source.as_ref().and_then(|s| s.worktree.as_ref()) else {
+            continue;
+        };
         let retained = a.result.as_ref().is_some_and(|h| {
             h.source.receipt.is_some()
                 || matches!(h.source.pushed, Some(aq_node_git::Pushed::Pushed { .. }))
         });
         let claimed = (a.result.as_ref().and_then(|h| h.claim.as_ref()))
             .is_some_and(|c| !preserved(&c.bytes));
-        (!retained && agent_launched(a)).then(|| OwedSource {
-            attempt: *id,
-            worktree,
-            claimed,
-            author: a.reservation.git_author.clone(),
-        })
-    });
-    Ok(owed.collect())
+        if !retained && agent_launched(a) && parked(&config.state_dir, *id, a)?.is_none() {
+            owed.push(OwedSource {
+                attempt: *id,
+                worktree: worktree.clone(),
+                claimed,
+                author: a.reservation.git_author.clone(),
+            });
+        }
+    }
+    Ok(owed)
 }
 /// Produce archive reclamation evidence from the validated journal while holding its owner lock.
 pub fn reclamation_receipts(
@@ -213,28 +232,29 @@ pub fn reclamation_receipts_at(
     node: Uuid,
     limits: Limits,
 ) -> Result<Option<Vec<aq_node_service::disk::RetainedSource>>> {
-    let root = state_dir.join("journal");
-    if !root.exists() {
+    let Some((_held, journal)) = open_recovery_journal(state_dir, node, limits)? else {
         return Ok(None);
-    }
-    let _held = aq_node_service::session::own_state_root(state_dir)?;
-    let journal = Journal::open(&root, node, limits)?;
+    };
     let mut receipts = Vec::new();
     for (attempt, a) in &journal.state().attempts {
         let Some(h) = &a.result else {
             return Ok(None);
         };
-        if a.native_host.as_ref().is_none_or(|h| h.stopped.is_none())
-            || !h.source.has_confirmed_retention()
-            || (h.claim.is_some() && h.receipt.is_none())
-        {
+        if a.native_host.as_ref().is_none_or(|h| h.stopped.is_none()) {
             return Ok(None);
         }
-        let receipt = if let Some(receipt) = &h.source.terminal_retention_receipt {
-            serde_json::to_value(receipt)?
-        } else {
-            serde_json::to_value(&h.source.receipt)?
-        };
+        let receipt =
+            if h.source.has_confirmed_retention() && (h.claim.is_none() || h.receipt.is_some()) {
+                if let Some(receipt) = &h.source.terminal_retention_receipt {
+                    serde_json::to_value(receipt)?
+                } else {
+                    serde_json::to_value(&h.source.receipt)?
+                }
+            } else if let Some(parking) = parked(state_dir, *attempt, a)? {
+                serde_json::json!({ "report": parking.report, "receipt": parking.receipt })
+            } else {
+                return Ok(None);
+            };
         receipts.push(aq_node_service::disk::RetainedSource {
             attempt: *attempt,
             receipt,
@@ -248,18 +268,30 @@ fn attempts_where(
     node: Uuid,
     keep: fn(&Attempt) -> bool,
 ) -> Result<Vec<Uuid>> {
-    let root = config.state_dir.join("journal");
-    if std::fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+    let Some((_held, journal)) =
+        open_recovery_journal(&config.state_dir, node, config.capacity.clone())?
+    else {
         return Ok(vec![]);
-    }
-    let _held = aq_node_service::session::own_state_root(&config.state_dir)?;
-    let journal = Journal::open(&root, node, config.capacity.clone())?;
+    };
     let attempts = &journal.state().attempts;
     Ok(attempts
         .iter()
         .filter(|(_, a)| keep(a))
         .map(|(id, _)| *id)
         .collect())
+}
+
+fn open_recovery_journal(
+    state_dir: &std::path::Path,
+    node: Uuid,
+    limits: Limits,
+) -> Result<Option<(aq_node_service::owner_lock::OwnerLock, Journal)>> {
+    let root = state_dir.join("journal");
+    if std::fs::symlink_metadata(&root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    let held = aq_node_service::session::own_state_root(state_dir)?;
+    Ok(Some((held, Journal::open(&root, node, limits)?)))
 }
 
 /// Reconcile one preserved, physically stopped attempt using its original IDs
