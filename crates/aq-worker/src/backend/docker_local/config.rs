@@ -7,6 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use aq_sandbox_archive::docker_engine::environment_requirements::{
+    Requirement, RequirementError, RequirementKind,
+};
 pub use aq_sandbox_archive::docker_engine::{CheckpointWorker, CheckpointWorkerError};
 use aq_sandbox_archive::docker_engine::{
     DaemonCache, PlacementRefusal, container_path_ok, exposes_daemon_socket, parent, under,
@@ -121,7 +124,13 @@ pub struct DockerLocalConfig {
     #[cfg(feature = "project_environments")]
     #[serde(skip)]
     pub environments: aq_environment_builder::node::Held,
+    /// What this node's copy of each environment (by environment id) must contain. The
+    /// node takes no work of an environment whose template image lacks one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment_requirements: BTreeMap<String, Vec<Requirement>>,
 }
+/// The most environments one node declares requirements for.
+pub const MAX_REQUIREMENT_ENVIRONMENTS: usize = 16;
 
 fn default_material_path() -> String {
     "/aq/private/material".into()
@@ -178,6 +187,7 @@ impl DockerLocalConfig {
             readonly_sources: Default::default(),
             #[cfg(feature = "project_environments")]
             environments: Default::default(),
+            environment_requirements: BTreeMap::new(),
         }
     }
 
@@ -261,6 +271,19 @@ impl DockerLocalConfig {
                     "mount alias target must be a distinct path under /aq/",
                 ));
             }
+        }
+        if self.environment_requirements.len() > MAX_REQUIREMENT_ENVIRONMENTS
+            || self.environment_requirements.keys().any(|id| {
+                id.is_empty() || id.len() > 128 || id.bytes().any(|b| b.is_ascii_control())
+            })
+        {
+            return Err(BackendError::InvalidRequest(
+                "environment requirements name at most 16 environments by id",
+            ));
+        }
+        for requirements in self.environment_requirements.values() {
+            aq_sandbox_archive::docker_engine::environment_requirements::validate(requirements)
+                .map_err(BackendError::InvalidRequest)?;
         }
         if self
             .runner_command

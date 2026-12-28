@@ -153,3 +153,85 @@ fn confinement_is_container_only() {
         Err(BackendError::UnsupportedOperation)
     );
 }
+
+fn requirements(paths: &[(&str, &str)]) -> Vec<Requirement> {
+    let list: Vec<Value> = paths
+        .iter()
+        .map(|(kind, path)| json!({"requirement": kind, "path": path}))
+        .collect();
+    serde_json::from_value(Value::Array(list)).unwrap()
+}
+
+#[tokio::test]
+async fn an_environment_copy_without_its_toolchain_is_refused_and_a_complete_copy_accepted() {
+    const ENVIRONMENT: &str = "aq-ms1-docker-local-claude";
+    let declared = requirements(&[
+        ("toolchain", "/opt/aq-rust"),
+        ("container_runtime", "/usr/bin/podman"),
+    ]);
+    let mut h = harness_with(ScriptedDocker::new(), |c| {
+        c.environment_requirements
+            .insert(ENVIRONMENT.into(), declared.clone());
+    })
+    .await;
+    let missing = |requirement, path: &str| RequirementError::Missing {
+        environment: ENVIRONMENT.into(),
+        requirement,
+        path: path.into(),
+    };
+    let probe = "/containers/create?name=aq-requirements-probe-";
+    let result = bounded(h.backend.check_environment_requirements(ENVIRONMENT, &digest())).await;
+    assert_eq!(
+        result,
+        Err(missing(RequirementKind::Toolchain, "/opt/aq-rust"))
+    );
+    assert_eq!(
+        result.unwrap_err().code(),
+        "environment_toolchain_missing_opt_aq_rust"
+    );
+    h.docker.add_image_path("/opt/aq-rust");
+    let result = bounded(h.backend.check_environment_requirements(ENVIRONMENT, &digest())).await;
+    assert_eq!(
+        result,
+        Err(missing(RequirementKind::ContainerRuntime, "/usr/bin/podman"))
+    );
+    h.docker.add_image_path("/usr/bin/podman");
+    let result = bounded(h.backend.check_environment_requirements(ENVIRONMENT, &digest())).await;
+    assert_eq!(result, Ok(()));
+    // Each probe ran its own container from the launch image and removed it.
+    assert!(h.docker.container_names().is_empty());
+    let creates = h.docker.requests().into_iter().filter(|(method, path)| {
+        *method == DockerMethod::Post && path.contains(probe)
+    });
+    assert_eq!(creates.count(), 3);
+    // An environment without declared requirements is not probed.
+    h.docker.clear_requests();
+    assert_eq!(
+        bounded(h.backend.check_environment_requirements("other", &digest())).await,
+        Ok(())
+    );
+    assert!(h.docker.requests().is_empty());
+}
+
+#[test]
+fn environment_requirements_are_bounded_and_their_paths_plain() {
+    let socket = owned_socket();
+    let with = |list: Vec<Requirement>| {
+        let mut config = DockerLocalConfig::new(socket.path.clone());
+        config.environment_requirements.insert("env".into(), list);
+        config.validate()
+    };
+    assert_eq!(with(requirements(&[("toolchain", "/opt/aq-rust")])), Ok(()));
+    for refused in [
+        requirements(&[]),
+        requirements(&[("toolchain", "opt/aq-rust")]),
+        requirements(&[("container_runtime", "/usr/../bin/podman")]),
+        requirements(&[("toolchain", "/opt/a"); 17]),
+    ] {
+        assert!(with(refused.clone()).is_err(), "{refused:?}");
+    }
+    let unknown = serde_json::from_value::<Vec<Requirement>>(
+        json!([{"requirement": "compiler", "path": "/opt/x"}]),
+    );
+    assert!(unknown.is_err());
+}
