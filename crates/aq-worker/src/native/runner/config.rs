@@ -277,7 +277,71 @@ impl NativeConfig {
         AdmissionDeferral::check_free(journal, minimum, "native_journal")?;
         let (docker, cache) = (&settings.host.docker_local, &settings.host.build_cache);
         let reclaim = || docker.daemon.reclaim_build_cache(cache.clone());
-        Ok(admit_reclaiming(|| docker.check_admission(), reclaim).await?)
+        admit_reclaiming(|| docker.check_admission(), reclaim).await?;
+        self.check_environment_requirements(self.requirements_recheck())
+            .await
+    }
+
+    /// How long a requirement probe's result stands: half the inventory TTL, the idle
+    /// interval at which the node renews the capabilities it reports, and at least one
+    /// idle poll.
+    fn requirements_recheck(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.inventory_ttl_ms / 2)
+            .max(aq_node_service::polling::IDLE_POLL_INTERVAL)
+    }
+
+    /// Whether this node's copy of its environments (the launch template's image) has what
+    /// each one requires; a result younger than `max_age` stands. Missing: the node defers
+    /// admission with a code naming the requirement and path, so it takes none of their
+    /// offers and the machine report shows why.
+    pub(super) async fn check_environment_requirements(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Result<(), AdmissionDeferral> {
+        use crate::backend::docker_local::{DockerLocalBackend as Docker, RequirementError};
+        use aq_sandbox_archive::docker_engine::environment_requirements::RequirementChecks;
+        static CHECKS: std::sync::LazyLock<RequirementChecks> =
+            std::sync::LazyLock::new(RequirementChecks::default);
+        let Some(settings) = self.docker_settings() else {
+            return Ok(());
+        };
+        let (docker, template) = (&settings.host.docker_local, &settings.host.template);
+        let mut environments: Vec<&str> = std::iter::once(&settings.environment)
+            .chain(settings.codex.as_ref().map(|c| &c.environment))
+            .chain(settings.opencode.as_ref().map(|o| &o.environment))
+            .chain(settings.antigravity.as_ref().map(|a| &a.environment))
+            .map(|environment| environment.id.as_str())
+            .filter(|id| docker.environment_requirements.contains_key(*id))
+            .collect();
+        environments.sort_unstable();
+        environments.dedup();
+        for environment in environments {
+            let requirements = &docker.environment_requirements[environment];
+            let key =
+                serde_json::json!([docker.socket, template.as_str(), environment, requirements])
+                    .to_string();
+            let checked = CHECKS
+                .check(&key, max_age, || async {
+                    let unverified = || RequirementError::Probe {
+                        environment: environment.to_owned(),
+                    };
+                    let mut backend = Docker::connect_unix(docker.clone())
+                        .await
+                        .map_err(|_| unverified())?;
+                    let probed =
+                        (backend.check_environment_requirements(environment, template)).await;
+                    // Logged when probed, not on each poll that reuses the result.
+                    if let Err(error) = &probed {
+                        tracing::warn!(environment, code = %error.code(), "{error}");
+                    }
+                    probed
+                })
+                .await;
+            if let Err(error) = checked {
+                return Err(AdmissionDeferral::new(error.code(), None));
+            }
+        }
+        Ok(())
     }
 
     /// The digest of the template image this node launches, as its sandbox daemon resolves it:
