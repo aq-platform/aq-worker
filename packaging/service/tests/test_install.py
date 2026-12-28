@@ -1733,8 +1733,9 @@ def test_bundles_declare_the_environment_requirements_of_aq_ms1_docker_local_cla
     reads on main) for the environments it names, in a full build and in a restage; the template's
     other environments keep theirs, and a restage without it keeps native.json byte for byte."""
     declaration = SCRIPT.with_name("environment-requirements.json")
+    # No container_runtime: an attempt sandbox gets none (docs/operations/environment-requirements.md).
     claude = [{"requirement": "toolchain", "path": "/opt/aq-rust"},
-              {"requirement": "container_runtime", "path": "/usr/bin/podman"}]
+              {"requirement": "toolchain", "path": "/opt/aq-rust/public-crates.tar"}]
     assert json.loads(declaration.read_text()) == {"aq-ms1-docker-local-claude": claude}
     other = {"other-env": [{"requirement": "toolchain", "path": "/opt/other"}]}
     _, original, _ = downloadable_bundle(host, monkeypatch)

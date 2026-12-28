@@ -627,7 +627,8 @@ impl DriverConfig {
             self.hard_deadline_ms,
             vec![],
         )
-        .with_resources(self.resources);
+        .with_resources(self.resources)
+        .with_mount_aliases(crate::backend::docker_local::policy::attempt_mount_aliases());
         request.postgres = self.postgres;
         let cache = (self.build_cache.as_ref()).and_then(|c| c.open(&self.workspace));
         docker.cache_binds = cache.iter().flat_map(|c| c.binds()).collect();

@@ -59,10 +59,7 @@ pub fn create_body(
         "Target": WORK_TARGET,
         "ReadOnly": false,
     })];
-    for alias in &request.mount_aliases {
-        let alias = &config.mount_aliases[alias];
-        mounts.push(bind(&alias.host_path, &alias.target, alias.read_only));
-    }
+    mounts.extend(alias_mounts(config, &request.mount_aliases));
     if let (true, Some(root)) = (request.agent_channel, &config.channel_root) {
         let channel = root.join(request.owner.attempt_id.hyphenated().to_string());
         mounts.push(bind(channel, CHANNEL_TARGET, false));
@@ -119,6 +116,36 @@ pub fn create_body(
         body["Cmd"] = json!(command);
     }
     body
+}
+
+/// The operator-declared mount aliases a docker-local attempt selects. None: every
+/// production create request is built by `CreateRequest::new`, which selects none
+/// (`sandbox_driver::DriverConfig::create_request`, the attempt and qualification path,
+/// uses this list; `controller::reservation` builds its request with none). An alias target
+/// is always under `/aq/` (`DockerLocalConfig::validate`).
+pub fn attempt_mount_aliases() -> Vec<String> {
+    Vec::new()
+}
+
+/// The bind mounts of the selected `aliases`, as a launch adds them.
+pub fn alias_mounts<'a>(
+    config: &'a DockerLocalConfig,
+    aliases: &'a [String],
+) -> impl Iterator<Item = Value> + 'a {
+    aliases.iter().map(|alias| {
+        let alias = &config.mount_aliases[alias];
+        bind(&alias.host_path, &alias.target, alias.read_only)
+    })
+}
+
+/// What an environment requirements probe mounts: the launch mounts of the attempt's
+/// selected `aliases`, which can supply a declared path (the probe forces them read-only).
+/// Nothing else. The work volume, channel, transcript, read-only sources and build cache are
+/// per attempt, and the checkpoint worker and harness bundle are AQ's own binaries at
+/// `/opt/aq/`, not the environment's copy. Paths the sandbox daemon adds itself reach the
+/// probe as they reach an attempt, because both are created through the same socket.
+pub fn requirement_probe_mounts(config: &DockerLocalConfig, aliases: &[String]) -> Vec<Value> {
+    alias_mounts(config, aliases).collect()
 }
 
 /// Maps a daemon container status to a backend state and process count.

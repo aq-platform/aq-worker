@@ -15,13 +15,19 @@ The docker-local executor settings of the native template (`native.json`,
 "environment_requirements": {
   "aq-ms1-docker-local-claude": [
     {"requirement": "toolchain", "path": "/opt/aq-rust"},
-    {"requirement": "container_runtime", "path": "/usr/bin/podman"}
+    {"requirement": "toolchain", "path": "/opt/aq-rust/public-crates.tar"}
   ]
 }
 ```
 
-- `toolchain`: the path must exist in the template image (a directory or file).
-- `container_runtime`: the path must be an executable file in the template image.
+- `toolchain`: the path must exist in the attempt's view of the template image (a
+  directory or file), as the probe sees it (see [What the worker does](#what-the-worker-does)).
+- `container_runtime`: the path must be an executable file in that view. It must be
+  an executable **inside the image (or a mount) that real attempts use**. The host's
+  `podman_executable` (`/usr/bin/podman` in the node service config and its tests) is
+  the worker's own runtime on the host. It is not evidence that the image contains
+  podman. Today no attempt sandbox has a container runtime (see below), so
+  `aq-ms1-docker-local-claude` declares none.
 - A node declares at most 16 environments with 1 to 16 requirements each. Paths
   are plain absolute paths of at most 255 bytes. The worker refuses a template
   that breaks these rules when it loads it.
@@ -39,19 +45,66 @@ copies the host `native_template` (the file the service TOML names). A restage w
 reaches the fleet only after it is in the host template or in a restaged bundle.
 The declaration for `aq-ms1-docker-local-claude` is in
 [`packaging/service/environment-requirements.json`](../../packaging/service/environment-requirements.json):
-toolchain `/opt/aq-rust` and container runtime `/usr/bin/podman`. The schema has no
-separate cargo cache kind. The offline crate registry lives under `/opt/aq-rust`.
+toolchain `/opt/aq-rust` and toolchain `/opt/aq-rust/public-crates.tar`. The schema has
+no separate cargo cache kind. The offline crate registry is
+`/opt/aq-rust/public-crates.tar`; the sandbox's `cargo` wrapper unpacks it into
+`CARGO_HOME` on first use. `toolchain` covers it ("a toolchain or cache").
 
-1. **Check the declaration on a node that builds.** Choose a node whose
-   `aq-ms1-docker-local-claude` attempts build Rust. As its service user, run the
-   template image the bundle names through the profile's sandbox socket, as the
-   worker's probe does:
-   `podman --remote --url unix://SOCKET run --rm --network none --read-only
-   --entrypoint /bin/sh IMAGE -c 'test -e /opt/aq-rust && test -x /usr/bin/podman'`.
-   Take `SOCKET` and `IMAGE` from `.executor.settings.host.docker_local.socket` and
-   `.templates[0].image` of the profile's `native.json`. If the command fails on
-   a node that builds, the declared path is wrong. Fix the file before rollout,
-   because a wrong path drains every node.
+How attempts get these paths today (2026-12-28):
+
+- **`/opt/aq-rust` comes from the sandbox daemon, not from the worker.** In a working
+  docker-local attempt, `/opt/aq-rust/sdk` and `/opt/aq-rust/public-crates.tar` are
+  read-only binds of host directories. So are `/opt/rust/bin/{cargo,rustc,…}` and
+  `/usr/local/bin/{cc,ld,…}`. They are not in the image. None of them is in the
+  worker's create body (`policy::create_body`). That body mounts only the work volume,
+  the selected mount aliases, the channel, the checkpoint worker (`/opt/aq/bin/aq-worker`),
+  the harness bundle (`/opt/aq/harnesses/<name>`), the transcript directory, the
+  read-only sources and the build cache. So the daemon adds them itself (for example,
+  the `volumes` of its `containers.conf`). `scripts/sandbox-daemon/aq-sandbox-podman.sh`
+  writes no volumes, so a node whose daemon was set up only by that script has no
+  `/opt/aq-rust`. The probe is created through the same daemon socket with the same
+  API call. A daemon that adds the binds to every container adds them to the probe too.
+  Step 1 checks that on the node.
+- **Mount aliases do not supply them.** No attempt selects a mount alias. Both
+  production create paths build their request with `CreateRequest::new`: the docker-local
+  attempt path `sandbox_driver::DriverConfig::create_request` (it uses
+  `policy::attempt_mount_aliases()`, which is empty) and `controller::reservation`.
+  An alias target must also be under `/aq/` (`DockerLocalConfig::validate`).
+- **No container runtime.** An attempt sandbox gets no runtime executable and no
+  daemon socket. The create body has `"Env": []`, mounts no runtime, and the
+  configuration refuses an alias that exposes a daemon socket
+  (`exposes_daemon_socket`). A working Rust attempt has no `podman`, `docker`, `runc`
+  or `crun` and no `DOCKER_HOST` or socket. A `container_runtime` declaration would
+  therefore drain every node. Declare one only after a template image ships a runtime
+  that attempts can use.
+
+1. **Check the declaration on a node that builds, with the probe's own request.**
+   Choose a node whose `aq-ms1-docker-local-claude` attempts build Rust today. As
+   its service user, send the sandbox daemon the create request the worker's probe
+   sends. Use the same image, the same mounts (none: attempts select no mount alias),
+   no network and a read-only root. Then compare the mounts the daemon gave it with
+   a real attempt's. Take `SOCKET` and `IMAGE` from
+   `.executor.settings.host.docker_local.socket` and `.templates[0].image` of the
+   profile's `native.json`:
+   ```sh
+   api() { curl -sS --unix-socket "$SOCKET" -H 'Content-Type: application/json' "$@"; }
+   d=http://d/v1.44/containers
+   api -X POST "$d/create?name=aq-requirements-check" -d "$(jq -n --arg image "$IMAGE" '{
+     Image: $image, Entrypoint: ["/bin/sh", "-c"], Env: [], Labels: {},
+     Cmd: ["test -e /opt/aq-rust && test -e /opt/aq-rust/public-crates.tar"],
+     HostConfig: {Mounts: [], ReadonlyRootfs: true, NetworkMode: "none",
+       CapDrop: ["ALL"], SecurityOpt: ["no-new-privileges"], Memory: 67108864, PidsLimit: 16}}')"
+   api -X POST "$d/aq-requirements-check/start"
+   api -X POST "$d/aq-requirements-check/wait?condition=not-running"   # {"StatusCode":0}
+   api "$d/aq-requirements-check/json" | jq '[.Mounts[] | select(.Destination | startswith("/opt/aq-rust"))]'
+   api -X DELETE "$d/aq-requirements-check?force=true&v=true"
+   ```
+   The `wait` reply must be `"StatusCode":0`. The `/opt/aq-rust` mounts it lists must
+   match those of a running attempt on the same node: run the same `jq` on
+   `api "$d/<attempt container>/json"`, where the attempt container is named
+   `aq-<node>-<attempt>`. **If step 1 fails on a node whose Rust attempts succeed
+   today, the declaration is wrong (or the probe does not see what attempts see): do
+   not roll out.** A wrong path drains every node that has the declaration.
 2. **Add the declaration to the host `native_template`.** On the server host, edit
    the file that the active service TOML's `native_template` names. Merge the
    file's object into `.executor.settings.host.docker_local.environment_requirements`,
@@ -86,7 +139,15 @@ separate cargo cache kind. The offline crate registry lives under `/opt/aq-rust`
 ## What the worker does
 
 The check starts one throwaway container of the launch template image. It has
-no network, no mounts, a read-only root and no environment variables. The
+no network, a read-only root and no environment variables. Its only mounts are
+the launch mounts that could supply a declared path to a real attempt: the mount
+aliases an attempt selects (`policy::requirement_probe_mounts`, with the same
+`policy::attempt_mount_aliases()` the attempt path uses), all read-only. Attempts
+select none today, so the probe sends no mounts. Mounts the daemon adds to every
+container reach it as they reach an attempt. The probe never adds the per-attempt
+mounts (work volume, channel, transcript, read-only sources, build cache) or AQ's
+own binaries (`/opt/aq/bin/aq-worker`, `/opt/aq/harnesses/<name>`). Do not declare
+a path under those. The
 container tests each path in order. The paths are passed as arguments, never as
 shell text. If the image is absent, the worker pulls it once and probes again.
 
@@ -109,7 +170,7 @@ shell text. If the image is absent, the worker pulls it once and probes again.
 - **A missing requirement** defers sandbox admission. The slot does not poll for
   offers and reserves nothing. The deferral code names the requirement and its
   path, for example `environment_toolchain_missing_opt_aq_rust` or
-  `environment_container_runtime_missing_usr_bin_podman`. The code is at most
+  `environment_toolchain_missing_opt_aq_rust_public_crates_tar`. The code is at most
   64 characters of `[a-z0-9_]`, as worker-machine/v1 requires. The worker log
   line has the exact path and environment id. The other codes are
   `environment_requirements_template_missing` (the image could not be pulled)
@@ -149,7 +210,7 @@ After a rollout, a supervisor finds the eligible nodes for
   **Eligible**: no `sandbox_admission`, or a code that does not start with
   `environment_`, and idle slots counted. **Not eligible**: `sandbox_admission_deferred`
   with `sandbox_admission.code` `environment_toolchain_missing_opt_aq_rust`,
-  `environment_container_runtime_missing_usr_bin_podman`,
+  `environment_toolchain_missing_opt_aq_rust_public_crates_tar`,
   `environment_requirements_template_missing` or `environment_requirements_unverified`.
 - A node still on an older bundle has no declaration and is not checked. Its
   `worker_revision` (or bundle) differs from the published `install-manifest.json`.

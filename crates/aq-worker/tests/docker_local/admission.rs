@@ -163,12 +163,16 @@ fn requirements(paths: &[(&str, &str)]) -> Vec<Requirement> {
 }
 
 #[tokio::test]
-async fn the_install_bundle_declaration_requires_the_rust_toolchain_and_a_container_runtime() {
+async fn the_install_bundle_declaration_requires_the_rust_toolchain_and_its_crate_registry() {
     // The declaration prepare-worker-install.py --environment-requirements writes into native.json.
     let shipped: BTreeMap<String, Vec<Requirement>> = serde_json::from_str(include_str!(
         "../../../../packaging/service/environment-requirements.json"
     ))
     .unwrap();
+    // An attempt sandbox gets no container runtime (no runtime mount, no daemon socket), so
+    // the declaration names none.
+    let kinds = shipped.values().flatten().map(|r| r.requirement);
+    assert!(kinds.into_iter().all(|kind| kind == RequirementKind::Toolchain));
     let mut h = harness_with(ScriptedDocker::new(), |c| {
         c.environment_requirements = shipped;
     })
@@ -179,10 +183,71 @@ async fn the_install_bundle_declaration_requires_the_rust_toolchain_and_a_contai
     assert_eq!(code(result), "environment_toolchain_missing_opt_aq_rust");
     h.docker.add_image_path("/opt/aq-rust");
     let result = bounded(h.backend.check_environment_requirements(claude, &digest())).await;
-    assert_eq!(code(result), "environment_container_runtime_missing_usr_bin_podman");
-    h.docker.add_image_path("/usr/bin/podman");
+    assert_eq!(
+        code(result),
+        "environment_toolchain_missing_opt_aq_rust_public_crates_tar"
+    );
+    h.docker.add_image_path("/opt/aq-rust/public-crates.tar");
     let result = bounded(h.backend.check_environment_requirements(claude, &digest())).await;
     assert_eq!(result, Ok(()));
+}
+
+/// The probe sees exactly the operator-declared mount aliases a launch selecting them gets
+/// (read-only), and the production selection is the one attempts use.
+#[tokio::test]
+async fn the_requirements_probe_mounts_what_a_real_launch_mounts_and_nothing_more() {
+    const ENVIRONMENT: &str = "aq-ms1-docker-local-claude";
+    // `scratch` is the harness's writable alias at /aq/scratch.
+    let declared = requirements(&[("toolchain", "/aq/scratch/rust/sdk")]);
+    let mut h = harness_with(ScriptedDocker::new(), |c| {
+        c.environment_requirements
+            .insert(ENVIRONMENT.into(), declared.clone());
+    })
+    .await;
+    let selected = vec!["repo-cache".to_owned(), "scratch".to_owned()];
+    let missing = Err(RequirementError::Missing {
+        environment: ENVIRONMENT.into(),
+        requirement: RequirementKind::Toolchain,
+        path: "/aq/scratch/rust/sdk".into(),
+    });
+    async fn check(h: &mut Harness, aliases: Vec<String>) -> Result<(), RequirementError> {
+        let template = digest();
+        let backend = &mut h.backend;
+        let checked = backend.check_environment_requirements_with(ENVIRONMENT, &template, &aliases);
+        bounded(checked).await
+    }
+    // (b) Absent from the image and from every mount: refused with its typed code.
+    let result = check(&mut h, selected.clone()).await;
+    assert_eq!(result, missing);
+    assert_eq!(
+        result.unwrap_err().code(),
+        "environment_toolchain_missing_aq_scratch_rust_sdk"
+    );
+    // (a) Supplied only through a declared alias the launch selects: satisfied.
+    std::fs::create_dir_all(h.scratch.path().join("rust/sdk")).unwrap();
+    assert_eq!(check(&mut h, selected.clone()).await, Ok(()));
+    // (c) Every probe mount is a mount the launch with that selection gets, read-only.
+    let launch = request(1, 2, 3).with_mount_aliases(selected.clone());
+    bounded(h.backend.create(&launch)).await.unwrap();
+    let body = h.docker.container(&launch.name).unwrap().body;
+    let launched = body["HostConfig"]["Mounts"].as_array().unwrap().clone();
+    let probed = h.docker.probe_mounts().pop().unwrap();
+    assert_eq!(probed.len(), selected.len());
+    for mount in &probed {
+        assert_eq!(mount["ReadOnly"], true, "{mount}");
+        let same = |m: &&Value| m["Source"] == mount["Source"] && m["Target"] == mount["Target"];
+        assert!(launched.iter().any(|m| same(&m)), "{mount} not in {launched:?}");
+    }
+    // The selection attempts use is the default check's; it adds no alias, so a path only an
+    // alias supplies is not taken as present.
+    let attempt = policy::attempt_mount_aliases();
+    assert!(attempt.is_empty());
+    let result = bounded(h.backend.check_environment_requirements(ENVIRONMENT, &digest())).await;
+    assert_eq!(result, missing);
+    assert_eq!(h.docker.probe_mounts().pop().unwrap(), Vec::<Value>::new());
+    // An alias the configuration does not declare cannot be probed.
+    let result = check(&mut h, vec!["undeclared".into()]).await;
+    assert_eq!(result.unwrap_err().code(), "environment_requirements_unverified");
 }
 
 #[tokio::test]

@@ -726,7 +726,7 @@ allowlisted template, supply `--template NAME@VERSION`,
 
 A restage also keeps the base bundle's `environment_requirements`. To declare what
 an environment's copy must contain (for `aq-ms1-docker-local-claude`, the Rust
-toolchain and a container runtime), supply
+toolchain and its offline crate registry; attempts get no container runtime), supply
 `--environment-requirements packaging/service/environment-requirements.json`, and
 add the same declaration to the host `native_template` for later full builds. See
 [environment-requirements.md](environment-requirements.md#rolling-out-a-declaration-to-the-fleet).
