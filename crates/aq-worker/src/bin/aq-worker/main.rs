@@ -435,9 +435,11 @@ fn configured_native_executor(
     if config.executor.is_none() {
         return Ok(None);
     }
-    Ok(Some(aq_worker::native::runner::CodexExecutor::configured(
-        worker, config,
-    )?))
+    // worker-lifecycle/v1: an admitted successor is never launched fresh here.
+    Ok(Some(
+        aq_worker::native::runner::CodexExecutor::configured(worker, config)?
+            .with_lifecycle(worker)?,
+    ))
 }
 
 #[cfg(feature = "test-support")]

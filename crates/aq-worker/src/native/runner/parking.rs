@@ -61,6 +61,18 @@ pub(super) fn retained_parking(
     Ok(Some(parked))
 }
 
+/// The successor Binding and fresh offer digest a granted attempt was offered
+/// under, the keys of the worker-lifecycle/v1 continuation lookup.
+pub(super) fn offered_successor(
+    attempt: &crate::native::journal::Attempt,
+) -> Result<(Binding, Digest)> {
+    let offered = &attempt.reservation.offer.offered;
+    Ok((
+        offered.lifecycle_binding.clone(),
+        aq_lifecycle_protocol::canonical_digest(&offered.offer)?,
+    ))
+}
+
 #[derive(Clone)]
 pub(crate) struct Transport {
     pub client: LifecycleClient,
@@ -79,6 +91,24 @@ impl Transport {
             )?,
             artifacts: ArtifactClient::from_config(worker)?,
         })
+    }
+
+    /// Successor discovery for an executor that cannot continue a retained
+    /// session: a continuation refuses the launch before attachment
+    /// (`hibernation::successor::refuse_continuation`).
+    pub(super) async fn refuse_successor(
+        &self,
+        successor: &Binding,
+        fresh_offer_digest: &Digest,
+        executor: &'static str,
+    ) -> Result<()> {
+        crate::hibernation::successor::refuse_continuation(
+            &self.client,
+            successor,
+            fresh_offer_digest,
+            executor,
+        )
+        .await
     }
 
     /// Successor discovery and continuation bootstrap before a native launch

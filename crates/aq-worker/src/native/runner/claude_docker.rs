@@ -331,11 +331,12 @@ impl NativeExecutor for ClaudeDockerExecutor {
             let (harness, binding, offer_digest) = {
                 let state = pipeline.snapshot().await?;
                 let attempt = state.attempts.get(&id).context("native attempt absent")?;
+                let (binding, offer_digest) = super::parking::offered_successor(attempt)?;
                 let offered = &attempt.reservation.offer.offered;
                 (
                     offered.offer.manifest.harness.clone(),
-                    offered.lifecycle_binding.clone(),
-                    aq_lifecycle_protocol::canonical_digest(&offered.offer)?,
+                    binding,
+                    offer_digest,
                 )
             };
             let (_, mut pins) = self.select_launch_pins(&harness)?;
