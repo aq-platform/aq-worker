@@ -288,5 +288,41 @@
   },
   "continuation_identity_without_handoff": {
     "continuation_id": null
+  },
+  "acknowledgment_query": {
+    "continuation": {
+      "continuation_id": "00000000-0000-0000-0000-000000000015",
+      "generation": 1,
+      "wait": {
+        "generation": 1,
+        "predicate_digest": "15d75890e091a0f8a1e0006c690b23265aff16b0818be350398ea19cc5b5d866",
+        "wait_id": "00000000-0000-0000-0000-000000000014"
+      }
+    },
+    "successor": {
+      "attempt_generation": 5,
+      "attempt_id": "00000000-0000-0000-0000-00000000000b",
+      "lineage_id": "00000000-0000-0000-0000-000000000008",
+      "project_id": "00000000-0000-0000-0000-000000000006",
+      "session": {
+        "assignment_generation": 5,
+        "attempt_id": "00000000-0000-0000-0000-00000000000b",
+        "boot_id": "00000000-0000-0000-0000-00000000000a",
+        "kind": "remote",
+        "node_id": "00000000-0000-0000-0000-000000000009",
+        "session_id": "00000000-0000-0000-0000-00000000000c"
+      },
+      "task_id": "00000000-0000-0000-0000-000000000007"
+    }
+  },
+  "continuation_acknowledgment": {
+    "acknowledgment_receipt": {
+      "digest": "8bdf36bc6e3d265e44131a78091007e26cd4d9975dd97d2855dc9730a3fff431",
+      "id": "aq-wait-ack",
+      "version": "1"
+    }
+  },
+  "continuation_acknowledgment_pending": {
+    "acknowledgment_receipt": null
   }
 }

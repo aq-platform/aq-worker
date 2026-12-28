@@ -8,16 +8,25 @@
 //! path refuses the launch: it never falls back to a fresh session. An
 //! executor that cannot continue a retained session runs [`refuse_continuation`]
 //! instead: the same lookup, and a non-null answer refuses before attachment.
-use super::continuation::{BOOTSTRAP_FILE, ContinuationBootstrap, SessionLauncher, Woken};
-use super::http::LifecycleClient;
+//!
+//! After the launch, [`forward_acknowledgment`] opens the operations gate: the
+//! successor agent acknowledges AQ directly, the worker reads AQ's receipt for
+//! that acknowledgment ("Read the agent acknowledgment receipt") and forwards
+//! it unchanged in the exact BootstrapAck on `/packets`.
+use super::continuation::{
+    AckProgress, BOOTSTRAP_FILE, ContinuationBootstrap, OperationsGate, SessionLauncher, Woken,
+};
+use super::http::{HttpLifecycleApi, LifecycleClient, LifecycleStatus, LifecycleUnconfirmed};
 use super::{CentralRetention, CredentialLayout};
 use anyhow::{Context, Result, bail, ensure};
-use aq_lifecycle_protocol::{Binding, Digest, Packet};
+use aq_lifecycle_protocol::{ArtifactRef, Binding, BootstrapAck, ContinuationRef, Digest, Packet};
 use aq_sandbox_archive::tar::{TreeEntry, spool};
 use aq_sandbox_archive::workspace::{collect_streamed, sync_tree};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// The node-owned continuation layout under one successor's state directory.
@@ -106,6 +115,126 @@ where
     .await?
     .context("continuation bootstrap failed; launch refused")?;
     Ok(Some(woken))
+}
+
+/// How often the worker reads AQ's agent acknowledgment receipt while it is
+/// still `null`, and retries an unconfirmed BootstrapAck.
+pub const ACKNOWLEDGMENT_POLL: Duration = Duration::from_secs(5);
+
+/// After a launch whose [`before_launch`] returned [`Woken`]: forward AQ's
+/// agent acknowledgment receipt as the BootstrapAck and open the operations
+/// gate. `Ok(None)`: no continuation is journaled in `dir` (an ordinary
+/// launch), nothing is read or sent.
+pub async fn forward_acknowledgment(
+    client: &LifecycleClient,
+    successor: &Binding,
+    dir: PathBuf,
+) -> Result<Option<OperationsGate>> {
+    forward_acknowledgment_every(client, successor, dir, ACKNOWLEDGMENT_POLL).await
+}
+
+/// [`forward_acknowledgment`] with an explicit poll period. It resumes from
+/// the continuation journal: a recorded BootstrapAck answers `Open` at once,
+/// and a journaled one is resent exactly (same message id and receipt) with no
+/// new read, so a worker restart never sends a second, different ack.
+/// Otherwise it reads the receipt for the journaled attachment's continuation
+/// and `successor` until AQ has one. An unconfirmed exchange or a 5xx is
+/// retried; AQ's refusal (a stale or foreign continuation or binding, or a
+/// BootstrapAck AQ does not record) ends it with the gate still closed.
+pub async fn forward_acknowledgment_every(
+    client: &LifecycleClient,
+    successor: &Binding,
+    dir: PathBuf,
+    period: Duration,
+) -> Result<Option<OperationsGate>> {
+    let boot = ContinuationBootstrap::new(&dir, successor.clone(), layout(&dir));
+    let ack = match boot.progress()? {
+        AckProgress::Absent => return Ok(None),
+        AckProgress::Open => return Ok(Some(OperationsGate::Open)),
+        AckProgress::Journaled(ack) => *ack,
+        AckProgress::AwaitingReceipt(continuation) => {
+            let receipt = read_receipt(client, &continuation, successor, period).await?;
+            boot.bootstrap_ack(receipt)?
+        }
+    };
+    send_ack(client, successor, dir, ack, period)
+        .await
+        .map(Some)
+}
+
+fn every(period: Duration) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
+}
+
+/// An exchange AQ may not have seen, or a server fault: try again.
+fn transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<LifecycleUnconfirmed>()
+            || cause
+                .downcast_ref::<LifecycleStatus>()
+                .is_some_and(|status| status.0.is_server_error())
+    })
+}
+
+async fn read_receipt(
+    client: &LifecycleClient,
+    continuation: &ContinuationRef,
+    successor: &Binding,
+    period: Duration,
+) -> Result<ArtifactRef> {
+    let mut tick = every(period);
+    loop {
+        tick.tick().await;
+        match client.acknowledgment(continuation, successor).await {
+            Ok(Some(receipt)) => return Ok(receipt),
+            Ok(None) => {}
+            Err(error) if transient(&error) => {
+                tracing::debug!(attempt_id = %successor.attempt_id, "agent acknowledgment receipt read: {error:#}");
+            }
+            Err(error) => {
+                return Err(error.context(
+                    "agent acknowledgment receipt refused; continuation operations stay closed",
+                ));
+            }
+        }
+    }
+}
+
+async fn send_ack(
+    client: &LifecycleClient,
+    successor: &Binding,
+    dir: PathBuf,
+    ack: BootstrapAck,
+    period: Duration,
+) -> Result<OperationsGate> {
+    let attempt_id = successor.attempt_id;
+    let mut tick = every(period);
+    loop {
+        tick.tick().await;
+        let (client, successor, dir, ack) =
+            (client.clone(), successor.clone(), dir.clone(), ack.clone());
+        let sent = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let mut aq = HttpLifecycleApi::with_runtime(client, Arc::new(runtime));
+            ContinuationBootstrap::new(&dir, successor, layout(&dir)).acknowledge(&ack, &mut aq)
+        })
+        .await?;
+        match sent {
+            Ok(gate) => return Ok(gate),
+            Err(error) if transient(&error) => {
+                tracing::debug!(%attempt_id, "bootstrap acknowledgment unconfirmed: {error:#}");
+            }
+            Err(error) => {
+                return Err(error.context(
+                    "bootstrap acknowledgment not recorded; continuation operations stay closed",
+                ));
+            }
+        }
+    }
 }
 
 /// The bootstrap instructions' directory in the hydrated layout, relative to

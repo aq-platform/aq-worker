@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub const DIRECTIVES_PATH: &str = "/v1/worker/lifecycle/directives";
 pub const PACKETS_PATH: &str = "/v1/worker/lifecycle/packets";
 pub const CONTINUATION_LOOKUP_PATH: &str = "/v1/worker/lifecycle/continuation/lookup";
+pub const CONTINUATION_ACKNOWLEDGMENT_PATH: &str =
+    "/v1/worker/lifecycle/continuation/acknowledgment";
 /// Receipts and directives are small; anything larger is refused unread.
 const MAX_RESPONSE_BYTES: usize = 4 * MAX_EVENT_BYTES;
 
@@ -63,6 +65,17 @@ impl std::fmt::Display for LifecycleStatus {
 }
 impl std::error::Error for LifecycleStatus {}
 
+/// A lifecycle exchange whose response never arrived: AQ may or may not have
+/// applied it. Retry with identical identifiers and bytes.
+#[derive(Debug)]
+pub struct LifecycleUnconfirmed;
+impl std::fmt::Display for LifecycleUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lifecycle exchange unconfirmed")
+    }
+}
+impl std::error::Error for LifecycleUnconfirmed {}
+
 #[derive(Clone)]
 pub struct LifecycleClient {
     client: reqwest::Client,
@@ -97,6 +110,21 @@ impl Validate for EffectsRequest {
 struct ContinuationIdentity {
     #[serde(deserialize_with = "Option::deserialize")]
     continuation_id: Option<Uuid>,
+}
+
+/// `acknowledgment_query`: the attachment's exact continuation and successor.
+#[derive(Serialize)]
+struct AcknowledgmentQuery<'a> {
+    continuation: &'a ContinuationRef,
+    successor: &'a Binding,
+}
+
+/// `continuation_acknowledgment`: the field is required, its value may be null.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuationAcknowledgment {
+    #[serde(deserialize_with = "Option::deserialize")]
+    acknowledgment_receipt: Option<ArtifactRef>,
 }
 
 #[derive(Deserialize)]
@@ -253,6 +281,34 @@ impl LifecycleClient {
         Ok(packet)
     }
 
+    /// AQ's receipt for the successor agent's acknowledgment of the continuation
+    /// attached to `successor` (worker-lifecycle/v1 "Read the agent
+    /// acknowledgment receipt"). `None` is the server's explicit `null`: the
+    /// agent has not acknowledged yet, so read again later. The read changes
+    /// nothing; a refusal (403, 404, 409) never carries a receipt.
+    pub async fn acknowledgment(
+        &self,
+        continuation: &ContinuationRef,
+        successor: &Binding,
+    ) -> Result<Option<ArtifactRef>> {
+        continuation.validate()?;
+        successor.validate()?;
+        let response: ContinuationAcknowledgment = self
+            .post(
+                CONTINUATION_ACKNOWLEDGMENT_PATH,
+                &AcknowledgmentQuery {
+                    continuation,
+                    successor,
+                },
+            )
+            .await?;
+        if let Some(receipt) = &response.acknowledgment_receipt {
+            aq_lifecycle_protocol::artifact(receipt)
+                .map_err(|e| anyhow!("acknowledgment receipt: {e}"))?;
+        }
+        Ok(response.acknowledgment_receipt)
+    }
+
     /// Read by receipt UUID and verify every range before exposing any bytes.
     pub async fn fetch_retained(
         &self,
@@ -340,7 +396,7 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
     let response = request
         .send()
         .await
-        .map_err(|_| anyhow!("lifecycle exchange unconfirmed"))?;
+        .map_err(|_| anyhow::Error::new(LifecycleUnconfirmed))?;
     if !response.status().is_success() {
         return Err(LifecycleStatus(response.status()).into());
     }

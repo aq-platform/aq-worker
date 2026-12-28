@@ -360,7 +360,11 @@ impl NativeExecutor for ClaudeDockerExecutor {
             // fresh checkout in the prepared worktree the sandbox is built
             // from; its bootstrap instructions stay outside that worktree and
             // reach the session under `/aq/in`. A null lookup launches unchanged; any
-            // refusal refuses the launch (`hibernation::successor`).
+            // refusal refuses the launch (`hibernation::successor`). Once the
+            // session runs, its agent acknowledges AQ directly and the worker
+            // forwards AQ's receipt as the BootstrapAck ("Read the agent
+            // acknowledgment receipt", below).
+            let mut successor_dir = None;
             if let Some(transport) = &self.lifecycle {
                 let state = root.parent().context("slot state root")?;
                 let dir = super::parking::continuation_directory(state, id);
@@ -371,10 +375,12 @@ impl NativeExecutor for ClaudeDockerExecutor {
                     let worktree = grant.history().workspace_path().to_owned();
                     let git = (self.node_git.as_ref())
                         .map_or_else(|| PathBuf::from("git"), |c| c.git.clone());
+                    let installed = dir.clone();
                     tokio::task::spawn_blocking(move || {
-                        crate::hibernation::successor::install(&dir, &worktree, id, &git)
+                        crate::hibernation::successor::install(&installed, &worktree, id, &git)
                     })
                     .await??;
+                    successor_dir = Some(dir);
                     tracing::info!(
                         attempt_id = %id,
                         attachment_digest = %woken.attachment_digest.as_str(),
@@ -392,6 +398,11 @@ impl NativeExecutor for ClaudeDockerExecutor {
                 .await?;
             let what = "Claude driver host did not establish Running; retained closure requires reconciliation";
             let host = super::codex::running_or_stopped(&pipeline, id, launched, what).await?;
+            // A woken successor's gate opens on AQ's receipt for its agent's
+            // acknowledgment; forwarding runs beside the session until it ends.
+            let _forwarding = successor_dir
+                .zip(self.lifecycle.as_ref())
+                .map(|(dir, transport)| transport.forward_acknowledgment(binding.clone(), dir));
             // MS1 review S2: the host's stop proof does not cover the sandbox,
             // and its short stop grace kills the driver first. So the sandbox
             // stop is confirmed BEFORE the host stop; else Stopped is withheld.

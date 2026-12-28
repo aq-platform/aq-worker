@@ -13,7 +13,9 @@ pub mod ports;
 pub mod successor;
 
 pub use aq_node_service::agent_checkpoint::HarnessCheckpoint;
-pub use continuation::{ContinuationBootstrap, OperationsGate, SessionLauncher, Woken};
+pub use continuation::{
+    AckProgress, ContinuationBootstrap, OperationsGate, SessionLauncher, Woken,
+};
 pub use credentials::{CredentialLayout, ScrubbedSecrets};
 pub use http::{Directives, HttpLifecycleApi, LifecycleStatus};
 pub use launcher::{
