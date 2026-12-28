@@ -315,18 +315,28 @@ impl aq_agent_channel::SuspensionEndpoint for HarnessCheckpoint {
 pub struct HarnessLifecycle<R> {
     harness: Arc<HarnessCheckpoint>,
     routes: R,
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl<R: CheckpointRoutes> HarnessLifecycle<R> {
     pub fn new(harness: Arc<HarnessCheckpoint>, routes: R) -> Result<Self> {
-        Ok(Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self::with_runtime(harness, routes, Arc::new(runtime)))
+    }
+
+    /// Use the same reactor as other synchronous ports sharing these HTTP clients.
+    pub fn with_runtime(
+        harness: Arc<HarnessCheckpoint>,
+        routes: R,
+        runtime: Arc<tokio::runtime::Runtime>,
+    ) -> Self {
+        Self {
             harness,
             routes,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
-        })
+            runtime,
+        }
     }
 }
 

@@ -6,7 +6,7 @@ use aq_lifecycle_protocol::{Binding, Message, Packet, Receipt};
 pub use aq_node_service::lifecycle::{
     DIRECTIVES_PATH, Directives, LifecycleClient, LifecycleStatus, PACKETS_PATH,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 use super::LifecycleApi;
@@ -14,20 +14,22 @@ use super::LifecycleApi;
 /// Owns a current-thread runtime. Use from a plain thread or `spawn_blocking`.
 pub struct HttpLifecycleApi {
     client: LifecycleClient,
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 impl HttpLifecycleApi {
     pub fn new(base: &str, credential: &str) -> Result<Self> {
-        Self::from_client(LifecycleClient::new(base, credential, None)?)
+        let client = LifecycleClient::new(base, credential, None)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(Self::with_runtime(client, Arc::new(runtime)))
     }
 
-    pub(crate) fn from_client(client: LifecycleClient) -> Result<Self> {
-        Ok(Self {
-            client,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
-        })
+    pub(crate) fn with_runtime(
+        client: LifecycleClient,
+        runtime: Arc<tokio::runtime::Runtime>,
+    ) -> Self {
+        Self { client, runtime }
     }
 
     pub fn directives(&self, attempt_id: Uuid) -> Result<Directives> {

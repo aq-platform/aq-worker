@@ -403,3 +403,7 @@ async fn native_launch_refuses_required_postgres_before_marker_harness() {
 async fn synthetic_launch_refuses_required_postgres_before_marker_harness() {
     refuses_before_harness(false).await;
 }
+
+#[cfg(feature = "project_environments")]
+#[path = "service_launch/parking_dispatch.rs"]
+mod parking_dispatch;
