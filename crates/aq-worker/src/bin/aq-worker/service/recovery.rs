@@ -69,19 +69,10 @@ impl NativeSlotBackend {
         };
         let attempts = retained_attempts(&recovery.cfg, recovery.worker.node_id)?;
         let recovery = &recovery;
-        recover_slot(attempts, |attempt| async move {
-            // P18: a running agent is re-adopted and kept until it hands in its result or ends;
-            // recovery then stops its host and reports. It was not interrupted, so no handoff
-            // notice is sent.
-            let readopted = recovery.readopt(attempt).await?;
-            if readopted.is_none() {
-                recovery.notify(attempt).await;
-                forget_agent_channel(&recovery.cfg, attempt);
-            }
-            let recovered = recovery.one(attempt).await;
-            drop(readopted);
-            recovered
-        })
+        recover_slot(
+            attempts,
+            |attempt| async move { recovery.one(attempt).await },
+        )
         .await
     }
 }
@@ -402,6 +393,22 @@ impl Recovery<'_> {
     }
 
     async fn one(&self, attempt: Uuid) -> Result<RecoverOutcome> {
+        // A predecessor parked on an owner wait reports its retained suspension; it is
+        // not restarted, so it gets no restart handoff notice.
+        match aq_worker::native::runner::resume_owner_wait(&self.worker, &self.cfg, attempt).await {
+            Ok(true) => return Ok(RecoverOutcome::Reported),
+            Ok(false) => {}
+            Err(error) => {
+                let reason = held_attempt("owner_wait_parking", attempt);
+                return Ok(RecoverOutcome::Held(format!("{reason}: {error:#}")));
+            }
+        }
+        // Resume retained parking before re-adoption or salvage can touch the predecessor.
+        let _readopted = self.readopt(attempt).await?;
+        if _readopted.is_none() {
+            self.notify(attempt).await;
+            forget_agent_channel(&self.cfg, attempt);
+        }
         let (binding, frozen_output, source_unknown, stopped, worktree_pending) = {
             let _held = lock_recovery_scope(&self.cfg)?;
             let root = self.cfg.state_dir.join("journal");

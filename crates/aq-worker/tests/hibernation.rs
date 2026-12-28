@@ -111,6 +111,7 @@ struct FakeRetention {
     commits: usize,
     corrupt: Option<ArtifactRole>,
     lose: Option<ArtifactRole>,
+    refuse: Option<ArtifactRole>,
     /// Artifacts the agent retained itself (POST /v1/execution/artifacts/*).
     agent: BTreeMap<Uuid, (RetentionReceipt, Vec<u8>)>,
 }
@@ -142,6 +143,9 @@ impl CentralRetention for FakeRetention {
     ) -> Result<RetentionReceipt> {
         if let Some((receipt, _)) = self.committed.get(&operation_id) {
             return Ok(receipt.clone());
+        }
+        if self.refuse.as_ref() == Some(&role) {
+            bail!("retention unavailable");
         }
         let bytes = self.uploads.get(&operation_id).cloned().unwrap_or_default();
         if Digest::of(&bytes) != artifact.digest {

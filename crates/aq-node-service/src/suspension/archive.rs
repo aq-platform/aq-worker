@@ -5,6 +5,7 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
@@ -97,6 +98,53 @@ impl SourceArchive {
         }))
     }
 
+    pub fn from_sandbox(
+        tree: Vec<aq_sandbox_archive::tar::TreeEntry>,
+        contains_credential: impl Fn(&[u8]) -> bool,
+    ) -> Result<std::result::Result<Self, Unsupported>> {
+        use aq_sandbox_archive::tar::TreeEntry;
+        aq_sandbox_archive::workspace::check_tree(&tree)?;
+        let mut entries = Vec::new();
+        let mut total: u64 = 0;
+        for member in tree {
+            if contains_credential(member.path().as_bytes()) {
+                return Ok(Err(Unsupported("stopped source contains a credential")));
+            }
+            total = total
+                .saturating_add(aq_sandbox_archive::tar::spool::file_len(&member).unwrap_or(0));
+            if total > MAX_SOURCE_BYTES {
+                return Ok(Err(Unsupported("source snapshot exceeds size bound")));
+            }
+            let (path, mode, data) = match member {
+                TreeEntry::File { path, mode, data } => (path, mode, data),
+                TreeEntry::SpoolFile { path, mode, data } => {
+                    let mut bytes = Vec::new();
+                    data.reader()?
+                        .take(MAX_SOURCE_BYTES + 1)
+                        .read_to_end(&mut bytes)?;
+                    (path, mode, bytes)
+                }
+                TreeEntry::Dir { .. } => continue,
+                TreeEntry::Symlink { .. } => {
+                    return Ok(Err(Unsupported("unsupported snapshot content: symlink")));
+                }
+            };
+            if contains_credential(&data) {
+                return Ok(Err(Unsupported("stopped source contains a credential")));
+            }
+            entries.push(Entry {
+                path,
+                mode,
+                data: base64::engine::general_purpose::STANDARD.encode(data),
+            });
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Ok(Self {
+            format: FORMAT.to_owned(),
+            entries,
+        }))
+    }
+
     pub fn decoded(&self) -> Result<Vec<(&str, Vec<u8>)>> {
         self.entries
             .iter()
@@ -149,6 +197,50 @@ impl SourceArchive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stopped_spooled_files_preserve_content_modes_and_credential_checks() {
+        use aq_sandbox_archive::tar::{TreeEntry, spool::Spool};
+        let bytes = b"#!/bin/sh\necho retained\n";
+        let spooled = |path: &str| TreeEntry::SpoolFile {
+            path: path.into(),
+            mode: 0o755,
+            data: Spool::capture(bytes.as_slice()).unwrap(),
+        };
+        let archive = SourceArchive::from_sandbox(vec![spooled("run.sh")], |_| false)
+            .unwrap()
+            .unwrap();
+        let in_memory = SourceArchive::from_sandbox(
+            vec![TreeEntry::File {
+                path: "run.sh".into(),
+                mode: 0o755,
+                data: bytes.to_vec(),
+            }],
+            |_| false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(archive, in_memory);
+        let dst = tempfile::tempdir().unwrap();
+        archive.restore(dst.path()).unwrap();
+        assert_eq!(std::fs::read(dst.path().join("run.sh")).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(dst.path().join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        for secret in [bytes.as_slice(), b"run.sh".as_slice()] {
+            let held = SourceArchive::from_sandbox(vec![spooled("run.sh")], |value| {
+                value.windows(secret.len()).any(|window| window == secret)
+            })
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(held.0, "stopped source contains a credential");
+        }
+    }
+
     #[test]
     fn archive_round_trips_and_refuses_escape_and_symlink() {
         let dir = tempfile::tempdir().unwrap();

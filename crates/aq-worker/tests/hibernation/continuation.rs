@@ -39,6 +39,10 @@ fn continuation_hydrates_checkpoint_in_new_sandbox() {
     assert_eq!(gate, OperationsGate::Open);
     assert!(aq_b.peer.bootstrap_acknowledged());
     assert_eq!(aq_b.sent.last(), Some(&woken.ack_message_id));
+    let mut changed = ack_for(&woken, &attachment);
+    changed.acknowledgment_receipt = artifact("different-ack-receipt");
+    assert!(boot.acknowledge(&changed, &mut aq_b).is_err());
+    assert_eq!(aq_b.sent.len(), 1);
 
     // A replayed attachment recovers the same wake without relaunching.
     let again = ContinuationBootstrap::new(&b.journal, successor(), b.layout.clone())

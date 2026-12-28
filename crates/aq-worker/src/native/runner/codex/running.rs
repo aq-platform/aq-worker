@@ -61,12 +61,21 @@ impl std::fmt::Display for UnclaimedRetentionFailed {
 }
 impl std::error::Error for UnclaimedRetentionFailed {}
 
+/// Parking retains separate custody and must never authorize result-claim cleanup.
+#[derive(Debug)]
+pub(crate) enum DriveOutcome {
+    Reported,
+    Unclaimed(Box<UnclaimedStopReport>),
+    Parked,
+}
+
 #[derive(Default)]
 pub(crate) struct DriveOptions {
     pub(crate) transfer: Option<TransferClient>,
     pub(crate) clock: Option<QualifiedClock>,
     pub(crate) local_renewal: bool,
     pub(crate) pre_stop: Option<PreStop>,
+    pub(crate) parking: Option<crate::native::runner::parking::Parking>,
     /// After the physical stop of an attempt without a result claim and before its worktree
     /// is retained (docker-local: copy the stopped sandbox's work back).
     pub(crate) before_unclaimed_retention: Option<PreStop>,
@@ -75,6 +84,10 @@ pub(crate) struct RunningHost {
     pipeline: Arc<InputPipeline>,
     host: LocalPhaseHost,
     deadline_ns: u64,
+}
+enum Observed {
+    Stopping(ResultStopCause),
+    Parking(Result<()>),
 }
 struct Observation {
     control: Option<PhaseControlRelay>,
@@ -100,7 +113,7 @@ impl RunningHost {
         relay: RelayHttp,
         mut shutdown: watch::Receiver<bool>,
         options: DriveOptions,
-    ) -> Result<Option<UnclaimedStopReport>> {
+    ) -> Result<DriveOutcome> {
         let mut state = Observation {
             control: None,
             clock: options.clock,
@@ -119,7 +132,7 @@ impl RunningHost {
         let mail_shutdown = shutdown.clone();
         let stops_on_shutdown = !options.local_renewal;
         let operation = tokio::select! {
-            result = self.observe(relay, &mut shutdown, &mut state) => result,
+            result = self.observe(relay, &mut shutdown, &mut state, options.parking) => result,
             error = completion::watch_driver(driver_dir.as_deref(), self.host.attempt_id()) => Err(error),
             () = async {
                 let Some(mail) = &mut mail else { return std::future::pending::<()>().await; };
@@ -139,6 +152,11 @@ impl RunningHost {
                     crate::native::launch::record_permit_renewal(dir, sequence, &renewed);
                 }
             }), if options.local_renewal => unreachable!(),
+        };
+        let operation = match operation {
+            Ok(Observed::Parking(result)) => return result.map(|()| DriveOutcome::Parked),
+            Ok(Observed::Stopping(cause)) => Ok(cause),
+            Err(error) => Err(error),
         };
         // P16: a host this worker renews locally outlives the worker. A service stop leaves
         // it running, and the next start re-adopts it (service recovery).
@@ -209,7 +227,10 @@ impl RunningHost {
                 .await;
             }
             drop(comment_channel);
-            operation.map(|()| unclaimed)
+            operation.map(|()| match unclaimed {
+                Some(report) => DriveOutcome::Unclaimed(Box::new(report)),
+                None => DriveOutcome::Reported,
+            })
         })
         .await
     }
@@ -219,7 +240,8 @@ impl RunningHost {
         relay_client: RelayHttp,
         shutdown: &mut watch::Receiver<bool>,
         state: &mut Observation,
-    ) -> Result<ResultStopCause> {
+        parking: Option<crate::native::runner::parking::Parking>,
+    ) -> Result<Observed> {
         let Self {
             pipeline,
             host,
@@ -258,15 +280,63 @@ impl RunningHost {
         state.control = control.clone();
         let controller = control.map(ControlPublisher::start);
         let publisher = OutputPublisher::start(relay);
-        // The database starts inside the driver. Keep permit renewal,
-        // cancellation and physical stop independent of its gate and HTTP.
-        let monitor = self.monitor(
-            publisher,
-            controller,
-            shutdown,
-            state.result_enabled,
-            state.local_renewal,
-        );
+        let (result_enabled, local_renewal) = (state.result_enabled, state.local_renewal);
+        let monitor = async {
+            let Some((parking, harness)) = parking.zip(host.suspension_checkpoint()?) else {
+                return self
+                    .monitor(
+                        &publisher,
+                        controller.as_ref(),
+                        shutdown,
+                        result_enabled,
+                        local_renewal,
+                    )
+                    .await
+                    .map(Observed::Stopping);
+            };
+            let mut last = None;
+            loop {
+                let packet = tokio::select! {
+                    outcome = self.monitor(&publisher, controller.as_ref(), shutdown, result_enabled, local_renewal) => {
+                        return outcome.map(Observed::Stopping);
+                    }
+                    packet = crate::hibernation::http::observe_suspension(&parking.transport.client, &parking.binding, last.as_ref()) => packet,
+                };
+                let id = host.attempt_id();
+                let wait = match &packet.body.message {
+                    aq_lifecycle_protocol::Message::Suspend(intent) => {
+                        intent.continuation.wait.wait_id
+                    }
+                    _ => unreachable!("observer returned a non-suspension directive"),
+                };
+                let result = parking
+                    .live(pipeline.clone(), harness.clone(), packet.clone())
+                    .await;
+                match result {
+                    Ok(parked) => {
+                        let outcome = crate::native::runner::parking::verify_parked(&parked);
+                        if outcome.is_ok() {
+                            tracing::info!(
+                                attempt_id = %id, wait_id = %wait,
+                                continuation_id = %parked.report.continuation.continuation_id,
+                                parking_message_id = %parked.receipt.message_id,
+                                "retained owner-wait parking acknowledged"
+                            );
+                        }
+                        return Ok(Observed::Parking(outcome));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%id, %wait, "owner-wait parking held: {error:#}");
+                        if !matches!(harness.fence(), Ok(None)) {
+                            return Ok(Observed::Parking(Err(
+                                error.context("owner-wait parking held")
+                            )));
+                        }
+                    }
+                }
+                last = Some(packet);
+            }
+        };
         tokio::pin!(monitor);
         if state.gate_pending {
             tokio::select! {
@@ -281,8 +351,8 @@ impl RunningHost {
     }
     async fn monitor(
         &self,
-        publisher: OutputPublisher,
-        controller: Option<ControlPublisher>,
+        publisher: &OutputPublisher,
+        controller: Option<&ControlPublisher>,
         shutdown: &mut watch::Receiver<bool>,
         result_enabled: bool,
         local_renewal: bool,

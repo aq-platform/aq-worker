@@ -123,6 +123,29 @@ pub struct DriverConfig {
 }
 
 impl DriverConfig {
+    fn parking_gate(&self) -> Result<Option<crate::hibernation::InputGate>> {
+        let directory = crate::hibernation::suspend::checkpoint_directory(
+            &self.workspace,
+            self.owner.attempt_id,
+        );
+        self.agent_channel
+            .then_some(directory)
+            .filter(|dir| dir.is_dir())
+            .map(crate::hibernation::InputGate::new)
+            .transpose()
+    }
+
+    async fn wait_for_parking(&self) -> Result<()> {
+        if let Some(gate) = self.parking_gate()?
+            && gate.fence()?.is_some()
+        {
+            // The native parking owner stops the driver before capturing
+            // source. Keep the result outbox and node worktree intact.
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
     pub fn apply_git_author(
         &mut self,
         author: &aq_worker_protocol::git_author::GitAuthor,
@@ -278,7 +301,9 @@ where
         workspace_budget,
         ended_stream: None,
     };
-    let drove = match drive.run(&prompt, terminal, &mut signals).await {
+    let driven = drive.run(&prompt, terminal, &mut signals).await;
+    config.wait_for_parking().await?;
+    let drove = match driven {
         Ok(v) => v,
         Err(error) => return drive.preserve(error, config_path).await,
     };
@@ -292,6 +317,7 @@ where
     // A claim lets the node destroy the stopped sandbox; without one it is kept for salvage.
     let journal = completion::WaitJournal::new(&config);
     journal.record(completion::Wait::OutcomeClaim, "started")?;
+    config.wait_for_parking().await?;
     let code = drove.claim(config_path, &config, note);
     journal.record(
         completion::Wait::OutcomeClaim,

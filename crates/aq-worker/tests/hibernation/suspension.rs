@@ -73,6 +73,61 @@ fn suspension_refuses_conflicting_or_stale_directive() {
 }
 
 #[test]
+fn refused_retention_and_unresolved_effects_keep_compute_held() {
+    let a = node();
+    dirty_workspace(&a.layout);
+    let mut retention = FakeRetention {
+        refuse: Some(ArtifactRole::Source),
+        ..Default::default()
+    };
+    let mut ports = FakeNode::new(&mut retention);
+    let mut aq = FakeAq::new(predecessor());
+    let suspend = |ports: &mut FakeNode, aq: &mut FakeAq, retention: &mut FakeRetention| {
+        Suspender::new(&a.journal, predecessor(), a.layout.clone()).suspend(
+            &suspend_directive(),
+            ports,
+            aq,
+            retention,
+        )
+    };
+    let error = suspend(&mut ports, &mut aq, &mut retention).unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "commit retained source: retention unavailable"
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.layout.workspace().join("untracked.txt")).unwrap(),
+        "new work\n"
+    );
+    assert_eq!((ports.stops, ports.computes, aq.sent.len()), (1, 0, 1));
+
+    retention.refuse = None;
+    let reconciled = std::mem::replace(
+        &mut ports.effects,
+        EffectsObservation::Pending {
+            operation_ids: vec![Uuid::from_u128(0x32)],
+        },
+    );
+    let error = suspend(&mut ports, &mut aq, &mut retention).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("reconcile the checkpoint's pending operations")
+    );
+    assert_eq!((ports.stops, ports.computes, aq.sent.len()), (1, 0, 1));
+    assert_eq!(retention.commits, 3);
+
+    ports.effects = reconciled;
+    let parked = suspend(&mut ports, &mut aq, &mut retention).unwrap();
+    assert_eq!(
+        parked.report.disposition,
+        SuspensionDisposition::RetainedSuspended
+    );
+    assert_eq!((ports.stops, ports.computes, aq.sent.len()), (1, 1, 2));
+    assert_eq!(retention.commits, 3);
+}
+
+#[test]
 fn unknown_stop_holds_without_snapshot_or_release() {
     let a = node();
     dirty_workspace(&a.layout);
