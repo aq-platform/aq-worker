@@ -8,7 +8,7 @@ use crate::backend::{
 };
 use crate::hibernation::{
     AgentLifecycle, CheckpointRequest, CredentialLayout, HarnessCheckpoint, HarnessLifecycle,
-    InputFence, Suspended, Suspender, SuspensionPorts, WriterStop,
+    InputFence, Suspended, Suspender, SuspensionPorts, Woken, WriterStop,
     archive::{MAX_SOURCE_BYTES, SourceArchive, Unsupported},
     http::{HttpLifecycleApi, HttpRetention, LifecycleClient},
 };
@@ -26,6 +26,11 @@ use std::{
 
 pub(super) fn directory(root: &Path, attempt: Uuid) -> PathBuf {
     root.join("owner-wait").join(attempt.to_string())
+}
+
+/// A successor's continuation journal and hydrated state, beside its parking.
+pub(super) fn continuation_directory(root: &Path, attempt: Uuid) -> PathBuf {
+    root.join("continuation").join(attempt.to_string())
 }
 
 pub(super) fn retained_parking(
@@ -74,6 +79,40 @@ impl Transport {
             )?,
             artifacts: ArtifactClient::from_config(worker)?,
         })
+    }
+
+    /// Successor discovery and continuation bootstrap before a native launch
+    /// (`hibernation::successor`). Retained artifacts are read as the successor.
+    pub(super) async fn continue_successor(
+        &self,
+        successor: &Binding,
+        fresh_offer_digest: &Digest,
+        dir: PathBuf,
+    ) -> Result<Option<Woken>> {
+        let (client, artifacts, reader) = (
+            self.client.clone(),
+            self.artifacts.clone(),
+            successor.clone(),
+        );
+        crate::hibernation::successor::before_launch(
+            &self.client,
+            successor,
+            fresh_offer_digest,
+            dir,
+            move || {
+                let runtime = Arc::new(
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?,
+                );
+                Ok(HttpRetention::new(
+                    HttpLifecycleApi::with_runtime(client, runtime),
+                    artifacts,
+                    reader,
+                ))
+            },
+        )
+        .await
     }
 }
 

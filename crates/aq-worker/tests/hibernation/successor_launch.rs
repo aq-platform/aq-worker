@@ -1,0 +1,323 @@
+// Native successor launch boundary (`hibernation::successor`, used by
+// `ClaudeDockerExecutor::execute`): worker-lifecycle/v1 lookup, attachment,
+// receipt-addressed retained fetch and the BootstrapAck, all over HTTP.
+use aq_worker::hibernation::http::HttpRetention;
+use aq_worker::hibernation::successor;
+
+const SUCCESSOR_NODE: &str = "successor-node";
+
+struct SuccessorAq {
+    successor: Binding,
+    offer: Digest,
+    handoff: Option<Uuid>,
+    wake: Packet,
+    peer: ConformancePeer,
+    issued: bool,
+    retained: BTreeMap<Uuid, Vec<u8>>,
+    lookups: usize,
+    attaches: usize,
+    fetches: usize,
+}
+type SuccessorShared = std::sync::Arc<std::sync::Mutex<SuccessorAq>>;
+
+fn successor_authenticated(headers: &axum::http::HeaderMap) -> bool {
+    headers.get("x-aq-request").is_some_and(|v| v == "1")
+        && headers
+            .get("authorization")
+            .is_some_and(|v| v == format!("Bearer {SUCCESSOR_NODE}").as_str())
+}
+
+fn successor_router(shared: SuccessorShared) -> axum::Router {
+    use axum::{
+        Json, Router,
+        body::Bytes,
+        extract::{Path, Query, State},
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    async fn lookup(
+        State(shared): State<SuccessorShared>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, StatusCode> {
+        if !successor_authenticated(&headers) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let mut aq = shared.lock().unwrap();
+        aq.lookups += 1;
+        let expected = serde_json::json!({
+            "successor": aq.successor,
+            "fresh_offer_digest": aq.offer,
+        });
+        if body != expected {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(Json(serde_json::json!({ "continuation_id": aq.handoff })))
+    }
+    async fn attach(
+        State(shared): State<SuccessorShared>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Packet>, StatusCode> {
+        if !successor_authenticated(&headers) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let mut aq = shared.lock().unwrap();
+        aq.attaches += 1;
+        let expected = serde_json::json!({
+            "continuation_id": aq.handoff.ok_or(StatusCode::NOT_FOUND)?,
+            "successor": aq.successor,
+            "fresh_offer_digest": aq.offer,
+        });
+        if body != expected {
+            return Err(StatusCode::CONFLICT);
+        }
+        if !aq.issued {
+            let wake = aq.wake.clone();
+            aq.peer.receive(&wake).unwrap();
+            aq.issued = true;
+        }
+        Ok(Json(aq.wake.clone()))
+    }
+    async fn retained(
+        State(shared): State<SuccessorShared>,
+        Path(id): Path<Uuid>,
+        headers: HeaderMap,
+        Query(q): Query<BTreeMap<String, String>>,
+    ) -> axum::response::Response {
+        if !successor_authenticated(&headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let mut aq = shared.lock().unwrap();
+        if q["attempt_id"] != aq.successor.attempt_id.to_string() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        aq.fetches += 1;
+        let Some(bytes) = aq.retained.get(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let offset = q["offset"].parse::<usize>().unwrap();
+        let end = (offset + q["limit"].parse::<usize>().unwrap()).min(bytes.len());
+        (
+            [
+                ("content-type", "application/octet-stream".to_owned()),
+                ("cache-control", "no-store".to_owned()),
+                ("x-aq-artifact-bytes", bytes.len().to_string()),
+                ("x-aq-artifact-offset", offset.to_string()),
+            ],
+            bytes[offset..end].to_vec(),
+        )
+            .into_response()
+    }
+    async fn packets(
+        State(shared): State<SuccessorShared>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<Json<Receipt>, StatusCode> {
+        if !successor_authenticated(&headers) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let packet = decode(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let mut aq = shared.lock().unwrap();
+        aq.peer
+            .receive(&packet)
+            .map(Json)
+            .map_err(|_| StatusCode::CONFLICT)
+    }
+    Router::new()
+        .route("/v1/worker/lifecycle/continuation/lookup", post(lookup))
+        .route("/v1/worker/lifecycle/continuation", post(attach))
+        .route("/v1/execution/artifacts/retained/{receipt_id}", get(retained))
+        .route("/v1/worker/lifecycle/packets", post(packets))
+        .with_state(shared)
+}
+
+struct SuccessorFixture {
+    rt: tokio::runtime::Runtime,
+    shared: SuccessorShared,
+    base: String,
+    attachment: ContinuationAttachment,
+    state: tempfile::TempDir,
+}
+impl SuccessorFixture {
+    /// Node A parks; AQ hands its claim to `successor()` when `handoff`.
+    fn new(handoff: bool) -> Self {
+        let a = node();
+        dirty_workspace(&a.layout);
+        let (parked, retention, _aq, _ports) = hibernate(&a);
+        drop(a);
+        let wake = continuation_packet(&parked);
+        let attachment = attachment_of(&wake);
+        let retained = retention
+            .committed
+            .values()
+            .chain(retention.agent.values())
+            .map(|(receipt, bytes)| (receipt.receipt_id, bytes.clone()))
+            .collect();
+        let shared: SuccessorShared = std::sync::Arc::new(std::sync::Mutex::new(SuccessorAq {
+            successor: successor(),
+            offer: attachment.fresh_offer_digest.clone(),
+            handoff: handoff.then_some(attachment.continuation.continuation_id),
+            wake,
+            peer: ConformancePeer::new(successor(), caps()).unwrap(),
+            issued: false,
+            retained,
+            lookups: 0,
+            attaches: 0,
+            fetches: 0,
+        }));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = successor_router(shared.clone());
+        rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            rt,
+            shared,
+            base,
+            attachment,
+            state: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.state.path().join("continuation").join("successor")
+    }
+
+    /// What the Claude docker-local executor runs before its launch boundary,
+    /// with the production retention adapter.
+    fn before_launch(&self, offer: &Digest) -> Result<Option<Woken>> {
+        let client =
+            aq_worker::hibernation::http::LifecycleClient::new(&self.base, SUCCESSOR_NODE, None)
+                .unwrap();
+        let base = self.base.clone();
+        self.rt.block_on(successor::before_launch(
+            &client,
+            &successor(),
+            offer,
+            self.dir(),
+            move || {
+                let worker = aq_worker::config::WorkerConfig {
+                    server_url: base.clone(),
+                    node_id: Uuid::from_u128(0x9),
+                    credential: SUCCESSOR_NODE.into(),
+                    cf_client_id: None,
+                    cf_client_secret: None,
+                };
+                Ok(HttpRetention::new(
+                    HttpLifecycleApi::new(&base, SUCCESSOR_NODE)?,
+                    aq_worker::artifact_client::ArtifactClient::from_config(&worker)?,
+                    successor(),
+                ))
+            },
+        ))
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let aq = self.shared.lock().unwrap();
+        (aq.lookups, aq.attaches, aq.fetches)
+    }
+}
+
+#[test]
+fn successor_launch_discovers_attaches_hydrates_then_acknowledges() {
+    let fixture = SuccessorFixture::new(true);
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    let woken = fixture
+        .before_launch(&offer)
+        .unwrap()
+        .expect("a handed-off successor continues");
+    // Lookup, then attachment, then both retained artifacts, before launch.
+    assert_eq!(fixture.counts(), (1, 1, 2));
+    let layout = successor::layout(&fixture.dir());
+    assert_eq!(
+        std::fs::read_to_string(layout.workspace().join("untracked.txt")).unwrap(),
+        "new work\n"
+    );
+    let bootstrap: Value = serde_json::from_slice(
+        &std::fs::read(layout.work_root.join(BOOTSTRAP_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        bootstrap["admission_id"],
+        serde_json::json!(fixture.attachment.admission_id)
+    );
+    assert_eq!(woken.gate, OperationsGate::AwaitingBootstrapAck);
+
+    // The launch is journaled once: a replayed boundary rehydrates nothing.
+    let again = fixture.before_launch(&offer).unwrap().unwrap();
+    assert_eq!(again.attachment_digest, woken.attachment_digest);
+    assert_eq!(fixture.counts(), (2, 2, 2));
+
+    // The session's acknowledgment opens operations only on AQ's receipt.
+    let mut aq = HttpLifecycleApi::new(&fixture.base, SUCCESSOR_NODE).unwrap();
+    let mut boot =
+        ContinuationBootstrap::new(fixture.dir(), successor(), successor::layout(&fixture.dir()));
+    assert_eq!(boot.gate().unwrap(), OperationsGate::AwaitingBootstrapAck);
+    let gate = boot
+        .acknowledge(&ack_for(&woken, &fixture.attachment), &mut aq)
+        .unwrap();
+    assert_eq!(gate, OperationsGate::Open);
+    assert!(fixture.shared.lock().unwrap().peer.bootstrap_acknowledged());
+}
+
+#[test]
+fn ordinary_admitted_launch_has_no_continuation() {
+    let fixture = SuccessorFixture::new(false);
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    assert!(fixture.before_launch(&offer).unwrap().is_none());
+    assert_eq!(fixture.counts(), (1, 0, 0));
+    assert!(!fixture.dir().exists(), "no continuation state is created");
+}
+
+#[test]
+fn successor_launch_refuses_when_discovery_or_hydration_fails() {
+    // Discovery: AQ refuses the lookup (another offer digest), so no attach.
+    let fixture = SuccessorFixture::new(true);
+    let err = fixture
+        .before_launch(&Digest::of(b"another offer"))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("launch refused"), "{err:#}");
+    assert_eq!(
+        err.downcast_ref::<LifecycleStatus>().map(|s| s.0.as_u16()),
+        Some(409)
+    );
+    assert_eq!(fixture.counts(), (1, 0, 0));
+    assert!(!fixture.dir().exists());
+
+    // Hydration: the retained source no longer matches its receipt.
+    let source = fixture
+        .attachment
+        .retained
+        .iter()
+        .find(|r| r.role == ArtifactRole::Source)
+        .unwrap()
+        .receipt_id;
+    fixture
+        .shared
+        .lock()
+        .unwrap()
+        .retained
+        .get_mut(&source)
+        .unwrap()[0] ^= 0xff;
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    let err = fixture.before_launch(&offer).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("continuation bootstrap failed; launch refused")
+            && text.contains("digest mismatch"),
+        "{text}"
+    );
+    let layout = successor::layout(&fixture.dir());
+    assert!(!layout.work_root.join(BOOTSTRAP_FILE).exists());
+    assert!(!layout.workspace().exists());
+    assert_eq!(
+        ContinuationBootstrap::new(fixture.dir(), successor(), layout)
+            .gate()
+            .unwrap(),
+        OperationsGate::AwaitingBootstrapAck
+    );
+}

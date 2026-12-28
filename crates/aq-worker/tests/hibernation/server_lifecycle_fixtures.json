@@ -264,5 +264,29 @@
       "schema_version": 1
     },
     "body_digest": "3cdc5507a5e7619628970b1a7502a81ee32035730773c98ae92bb10595ffe525"
+  },
+  "continuation_lookup": {
+    "fresh_offer_digest": "913fbb51fddd0e8982ffb6932c74a914cbc7e9e6c96c8b67b961e6339e5c61f9",
+    "successor": {
+      "attempt_generation": 5,
+      "attempt_id": "00000000-0000-0000-0000-00000000000b",
+      "lineage_id": "00000000-0000-0000-0000-000000000008",
+      "project_id": "00000000-0000-0000-0000-000000000006",
+      "session": {
+        "assignment_generation": 5,
+        "attempt_id": "00000000-0000-0000-0000-00000000000b",
+        "boot_id": "00000000-0000-0000-0000-00000000000a",
+        "kind": "remote",
+        "node_id": "00000000-0000-0000-0000-000000000009",
+        "session_id": "00000000-0000-0000-0000-00000000000c"
+      },
+      "task_id": "00000000-0000-0000-0000-000000000007"
+    }
+  },
+  "continuation_identity": {
+    "continuation_id": "00000000-0000-0000-0000-000000000015"
+  },
+  "continuation_identity_without_handoff": {
+    "continuation_id": null
   }
 }

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub const DIRECTIVES_PATH: &str = "/v1/worker/lifecycle/directives";
 pub const PACKETS_PATH: &str = "/v1/worker/lifecycle/packets";
+pub const CONTINUATION_LOOKUP_PATH: &str = "/v1/worker/lifecycle/continuation/lookup";
 /// Receipts and directives are small; anything larger is refused unread.
 const MAX_RESPONSE_BYTES: usize = 4 * MAX_EVENT_BYTES;
 
@@ -88,6 +89,14 @@ impl Validate for EffectsRequest {
         self.fence.continuation.validate()?;
         aq_lifecycle_protocol::unique_ids(&self.operation_ids, aq_lifecycle_protocol::MAX_REFS)
     }
+}
+
+/// `continuation_identity`: the field is required, its value may be null.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContinuationIdentity {
+    #[serde(deserialize_with = "Option::deserialize")]
+    continuation_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -187,6 +196,31 @@ impl LifecycleClient {
             ),
         }
         Ok(response.observation)
+    }
+
+    /// Discover the continuation AQ handed to this admitted native successor
+    /// (worker-lifecycle/v1 "Discover an admitted successor before attachment").
+    /// `None` is the server's explicit `null`: an ordinary admitted launch.
+    pub async fn lookup(
+        &self,
+        successor: &Binding,
+        fresh_offer_digest: &Digest,
+    ) -> Result<Option<Uuid>> {
+        successor.validate()?;
+        let identity: ContinuationIdentity = self
+            .post(
+                CONTINUATION_LOOKUP_PATH,
+                &serde_json::json!({
+                    "successor": successor,
+                    "fresh_offer_digest": fresh_offer_digest,
+                }),
+            )
+            .await?;
+        ensure!(
+            identity.continuation_id != Some(Uuid::nil()),
+            "continuation lookup returned a nil continuation ID"
+        );
+        Ok(identity.continuation_id)
     }
 
     /// Attach only using the continuation ID published for this native successor.

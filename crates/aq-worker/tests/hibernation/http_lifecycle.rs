@@ -316,6 +316,20 @@ async fn lifecycle_transport_matches_server_fixtures_and_receipt_ranges() {
                 ),
             )
             .route(
+                "/v1/worker/lifecycle/continuation/lookup",
+                post(
+                    |State(fixture): State<Arc<Value>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        assert!(authenticated(&headers));
+                        if body != fixture["continuation_lookup"] {
+                            return Err(StatusCode::CONFLICT);
+                        }
+                        Ok(Json(fixture["continuation_identity"].clone()))
+                    },
+                ),
+            )
+            .route(
                 "/v1/worker/lifecycle/continuation",
                 post(
                     |State(fixture): State<Arc<Value>>,
@@ -375,6 +389,18 @@ async fn lifecycle_transport_matches_server_fixtures_and_receipt_ranges() {
     ));
     let continuation_id = attachment.continuation.continuation_id;
     let offer = &attachment.fresh_offer_digest;
+    assert_eq!(
+        client.lookup(&reader, offer).await.unwrap(),
+        Some(continuation_id)
+    );
+    let refused = client
+        .lookup(&reader, &Digest::of(b"changed offer"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<LifecycleStatus>().unwrap().0,
+        StatusCode::CONFLICT
+    );
     assert_eq!(
         client
             .attach(continuation_id, &reader, offer)

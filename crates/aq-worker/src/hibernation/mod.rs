@@ -10,6 +10,7 @@ pub mod http;
 pub mod journal;
 pub mod launcher;
 pub mod ports;
+pub mod successor;
 
 pub use aq_node_service::agent_checkpoint::HarnessCheckpoint;
 pub use continuation::{ContinuationBootstrap, OperationsGate, SessionLauncher, Woken};
