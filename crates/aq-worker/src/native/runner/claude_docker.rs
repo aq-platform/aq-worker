@@ -356,20 +356,29 @@ impl NativeExecutor for ClaudeDockerExecutor {
             // `protocol/worker-lifecycle/v1`, "Discover an admitted successor
             // before attachment"): a successor AQ handed a parked predecessor's
             // claim attaches and hydrates its continuation here, before the
-            // launch boundary. A null lookup launches unchanged; any refusal
-            // refuses the launch (`hibernation::successor`).
+            // launch boundary, and its hydrated retained source and bootstrap
+            // instructions replace the fresh checkout in the prepared worktree
+            // the sandbox is built from. A null lookup launches unchanged; any
+            // refusal refuses the launch (`hibernation::successor`).
             if let Some(transport) = &self.lifecycle {
                 let state = root.parent().context("slot state root")?;
                 let dir = super::parking::continuation_directory(state, id);
                 if let Some(woken) = transport
-                    .continue_successor(&binding, &offer_digest, dir)
+                    .continue_successor(&binding, &offer_digest, dir.clone())
                     .await?
                 {
+                    let worktree = grant.history().workspace_path().to_owned();
+                    let git = (self.node_git.as_ref())
+                        .map_or_else(|| PathBuf::from("git"), |c| c.git.clone());
+                    tokio::task::spawn_blocking(move || {
+                        crate::hibernation::successor::install(&dir, &worktree, &git)
+                    })
+                    .await??;
                     tracing::info!(
                         attempt_id = %id,
                         attachment_digest = %woken.attachment_digest.as_str(),
                         gate = ?woken.gate,
-                        "native successor continuation attached and hydrated before launch"
+                        "native successor continuation hydrated and installed as the sandbox workspace before launch"
                     );
                 }
             }
