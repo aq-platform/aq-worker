@@ -321,3 +321,101 @@ fn successor_launch_refuses_when_discovery_or_hydration_fails() {
         OperationsGate::AwaitingBootstrapAck
     );
 }
+
+/// A fresh checkout of the retained commit, as the worker prepares one for the
+/// successor grant: the predecessor's committed state only, clean.
+fn fresh_checkout(retained: &Path, into: &Path) -> String {
+    let out = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(retained)
+        .arg(into)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    git(into, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn worktree_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    all_files(root)
+        .into_iter()
+        .filter_map(|path| {
+            let rel = path.strip_prefix(root).unwrap().to_str().unwrap().to_owned();
+            (!rel.starts_with(".git/")).then(|| (rel, std::fs::read(&path).unwrap()))
+        })
+        .collect()
+}
+
+#[test]
+fn successor_launch_installs_hydrated_source_as_the_prepared_workspace() {
+    let fixture = SuccessorFixture::new(true);
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    fixture.before_launch(&offer).unwrap().unwrap();
+    let layout = successor::layout(&fixture.dir());
+    let checkout = fixture.state.path().join("worktree");
+    let head = fresh_checkout(&layout.workspace(), &checkout);
+    // The fresh checkout is the predecessor's committed state only.
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+        "committed\n"
+    );
+    assert!(!checkout.join("untracked.txt").exists());
+    let directory = std::fs::metadata(&checkout).unwrap();
+
+    successor::install(&fixture.dir(), &checkout, Path::new("git")).unwrap();
+    let files = worktree_files(&checkout);
+    assert_eq!(files["tracked.txt"], b"committed\ndirty edit\n");
+    assert_eq!(files["untracked.txt"], b"new work\n");
+    assert_eq!(
+        files[BOOTSTRAP_FILE],
+        std::fs::read(layout.work_root.join(BOOTSTRAP_FILE)).unwrap()
+    );
+    // Same checkout, same HEAD; the retained work stays uncommitted on it.
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(std::fs::metadata(&checkout).unwrap().ino(), directory.ino());
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]).trim(), head);
+    let status = git(&checkout, &["status", "--porcelain", "--untracked-files=all"]);
+    assert_eq!(
+        status.lines().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            " M tracked.txt",
+            "?? aq-continuation/bootstrap.json",
+            "?? untracked.txt"
+        ]),
+        "{status}"
+    );
+    // A replayed launch boundary installs the same tree again.
+    successor::install(&fixture.dir(), &checkout, Path::new("git")).unwrap();
+    assert_eq!(worktree_files(&checkout), files);
+}
+
+#[test]
+fn successor_launch_refuses_a_retained_commit_off_the_granted_head() {
+    let fixture = SuccessorFixture::new(true);
+    let offer = fixture.attachment.fresh_offer_digest.clone();
+    fixture.before_launch(&offer).unwrap().unwrap();
+    let layout = successor::layout(&fixture.dir());
+    // The grant's branch moved on: its head is not the retained commit.
+    let checkout = fixture.state.path().join("worktree");
+    fresh_checkout(&layout.workspace(), &checkout);
+    std::fs::write(checkout.join("other.txt"), "another writer\n").unwrap();
+    git(&checkout, &["add", "other.txt"]);
+    git(&checkout, &["commit", "-q", "-m", "other"]);
+    let before = worktree_files(&checkout);
+
+    let err = successor::install(&fixture.dir(), &checkout, Path::new("git")).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("is not the granted checkout head") && text.contains("launch refused"),
+        "{text}"
+    );
+    // Nothing was written: no retained work, no bootstrap instructions.
+    assert_eq!(worktree_files(&checkout), before);
+    assert!(!checkout.join(BOOTSTRAP_FILE).exists());
+
+    // A prepared workspace that is not a Git checkout is refused the same way.
+    let plain = fixture.state.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let err = successor::install(&fixture.dir(), &plain, Path::new("git")).unwrap_err();
+    assert!(format!("{err:#}").contains("not a Git checkout"), "{err:#}");
+    assert!(std::fs::read_dir(&plain).unwrap().next().is_none());
+}

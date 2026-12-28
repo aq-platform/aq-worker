@@ -64,6 +64,10 @@ impl RetainedPhaseExecutionHistory {
     pub fn observed_after_sync_ns(&self) -> u64 {
         self.observed_after_sync_ns
     }
+    /// The prepared attempt workspace the launch uploads to its sandbox.
+    pub fn workspace_path(&self) -> &std::path::Path {
+        &self.inputs.workspace().workspace().path
+    }
 }
 /// No host or renewal interface. Future effects require their own durable intent.
 pub struct DurablePhaseExecution {

@@ -619,3 +619,110 @@ async fn m6_pin_update_mounts_delivered_c_read_only_only_after_index_journal_and
     let prompt = std::str::from_utf8(&container.layer["/aq/in/prompt"].data).unwrap();
     assert!(prompt.contains(&format!("/aq/work/deps/shared (read-only submodule, revision {delivered_c})")), "{prompt}");
 }
+
+/// A git command in a test checkout.
+fn checkout_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+/// The worker's fresh checkout of the granted head in the driver's workspace:
+/// the fixture README and a committed file the retained work later deleted.
+fn fresh_granted_checkout(work: &std::path::Path) -> String {
+    std::fs::write(work.join("fresh-only.txt"), "only in the fresh checkout\n").unwrap();
+    checkout_git(work, &["init", "-q", "-b", "main"]);
+    checkout_git(work, &["add", "-A"]);
+    checkout_git(work, &["commit", "-q", "-m", "granted head"]);
+    checkout_git(work, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+/// The `/aq/work` volume the driver uploaded, by path.
+fn uploaded_work(run: &CodexDriverRun) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let name = run.docker.container_names().remove(0);
+    let volume = run.docker.volume(&format!("{name}-work")).unwrap();
+    volume.files.into_iter().map(|(path, file)| (path, file.data)).collect()
+}
+/// The create request without this run's temporary paths and its deadline
+/// (and the request digest, which covers the deadline).
+fn create_request(run: &CodexDriverRun) -> Value {
+    let name = run.docker.container_names().remove(0);
+    let body = run.docker.container(&name).unwrap().body.to_string();
+    let mut body: Value =
+        serde_json::from_str(&body.replace(run.dir.path().to_str().unwrap(), "<run>")).unwrap();
+    for label in ["aq.hard-deadline-ms", "aq.request-sha256"] {
+        body["Labels"][label] = json!("<per run>");
+    }
+    body
+}
+
+/// A woken successor (`hibernation::successor::install`, run by
+/// `ClaudeDockerExecutor::execute` before its launch boundary): the sandbox's
+/// `/aq/work` holds the hydrated retained source (retained HEAD's tree plus its
+/// uncommitted changes) and the bootstrap instructions, not the fresh checkout.
+/// An ordinary launch uploads the fresh checkout, with the same create request.
+#[tokio::test]
+async fn successor_sandbox_workspace_is_the_hydrated_retained_source() {
+    use aq_worker::hibernation::continuation::BOOTSTRAP_FILE;
+    use aq_worker::hibernation::successor;
+    let bootstrap = br#"{"instruction":"Read this continuation"}"#.to_vec();
+    let mut granted = String::new();
+    let hydrated = tempfile::tempdir().unwrap();
+    let run = run_driver(DONE, &[], (b"", b""), |config| {
+        granted = fresh_granted_checkout(&config.workspace);
+        // What hydration left in the worker-owned continuation directory.
+        let layout = successor::layout(hydrated.path());
+        std::fs::create_dir_all(&layout.work_root).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&config.workspace)
+            .arg(layout.workspace())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let retained = layout.workspace();
+        std::fs::write(retained.join("README.md"), "# scratch\nretained edit\n").unwrap();
+        std::fs::remove_file(retained.join("fresh-only.txt")).unwrap();
+        std::fs::create_dir(retained.join("notes")).unwrap();
+        std::fs::write(retained.join("notes/progress.txt"), "half done\n").unwrap();
+        let instructions = layout.work_root.join(BOOTSTRAP_FILE);
+        std::fs::create_dir_all(instructions.parent().unwrap()).unwrap();
+        std::fs::write(instructions, &bootstrap).unwrap();
+        let before = serde_json::to_vec(&*config).unwrap();
+        successor::install(hydrated.path(), &config.workspace, std::path::Path::new("git"))
+            .unwrap();
+        assert_eq!(serde_json::to_vec(&*config).unwrap(), before, "same driver config");
+    })
+    .await;
+    assert_eq!(run.code, 0);
+    let work = uploaded_work(&run);
+    assert_eq!(work["/README.md"], b"# scratch\nretained edit\n");
+    assert_eq!(work["/notes/progress.txt"], b"half done\n");
+    assert_eq!(work[&format!("/{BOOTSTRAP_FILE}")], bootstrap);
+    assert!(!work.contains_key("/fresh-only.txt"), "{:?}", work.keys());
+    assert!(!work.keys().any(|path| path.contains(".git")));
+    // The node checkout keeps the granted head, with the retained work uncommitted.
+    let checkout = run.dir.path().join("work");
+    assert_eq!(checkout_git(&checkout, &["rev-parse", "HEAD"]).trim(), granted);
+    let status = checkout_git(&checkout, &["status", "--porcelain", "--untracked-files=all"]);
+    for change in [" M README.md", " D fresh-only.txt", "?? notes/progress.txt"] {
+        assert!(status.lines().any(|line| line == change), "{status}");
+    }
+
+    // An ordinary launch: no install, the fresh checkout is uploaded as it is.
+    let ordinary = run_driver(DONE, &[], (b"", b""), |config| {
+        fresh_granted_checkout(&config.workspace);
+    })
+    .await;
+    assert_eq!(ordinary.code, 0);
+    let fresh = uploaded_work(&ordinary);
+    assert_eq!(fresh["/README.md"], b"# scratch\n");
+    assert_eq!(fresh["/fresh-only.txt"], b"only in the fresh checkout\n");
+    assert!(!fresh.keys().any(|path| path.contains("aq-continuation") || path.contains("notes")));
+    assert_eq!(create_request(&ordinary), create_request(&run));
+}
