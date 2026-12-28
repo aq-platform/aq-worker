@@ -121,17 +121,31 @@ impl State {
             Runner::ExitsWith(code) => code,
             _ => 0,
         };
-        // An environment requirements probe exits 100 + the first missing requirement.
+        // An environment requirements probe exits 100 + the first missing requirement. A path
+        // under one of its mounts is looked up in the bind source on the host.
         if container.body["Cmd"][1] == "aq-environment-requirements" {
             let specs = container.body["Cmd"].as_array().unwrap()[2..].to_vec();
+            let mounts = container.body["HostConfig"]["Mounts"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let present = |path: &str| {
+                let mounted = mounts.iter().find_map(|mount| {
+                    let rest = path.strip_prefix(mount["Target"].as_str()?)?;
+                    (rest.is_empty() || rest.starts_with('/'))
+                        .then(|| format!("{}{rest}", mount["Source"].as_str().unwrap()))
+                });
+                match mounted {
+                    Some(host) => std::path::Path::new(&host).exists(),
+                    None => image_paths.contains(path),
+                }
+            };
             container.status = "exited";
             container.exit_code = specs
                 .iter()
-                .position(|spec| {
-                    let (_, path) = spec.as_str().unwrap().split_once(':').unwrap();
-                    !image_paths.contains(path)
-                })
+                .position(|spec| !present(spec.as_str().unwrap().split_once(':').unwrap().1))
                 .map_or(0, |index| 101 + index as i32);
+            self.probe_mounts.push(mounts);
             return empty(204);
         }
         for (path, data) in self.any_start_files.clone() {

@@ -3,8 +3,10 @@
 //! environment's work.
 //!
 //! Requirements are operator-owned configuration, keyed by environment id. A probe starts
-//! one throwaway container of the image (no network, no mounts, read-only root) that tests
-//! each declared path. The paths reach the container as arguments, never as shell text.
+//! one throwaway container of the image (no network, read-only root) that tests each
+//! declared path. Its only mounts are the ones the caller passes: the launch mounts a real
+//! attempt of the environment gets that could supply a declared path, all read-only. The
+//! paths reach the container as arguments, never as shell text.
 use super::{Api, DockerMethod, DockerTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -130,12 +132,14 @@ impl RequirementError {
 }
 
 /// Probes `image` for every requirement of `environment`, in order; the first missing one is
-/// the error.
+/// the error. `mounts` are Engine API mount objects a real launch of the environment adds
+/// (an attempt sees a declared path through them too); each is forced read-only.
 pub async fn probe<T: DockerTransport>(
     api: &Api<T>,
     image: &str,
     environment: &str,
     requirements: &[Requirement],
+    mounts: &[Value],
 ) -> Result<(), RequirementError> {
     use DockerMethod::{Delete, Post};
     let unverified = || RequirementError::Probe {
@@ -148,6 +152,14 @@ pub async fn probe<T: DockerTransport>(
             .iter()
             .map(|r| format!("{}:{}", r.requirement, r.path)),
     );
+    let mounts: Vec<Value> = mounts
+        .iter()
+        .map(|mount| {
+            let mut mount = mount.clone();
+            mount["ReadOnly"] = json!(true);
+            mount
+        })
+        .collect();
     let name = format!("aq-requirements-probe-{}", Uuid::new_v4());
     let body = json!({
         "Image": image,
@@ -156,7 +168,7 @@ pub async fn probe<T: DockerTransport>(
         "Env": [],
         "Labels": {},
         "HostConfig": {
-            "Mounts": [],
+            "Mounts": mounts,
             "ReadonlyRootfs": true,
             "NetworkMode": "none",
             "CapDrop": ["ALL"],
@@ -281,6 +293,8 @@ mod tests {
     struct ProbeDaemon {
         image_root: PathBuf,
         exit: Mutex<Option<i32>>,
+        /// The mounts of the last probe container created.
+        mounts: std::sync::Arc<Mutex<Vec<Value>>>,
         removed: std::sync::Arc<std::sync::atomic::AtomicU32>,
     }
 
@@ -295,7 +309,13 @@ mod tests {
                             body: Vec::new(),
                         });
                     }
-                    assert_eq!(body["HostConfig"]["Mounts"], json!([]));
+                    // A path under a mount resolves in its bind source, else in the image.
+                    let mounts = body["HostConfig"]["Mounts"].as_array().unwrap().clone();
+                    for mount in &mounts {
+                        assert_eq!(mount["Type"], "bind");
+                        assert_eq!(mount["ReadOnly"], true);
+                    }
+                    *self.mounts.lock().unwrap() = mounts.clone();
                     assert_eq!(body["HostConfig"]["NetworkMode"], "none");
                     assert_eq!(body["HostConfig"]["ReadonlyRootfs"], true);
                     assert_eq!(body["Env"], json!([]));
@@ -304,7 +324,13 @@ mod tests {
                     let root = self.image_root.to_str().unwrap();
                     let args = cmd[2..].iter().map(|spec| {
                         let (kind, path) = spec.split_once(':').unwrap();
-                        format!("{kind}:{root}{path}")
+                        let mounted = mounts.iter().find_map(|mount| {
+                            let target = mount["Target"].as_str().unwrap();
+                            let rest = path.strip_prefix(target)?;
+                            (rest.is_empty() || rest.starts_with('/'))
+                                .then(|| format!("{}{rest}", mount["Source"].as_str().unwrap()))
+                        });
+                        format!("{kind}:{}", mounted.unwrap_or(format!("{root}{path}")))
                     });
                     let status = Command::new("/bin/sh")
                         .arg("-c")
@@ -352,6 +378,7 @@ mod tests {
         let daemon = ProbeDaemon {
             image_root: root.to_owned(),
             exit: Mutex::new(None),
+            mounts: std::sync::Arc::default(),
             removed: std::sync::Arc::clone(&removed),
         };
         (Api::new(daemon, "/v1.44", Duration::from_secs(5)), removed)
@@ -369,12 +396,12 @@ mod tests {
         };
         // An empty copy: the toolchain is reported first.
         assert_eq!(
-            probe(&api, "copy", env, &reqs).await,
+            probe(&api, "copy", env, &reqs, &[]).await,
             Err(missing(RequirementKind::Toolchain, "/opt/aq-rust"))
         );
         std::fs::create_dir_all(image.path().join("opt/aq-rust/bin")).unwrap();
         assert_eq!(
-            probe(&api, "copy", env, &reqs).await,
+            probe(&api, "copy", env, &reqs, &[]).await,
             Err(missing(
                 RequirementKind::ContainerRuntime,
                 "/usr/bin/podman"
@@ -384,17 +411,60 @@ mod tests {
         let podman = image.path().join("usr/bin/podman");
         std::fs::create_dir_all(podman.parent().unwrap()).unwrap();
         std::fs::write(&podman, "#!/bin/sh\n").unwrap();
-        assert!(probe(&api, "copy", env, &reqs).await.is_err());
+        assert!(probe(&api, "copy", env, &reqs, &[]).await.is_err());
         std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(probe(&api, "copy", env, &reqs).await, Ok(()));
+        assert_eq!(probe(&api, "copy", env, &reqs, &[]).await, Ok(()));
         // Every probe container is removed.
         assert_eq!(removed.load(std::sync::atomic::Ordering::SeqCst), 4);
         assert_eq!(
-            probe(&api, "absent", env, &reqs).await,
+            probe(&api, "absent", env, &reqs, &[]).await,
             Err(RequirementError::ImageMissing {
                 environment: env.into()
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_requirement_supplied_by_a_launch_mount_is_seen_through_the_same_mount_read_only() {
+        let (image, host) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let seen = std::sync::Arc::<Mutex<Vec<Value>>>::default();
+        let daemon = ProbeDaemon {
+            image_root: image.path().to_owned(),
+            exit: Mutex::new(None),
+            mounts: std::sync::Arc::clone(&seen),
+            removed: std::sync::Arc::default(),
+        };
+        let api = Api::new(daemon, "/v1.44", Duration::from_secs(5));
+        let env = "e";
+        let reqs: Vec<Requirement> = serde_json::from_value(json!([
+            {"requirement": "toolchain", "path": "/aq/rust/sdk"},
+        ]))
+        .unwrap();
+        // The attempt binds the host directory writable; the probe gets it read-only.
+        let mount = json!({
+            "Type": "bind", "Source": host.path(), "Target": "/aq/rust", "ReadOnly": false,
+        });
+        let missing = Err(RequirementError::Missing {
+            environment: env.into(),
+            requirement: RequirementKind::Toolchain,
+            path: "/aq/rust/sdk".into(),
+        });
+        // Neither the image nor the mount has the path: still refused with its code.
+        assert_eq!(
+            probe(&api, "copy", env, &reqs, std::slice::from_ref(&mount)).await,
+            missing
+        );
+        std::fs::create_dir(host.path().join("sdk")).unwrap();
+        // Only the mount has it: satisfied through the mount, and not without it.
+        assert_eq!(
+            probe(&api, "copy", env, &reqs, std::slice::from_ref(&mount)).await,
+            Ok(())
+        );
+        let mut read_only = mount.clone();
+        read_only["ReadOnly"] = json!(true);
+        assert_eq!(*seen.lock().unwrap(), vec![read_only]);
+        assert_eq!(probe(&api, "copy", env, &reqs, &[]).await, missing);
+        assert_eq!(*seen.lock().unwrap(), Vec::<Value>::new());
     }
 
     #[test]
