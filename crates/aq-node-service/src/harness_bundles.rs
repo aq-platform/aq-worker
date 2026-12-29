@@ -1,9 +1,9 @@
 //! Spec 0022 §3 (feature `provider_records`): the node's harness bundles.
 //!
 //! The control reply names the harnesses the node should hold (name, version, bundle digest).
-//! The server sends no download location: the node installs only a bundle its own compiled
-//! catalog (`aq-harness-catalog`) lists at that exact version and digest, from the catalog's
-//! pinned vendor URL. It verifies the archive and executable SHA-256 and installs atomically
+//! The node downloads only from its compiled catalog's pinned vendor URL and requires an
+//! exact archive digest match. If version labels differ, it warns and reports the local
+//! catalog version. It verifies the archive and executable SHA-256 and installs atomically
 //! under the state directory (the Rust port of `packaging/worker/install-harness.py`). A bundle
 //! the set no longer needs is removed once no attempt holds it.
 //!
@@ -374,7 +374,11 @@ impl HarnessBundles {
                 Ok(harness) if self.installed(harness) => Ok(harness),
                 Ok(harness) => match self.install(harness, desired).await {
                     Ok(()) => {
-                        tracing::info!("harness bundle {} {} installed", want.name, want.version);
+                        tracing::info!(
+                            "harness bundle {} {} installed",
+                            want.name,
+                            harness.cli_version
+                        );
                         Ok(harness)
                     }
                     Err(e) => Err(HarnessBundleWaiting::HarnessBundleFetchFailed {
@@ -384,9 +388,13 @@ impl HarnessBundles {
                     }),
                 },
             };
-            let (bundle_digest, waiting) = match waiting {
-                Ok(harness) => (Some(harness.bundle.archive_sha256.clone()), None),
-                Err(waiting) => (None, Some(waiting)),
+            let (bundle_digest, waiting, version) = match waiting {
+                Ok(harness) => (
+                    Some(harness.bundle.archive_sha256.clone()),
+                    None,
+                    &harness.cli_version,
+                ),
+                Err(waiting) => (None, Some(waiting), &want.version),
             };
             if let Some(waiting) = &waiting {
                 tracing::warn!("harness bundle waiting: {waiting}");
@@ -396,14 +404,14 @@ impl HarnessBundles {
                     .catalog
                     .harness(&want.name)
                     .filter(|_| waiting.is_none())
-                    .and_then(|h| h.runnable_models(&want.version)),
+                    .and_then(|h| h.runnable_models(version)),
                 unsupported_models: self
                     .catalog
                     .harness(&want.name)
                     .filter(|_| waiting.is_none())
-                    .map(|h| h.unsupported_models(&want.version)),
+                    .map(|h| h.unsupported_models(version)),
                 name: want.name.clone(),
-                version: want.version.clone(),
+                version: version.clone(),
                 installed: waiting.is_none(),
                 waiting,
                 bundle_digest,
@@ -417,7 +425,7 @@ impl HarnessBundles {
         statuses
     }
 
-    /// The catalog's entry for exactly this version and digest, else the mismatch to report.
+    /// Verify archive identity. Only the local catalog names the installed version.
     fn catalog_entry(
         &self,
         name: &str,
@@ -427,11 +435,14 @@ impl HarnessBundles {
         let harness = self.catalog.harness(name);
         match harness {
             Some(h)
-                if h.cli_version == version
-                    && h.bundle.archive_sha256 == digest
+                if h.bundle.archive_sha256 == digest
                     && safe_component(&h.name)
                     && safe_component(&h.cli_version) =>
             {
+                if h.cli_version != version {
+                    tracing::warn!(cli = name, requested = ?version, local = %h.cli_version,
+                        "Harness version labels differ for the same verified archive");
+                }
                 Ok(h)
             }
             _ => Err(HarnessBundleWaiting::HarnessBundleCatalogMismatch {

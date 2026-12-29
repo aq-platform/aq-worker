@@ -191,6 +191,16 @@ fn hosted_inventory_qualifications_require_the_opted_in_launch_image() {
         );
     }
     allowlist("1.5.24");
+    let drift = load(&dir, &config).unwrap();
+    assert_eq!(
+        drift.inventory_profile(Some(&digest)).0,
+        opted_in.inventory_profile(Some(&digest)).0
+    );
+    assert_eq!(
+        drift.inventory_profile(Some(&wrong)).0,
+        default.harness_qualifications
+    );
+    allowlist("latest");
     assert!(load(&dir, &config).is_err());
     allowlist("1.5.25");
     config["executor"]["settings"]
