@@ -547,24 +547,25 @@ mod opencode_advertisement {
                 ])
             );
             let enabled = advertisements(&bytes, &selected, false, true);
-            if version == "1.5.25" {
-                let enabled = enabled.unwrap();
-                let harness = &enabled[0].harnesses[0];
-                assert_eq!(
-                    (&*harness.harness, &*harness.version),
-                    ("antigravity", "1.5.25")
-                );
-            } else {
-                assert!(enabled.unwrap_err().to_string().contains("antigravity"));
-            }
+            let enabled = enabled.unwrap();
+            let harness = &enabled[0].harnesses[0];
+            assert_eq!(
+                (&*harness.harness, &*harness.version),
+                ("antigravity", version)
+            );
         }
     }
 
     #[test]
-    fn configured_opencode_must_be_the_pinned_version() {
+    fn configured_opencode_reports_the_template_release() {
         let list = allowlist("1.18.34");
-        let error = advertisements(&list, &[select("docker-local")], true, false).unwrap_err();
-        assert!(error.to_string().contains("opencode"), "{error:#}");
+        assert_eq!(
+            advertised(&list, "opencode-only", true),
+            pairs(&[("opencode", "1.18.34")])
+        );
+        assert!(
+            advertisements(&allowlist("latest"), &[select("docker-local")], true, false).is_err()
+        );
         // Unconfigured, the mismatched pin is never advertised and the rest still is.
         assert_eq!(
             advertised(&list, "docker-local", false),
