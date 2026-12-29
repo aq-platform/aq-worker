@@ -365,7 +365,38 @@ async fn a_corrupted_archive_or_binary_is_refused_without_a_partial_install() {
     }
 }
 
-/// AC3: a version or digest the worker's catalog does not list, or a CLI it does not know,
+#[tokio::test]
+async fn version_drift_keeps_verified_local_bundle_and_reports_actual_version() {
+    let bytes = archive("antigravity", EXECUTABLE);
+    let digest = sha(&bytes);
+    let fixture = serve(bytes).await;
+    let dir = tempfile::tempdir().unwrap();
+    let bundles = HarnessBundles::new(
+        dir.path().join("harnesses"),
+        catalog(&fixture.url, &digest, &sha(EXECUTABLE)),
+    )
+    .unwrap();
+    let desired = want(&[("antigravity", "1.5.26", &digest)], 1 << 20);
+    for _ in 0..2 {
+        assert_eq!(
+            bundles.apply(&desired).await,
+            [installed("antigravity", "1.5.25", &digest)]
+        );
+    }
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    assert!(
+        bundles
+            .launch(Uuid::new_v4(), "antigravity", "1.5.25")
+            .is_some()
+    );
+    assert!(
+        bundles
+            .launch(Uuid::new_v4(), "antigravity", "1.5.26")
+            .is_none()
+    );
+}
+
+/// AC3: a digest the worker's catalog does not list, or a CLI it does not know,
 /// installs nothing, fetches nothing and reports the mismatch with both versions.
 #[tokio::test]
 async fn a_catalog_mismatch_installs_nothing_and_names_both_versions() {
@@ -383,7 +414,7 @@ async fn a_catalog_mismatch_installs_nothing_and_names_both_versions() {
     let status = bundles
         .apply(&want(
             &[
-                ("antigravity", "1.5.26", &digest),
+                ("antigravity", "1.5.26", &other),
                 ("codex", aq_codex_mapper::CODEX_CLI_VERSION, &other),
                 ("gemini", "0.1.0", &other),
             ],
