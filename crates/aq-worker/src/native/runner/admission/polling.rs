@@ -163,10 +163,14 @@ impl Admission {
         let Err(error) = self.config.check_checkpoint_worker(&offered.manifest).await else {
             return true;
         };
-        let code = error
-            .downcast_ref::<CheckpointWorkerError>()
-            .unwrap_or(&CheckpointWorkerError::Probe)
-            .to_string();
+        let code = if offered.manifest.harness.environment.id.as_str() == crate::play::ENVIRONMENT {
+            "workstation_play_unqualified".to_string()
+        } else {
+            error
+                .downcast_ref::<CheckpointWorkerError>()
+                .unwrap_or(&CheckpointWorkerError::Probe)
+                .to_string()
+        };
         tracing::error!(attempt_id = %offered.binding.attempt_id, reason = %code, "{error:#}");
         let wait = aq_machine_load::AdmissionDeferral::new(code, None);
         aq_node_service::layout::report_admission_wait(&self.config.state_dir, Some(wait));

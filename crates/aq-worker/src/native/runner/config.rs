@@ -255,6 +255,20 @@ impl NativeConfig {
             return Ok(());
         };
         let host = &settings.host;
+        if manifest.harness.environment.id.as_str() == crate::play::ENVIRONMENT {
+            let offered = host
+                .docker_local
+                .clone()
+                .offered_template(&manifest.harness.environment, &host.template)?;
+            let policy = crate::play::grant(
+                &host.root,
+                manifest,
+                offered.as_str(),
+                host.agent_channel.is_required(),
+            )?
+            .context("missing live game policy")?;
+            crate::play::probe(&policy).await?;
+        }
         if !host.agent_channel.is_required()
             || !(aq_handoff_note::harness::runs_claude_recipe(manifest.harness.harness.as_str())
                 || manifest.harness.harness.as_str() == "codex")

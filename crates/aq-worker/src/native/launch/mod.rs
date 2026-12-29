@@ -203,7 +203,7 @@ pub enum NativeStopOutcome {
     Unknown,
 }
 mod host;
-pub use aq_handoff_note::driver_exit_success;
+pub use crate::play::exit_success as driver_exit_success;
 pub use host::{
     agent_turns, claude_driver_dir, driver_transcript_dir, host_stop_text, local_permit,
     record_permit_renewal, renewal_interval, wipe_claude_driver_secrets,

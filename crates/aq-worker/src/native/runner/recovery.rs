@@ -396,6 +396,11 @@ async fn reconcile_inner(
     // (never destroy) any still-running sandbox of this attempt.
     if let Some(h) = attempt.native_host.as_ref() {
         stop_claude_sandbox(config, worker.node_id, attempt_id).await?;
+        crate::play::revoke(&crate::native::launch::claude_driver_dir(
+            &h.intent.host_root,
+            h.intent.launch_id,
+        ))
+        .await?;
         crate::native::launch::wipe_claude_driver_secrets(
             &crate::native::launch::claude_driver_dir(&h.intent.host_root, h.intent.launch_id),
         );
@@ -635,6 +640,7 @@ async fn salvage_inner(
     // A handoff the service requested before the cut keeps its reason.
     let dir =
         crate::native::launch::claude_driver_dir(&host.intent.host_root, host.intent.launch_id);
+    crate::play::revoke(&dir).await?;
     let reason = driver::read_handoff_marker(&dir.join(driver::HANDOFF_MARKER));
     let reason = reason.unwrap_or(aq_protocol::HandoffReason::Restart);
     // P18: an agent that ended by itself after re-adoption handed back its own result: it
@@ -1024,6 +1030,11 @@ async fn close_unstarted(
         tracing::warn!(%attempt_id, "stopped the unstarted launch's host before closure");
     }
     stop_claude_sandbox(config, worker.node_id, attempt_id).await?;
+    crate::play::revoke(&crate::native::launch::claude_driver_dir(
+        &h.intent.host_root,
+        h.intent.launch_id,
+    ))
+    .await?;
     crate::native::launch::wipe_claude_driver_secrets(&crate::native::launch::claude_driver_dir(
         &h.intent.host_root,
         h.intent.launch_id,

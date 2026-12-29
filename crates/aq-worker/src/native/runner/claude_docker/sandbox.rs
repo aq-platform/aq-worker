@@ -11,6 +11,7 @@ pub(super) fn before_host_stop(
             stop_attempt_sandbox(&docker_local, node, id).await?;
             // Still before Stopped is reported: the lease is admitted until then.
             let Some(dir) = &leased else { return Ok(()) };
+            crate::play::revoke(dir).await?;
             let written = async {
                 let mut backend = crate::backend::docker_local::DockerLocalBackend::connect_unix(
                     docker_local.clone(),

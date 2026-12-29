@@ -68,6 +68,8 @@ fn runner(harness: DriverHarness) -> &'static str {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriverConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play: Option<serde_json::Value>,
     pub docker_local: DockerLocalConfig,
     pub template: TemplateDigest,
     pub owner: Ownership,
@@ -244,6 +246,17 @@ where
 {
     let (mut config, mut login) = read_launch(config_path)?;
     let mut prompt = read_prompt(session)?;
+    let mut play = crate::play::Broker::launch(config_path, &config).await?;
+    if play.is_some() {
+        prompt.extend_from_slice(crate::play::NOTE);
+        if config
+            .play
+            .as_ref()
+            .is_some_and(|policy| policy.get("image_requirement").is_some())
+        {
+            prompt.extend_from_slice(b"The worker performs the authoritative rerun and presents the final image after your turn. Leave result.present to the worker. Finish with your result in the final message.\n");
+        }
+    }
     let (attempt, template) = (config.owner.attempt_id, config.template.as_str());
     println!("aq-sandbox-harness: attempt {attempt} template {template}");
     let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -307,7 +320,9 @@ where
         workspace_budget,
         ended_stream: None,
     };
-    let driven = drive.run(&prompt, terminal, &mut signals).await;
+    let driven = drive
+        .run(&prompt, terminal, &mut signals, play.as_mut())
+        .await;
     config.wait_for_parking().await?;
     let drove = match driven {
         Ok(v) => v,
@@ -324,6 +339,30 @@ where
     let journal = completion::WaitJournal::new(&config);
     journal.record(completion::Wait::OutcomeClaim, "started")?;
     config.wait_for_parking().await?;
+    if let Some(broker) = play {
+        let validation = if stopped.is_confirmed()
+            && drove.leak.is_none()
+            && drove.rc == Some(0)
+            && note.is_none()
+        {
+            broker
+                .validate(config_path.parent().context("driver root")?)
+                .await
+        } else {
+            Err(anyhow::anyhow!("game validation preconditions failed"))
+        };
+        if let Err(error) = validation {
+            tracing::warn!(%attempt, %error, "game validation withheld success");
+            write_exit(config_path, false);
+            let code = submit_claim(
+                &config,
+                "Game validation failed or interrupted; no success proof".into(),
+            )
+            .exit_code(1);
+            journal.record(completion::Wait::OutcomeClaim, "failed")?;
+            return Ok(code);
+        }
+    }
     let code = drove.claim(config_path, &config, note);
     journal.record(
         completion::Wait::OutcomeClaim,
