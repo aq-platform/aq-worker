@@ -965,7 +965,7 @@ def with_template_image(package, image):
 
 @pytest.mark.parametrize("enabled", [(), ("opencode",), ("antigravity",), ("opencode", "antigravity")])
 @pytest.mark.parametrize("recipe_version", ["1", "2", "3"])
-def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled, recipe_version):
+def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, monkeypatch, enabled, recipe_version, capsys):
     helper = login_helper()
     package, config, _ = hosted_profile(tmp_path, "a" * 64)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -1068,10 +1068,16 @@ def test_hosted_installer_and_receiver_apply_only_selected_harnesses(tmp_path, m
                 helper.bundle_template(config, package, origin)
         definition_refs["antigravity_native_recipe"] = native_recipe
 
-    # A stale allowlist digest or any other enabled CLI version is refused in both paths.
+    # Concrete releases warn. Unpinned versions and stale image digests still fail.
     for harness in enabled:
         versions = allowlist["entries"][0]["harness_versions"]
         version, versions[harness] = versions[harness], "9.9.9"
+        allowlist_path.write_text(json.dumps(allowlist))
+        helper.prepare(package, work, origin, socket, config, "a" * 64)
+        assert f"Warning: template {harness} 9.9.9" in capsys.readouterr().err
+        helper.bundle_template(config, package, origin)
+        assert f"Warning: template {harness} 9.9.9" in capsys.readouterr().err
+        versions[harness] = "latest"
         allowlist_path.write_text(json.dumps(allowlist))
         with pytest.raises(ValueError, match=f"allowlisted {harness} version must be"):
             helper.prepare(package, work, origin, socket, config, "a" * 64)

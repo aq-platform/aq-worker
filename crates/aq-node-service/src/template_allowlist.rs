@@ -277,14 +277,23 @@ fn resolve_templates(
                 );
                 for (harness, version) in &pins {
                     ensure!(
-                        (harness != "opencode" || version == OPENCODE_CLI_VERSION)
-                            && (harness != "antigravity" || version == ANTIGRAVITY_CLI_VERSION)
-                            && !version.is_empty()
+                        !version.is_empty()
                             && version != "latest"
                             && !version.contains(['*', '^', '~', '>', '<', '='])
                             && !version.chars().any(char::is_whitespace),
                         "allowlisted {harness} version {version:?} is not exact or not pinned"
                     );
+                    let expected = match harness.as_str() {
+                        "opencode" => OPENCODE_CLI_VERSION,
+                        "antigravity" => ANTIGRAVITY_CLI_VERSION,
+                        _ => continue,
+                    };
+                    if version != expected {
+                        let mut parts = version.split('.');
+                        ensure!(parts.clone().count() == 3 && parts.all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())),
+                            "allowlisted {harness} version is not an exact release");
+                        tracing::warn!(%harness, %version, expected, "Advertising template CLI version despite a different worker catalog version");
+                    }
                 }
                 Some(pins)
             };
@@ -590,6 +599,15 @@ mod tests {
             assert!(refused(&bytes, "t"));
             let ads = advertisements(&bytes, &[select("t")], opencode, antigravity).unwrap();
             assert_eq!(ads[0].harnesses[0].version, pinned);
+            doc["entries"][0]["harness_versions"][harness] = "9.9.9".into();
+            let drift = advertisements(
+                &serde_json::to_vec(&doc).unwrap(),
+                &[select("t")],
+                opencode,
+                antigravity,
+            )
+            .unwrap();
+            assert_eq!(drift[0].harnesses[0].version, "9.9.9");
             doc["entries"][0]["harness_versions"][harness] = "unmatched-pin".into();
             assert!(
                 advertisements(

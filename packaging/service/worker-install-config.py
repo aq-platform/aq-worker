@@ -182,8 +182,11 @@ def configure_template_harnesses(package, config, native, entry):
                                           check=True, timeout=20, capture_output=True).stdout)
     for harness, selection in selected.items():
         version = json.loads(definitions[harness + "_recipe"]["body"])["cli_version"]
-        if qualified["harness_versions"].get(harness) != version:
-            raise ValueError(f"The allowlisted {harness} version must be {version}.")
+        installed = qualified["harness_versions"].get(harness)
+        if installed != version:
+            if not isinstance(installed, str) or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", installed):
+                raise ValueError(f"The allowlisted {harness} version must be an exact release.")
+            print(f"Warning: template {harness} {installed} differs from worker catalog {version}.", file=sys.stderr)
         if not isinstance(selection, dict) or not artifact_ref(selection.get("qualification")):
             raise ValueError(f"Supply the scheduler's harness qualification reference for {harness}.")
     qualifications = {}
